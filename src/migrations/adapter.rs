@@ -12,7 +12,10 @@ use std::time::Duration;
 #[derive(Clone)]
 pub(super) enum Access {
     Inspect,
-    Execute(Value),
+    Execute {
+        target: Value,
+        statement_limit: Duration,
+    },
     Scratch(Value),
 }
 #[derive(Clone, Serialize)]
@@ -370,7 +373,7 @@ impl Adapter {
     ) -> Result<()> {
         match self {
             Self::Postgres(pg) => pg.execute_captured(migration, schema, extra, limit).await,
-            Self::Sqlite(db) => db.execute_captured(migration, limit).await,
+            Self::Sqlite(db) => db.execute_captured(migration).await,
         }
     }
     /// Live objects must stay within check-purity coverage. `outside` lists

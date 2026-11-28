@@ -452,7 +452,10 @@ async fn connect(inputs: &CapturedInputs, saved: &Value) -> Result<Adapter> {
         &secret,
         &inputs.endpoint,
         &inputs.config.engine,
-        Access::Execute(saved["plan"]["binding"]["target"].clone()),
+        Access::Execute {
+            target: saved["plan"]["binding"]["target"].clone(),
+            statement_limit: inputs.limits().statement(),
+        },
         inputs.config.declared_extensions(),
     )
     .await
