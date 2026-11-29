@@ -7,6 +7,12 @@ mod legacy_reconcile;
 mod native_replay;
 #[path = "support/native_scratch.rs"]
 mod native_scratch;
+#[cfg(unix)]
+#[path = "db_execution_postgres/operator_control.rs"]
+mod operator_control;
+#[cfg(unix)]
+#[path = "support/operator_process.rs"]
+mod operator_process;
 #[path = "db_execution_postgres/outside_replacement.rs"]
 mod outside_replacement;
 use db_fixture::Fixture;
@@ -468,18 +474,8 @@ fn spawn_plan(f: &Fixture, path: &str, plan: &Value) -> std::process::Child {
         .unwrap()
 }
 /// Hang guard for waiting on `migrate` or on a PostgreSQL state: only a bug
-/// or a hang reaches it. It stays below the 90-second default statement
-/// limit, so a lowered limit that is not applied fails as a hang.
+/// or a hang reaches it. A blocked statement is never released by the clock.
 const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
-/// A deliberate minimum hold of a lock a migration waits for: longer than
-/// the 2-second low limits below and the 5-second session, client and
-/// migrator-wait defaults that configured limits replace. Every limit such
-/// a test must not hit is `raised`, ten times this hold.
-const PAST_THE_DEFAULTS: std::time::Duration = std::time::Duration::from_secs(6);
-/// `field = ` ten times PAST_THE_DEFAULTS, for a `[databases.app.limits]` table.
-fn raised(field: &str) -> String {
-    format!("{field} = {}", 10 * PAST_THE_DEFAULTS.as_secs())
-}
 /// Poll `probe` until it returns a value; only a bug or a hang reaches
 /// HANG_GUARD.
 fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -2175,12 +2171,16 @@ fn brief_lock_conflicts_are_retried_at_the_lowest_statement_limit() {
 
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
-fn migration_scripts_may_run_longer_than_inspection_queries() {
-    // Index builds and table rewrites take longer than catalog queries.
+fn ordinary_index_and_table_rewrite_have_no_implicit_work_timeout() {
+    // An expression used during both populated index build and type rewrite
+    // rejects the old metadata or script cap at the point the server runs it.
     let f = Fixture::new();
     f.sql(
         "0001_initial.sql",
-        "CREATE TABLE app.t(id INTEGER); SELECT pg_catalog.pg_sleep(6);",
+        "CREATE TABLE app.t(id INTEGER); INSERT INTO app.t VALUES (1);
+         CREATE FUNCTION app.assert_work(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN IF current_setting('statement_timeout') <> '0' THEN RAISE EXCEPTION 'unexpected work limit'; END IF; RETURN i; END $$;
+         CREATE INDEX t_i ON app.t(app.assert_work(id)); DROP INDEX app.t_i;
+         ALTER TABLE app.t ALTER COLUMN id TYPE bigint USING app.assert_work(id)::bigint;",
     );
     let plan = f.plan("plan.json");
     assert_eq!(plan["outcome"], "pass", "{plan}");
@@ -2359,7 +2359,7 @@ fn deferred_checks_get_the_script_time_limit() {
     f.sql(
         "0001_initial.sql",
         "CREATE TABLE app.t(id INTEGER);
-         CREATE FUNCTION app.slow_check() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(6); RETURN NULL; END $$;
+         CREATE FUNCTION app.slow_check() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('statement_timeout') <> '0' THEN RAISE EXCEPTION 'unexpected deferred check limit'; END IF; RETURN NULL; END $$;
          CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON app.t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.slow_check();
          INSERT INTO app.t VALUES (1);",
     );
@@ -2954,6 +2954,35 @@ fn concurrent_builds_refuse_custom_casts() {
     assert_eq!(index_state(&f, "t_id"), None);
 }
 
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
+fn operator_work_uses_native_timeouts_on_scratch_and_target() {
+    for (explicit, native, expected) in
+        [(None, 0, 0), (Some(7), 0, 7), (Some(7), 3, 3), (None, 3, 3)]
+    {
+        let mut f = Fixture::new();
+        let probe_ms = if native == 0 { 1000 } else { 250 };
+        for db in [&f.scratch, &f.target] {
+            f.admin
+                .batch_execute(&format!(
+                    "ALTER ROLE {db} IN DATABASE {db} SET statement_timeout='{native}s'; ALTER ROLE {db} IN DATABASE {db} SET lock_timeout='750ms'; ALTER ROLE {db} IN DATABASE {db} SET idle_in_transaction_session_timeout='8s'; ALTER ROLE {db} IN DATABASE {db} SET client_connection_check_interval='{}ms'", if native == 0 { 0 } else { probe_ms }
+                ))
+                .unwrap();
+        }
+        if let Some(seconds) = explicit {
+            set_limits(&f, &format!("statement_seconds = {seconds}"));
+        }
+        // The constraint must accept the worker's setting both in replay and on the target.
+        f.sql("0001_settings.sql", &format!("CREATE TABLE app.settings(ok boolean CHECK (ok)); INSERT INTO app.settings VALUES (pg_catalog.current_setting('statement_timeout')::interval = interval '{expected} seconds' AND pg_catalog.current_setting('lock_timeout')::interval = interval '750 ms' AND pg_catalog.current_setting('idle_in_transaction_session_timeout')::interval = interval '8s' AND pg_catalog.current_setting('client_connection_check_interval')::interval = interval '{probe_ms} ms');"));
+        let plan = f.plan("p.json");
+        assert_eq!(
+            f.apply("p.json", plan["plan_digest"].as_str())["outcome"],
+            "pass"
+        );
+        assert_eq!(ledger_rows(&f), 1);
+    }
+}
+
 /// Replace the manifest's `[databases.app.limits]` table, which stays last.
 fn set_limits(f: &Fixture, limits: &str) {
     let path = f.root.path().join("ntnt.toml");
@@ -2999,11 +3028,11 @@ fn statement_limit_bounds_scripts_and_a_raised_limit_needs_a_new_plan() {
         .batch_execute("SELECT pg_advisory_lock(346)")
         .unwrap();
     set_limits(&f, "statement_seconds = 2");
-    // Replay on the empty scratch database keeps the default limit.
+    // The same explicit bound is used in replay and on the target.
     let low = f.plan("low.json");
     assert_eq!(
         low["plan"]["execution"]["limits"],
-        serde_json::json!({"statement_seconds": 2, "migrator_wait_seconds": 5}),
+        serde_json::json!({"runtime":"operator-v1", "statement_seconds": 2, "migrator_wait_seconds": 5}),
         "{low}"
     );
     // The lock is held until after the outcome: only the limit ends the wait.
@@ -3022,7 +3051,7 @@ fn statement_limit_bounds_scripts_and_a_raised_limit_needs_a_new_plan() {
         .unwrap()
         .get::<_, bool>(0));
     // A changed limit is a changed policy: the reviewed plan is stale.
-    set_limits(&f, &raised("statement_seconds"));
+    set_limits(&f, "statement_seconds = 60");
     let stale = f.apply("low.json", low["plan_digest"].as_str());
     assert!(code(&stale, "DB_PLAN_STALE"), "{stale}");
     let against = f.command_args("verify", &["--against", "low.json"]);
@@ -3031,20 +3060,17 @@ fn statement_limit_bounds_scripts_and_a_raised_limit_needs_a_new_plan() {
     let child = spawn_plan(&f, "raised.json", &raised_plan);
     let (_, _, query) = lock_waiter(&mut f);
     assert!(query.contains("pg_advisory_xact_lock(346)"), "{query}");
-    // Keep the script running past the low limit and the 5-second defaults.
-    std::thread::sleep(PAST_THE_DEFAULTS);
+    // Release only after the server reports the authored statement waiting.
     holder
         .batch_execute("SELECT pg_advisory_unlock_all()")
         .unwrap();
     let r = result_within(child);
     assert_eq!(r["outcome"], "pass", "{r}");
     assert_eq!(r["progress"][0]["state"], "committed", "{r}");
-    let raised_seconds = 10 * PAST_THE_DEFAULTS.as_secs();
+    let raised_seconds = 60;
     assert_eq!(
         r["limits"],
-        serde_json::json!({"statement_seconds": raised_seconds,
-            "migrator_wait_seconds": 5, "work_deadline_seconds": 100,
-            "total_deadline_seconds": 120}),
+        serde_json::json!({"runtime":"operator-v1", "statement_seconds": raised_seconds, "migrator_wait_seconds": 5}),
         "{r}"
     );
     // Each script runs under exactly the limit its plan binds: the raised
@@ -3092,13 +3118,20 @@ fn statement_limit_bounds_a_concurrent_index_build() {
     assert_eq!(r["progress"][1]["cleanup"], "pass", "{r}");
     assert_eq!(index_state(&f, "t_id"), None);
     assert_eq!(ledger_rows(&f), 1, "the failed attempt is removed");
-    set_limits(&f, &raised("statement_seconds"));
+    set_limits(&f, "statement_seconds = 60");
     let raised_plan = f.isolated_plan("raised.json");
+    holder
+        .batch_execute("COMMIT; BEGIN; INSERT INTO app.t VALUES (1)")
+        .unwrap();
+    let writer: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
     let child = spawn_plan(&f, "raised.json", &raised_plan);
-    let (_, _, query) = lock_waiter(&mut f);
-    assert!(query.contains("CREATE INDEX CONCURRENTLY"), "{query}");
-    // Keep the build waiting past the low limit and the 5-second defaults.
-    std::thread::sleep(PAST_THE_DEFAULTS);
+    wait_for("native index build waiting for the fixture writer", || {
+        f.admin.query_opt("SELECT 1 FROM pg_stat_progress_create_index WHERE datname=$1 AND current_locker_pid=$2::integer AND command='CREATE INDEX CONCURRENTLY' AND phase='waiting for writers before build'", &[&f.target, &writer]).unwrap()
+    });
+    assert_eq!(attempt_state(&f).as_deref(), Some("running"));
     holder.batch_execute("COMMIT").unwrap();
     let r = result_within(child);
     assert_eq!(r["outcome"], "pass", "{r}");
@@ -3127,10 +3160,8 @@ fn migrator_wait_bounds_the_wait_for_a_competing_migrator() {
     assert!(!statement_timed_out(&r) && !code(&r, "DB_TIMEOUT"), "{r}");
     assert_eq!(r["progress"][0]["state"], "not_run", "{r}");
     assert_eq!(r["limits"]["migrator_wait_seconds"], 1, "{r}");
-    // Longer than the old 5-second cap on this wait (its lock, statement and
-    // client limits): outwait a competitor that keeps the lock for
-    // PAST_THE_DEFAULTS after the migrator is seen waiting for it.
-    set_limits(&f, &raised("migrator_wait_seconds"));
+    // A patient migrator proceeds after the observed ownership wait ends.
+    set_limits(&f, "migrator_wait_seconds = 60");
     let patient = f.plan("patient.json");
     let child = spawn_plan(&f, "patient.json", &patient);
     let (_, _, query) = lock_waiter(&mut f);
@@ -3138,7 +3169,6 @@ fn migrator_wait_bounds_the_wait_for_a_competing_migrator() {
         query.contains("pg_advisory_lock(1853124212, 245)"),
         "{query}"
     );
-    std::thread::sleep(PAST_THE_DEFAULTS);
     other
         .batch_execute("SELECT pg_advisory_unlock_all()")
         .unwrap();

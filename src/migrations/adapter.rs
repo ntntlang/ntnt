@@ -287,7 +287,7 @@ impl Adapter {
     }
     pub async fn commit(&self) -> Result<()> {
         match self {
-            Self::Postgres(pg) => pg.batch("COMMIT").await,
+            Self::Postgres(pg) => pg.commit().await,
             Self::Sqlite(db) => db.commit().await,
         }
     }
@@ -354,11 +354,10 @@ impl Adapter {
             Self::Sqlite(db) => (db.rollback().await.map(|()| true), None),
         }
     }
-    /// PostgreSQL cancels the statement the scratch session is running,
-    /// which replay's deadline interrupted, before cleanup.
     pub async fn cancel_running(&self) {
-        if let Self::Postgres(pg) = self {
-            pg.cancel_running().await;
+        match self {
+            Self::Postgres(pg) => pg.cancel_running().await,
+            Self::Sqlite(db) => db.interrupt_running(),
         }
     }
     /// `limit` bounds each PostgreSQL statement. SQLite bounds the whole script

@@ -1,6 +1,7 @@
 //! Dedicated physical PostgreSQL sessions, bounded I/O and trusted catalog SQL.
 //! Authored DDL/checks require closed validation; inspection uses only fixed catalog SQL.
 use super::inventory::{Endpoint, Migration};
+use super::work_policy::WorkPolicy;
 use super::{Diagnostic, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -13,6 +14,7 @@ mod replacement;
 mod replay_catalog;
 mod restore;
 mod scratch;
+mod timeouts;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Apply the per-exchange deadline and expose only SQLSTATE, never server error payloads.
@@ -29,10 +31,8 @@ const SERVER_LIMIT_MARGIN: Duration = Duration::from_secs(5);
 /// The settings of the transaction each migration runs in, on the target
 /// (`begin_migration`) and in scratch replay (`begin_replay_step`), after
 /// `synchronous_commit`.
-const MIGRATION_TRANSACTION: &str = "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL default_table_access_method=heap; SET LOCAL default_tablespace=''; SET LOCAL temp_tablespaces=''; SET LOCAL lock_timeout='1s';";
-/// Transaction settings NTNT relies on while inspecting, replaying and
-/// executing. Reapplied after each migration's RESET ALL.
-const MIGRATION_SETTINGS: &str = "SET LOCAL synchronous_commit=on; SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL default_table_access_method=heap; SET LOCAL default_tablespace=''; SET LOCAL temp_tablespaces=''; SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout=5000;";
+const MIGRATION_TRANSACTION: &str = "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL default_table_access_method=heap; SET LOCAL default_tablespace=''; SET LOCAL temp_tablespaces='';";
+use timeouts::work_classified;
 async fn bounded_for<T>(
     limit: Duration,
     future: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
@@ -252,6 +252,7 @@ fn quote(identifier: &str) -> String {
 
 pub(crate) struct Postgres {
     client: Client,
+    timeouts: timeouts::NativeLimits,
     /// Only verified UTF-8 uses the tokenizer's character coordinates for
     /// non-ASCII input. SQL_ASCII counts bytes instead.
     utf8_positions: bool,
@@ -617,7 +618,14 @@ impl Postgres {
         });
         config.connect_timeout(IO_TIMEOUT);
         config.application_name("ntnt-db-inspect-v1");
-        config.options("-c default_transaction_read_only=on -c search_path=pg_catalog -c statement_timeout=5000 -c lock_timeout=2000 -c idle_in_transaction_session_timeout=10000 -c standard_conforming_strings=on -c row_security=off");
+        let options = "-c default_transaction_read_only=on -c search_path=pg_catalog -c idle_in_transaction_session_timeout=10000 -c standard_conforming_strings=on -c row_security=off";
+        if WorkPolicy::current() == WorkPolicy::Legacy {
+            config.options(format!(
+                "{options} -c statement_timeout=5000 -c lock_timeout=2000"
+            ));
+        } else {
+            config.options(options);
+        }
         let (connector, mut transport) = transport.connector().await?;
         let cancel_tls = connector.clone();
         let (client, task, utf8_positions) = match connector {
@@ -652,7 +660,12 @@ impl Postgres {
                 (client, task, utf8_positions)
             }
         };
+        let timeouts = timeouts::NativeLimits::for_login(&client).await?;
+        if WorkPolicy::current() != WorkPolicy::Legacy {
+            bounded(client.batch_execute(&timeouts.metadata("SESSION"))).await?;
+        }
         Ok(Self {
+            timeouts,
             utf8_positions,
             client,
             task,
@@ -685,6 +698,21 @@ impl Postgres {
     }
     pub async fn begin_readonly(&self) -> Result<()> {
         self.batch("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off;").await
+    }
+    pub async fn commit(&self) -> Result<()> {
+        self.commit_work("COMMIT", IO_TIMEOUT).await
+    }
+    async fn commit_work(&self, sql: &str, legacy_client_limit: Duration) -> Result<()> {
+        let client_limit = match WorkPolicy::current() {
+            WorkPolicy::Legacy => Some(legacy_client_limit),
+            WorkPolicy::Operator(limit) => {
+                // Keep the commit packet separate: a client timeout or lost
+                // acknowledgement requires fresh ledger reconciliation.
+                self.batch(&self.timeouts.statement("LOCAL", limit)).await?;
+                limit.map(|l| l + SERVER_LIMIT_MARGIN)
+            }
+        };
+        work_classified(client_limit, self.client.batch_execute(sql), |_| None).await
     }
     pub async fn rollback(&self) -> Result<()> {
         self.batch("ROLLBACK").await
@@ -928,20 +956,14 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
     /// A second migrator waits up to `wait` for the first, then gives up with a
     /// lock conflict: the statement and client deadlines sit above that wait.
     pub async fn own_migrations(&self, wait: Duration) -> Result<()> {
-        self.batch(&format!(
-            "SET lock_timeout = '{}s'; SET statement_timeout = '{}s'",
-            wait.as_secs(),
-            wait.as_secs() + 1
-        ))
-        .await?;
+        self.batch(&self.timeouts.ownership(wait)).await?;
         let owned = bounded_for(
             wait + SERVER_LIMIT_MARGIN,
             self.client
                 .query("SELECT pg_catalog.pg_advisory_lock(1853124212, 245)", &[]),
         )
         .await;
-        self.batch("SET lock_timeout = '2s'; SET statement_timeout = 5000")
-            .await?;
+        self.batch(&self.timeouts.metadata("SESSION")).await?;
         owned.map(|_| ())
     }
 
@@ -951,7 +973,7 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
     /// queries behind it; the caller retries the whole transaction.
     pub async fn begin_migration(&self, _schema: &str) -> Result<()> {
         self.batch(&format!(
-            "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; SET LOCAL synchronous_commit=on; {MIGRATION_TRANSACTION}"
+            "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; SET LOCAL synchronous_commit=on; {MIGRATION_TRANSACTION} {}", self.timeouts.lock("LOCAL", Duration::from_secs(1))
         ))
         .await
     }
@@ -990,18 +1012,22 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
         &self,
         sql: &str,
         schema: &str,
-        limit: Duration,
+        limit: Option<Duration>,
+        lock_limit: Duration,
+        source: Option<&str>,
         classify: impl FnOnce(&tokio_postgres::Error) -> Option<Diagnostic>,
     ) -> Result<()> {
         let result = async {
             self.batch(&format!(
-                "SET default_transaction_read_only=off; SET search_path=pg_catalog,{}; SET default_tablespace=''; SET temp_tablespaces=''; SET lock_timeout=0; SET statement_timeout='{}s';",
+                "SET default_transaction_read_only=off; SET search_path=pg_catalog,{}; SET default_tablespace=''; SET temp_tablespaces=''; {} {}",
                 quote(schema),
-                limit.as_secs()
+                if WorkPolicy::current() == WorkPolicy::Legacy { "SET lock_timeout=0;".into() } else { self.timeouts.lock("SESSION", lock_limit) },
+                self.timeouts.statement("SESSION", limit)
             ))
             .await?;
-            bounded_classified(
-                limit + SERVER_LIMIT_MARGIN,
+            if let Some(source) = source { super::operator::event("postgres_index_build", Some(source), Some(1)); }
+            work_classified(
+                limit.map(|l| l + SERVER_LIMIT_MARGIN),
                 self.client.batch_execute(sql),
                 classify,
             )
@@ -1009,7 +1035,7 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
         }
         .await;
         let restored = self
-            .batch("RESET default_tablespace; RESET temp_tablespaces; SET default_transaction_read_only=on; SET search_path=pg_catalog; SET lock_timeout='2s'; SET statement_timeout=5000;")
+            .batch(&format!("RESET default_tablespace; RESET temp_tablespaces; SET default_transaction_read_only=on; SET search_path=pg_catalog; {}", self.timeouts.metadata("SESSION")))
             .await;
         result.and(restored)
     }
@@ -1030,9 +1056,14 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
                 d.source = Some(migration.name.clone());
                 d
             })?;
-        self.outside_transaction(&migration.sql, schema, limit, |e| {
-            migration_error(e, self.position_script(&migration.sql), None)
-        })
+        self.outside_transaction(
+            &migration.sql,
+            schema,
+            WorkPolicy::current().statement(limit),
+            limit,
+            Some(&migration.name),
+            |e| migration_error(e, self.position_script(&migration.sql), None),
+        )
         .await
         .map_err(|mut d| {
             d.source = Some(migration.name.clone());
@@ -1077,7 +1108,9 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
                 quote(name)
             ),
             schema,
+            Some(limit), // Dropping an invalid index is cleanup, not a new build.
             limit,
+            None,
             |_| None,
         )
         .await
@@ -1786,9 +1819,19 @@ forced: r.get(2),
         }
         // Relations are explicitly qualified by the validated contract grammar.
         // Only builtin functions/operators participate in unqualified lookup.
-        self.batch("SET LOCAL search_path=pg_catalog").await?;
-        let passed = bounded_classified(
-            IO_TIMEOUT,
+        let policy = WorkPolicy::current();
+        let limit = policy.statement(IO_TIMEOUT);
+        self.batch(&format!(
+            "SET LOCAL search_path=pg_catalog; {}",
+            self.timeouts.statement("LOCAL", limit)
+        ))
+        .await?;
+        super::operator::event("postgres_check", None, None);
+        let passed = work_classified(
+            match policy {
+                WorkPolicy::Legacy => Some(IO_TIMEOUT),
+                WorkPolicy::Operator(limit) => limit.map(|l| l + SERVER_LIMIT_MARGIN),
+            },
             async {
                 let rows = self
                     .client
@@ -1809,6 +1852,10 @@ forced: r.get(2),
             row_security_denial,
         )
         .await?;
+        if policy != WorkPolicy::Legacy {
+            self.batch(&self.timeouts.statement("LOCAL", Some(IO_TIMEOUT)))
+                .await?;
+        }
         if !passed {
             return Err(Diagnostic::new("DB_CHECK_FAILED", "Contract requires exactly one row containing one non-NULL Boolean true; values suppressed."));
         }
@@ -1935,14 +1982,16 @@ forced: r.get(2),
         // silently filter what they read. Authored scripts run as the
         // application's migrations always have: with normal row security, so
         // seed rows into FORCE ROW LEVEL SECURITY tables obey their policies.
+        let limit = WorkPolicy::current().statement(limit);
         self.batch(&format!(
-            "SET LOCAL search_path=\"{schema}\"; SET LOCAL row_security=on; SET LOCAL statement_timeout='{}s';",
-            limit.as_secs()
+            "SET LOCAL search_path=\"{schema}\"; SET LOCAL row_security=on; {}",
+            self.timeouts.statement("LOCAL", limit)
         ))
         .await?;
         // Do not split on semicolons: PostgreSQL receives the captured full script.
-        bounded_classified(
-            limit + SERVER_LIMIT_MARGIN,
+        super::operator::event("postgres_script", Some(&migration.name), None);
+        work_classified(
+            limit.map(|l| l + SERVER_LIMIT_MARGIN),
             self.client.batch_execute(script),
             |e| {
                 let specific = if e.code().map(|c| c.code()) == Some("55P04") {
@@ -1965,8 +2014,8 @@ forced: r.get(2),
         // Fire deferred constraint checks now, attributed to this migration,
         // rather than at the commit that follows it (on the target and in
         // scratch replay alike).
-        bounded_classified(
-            limit + SERVER_LIMIT_MARGIN,
+        work_classified(
+            limit.map(|l| l + SERVER_LIMIT_MARGIN),
             self.client.batch_execute("SET CONSTRAINTS ALL IMMEDIATE"),
             |e| migration_error(e, None, None),
         )
@@ -1979,8 +2028,12 @@ forced: r.get(2),
         // its plain SETs would carry into the next migration's session. Drop
         // both here so every migration starts from the connection's settings,
         // in replay and on the target alike, then restore NTNT's own.
-        self.batch(&format!("RESET ALL; {MIGRATION_SETTINGS}"))
-            .await?;
+        self.batch(&format!(
+            "RESET ALL; {} SET LOCAL synchronous_commit=on; {MIGRATION_TRANSACTION} {}",
+            self.timeouts.metadata("SESSION"),
+            self.timeouts.lock("LOCAL", Duration::from_secs(1))
+        ))
+        .await?;
         self.inspect_script_effects(migration).await
     }
 
@@ -2439,6 +2492,37 @@ mod tests {
         };
         let secret = crate::interpreter::SecretValue::new("FIXTURE", url).unwrap();
         (secret, endpoint)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+    async fn live_apply_check_and_commit_get_work_limits_only_at_their_boundaries() {
+        let (secret, endpoint) = live_fixture();
+        // A check reads the setting through a view. The deferred trigger reads
+        // it *at COMMIT*, not in an earlier statement before the ledger write.
+        for (policy, seconds) in [
+            (WorkPolicy::Legacy, 5),
+            (WorkPolicy::Operator(None), 0),
+            (WorkPolicy::Operator(Some(Duration::from_secs(12))), 12),
+        ] {
+            policy.scope(async {
+                let schema = format!("budget_{}", uuid::Uuid::new_v4().simple());
+                let pg = Postgres::connect(&secret, &endpoint).await.unwrap();
+                let observer = Postgres::connect(&secret, &endpoint).await.unwrap();
+                pg.begin_migration(&schema).await.unwrap();
+                pg.batch(&format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.write(id int); CREATE TABLE {schema}.seen(s interval); CREATE FUNCTION {schema}.observe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO {schema}.seen VALUES (current_setting('statement_timeout')::interval); RETURN NULL; END $$; CREATE CONSTRAINT TRIGGER at_commit AFTER INSERT ON {schema}.write DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.observe(); CREATE VIEW {schema}.check_limits AS SELECT current_setting('statement_timeout')::interval != interval '{seconds} seconds' AS wrong; INSERT INTO {schema}.write VALUES (1);")).await.unwrap();
+                pg.check(&format!("SELECT NOT EXISTS (SELECT 1 FROM {schema}.check_limits WHERE wrong = true)"), &schema).await.unwrap();
+                let metadata: String = pg.rows("SHOW statement_timeout", &[]).await.unwrap()[0].get(0);
+                assert_eq!(metadata, "5s");
+                pg.commit().await.unwrap();
+                pg.begin_replay_step().await.unwrap();
+                pg.batch(&format!("INSERT INTO {schema}.write VALUES (2)")).await.unwrap();
+                pg.finish_replay_step(None).await.unwrap();
+                assert!(observer.rows(&format!("SELECT count(*)=2 AND bool_and(s=interval '{seconds} seconds') FROM {schema}.seen"), &[]).await.unwrap()[0].get::<_,bool>(0));
+                pg.begin_migration(&schema).await.unwrap();
+                pg.batch(&format!("DROP SCHEMA {schema} CASCADE; COMMIT")).await.unwrap();
+            }).await;
+        }
     }
 
     /// Live apply checks the managed catalog on both sides of every script.

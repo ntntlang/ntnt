@@ -4512,39 +4512,34 @@ fn a_lock_on_a_replayed_table_fails_cleanup_fast_and_the_next_plan_recovers() {
     assert_eq!(scratch_leftovers(&f, &public), Vec::<String>::new());
 }
 
-/// #430 review: replay has its own deadline inside inspection, so a plan
-/// whose replay runs past it is cut short (its statement cancelled) with
-/// DB_TIMEOUT, and cleanup still runs and empties scratch. Each migration
-/// stays within the statement limit; together they pass the default
-/// deadline, so this takes about two minutes.
+/// The scratch worker must honor the plan's explicit statement limit. A
+/// real advisory lock remains held throughout; only native cancellation can
+/// finish this step. A separate read verifies cleanup of the committed prefix.
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
-fn a_replay_cut_short_by_its_deadline_is_cleaned_up() {
+fn a_replay_cut_short_by_its_explicit_statement_limit_is_cleaned_up() {
     let f = Fixture::new();
     let public = public_state(&f);
+    with_limits(&f, "statement_seconds = 2");
     f.sql("0001_base.sql", "CREATE TABLE app.t (id int);");
-    f.sql("0002_wait.sql", "SELECT pg_catalog.pg_sleep(70);");
-    f.sql("0003_wait.sql", "SELECT pg_catalog.pg_sleep(70);");
-    let started = std::time::Instant::now();
-    let r = f.command("plan");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(140),
-        "{:?}",
-        started.elapsed()
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
     );
-    let d = diagnostic(&r, "DB_TIMEOUT").unwrap_or_else(|| panic!("{r}"));
-    assert!(
-        d["message"].as_str().unwrap().contains("Scratch replay"),
-        "{d}"
-    );
-    let advice = d["next_action"].as_str().unwrap();
-    assert!(
-        advice.contains("rerun inspection") && !advice.contains("reconcile"),
-        "{d}"
-    );
-    assert_eq!(r["plan"]["candidate"]["outcome"], "unknown");
+    let mut holder = scratch_admin(&f);
+    holder
+        .batch_execute("SELECT pg_advisory_lock(4242)")
+        .unwrap();
+    let r = report_within(spawn_plan(&f), "explicit scratch statement timeout");
+    let d = diagnostic(&r, "DB_POSTGRES").unwrap_or_else(|| panic!("{r}"));
+    assert!(d["message"].as_str().unwrap().contains("57014"), "{d}");
+    assert_eq!(d["source"], "0002_wait.sql");
     assert_eq!(r["scratch"]["cleanup"], "pass", "{r}");
     assert_eq!(scratch_leftovers(&f, &public), Vec::<String>::new());
+    holder
+        .batch_execute("SELECT pg_advisory_unlock_all()")
+        .unwrap();
+    assert_eq!(f.command("plan")["outcome"], "pass");
 }
 
 /// #430 review (Greptile P1): a replay killed after a migration committed a

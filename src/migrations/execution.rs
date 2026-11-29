@@ -4,7 +4,7 @@ use super::adapter::{self, Access, Adapter, Identity};
 use super::adoption::{self, Adoption};
 use super::inventory::{json_digest, CapturedInputs, CatalogDigests, Fingerprint};
 use super::model::{Catalog, History};
-use super::plan_state;
+use super::{operator, plan_state};
 use super::{Diagnostic, Result};
 use serde_json::{json, Value};
 
@@ -214,7 +214,12 @@ pub(super) fn outside_objects(saved: &Value) -> Result<Vec<String>> {
 /// implies the defaults, so it stays valid while no limits table is declared.
 fn limits_match(inputs: &CapturedInputs, plan: &Value) -> bool {
     match plan["execution"].get("limits") {
-        Some(saved) => inputs.plan_limits().as_ref() == Some(saved),
+        Some(saved) => {
+            super::WorkPolicy::for_descriptor(inputs, plan)
+                .descriptor(inputs)
+                .as_ref()
+                == Some(saved)
+        }
         None => inputs.config.limits.is_none(),
     }
 }
@@ -413,8 +418,9 @@ async fn reconcile(
     inputs: &CapturedInputs,
     saved: &Value,
     report: &mut Value,
-    attempted: usize,
+    attempted: Option<usize>,
 ) -> Result<()> {
+    operator::event("reconcile_prefix", None, None);
     let base = validate(inputs, saved)?;
     let db = connect(inputs, saved).await?;
     db.own_migrations(inputs.limits().migrator_wait()).await?;
@@ -424,21 +430,25 @@ async fn reconcile(
     report["target"]["identity"] = json!(identity);
     if Adoption::from_plan(inputs, saved)?.is_some() {
         mark_counts(report, &history);
-        report["progress"][0]["state"] = json!(if adopted { "committed" } else { "failed" });
+        if attempted.is_some() || adopted {
+            report["progress"][0]["state"] = json!(if adopted { "committed" } else { "failed" });
+        }
         report["progress"][0]["reconciled"] = json!(true);
         report["reconciliation"] = history.counts();
         report["reconciliation"]["outcome"] = json!("pass");
         return Ok(());
     }
-    if count < attempted || count > inputs.migrations.len() {
+    if attempted.is_some_and(|attempted| count < attempted) || count > inputs.migrations.len() {
         return Err(stale());
     }
     mark_prefix(report, count, &history);
-    if count > attempted {
-        report["progress"][attempted]["state"] = json!("committed");
+    if let Some(attempted) = attempted {
+        report["progress"][attempted]["state"] = json!(if count > attempted {
+            "committed"
+        } else {
+            "failed"
+        });
         report["progress"][attempted]["reconciled"] = json!(true);
-    } else {
-        report["progress"][attempted]["state"] = json!("failed");
     }
     report["reconciliation"] = history.counts();
     report["reconciliation"]["outcome"] = json!("pass");
@@ -494,6 +504,7 @@ async fn checks(
         .collect();
     tables.sort();
     tables.dedup();
+    operator::event("check_locks", Some(source), None);
     db.lock_for_checks(&tables).await?;
     db.check_purity(schema, &inputs.history_schemas, outside)
         .await?;
@@ -533,6 +544,7 @@ async fn checks(
                 // view may name a table it does not read, and another
                 // SQLSTATE 42501 (a missing SELECT privilege) stays the
                 // server's (#457 review).
+                operator::event("check", Some(source), None);
                 db.check(sql, schema).await.map_err(|d| {
                     if !blocked.is_empty() && d.code == "DB_CHECK_ROW_SECURITY" {
                         super::row_security_refusal(name, phase, role, &blocked, true)
@@ -556,10 +568,18 @@ async fn checks(
     Ok(())
 }
 
-/// The limits and deadlines this run uses. SQLite keeps its fixed limits.
+/// Report the runtime policy under the vocabulary of the approved plan.
 fn report_limits(inputs: &CapturedInputs, report: &mut Value) {
-    if inputs.plan_limits().is_some() {
-        report["limits"] = inputs.limits().report();
+    match super::WorkPolicy::current() {
+        super::WorkPolicy::Legacy if inputs.plan_limits().is_some() => {
+            report["limits"] = inputs.limits().report()
+        }
+        policy @ super::WorkPolicy::Operator(_) => {
+            report["limits"] = policy
+                .descriptor(inputs)
+                .expect("operator policy always binds a descriptor")
+        }
+        _ => (),
     }
 }
 
@@ -569,6 +589,9 @@ async fn work_deadline<T>(
     future: impl std::future::Future<Output = Result<T>>,
     budget: std::time::Duration,
 ) -> Result<T> {
+    if super::WorkPolicy::current().outer(budget).is_none() {
+        return future.await;
+    }
     tokio::time::timeout(budget, future).await.map_err(|_| {
         Diagnostic::new(
             "DB_TIMEOUT",
@@ -635,11 +658,30 @@ pub(super) async fn migrate(
         inputs.limits().work_deadline(),
     )
     .await;
-    if result.as_ref().is_err_and(|d| d.code == "DB_TIMEOUT") {
-        if let Some(attempted) = uncertain_commit(report) {
-            if let Err(recovery) = reconcile(inputs, saved, report, attempted).await {
-                report["reconciliation"] = json!({"outcome":"unknown","diagnostic":recovery});
-            }
+    let interrupted = result.as_ref().is_err_and(|d| d.code == "DB_CANCELLED");
+    let uncertain = uncertain_commit(report);
+    if interrupted || (result.is_err() && uncertain.is_some()) {
+        let attempted = if interrupted {
+            report["progress"]
+                .as_array()
+                .and_then(|steps| steps.iter().position(|e| e["state"] == "unknown"))
+        } else {
+            uncertain
+        };
+        // The old connection is gone. Only the bound target, under freshly
+        // acquired ownership, can establish which atomic prefixes are durable.
+        let reserve = inputs.limits().total_deadline() - inputs.limits().work_deadline();
+        let recovery = operator::cleanup(reconcile(inputs, saved, report, attempted));
+        if let Err(d) = tokio::time::timeout(reserve, recovery)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Diagnostic::new(
+                    "DB_TIMEOUT",
+                    "Fresh inspection did not finish within the reconciliation reserve.",
+                ))
+            })
+        {
+            report["reconciliation"] = json!({"outcome":"unknown","diagnostic":d});
         }
     }
     result
@@ -658,11 +700,42 @@ fn lock_backoff(attempt: u32) -> std::time::Duration {
 }
 
 async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value) -> Result<()> {
+    let db = operator::interruptible(connect(inputs, saved)).await?;
+    let result = operator::interruptible(apply_transactions(&db, inputs, saved, report)).await;
+    if result.as_ref().is_err_and(|d| d.code == "DB_CANCELLED") {
+        let rolled_back = cancel_and_rollback(&db).await;
+        // A successful ROLLBACK can be a no-op after a raced COMMIT.
+        report["cleanup"] = json!(if rolled_back.is_ok() {
+            "pass"
+        } else {
+            "unknown"
+        });
+    }
+    result
+}
+
+async fn cancel_and_rollback(db: &Adapter) -> Result<()> {
+    db.cancel_running().await;
+    operator::event("rollback", None, None);
+    let rolled_back = operator::cleanup(db.rollback()).await;
+    if rolled_back.is_err() {
+        // The first cancel could have arrived before dispatch of the query.
+        db.cancel_running().await;
+    }
+    rolled_back
+}
+
+async fn apply_transactions(
+    db: &Adapter,
+    inputs: &CapturedInputs,
+    saved: &Value,
+    report: &mut Value,
+) -> Result<()> {
     let action = Adoption::from_plan(inputs, saved)?;
     let base = validate(inputs, saved)?;
     let replacements = super::replacement::descriptor(inputs, saved, base)?;
     let outside = outside_objects(saved)?;
-    let db = connect(inputs, saved).await?;
+    operator::event("acquire_ownership", None, None);
     db.own_migrations(inputs.limits().migrator_wait()).await?;
     let mut digests = CatalogDigests::default();
     // Old plans may predate SQLite's schema date guard. Inspect the entire
@@ -672,9 +745,10 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
     let mut check_future_replacements = !replacements.is_empty();
     let mut lock_retries = 0u32;
     loop {
+        operator::event("validate_prefix", None, None);
         let assertions_before = report["assertions"].clone();
         let (applied, history, identity, adopted) =
-            match locked_prefix(&db, inputs, saved, base, &mut digests).await {
+            match locked_prefix(db, inputs, saved, base, &mut digests).await {
                 Err(d) if d.code == "DB_LOCK_CONFLICT" && lock_retries + 1 < LOCK_ATTEMPTS => {
                     db.rollback().await?;
                     tokio::time::sleep(lock_backoff(lock_retries)).await;
@@ -706,7 +780,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
                 // Don't commit an earlier step of an already stale approval.
                 // The immediately pending replacement is checked under its lock.
                 for e in replacements.iter().filter(|e| e.position > applied + 1) {
-                    super::replacement::check_before(&db, inputs, e, None).await?;
+                    super::replacement::check_before(db, inputs, e, None).await?;
                 }
                 check_future_replacements = false;
             }
@@ -726,6 +800,11 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
             }
         }
         let progress_index = if action.is_some() { 0 } else { applied };
+        let source = if action.is_none() {
+            Some(inputs.migrations[applied].name.as_str())
+        } else {
+            None
+        };
         let reference = action.as_ref().map_or(applied + 1, |a| a.count);
         let concurrent = if action.is_some() {
             None
@@ -733,7 +812,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
             pending_concurrent_index(inputs, applied)
         };
         if let Some(index) = &concurrent {
-            build_concurrent(&db, inputs, saved, report, applied, &history, index).await?;
+            build_concurrent(db, inputs, saved, report, applied, &history, index).await?;
             report["progress"][progress_index]["lock_retries"] = json!(lock_retries);
             lock_retries = 0;
             report["covered_count"] = json!(applied + 1);
@@ -750,7 +829,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
         let work = async {
             if action.is_some() {
                 checks(
-                    &db,
+                    db,
                     &inputs.config.adoption_checks,
                     inputs,
                     &outside,
@@ -762,7 +841,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
             } else {
                 let migration = &inputs.migrations[applied];
                 checks(
-                    &db,
+                    db,
                     &migration.requires,
                     inputs,
                     &outside,
@@ -774,9 +853,10 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
                 // READ COMMITTED rechecks this specific input after obtaining
                 // its DDL lock, held through the destructive step and COMMIT.
                 let locked = match replacements.iter().find(|e| e.position == applied + 1) {
-                    Some(e) => Some(super::replacement::lock_before(&db, inputs, e).await?),
+                    Some(e) => Some(super::replacement::lock_before(db, inputs, e).await?),
                     None => None,
                 };
+                operator::event("target_execute", source, None);
                 db.execute_captured(
                     migration,
                     &inputs.config.schema,
@@ -784,7 +864,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
                     inputs.limits().statement(),
                 )
                 .await?;
-                if let (Adapter::Postgres(pg), Some(heap)) = (&db, locked) {
+                if let (Adapter::Postgres(pg), Some(heap)) = (db, locked) {
                     pg.confirm_replaced(heap.oid).await?;
                     let observer = connect(inputs, saved).await?;
                     observer.begin_readonly().await?;
@@ -811,7 +891,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
                 )
                 .await?;
                 checks(
-                    &db,
+                    db,
                     &migration.ensures,
                     inputs,
                     &outside,
@@ -870,6 +950,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
         }
         .await;
         if let Err(d) = work {
+            operator::event("rollback", source, None);
             let cleanup = db.rollback().await;
             if d.code == "DB_LOCK_CONFLICT" && cleanup.is_ok() && lock_retries + 1 < LOCK_ATTEMPTS {
                 // Nothing committed. Forget this attempt's check results, wait,
@@ -887,13 +968,9 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
             return Err(d);
         }
         report["progress"][progress_index]["phase"] = json!("commit");
-        if let Err(d) = db.commit().await {
-            drop(db);
-            if let Err(recovery) = reconcile(inputs, saved, report, progress_index).await {
-                report["reconciliation"] = json!({"outcome":"unknown","diagnostic":recovery});
-            }
-            return Err(d);
-        }
+        operator::event("commit", source, None);
+        db.commit().await?;
+        operator::event("committed", source, None);
         report["progress"][progress_index]["state"] = json!("committed");
         report["progress"][progress_index]["lock_retries"] = json!(lock_retries);
         if let Some(locks) = locks {
@@ -950,6 +1027,7 @@ async fn build_concurrent(
     }
     progress["state"] = json!("unknown");
     progress["phase"] = json!("record_attempt");
+    operator::event("commit_attempt", Some(&migration.name), None);
     db.commit().await?;
     progress["attempt_recorded"] = json!(true);
     progress["phase"] = json!("build");
@@ -1024,7 +1102,9 @@ async fn build_concurrent(
     }
     db.resolve_attempt(position, true).await?;
     progress["phase"] = json!("commit");
+    operator::event("commit", Some(&migration.name), None);
     db.commit().await?;
+    operator::event("committed", Some(&migration.name), None);
     progress["state"] = json!("committed");
     Ok(())
 }
@@ -1079,9 +1159,17 @@ async fn own_attempt(
     inputs: &CapturedInputs,
     saved: &Value,
 ) -> Result<(Adapter, Identity, History)> {
-    let db = connect(inputs, saved).await?;
-    db.own_migrations(inputs.limits().migrator_wait()).await?;
-    let (identity, history) = attempt_snapshot(&db, inputs, saved).await?;
+    let db = operator::interruptible(connect(inputs, saved)).await?;
+    operator::event("acquire_ownership", None, None);
+    let snapshot = operator::interruptible(async {
+        db.own_migrations(inputs.limits().migrator_wait()).await?;
+        attempt_snapshot(&db, inputs, saved).await
+    })
+    .await;
+    if snapshot.as_ref().is_err_and(|d| d.code == "DB_CANCELLED") {
+        let _ = cancel_and_rollback(&db).await;
+    }
+    let (identity, history) = snapshot?;
     Ok((db, identity, history))
 }
 
@@ -1244,6 +1332,8 @@ async fn reconcile_owned(
     } else {
         None
     };
+    operator::event("reconcile_attempt", Some(&source), None);
+    let result = operator::interruptible(async {
     if db.index_building(schema, &index.name).await? {
         let mut d = Diagnostic::new(
             "DB_ATTEMPT_ACTIVE",
@@ -1305,6 +1395,7 @@ async fn reconcile_owned(
             }
             db.rollback().await?;
             pending_write(report, "dropped_invalid_index");
+            operator::event("drop_invalid_index", Some(&source), None);
             db.drop_invalid_index(schema, &index.name, inputs.limits().statement())
                 .await?;
             report["reconciliation"]["dropped_invalid_index"] = json!(true);
@@ -1345,6 +1436,13 @@ async fn reconcile_owned(
     }
     report["outcome"] = json!("pass");
     Ok(())
+    }).await;
+    if result.as_ref().is_err_and(|d| d.code == "DB_CANCELLED") {
+        let cleanup = cancel_and_rollback(&db).await;
+        report["cleanup"] = json!(if cleanup.is_ok() { "pass" } else { "unknown" });
+        report["reconciliation"]["outcome"] = json!("unknown");
+    }
+    result
 }
 
 fn index_addition_matches(
@@ -1483,11 +1581,34 @@ role = "owner"
                 false,
             ),
             (json!({"statement_seconds":90}), false),
+            (
+                json!({"runtime":"operator-v1","statement_seconds":null,"migrator_wait_seconds":5}),
+                true,
+            ),
+            (
+                json!({"runtime":"operator-v1","statement_seconds":90,"migrator_wait_seconds":5}),
+                false,
+            ),
+            (
+                json!({"runtime":"unknown","statement_seconds":null,"migrator_wait_seconds":5}),
+                false,
+            ),
             (Value::Null, false),
         ] {
             plan["execution"]["limits"] = limits.clone();
             assert_eq!(validate(&inputs, &saved(&plan)).is_ok(), valid, "{limits}");
         }
+        // Specifying only a contention budget is not choosing a work deadline.
+        let (_project, wait_only) =
+            captured("[databases.app.limits]\nmigrator_wait_seconds = 15\n");
+        let current = super::super::WorkPolicy::new_plan(&wait_only);
+        let mut wait_plan = descriptor(&wait_only);
+        wait_plan["execution"]["limits"] = current.descriptor(&wait_only).unwrap();
+        assert_eq!(
+            wait_plan["execution"]["limits"],
+            json!({"runtime":"operator-v1","statement_seconds":null,"migrator_wait_seconds":15})
+        );
+        assert_eq!(validate(&wait_only, &saved(&wait_plan)).unwrap(), 0);
         // Declared limits are bound exactly, never implied.
         let (_project, limited) = captured("[databases.app.limits]\nstatement_seconds = 600\n");
         let mut plan = descriptor(&limited);

@@ -657,16 +657,6 @@ fn preload_settings(json: &str, database: u32, role: u32) -> Option<Preload> {
     Some(found)
 }
 
-/// Replay steps and cleanup run their statements under replay's fixed
-/// limit, as migrations do (`Limits::default`).
-fn limit() -> Duration {
-    Limits::default().statement()
-}
-
-/// Cleanup's statements wait at most 2 seconds for each lock and run at most
-/// 5 seconds, NTNT's limits for catalog exchanges; `DROP OWNED`, whose work
-/// grows with the history, has `DROP_OWNED_LIMIT` (#430).
-const CLEANUP_LIMITS: &str = "SET LOCAL statement_timeout=5000; SET LOCAL lock_timeout='2s';";
 /// Dropping what an 800-migration history commits takes well under a second.
 const DROP_OWNED_LIMIT: Duration = Duration::from_secs(10);
 /// A lock wait `DROP OWNED` gives up on is tried again only when no session
@@ -783,15 +773,9 @@ impl Postgres {
     /// this scratch database, then fail with `DB_SCRATCH_BUSY`. As with the
     /// migrator lock, the statement and client deadlines sit above the wait.
     pub(super) async fn lock_scratch(&self, wait: Duration) -> Result<()> {
-        self.batch(&format!(
-            "SET lock_timeout = '{}s'; SET statement_timeout = '{}s'",
-            wait.as_secs(),
-            wait.as_secs() + 1
-        ))
-        .await?;
+        self.batch(&self.timeouts.ownership(wait)).await?;
         let locked = bounded_for(wait + SERVER_LIMIT_MARGIN, self.client.query(LOCK, &[])).await;
-        self.batch("SET lock_timeout = '2s'; SET statement_timeout = 5000")
-            .await?;
+        self.batch(&self.timeouts.metadata("SESSION")).await?;
         locked.map(|_| ()).map_err(|d| {
             if d.code == "DB_LOCK_CONFLICT" {
                 Diagnostic::new(
@@ -1038,7 +1022,7 @@ impl Postgres {
     /// scratch's commits need not wait for the disk.
     pub async fn begin_replay_step(&self) -> Result<()> {
         self.batch(&format!(
-            "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; SET LOCAL synchronous_commit=off; {MIGRATION_TRANSACTION}"
+            "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; SET LOCAL synchronous_commit=off; {MIGRATION_TRANSACTION} {}", self.timeouts.lock("LOCAL", Duration::from_secs(1))
         ))
         .await
     }
@@ -1056,10 +1040,9 @@ impl Postgres {
             self.record_xids().await.map_err(attributed)?;
         }
         // RESET ALL after each migration restored synchronous_commit.
-        bounded_for(
-            limit() + SERVER_LIMIT_MARGIN,
-            self.client
-                .batch_execute("SET LOCAL synchronous_commit=off; COMMIT"),
+        self.commit_work(
+            "SET LOCAL synchronous_commit=off; COMMIT",
+            Limits::default().statement() + SERVER_LIMIT_MARGIN,
         )
         .await
         .map_err(attributed)?;
@@ -1481,7 +1464,8 @@ impl Postgres {
         let public = &marker.public;
         // DROP OWNED BY CURRENT_USER must name the scratch role itself, never
         // a role a migration switched to.
-        self.batch(&format!("RESET ROLE; {CLEANUP_LIMITS}")).await?;
+        self.batch(&format!("RESET ROLE; {}", self.timeouts.metadata("LOCAL")))
+            .await?;
         if !self.rows("SELECT current_user=session_user", &[]).await?[0].get::<_, bool>(0) {
             return Err(Diagnostic::new(
                 "DB_SCRATCH_CLEANUP",
@@ -1531,8 +1515,8 @@ impl Postgres {
     async fn drop_owned(&self) -> Result<()> {
         for attempt in 1..=DROP_OWNED_ATTEMPTS {
             self.batch(&format!(
-                "SAVEPOINT ntnt_drop_owned; SET LOCAL statement_timeout='{}s';",
-                DROP_OWNED_LIMIT.as_secs()
+                "SAVEPOINT ntnt_drop_owned; {}",
+                self.timeouts.statement("LOCAL", Some(DROP_OWNED_LIMIT))
             ))
             .await?;
             let dropped = bounded_for(
@@ -1544,7 +1528,8 @@ impl Postgres {
                 Ok(()) => {
                     return self
                         .batch(&format!(
-                            "RELEASE SAVEPOINT ntnt_drop_owned; {CLEANUP_LIMITS}"
+                            "RELEASE SAVEPOINT ntnt_drop_owned; {}",
+                            self.timeouts.metadata("LOCAL")
                         ))
                         .await
                 }

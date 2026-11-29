@@ -4,6 +4,7 @@
 
 ### Added
 
+- New PostgreSQL and SQLite migration plans make elapsed-work limits opt-in on scratch and target. Old approved plans keep their original limits.
 - `ntnt db verify --require-no-pending` exits nonzero if a release still has
   unapplied migrations. Ordinary `verify` still checks the applied migrations
   and now shows the pending count on its verdict line (#432).

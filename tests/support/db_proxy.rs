@@ -64,6 +64,7 @@ pub enum Fault {
     BeforeCommit,
     AfterCommit,
     AfterCommitUnavailable,
+    HoldCommitAck,
     AfterCreateIndex,
     Rollback,
 }
@@ -151,7 +152,10 @@ impl Proxy {
                                         // A pipelined Close/Sync can still have a pending
                                         // ReadyForQuery. Wait for this COMMIT's own
                                         // CommandComplete before severing the connection.
-                                        if bytes[0] == b'C' && &bytes[5..] == b"COMMIT\0" {
+                                        if bytes[0] == b'C'
+                                            && &bytes[5..] == b"COMMIT\0"
+                                            && !matches!(fault, Fault::HoldCommitAck)
+                                        {
                                             break;
                                         }
                                     } else if output.write_all(&bytes).is_err() {
@@ -164,19 +168,28 @@ impl Proxy {
                             while let Ok(bytes) = frame(&mut client) {
                                 let is_commit = bytes[0] == b'Q' && &bytes[5..] == b"COMMIT\0";
                                 let is_rollback = bytes[0] == b'Q' && &bytes[5..] == b"ROLLBACK\0";
+                                if matches!(fault, Fault::HoldCommitAck)
+                                    && suppress.load(Ordering::SeqCst)
+                                    && is_rollback
+                                {
+                                    break; // the CLI has abandoned the withheld acknowledgement
+                                }
                                 let selected = is_commit
                                     && commits.fetch_add(1, Ordering::SeqCst) + 1 == commit;
                                 let hit = match fault {
                                     Fault::BeforeCommit
                                     | Fault::AfterCommit
-                                    | Fault::AfterCommitUnavailable => selected,
+                                    | Fault::AfterCommitUnavailable
+                                    | Fault::HoldCommitAck => selected,
                                     Fault::Rollback => is_rollback,
                                     Fault::AfterCreateIndex => false, // backend-driven fault
                                 };
                                 if hit && !fired.swap(true, Ordering::SeqCst) {
                                     if matches!(
                                         fault,
-                                        Fault::AfterCommit | Fault::AfterCommitUnavailable
+                                        Fault::AfterCommit
+                                            | Fault::AfterCommitUnavailable
+                                            | Fault::HoldCommitAck
                                     ) {
                                         suppress.store(true, Ordering::SeqCst);
                                     } else {

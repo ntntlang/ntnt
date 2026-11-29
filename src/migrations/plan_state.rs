@@ -227,7 +227,7 @@ pub(super) fn policy(
     }
     // Limits next: they are policy too, and the plan records them.
     let planned = plan["execution"].get("limits");
-    let now = inputs.plan_limits();
+    let now = super::work_policy::WorkPolicy::for_descriptor(inputs, plan).descriptor(inputs);
     let limits = format!("[databases.{database}.limits]");
     let pairs = |value: &Value| {
         value.as_object().map_or_else(String::new, |fields| {

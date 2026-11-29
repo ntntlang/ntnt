@@ -3,8 +3,10 @@
 use super::adapter::Access;
 use super::inventory::{json_digest, Migration};
 use super::model::{Catalog, History, HistoryEntry};
+use super::operator;
 use super::sqlite_cache::{Cache, ForeignKey, Output, Stats};
 use super::sqlite_file::FileBinding;
+use super::work_policy::WorkPolicy;
 use super::{Diagnostic, Result};
 use rusqlite::{
     config::DbConfig,
@@ -725,6 +727,9 @@ fn execute_script(state: &State, sql: &str, budget: &ScriptBudget<'_>) -> Result
                 refuse_on_delete_drops(state, number, &dropped)?;
             }
             budget.check(phase)?;
+            budget
+                .control
+                .event("sqlite_statement", Some(budget.source), Some(number));
             let mut output = statement.raw_query();
             while output.next().map_err(|e| failure.record(e))?.is_some() {}
             Ok(true)
@@ -749,7 +754,7 @@ fn execute_script(state: &State, sql: &str, budget: &ScriptBudget<'_>) -> Result
                     // The session's file, not this statement, failed (#424).
                     None if error.message.starts_with(FILE_SUBJECT) => error,
                     // SQLite interrupted the statement at its deadline.
-                    None if error.code == "DB_TIMEOUT" && (budget.expired)() => budget.error(phase),
+                    None if error.code == "DB_TIMEOUT" => budget.timeout(phase).unwrap_or(error),
                     // SQLite resolves a function an application registers on
                     // its own connections as missing on ntnt's (#427 F4).
                     None if failure.missing_function().is_some() => {
@@ -987,9 +992,11 @@ fn list(items: &[String]) -> String {
 /// One budget for the captured script, never renewed between native statements.
 /// The worker supplies the same deadline predicate that its VM hook uses.
 struct ScriptBudget<'a> {
-    limit: Duration,
+    policy: WorkPolicy,
+    control: &'a operator::Control,
+    source: &'a str,
     replay: bool,
-    expired: &'a dyn Fn() -> bool,
+    expired: &'a dyn Fn() -> Option<Duration>,
 }
 #[derive(Clone, Copy)]
 enum Phase {
@@ -998,34 +1005,36 @@ enum Phase {
     Check(&'static str),
 }
 impl ScriptBudget<'_> {
-    fn error(&self, phase: Phase) -> Diagnostic {
+    fn timeout(&self, phase: Phase) -> Option<Diagnostic> {
+        let duration = (self.expired)()?;
         let phase = match phase {
             Phase::After(0) => "before statement 1".into(),
             Phase::After(n) => format!("after statement {n}"),
             Phase::Statement(n) => format!("during statement {n}"),
             Phase::Check(name) => format!("during the {name}"),
         };
-        let (limit, advice) = if self.replay {
+        let (limit, advice) = if self.replay && self.policy == WorkPolicy::Legacy {
             ("replay limit", "Reduce the migration's work on empty scratch, or split it if the steps can safely commit separately. The replay limit is fixed; changing statement_seconds will not extend it. Rerun plan.")
+        } else if self.replay {
+            ("replay limit (statement_seconds)", "Reduce the migration's work on empty scratch, or raise `statement_seconds` in [databases.<name>.limits] and rerun plan. Replay has not changed the target.")
         } else {
             ("target limit (statement_seconds)", "Reduce the migration's work, split it if the steps can safely commit separately, or raise `statement_seconds` in [databases.<name>.limits]. Review and approve a new plan for changed SQL or limits.")
         };
-        let mut d = Diagnostic::new("DB_STATEMENT_LIMIT", &format!("The SQLite migration reached its {}-second {limit} {phase}. The limit is shared by the whole script.", self.limit.as_secs()));
+        let mut d = Diagnostic::new("DB_STATEMENT_LIMIT", &format!("The SQLite migration reached its {}-second {limit} {phase}. The limit is shared by the whole script.", duration.as_secs()));
         d.next_action = advice.into();
-        d
+        Some(d)
     }
     fn check(&self, phase: Phase) -> Result<()> {
-        if (self.expired)() {
-            Err(self.error(phase))
-        } else {
-            Ok(())
+        if self.control.is_cancelled() {
+            return Err(operator::cancelled());
         }
+        self.timeout(phase).map_or(Ok(()), Err)
     }
     fn during<T>(&self, phase: Phase, work: impl FnOnce() -> Result<T>) -> Result<T> {
         self.check(phase)?;
         let value = work().map_err(|d| {
-            if d.code == "DB_TIMEOUT" && (self.expired)() {
-                self.error(phase)
+            if d.code == "DB_TIMEOUT" {
+                self.timeout(phase).unwrap_or(d)
             } else {
                 d
             }
@@ -2105,7 +2114,8 @@ fn replacement_name(state: &State, table: &str) -> String {
 
 pub(super) struct Sqlite {
     state: Arc<Mutex<State>>,
-    /// Only an approved target uses the plan's limit for its script and COMMIT.
+    /// Only an approved target carries the legacy target duration. Keep this
+    /// role separate from whether operator policy imposes a work deadline.
     statement_limit: Option<Duration>,
     interrupted: Arc<AtomicBool>,
     interrupt: rusqlite::InterruptHandle,
@@ -2177,27 +2187,32 @@ impl Sqlite {
         &self,
         operation: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.run_for(IO_TIMEOUT, operation).await
+        self.run_for(Some(IO_TIMEOUT), operation).await
     }
-    /// Run `operation` under `limit`: SQLite interrupts it at the limit, and the
-    /// session is discarded only if it has not returned `DISCARD_GRACE` later.
+    /// A bounded operation gets a VM deadline, then grace before discarding
+    /// the session. Unbounded work has neither timer; it remains interruptible.
     async fn run_for<T: Send + 'static>(
         &self,
-        limit: Duration,
+        limit: Option<Duration>,
         operation: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.run_with_clock(limit, Instant::now, move |s, _| operation(s))
+        self.run_with_clock(limit, Instant::now, move |s, _, _| operation(s))
             .await
     }
     async fn run_with_clock<T: Send + 'static>(
         &self,
-        limit: Duration,
+        limit: Option<Duration>,
         now: impl Fn() -> Instant + Clone + Send + 'static,
-        operation: impl FnOnce(&mut State, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(&mut State, &dyn Fn() -> Option<Duration>, &operator::Control) -> Result<T>
+            + Send
+            + 'static,
     ) -> Result<T> {
         let state = self.state.clone();
         let cancelled = self.interrupted.clone();
         let execute = self.statement_limit.is_some();
+        // Tokio task locals do not follow a blocking worker. Each call captures
+        // its own control, including rollback under the cleanup scope.
+        let control = operator::current();
         let work = tokio::task::spawn_blocking(move || {
             let mut state = state.lock().map_err(|_| {
                 Diagnostic::new(
@@ -2211,30 +2226,57 @@ impl Sqlite {
                     "SQLite session was cancelled and discarded.",
                 ));
             }
-            let deadline = now() + limit;
-            let expired = move || now() >= deadline;
+            if control.is_cancelled() {
+                return Err(operator::cancelled());
+            }
+            let signals = control.clone();
+            let deadline = limit.map(|limit| (now() + limit, limit));
+            let expired = move || {
+                deadline
+                    .filter(|(end, _)| now() >= *end)
+                    .map(|(_, limit)| limit)
+            };
             let progress = expired.clone();
             state
                 .conn
                 .progress_handler(
                     1000,
-                    Some(move || cancelled.load(Ordering::Acquire) || progress()),
+                    Some(move || {
+                        cancelled.load(Ordering::Acquire)
+                            || signals.is_cancelled()
+                            || progress().is_some()
+                    }),
                 )
                 .map_err(sql_error)?;
-            operation(&mut state, &expired).map_err(|d| attribute(state.file.owner(), d, execute))
+            operation(&mut state, &expired, &control).map_err(|d| {
+                if control.is_cancelled() && d.code == "DB_TIMEOUT" {
+                    operator::cancelled()
+                } else {
+                    attribute(state.file.owner(), d, execute)
+                }
+            })
         });
-        match tokio::time::timeout(limit + DISCARD_GRACE, work).await {
-            Ok(result) => result
-                .map_err(|_| Diagnostic::new("DB_RUNTIME", "SQLite operation worker failed."))?,
-            Err(_) => {
-                self.interrupted.store(true, Ordering::Release);
-                self.interrupt.interrupt();
-                Err(Diagnostic::new(
-                    "DB_TIMEOUT",
-                    "SQLite operation deadline exceeded; dedicated session discarded.",
-                ))
+        let result = if let Some(limit) = limit {
+            match tokio::time::timeout(limit + DISCARD_GRACE, work).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.interrupted.store(true, Ordering::Release);
+                    self.interrupt.interrupt();
+                    return Err(Diagnostic::new(
+                        "DB_TIMEOUT",
+                        "SQLite operation deadline exceeded; dedicated session discarded.",
+                    ));
+                }
             }
-        }
+        } else {
+            work.await
+        };
+        result.map_err(|_| Diagnostic::new("DB_RUNTIME", "SQLite operation worker failed."))?
+    }
+    /// Interrupt only the current native operation. Unlike discarding the
+    /// session, this does not prevent bounded rollback after signal handling.
+    pub(super) fn interrupt_running(&self) {
+        self.interrupt.interrupt();
     }
     pub async fn identity(&self) -> Result<Identity> {
         self.run(|s| s.identity()).await
@@ -2274,7 +2316,8 @@ impl Sqlite {
     }
     pub async fn commit(&self) -> Result<()> {
         let replay = self.statement_limit.is_none();
-        self.run_for(self.statement_limit.unwrap_or(IO_TIMEOUT), move |s| {
+        let limit = WorkPolicy::current().statement(self.statement_limit.unwrap_or(IO_TIMEOUT));
+        self.run_for(limit, move |s| {
             let dropped = s.dropped.take();
             s.conn.execute_batch("COMMIT").map_err(|error| {
                 let foreign_key = matches!(&error, rusqlite::Error::SqliteFailure(e, _)
@@ -2422,10 +2465,13 @@ impl Sqlite {
         let source = migration.name.clone();
         let migration = migration.clone();
         let replay = self.statement_limit.is_none();
-        let limit = self.statement_limit.unwrap_or(IO_TIMEOUT);
-        self.run_with_clock(limit, now, move |s, expired| {
+        let policy = WorkPolicy::current();
+        let limit = policy.statement(self.statement_limit.unwrap_or(IO_TIMEOUT));
+        self.run_with_clock(limit, now, move |s, expired, control| {
             let budget = ScriptBudget {
-                limit,
+                policy,
+                control,
+                source: &migration.name,
                 replay,
                 expired,
             };
@@ -2474,7 +2520,10 @@ impl Sqlite {
                 let dropped = execute_script(s, &migration.sql, &budget)?;
                 s.dropped = Some((migration.name.clone(), dropped));
                 budget.during(Phase::Check("ledger check"), || s.history(None))?;
-                budget.during(Phase::Check("final foreign-key check"), || s.foreign_keys())?;
+                budget.during(Phase::Check("final foreign-key check"), || {
+                    control.event("sqlite_foreign_key_check", Some(&migration.name), None);
+                    s.foreign_keys()
+                })?;
                 // Replay never commits, so SQLite never checks there the
                 // deferred foreign keys a migration leaves broken; the target
                 // does at its COMMIT (#458 review). Fail where it would.
@@ -2538,7 +2587,8 @@ impl Sqlite {
     }
     pub async fn check(&self, sql: &str) -> Result<()> {
         let sql = sql.to_owned();
-        self.run(move|s|authored(s,Policy::Check,|conn|{
+        let limit = WorkPolicy::current().statement(IO_TIMEOUT);
+        self.run_for(limit, move|s|authored(s,Policy::Check,|conn|{
             if !super::analysis::contract_supported(&sql,"main") {return Err(Diagnostic::new("DB_CHECK_UNSUPPORTED","Unsupported SQLite contract syntax."));}
             let mut batch=rusqlite::Batch::new(conn,&sql);
             let mut stmt=batch.next().map_err(sql_error)?.ok_or_else(||Diagnostic::new("DB_CHECK_FAILED","Empty SQLite contract."))?;
@@ -2600,12 +2650,24 @@ mod budget_tests;
 mod tests {
     #[tokio::test]
     async fn target_commit_uses_its_statement_limit() {
-        exercise_commit_limit(30, false).await;
-        exercise_commit_limit(2, true).await;
+        exercise_commit_limit(30, 11, false).await;
+        exercise_commit_limit(2, 11, true).await;
     }
 
-    async fn exercise_commit_limit(seconds: u64, expires: bool) {
-        use super::{Access, Sqlite, DISCARD_GRACE, IO_TIMEOUT};
+    #[tokio::test]
+    async fn commit_acknowledgement_uses_operator_work_policy() {
+        use super::{Duration, WorkPolicy};
+        exercise_commit_limit(90, 96, true).await;
+        WorkPolicy::Operator(None)
+            .scope(exercise_commit_limit(90, 96, false))
+            .await;
+        WorkPolicy::Operator(Some(Duration::from_secs(2)))
+            .scope(exercise_commit_limit(90, 8, true))
+            .await;
+    }
+
+    async fn exercise_commit_limit(seconds: u64, advance_seconds: u64, expires: bool) {
+        use super::{Access, Sqlite};
         use crate::interpreter::SecretValue;
         use std::sync::mpsc;
         use std::time::Duration;
@@ -2654,7 +2716,7 @@ mod tests {
             result = &mut commit => panic!("commit returned before the hook: {result:?}"),
             result = committing => result.unwrap(),
         }
-        tokio::time::advance(IO_TIMEOUT + DISCARD_GRACE + Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(advance_seconds)).await;
         let result = tokio::select! {
             biased;
             result = &mut commit => Some(result),
@@ -2669,13 +2731,15 @@ mod tests {
             );
             // The worker can still be finishing COMMIT; timeout is not a rollback.
             drop(db.state.lock().unwrap());
-            return;
+        } else {
+            assert!(
+                result.is_none(),
+                "discarded within the target budget: {result:?}"
+            );
+            commit.await.unwrap();
         }
-        assert!(
-            result.is_none(),
-            "discarded within the target budget: {result:?}"
-        );
-        commit.await.unwrap();
+        // The commit hook voted to proceed, even if the caller timed out.
+        // Prove the outcome separately instead of interpreting the timeout.
         let reader = rusqlite::Connection::open(&path).unwrap();
         assert_eq!(
             reader

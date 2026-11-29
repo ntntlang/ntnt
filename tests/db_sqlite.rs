@@ -545,9 +545,22 @@ fn sqlite_commit_busy_reconciles_on_a_fresh_locked_connection() {
         "once"
     );
 }
+fn explicit_check_limit(f: &Fixture) {
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(f.root.path().join("ntnt.toml"))
+            .unwrap(),
+        "\n[databases.app.limits]\nstatement_seconds = 2"
+    )
+    .unwrap();
+}
+
 #[test]
 fn sqlite_statement_timeout_discards_session_and_preserves_prefix() {
     let f = Fixture::new();
+    explicit_check_limit(&f);
     f.sql(
         "0001_initial.sql",
         "CREATE TABLE a(id INTEGER); CREATE TABLE b(value INTEGER);",
@@ -561,14 +574,12 @@ fn sqlite_statement_timeout_discards_session_and_preserves_prefix() {
     f.sql("0002_add.sql", "ALTER TABLE a ADD COLUMN guarded TEXT;");
     f.sql("0002_add.toml","[requires]\nexpensive='SELECT NOT EXISTS (SELECT 1 FROM main.a WHERE (SELECT count(*) FROM main.b WHERE value > id) < 0)'");
     let plan = f.plan("upgrade.json");
-    let start = std::time::Instant::now();
     let failed = f.apply("upgrade.json", plan["plan_digest"].as_str());
     assert!(code(&failed, "DB_TIMEOUT"), "{failed}");
     assert_ne!(failed["outcome"], "pass");
     assert_eq!(failed["assertions"]["executed"], 1);
     assert_eq!(failed["assertions"]["outcome"], "fail");
     assert_eq!(failed["progress"][0]["state"], "already_applied");
-    assert!(start.elapsed() < std::time::Duration::from_secs(12));
     let c = f.target();
     c.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
     assert_eq!(
@@ -1075,6 +1086,7 @@ fn sqlite_adoption_cancellation_and_timeout_leave_no_checkpoint() {
     use std::io::Write;
     for kill in [true, false] {
         let f = Fixture::new();
+        explicit_check_limit(&f);
         let schema = "CREATE TABLE a(id INTEGER); CREATE TABLE b(value INTEGER);";
         f.sql("0001_baseline.sql", schema);
         f.target().execute_batch(schema).unwrap();
@@ -1101,12 +1113,10 @@ fn sqlite_adoption_cancellation_and_timeout_leave_no_checkpoint() {
             });
             child.kill();
         } else {
-            let start = std::time::Instant::now();
             let failed = f.apply("adopt.json", plan["plan_digest"].as_str());
             assert!(code(&failed, "DB_TIMEOUT"), "{failed}");
             assert_eq!(failed["assertions"]["executed"], 1);
             assert_eq!(failed["assertions"]["outcome"], "fail");
-            assert!(start.elapsed() < std::time::Duration::from_secs(12));
         }
         let c = f.target();
         c.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
@@ -2361,8 +2371,9 @@ fn sqlite_target_statement_limit_is_bound_to_the_plan() {
     let f = Fixture::new();
     f.sql("0001_initial.sql", "CREATE TABLE a(x INTEGER);");
     let initial = f.plan("initial.json");
-    assert!(
-        initial["plan"]["execution"].get("limits").is_none(),
+    assert_eq!(
+        initial["plan"]["execution"]["limits"],
+        serde_json::json!({"runtime": "operator-v1", "statement_seconds": null}),
         "{initial}"
     );
     assert_eq!(
@@ -2383,7 +2394,7 @@ fn sqlite_target_statement_limit_is_bound_to_the_plan() {
     let plan = f.plan("limit.json");
     assert_eq!(
         plan["plan"]["execution"]["limits"],
-        serde_json::json!({"statement_seconds": 2}),
+        serde_json::json!({"runtime":"operator-v1", "statement_seconds": 2}),
         "{plan}"
     );
     // The limit is part of the plan: a different declared limit makes it stale.

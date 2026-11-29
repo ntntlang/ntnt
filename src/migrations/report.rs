@@ -791,6 +791,7 @@ async fn replay_prefix(
         let migration = index.checked_sub(1).map(|i| &inputs.migrations[i]);
         scratch.begin_replay_step().await?;
         if let Some(migration) = migration {
+            super::operator::event("scratch_replay", Some(&migration.name), None);
             // A recorded or explicitly adopted prefix is evidence to reproduce,
             // not new target DDL. Keep the path to a forward repair open.
             if index > reference && inputs.config.engine == "sqlite" {
@@ -1011,6 +1012,7 @@ async fn scratch_replay(
         )
         .await
     };
+    let connect = super::operator::interruptible(connect);
     let connected = match replay_until {
         Some(until) => tokio::time::timeout_at(until, connect).await.unwrap_or_else(|_| Err(
             Diagnostic::new("DB_TIMEOUT", "The scratch connection did not finish within the replay deadline; scratch was not prepared.")
@@ -1069,6 +1071,7 @@ async fn scratch_replay(
     // The replay deadline leaves cleanup its own time. A replay cut
     // short there, or by a client deadline, has the statement it was
     // running cancelled, so that cleanup can run.
+    let work = super::operator::interruptible(work);
     let work = match replay_until {
         Some(until) => tokio::time::timeout_at(until, work).await.unwrap_or_else(|_| {
             let mut d = Diagnostic::new("DB_TIMEOUT", "Scratch replay did not finish within the inspection deadline, so NTNT cancelled it; see scratch.cleanup for the cleanup status.");
@@ -1077,7 +1080,10 @@ async fn scratch_replay(
         }),
         None => work.await,
     };
-    if work.as_ref().is_err_and(|d| d.code == "DB_TIMEOUT") {
+    if work
+        .as_ref()
+        .is_err_and(|d| matches!(d.code.as_str(), "DB_TIMEOUT" | "DB_CANCELLED"))
+    {
         scratch.cancel_running().await;
     }
     if isolated {
@@ -1089,13 +1095,21 @@ async fn scratch_replay(
         });
         return work.err().into_iter().collect();
     }
-    let (cleanup, unlock_failure) = scratch.cleanup_scratch().await;
+    super::operator::event("scratch_cleanup", None, None);
+    let (cleanup, unlock_failure) = super::operator::cleanup(scratch.cleanup_scratch()).await;
     report["scratch"]["cleanup"] = json!(match cleanup {
         Ok(true) => "pass",
         Ok(false) => "not_needed",
         Err(_) => "unknown",
     });
-    if cleanup.is_err() {
+    let work = work.and_then(|()| {
+        if super::operator::current().is_cancelled() {
+            Err(super::operator::cancelled())
+        } else {
+            Ok(())
+        }
+    });
+    if cleanup.is_err() || work.as_ref().is_err_and(|d| d.code == "DB_CANCELLED") {
         replayed.expected = None;
         replayed.candidate = None;
     }
@@ -1268,15 +1282,16 @@ async fn observe(
     outside: &[String],
     before: Option<&mut super::replacement::Images>,
 ) -> Result<(Identity, Catalog, Result<History>)> {
-    let target = Adapter::connect(
+    let target = super::operator::interruptible(Adapter::connect(
         secret,
         &inputs.endpoint,
         &inputs.config.engine,
         Access::Inspect,
         inputs.config.declared_extensions(),
-    )
+    ))
     .await?;
-    let observed = async {
+    super::operator::event("target_inspection", None, None);
+    let observed = super::operator::interruptible(async {
         target.begin_readonly().await?;
         let identity = target.identity(&inputs.endpoint).await?;
         let catalog = target
@@ -1294,9 +1309,12 @@ async fn observe(
             }
         }
         Ok::<_, Diagnostic>((identity, catalog, history))
-    }
+    })
     .await;
-    let cleanup = target.rollback().await;
+    if observed.as_ref().is_err_and(|d| d.code == "DB_CANCELLED") {
+        target.cancel_running().await;
+    }
+    let cleanup = super::operator::cleanup(target.rollback()).await;
     drop(target);
     match (observed, cleanup) {
         (Ok(observed), Ok(())) => Ok(observed),
@@ -1491,7 +1509,7 @@ async fn inspect_observed(
     // target and history, or nothing is compared.
     replayed.outside.extend(replayed.before.keys().cloned());
     let outside: Vec<String> = replayed.outside.iter().cloned().collect();
-    if !outside.is_empty() {
+    if !outside.is_empty() && !super::operator::current().is_cancelled() {
         report["target"]["outside_objects"] = json!(outside);
         let second = observe(inputs, target_secret, &outside, None).await;
         match second_snapshot(&identity, &history, second) {
@@ -1626,7 +1644,7 @@ async fn inspect_observed(
             execution["replay"] = json!("native-isolated-v1");
         }
         // The limits migrate will use are part of what is reviewed and approved.
-        if let Some(limits) = inputs.plan_limits() {
+        if let Some(limits) = super::WorkPolicy::current().descriptor(inputs) {
             execution["limits"] = limits;
         }
         // So are the objects outside the managed scope it inspects on the
