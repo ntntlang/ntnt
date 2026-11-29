@@ -2056,9 +2056,8 @@ fn replacement_name(state: &State, table: &str) -> String {
 
 pub(super) struct Sqlite {
     state: Arc<Mutex<State>>,
-    /// Connected to execute on a target, where the plan's statement limit
-    /// bounds each migration; scratch replay keeps the fixed bound.
-    execute: bool,
+    /// Only an approved target uses the plan's limit for its script and COMMIT.
+    statement_limit: Option<Duration>,
     interrupted: Arc<AtomicBool>,
     interrupt: rusqlite::InterruptHandle,
 }
@@ -2071,7 +2070,13 @@ impl Drop for Sqlite {
 impl Sqlite {
     pub async fn connect(secret: &crate::interpreter::SecretValue, access: Access) -> Result<Self> {
         let path = std::path::PathBuf::from(secret.expose());
-        let execute = matches!(access, Access::Execute(_));
+        let statement_limit = match &access {
+            Access::Execute {
+                statement_limit, ..
+            } => Some(*statement_limit),
+            _ => None,
+        };
+        let execute = statement_limit.is_some();
         // File identity refusals name the role and its secret, never the path.
         let owner = super::sqlite_file::Owner {
             role: if matches!(access, Access::Scratch(_)) {
@@ -2091,7 +2096,7 @@ impl Sqlite {
             let file=FileBinding::capture(&path,owner)?;
             let writable=!matches!(access,Access::Inspect);
             match &access {
-                Access::Execute(expected) if expected["file_id"]!=file.id()=>return Err(Diagnostic::new("DB_WRONG_TARGET","SQLite file identity differs from the reviewed target; no writable connection opened.")),
+                Access::Execute { target, .. } if target["file_id"]!=file.id()=>return Err(Diagnostic::new("DB_WRONG_TARGET","SQLite file identity differs from the reviewed target; no writable connection opened.")),
                 Access::Scratch(target) if target["file_id"]==file.id()=>return Err(Diagnostic::new("DB_SCRATCH_COLLISION","Scratch resolves to the selected deployment file.")),
                 _=>(),
             }
@@ -2114,7 +2119,7 @@ impl Sqlite {
         let interrupt = state.conn.get_interrupt_handle();
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
-            execute,
+            statement_limit,
             interrupted: Arc::new(AtomicBool::new(false)),
             interrupt,
         })
@@ -2134,7 +2139,7 @@ impl Sqlite {
     ) -> Result<T> {
         let state = self.state.clone();
         let cancelled = self.interrupted.clone();
-        let execute = self.execute;
+        let execute = self.statement_limit.is_some();
         let work = tokio::task::spawn_blocking(move || {
             let mut state = state.lock().map_err(|_| {
                 Diagnostic::new(
@@ -2208,8 +2213,8 @@ impl Sqlite {
         .await
     }
     pub async fn commit(&self) -> Result<()> {
-        let replay = !self.execute;
-        self.run(move |s| {
+        let replay = self.statement_limit.is_none();
+        self.run_for(self.statement_limit.unwrap_or(IO_TIMEOUT), move |s| {
             let dropped = s.dropped.take();
             s.conn.execute_batch("COMMIT").map_err(|error| {
                 let foreign_key = matches!(&error, rusqlite::Error::SqliteFailure(e, _)
@@ -2346,11 +2351,11 @@ impl Sqlite {
         })
         .await
     }
-    pub async fn execute_captured(&self, migration: &Migration, limit: Duration) -> Result<()> {
+    pub async fn execute_captured(&self, migration: &Migration) -> Result<()> {
         let source = migration.name.clone();
         let migration = migration.clone();
-        let replay = !self.execute;
-        let limit = if replay { IO_TIMEOUT } else { limit };
+        let replay = self.statement_limit.is_none();
+        let limit = self.statement_limit.unwrap_or(IO_TIMEOUT);
         self.run_for(limit, move |s| {
             s.file.check_connection(&s.conn)?;
             if !s.writable || s.conn.is_autocommit() {
@@ -2510,6 +2515,93 @@ impl Sqlite {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn target_commit_uses_its_statement_limit() {
+        exercise_commit_limit(30, false).await;
+        exercise_commit_limit(2, true).await;
+    }
+
+    async fn exercise_commit_limit(seconds: u64, expires: bool) {
+        use super::{Access, Sqlite, DISCARD_GRACE, IO_TIMEOUT};
+        use crate::interpreter::SecretValue;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("commit.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE items(n INTEGER)").unwrap();
+        drop(conn);
+        let secret = SecretValue::new("FIXTURE", path.to_str().unwrap().to_owned()).unwrap();
+        let reader = Sqlite::connect(&secret, Access::Inspect).await.unwrap();
+        let identity = serde_json::to_value(reader.identity().await.unwrap()).unwrap();
+        drop(reader);
+        let db = Sqlite::connect(
+            &secret,
+            Access::Execute {
+                target: identity,
+                statement_limit: Duration::from_secs(seconds),
+            },
+        )
+        .await
+        .unwrap();
+        db.begin_migration().await.unwrap();
+        let (entered, committing) = tokio::sync::oneshot::channel();
+        let (release, held) = mpsc::channel();
+        {
+            let mut state = db.state.lock().unwrap();
+            state
+                .conn
+                .execute_batch("INSERT INTO items VALUES (7)")
+                .unwrap();
+            let mut entered = Some(entered);
+            state
+                .conn
+                .commit_hook(Some(move || {
+                    entered.take().unwrap().send(()).unwrap();
+                    held.recv().is_err()
+                }))
+                .unwrap();
+        }
+        // Move only the caller's clock, and only once native COMMIT is in flight.
+        tokio::time::pause();
+        let commit = db.commit();
+        tokio::pin!(commit);
+        tokio::select! {
+            result = &mut commit => panic!("commit returned before the hook: {result:?}"),
+            result = committing => result.unwrap(),
+        }
+        tokio::time::advance(IO_TIMEOUT + DISCARD_GRACE + Duration::from_secs(1)).await;
+        let result = tokio::select! {
+            biased;
+            result = &mut commit => Some(result),
+            () = std::future::ready(()) => None,
+        };
+        tokio::time::resume();
+        release.send(()).unwrap();
+        if expires {
+            assert_eq!(
+                result.expect("commit must be bounded").unwrap_err().code,
+                "DB_TIMEOUT"
+            );
+            // The worker can still be finishing COMMIT; timeout is not a rollback.
+            drop(db.state.lock().unwrap());
+            return;
+        }
+        assert!(
+            result.is_none(),
+            "discarded within the target budget: {result:?}"
+        );
+        commit.await.unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            reader
+                .query_row("SELECT n FROM items", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+    }
+
     /// #427: a read that names no column, which SQLite reports without a
     /// database, may read a managed table or view or a common table
     /// expression, but not the ledger, SQLite's internal tables or the
