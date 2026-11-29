@@ -4,6 +4,10 @@
 
 `plan --adopt-through` compares the release you are taking over, not temporary schemas repaired before that point. Intentional comment-only files retain their place in history. PostgreSQL now compares materialized views without refreshing or reading them. Follow the [runner handoff](../DATABASE_MIGRATIONS.md#taking-over-from-another-migration-runner) to keep an old ledger without inventing applied entries. Pending SQL still needs its own approved plan. On SQLite the existing `sqlite_rebuild` sidecar now supports rebuilding a table and adding a related table in the same migration, without giving up row-count or foreign-key checks.
 
+## SQLite migration limits
+
+Short statements and the final foreign-key check share one script budget. If it runs out, `DB_STATEMENT_LIMIT` names the phase, rather than blaming one statement for the whole cost or suggesting a connection problem. SQLite scratch replay keeps its fixed five-second limit (#442, #459).
+
 ## SQLite migration commits
 
 A large SQLite write now gets the reviewed `statement_seconds` for `COMMIT`, within the overall work deadline. No new setting is needed. If the command loses the commit acknowledgement, rerun the same approved plan: NTNT checks the committed ledger before running more SQL (#459).

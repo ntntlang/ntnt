@@ -673,7 +673,8 @@ fn known_tables(conn: &Connection) -> Result<std::collections::HashSet<String>> 
 /// SQLite finds native statement boundaries (including trigger bodies and quoted
 /// semicolons). Refresh the resolved-relation allowlist after each statement, so
 /// a dropped name cannot fall through to an eponymous virtual table later.
-fn execute_script(state: &State, sql: &str, limit: Duration, replay: bool) -> Result<Vec<String>> {
+fn execute_script(state: &State, sql: &str, budget: &ScriptBudget<'_>) -> Result<Vec<String>> {
+    let replay = budget.replay;
     let conn = &state.conn;
     // Every table the script drops, for a COMMIT that its deferred foreign
     // keys fail (`Sqlite::commit`).
@@ -686,13 +687,19 @@ fn execute_script(state: &State, sql: &str, limit: Duration, replay: bool) -> Re
     let mut batch = rusqlite::Batch::new(conn, sql);
     let mut statement = 0usize;
     loop {
-        let active = state.auth.activate(conn, Policy::Migration)?;
+        budget.check(Phase::After(statement))?;
+        let source = projected.next();
+        let phase = if source.is_some() {
+            Phase::Statement(statement + 1)
+        } else {
+            Phase::After(statement)
+        };
+        let active = budget.during(phase, || state.auth.activate(conn, Policy::Migration))?;
         statement += 1;
         let number = statement;
         let mut failure = Failure::default();
         let mut dropped = Vec::new();
         let result = (|| {
-            let source = projected.next();
             if let Some(sql) = source {
                 super::sqlite_sql::before_prepare(sql, number)?;
             }
@@ -717,6 +724,7 @@ fn execute_script(state: &State, sql: &str, limit: Duration, replay: bool) -> Re
             if !dropped.is_empty() {
                 refuse_on_delete_drops(state, number, &dropped)?;
             }
+            budget.check(phase)?;
             let mut output = statement.raw_query();
             while output.next().map_err(|e| failure.record(e))?.is_some() {}
             Ok(true)
@@ -731,7 +739,8 @@ fn execute_script(state: &State, sql: &str, limit: Duration, replay: bool) -> Re
                 return Err(match state.auth.take_denial() {
                     Some(refused) => denied_statement(statement, &refused),
                     // These refusals already name their statement.
-                    None if error.code == "DB_REBUILD_REQUIRED"
+                    None if error.code == "DB_STATEMENT_LIMIT"
+                        || error.code == "DB_REBUILD_REQUIRED"
                         || error.code == "DB_REPLAY_UNSUPPORTED"
                         || error.message.starts_with("Statement ") =>
                     {
@@ -740,7 +749,7 @@ fn execute_script(state: &State, sql: &str, limit: Duration, replay: bool) -> Re
                     // The session's file, not this statement, failed (#424).
                     None if error.message.starts_with(FILE_SUBJECT) => error,
                     // SQLite interrupted the statement at its deadline.
-                    None if error.code == "DB_TIMEOUT" => statement_limit(statement, limit, replay),
+                    None if error.code == "DB_TIMEOUT" && (budget.expired)() => budget.error(phase),
                     // SQLite resolves a function an application registers on
                     // its own connections as missing on ntnt's (#427 F4).
                     None if failure.missing_function().is_some() => {
@@ -975,15 +984,55 @@ fn list(items: &[String]) -> String {
     }
 }
 
-/// A statement SQLite interrupted at the migration's deadline (#429).
-fn statement_limit(statement: usize, limit: Duration, replay: bool) -> Diagnostic {
-    let seconds = limit.as_secs();
-    let message = if replay {
-        format!("Statement {statement} did not finish within the {seconds}-second replay limit; replay runs each migration on the empty scratch database within fixed bounds.")
-    } else {
-        format!("Statement {statement} did not finish within the {seconds}-second statement limit (statement_seconds); nothing from this migration was committed.")
-    };
-    Diagnostic::new("DB_STATEMENT_LIMIT", &message)
+/// One budget for the captured script, never renewed between native statements.
+/// The worker supplies the same deadline predicate that its VM hook uses.
+struct ScriptBudget<'a> {
+    limit: Duration,
+    replay: bool,
+    expired: &'a dyn Fn() -> bool,
+}
+#[derive(Clone, Copy)]
+enum Phase {
+    After(usize),
+    Statement(usize),
+    Check(&'static str),
+}
+impl ScriptBudget<'_> {
+    fn error(&self, phase: Phase) -> Diagnostic {
+        let phase = match phase {
+            Phase::After(0) => "before statement 1".into(),
+            Phase::After(n) => format!("after statement {n}"),
+            Phase::Statement(n) => format!("during statement {n}"),
+            Phase::Check(name) => format!("during the {name}"),
+        };
+        let (limit, advice) = if self.replay {
+            ("replay limit", "Reduce the migration's work on empty scratch, or split it if the steps can safely commit separately. The replay limit is fixed; changing statement_seconds will not extend it. Rerun plan.")
+        } else {
+            ("target limit (statement_seconds)", "Reduce the migration's work, split it if the steps can safely commit separately, or raise `statement_seconds` in [databases.<name>.limits]. Review and approve a new plan for changed SQL or limits.")
+        };
+        let mut d = Diagnostic::new("DB_STATEMENT_LIMIT", &format!("The SQLite migration reached its {}-second {limit} {phase}. The limit is shared by the whole script.", self.limit.as_secs()));
+        d.next_action = advice.into();
+        d
+    }
+    fn check(&self, phase: Phase) -> Result<()> {
+        if (self.expired)() {
+            Err(self.error(phase))
+        } else {
+            Ok(())
+        }
+    }
+    fn during<T>(&self, phase: Phase, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check(phase)?;
+        let value = work().map_err(|d| {
+            if d.code == "DB_TIMEOUT" && (self.expired)() {
+                self.error(phase)
+            } else {
+                d
+            }
+        })?;
+        self.check(phase)?;
+        Ok(value)
+    }
 }
 
 /// SQLite's DROP TABLE deletes every row first, which runs the ON DELETE
@@ -2137,6 +2186,15 @@ impl Sqlite {
         limit: Duration,
         operation: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.run_with_clock(limit, Instant::now, move |s, _| operation(s))
+            .await
+    }
+    async fn run_with_clock<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        now: impl Fn() -> Instant + Clone + Send + 'static,
+        operation: impl FnOnce(&mut State, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let state = self.state.clone();
         let cancelled = self.interrupted.clone();
         let execute = self.statement_limit.is_some();
@@ -2153,15 +2211,17 @@ impl Sqlite {
                     "SQLite session was cancelled and discarded.",
                 ));
             }
-            let deadline = Instant::now() + limit;
+            let deadline = now() + limit;
+            let expired = move || now() >= deadline;
+            let progress = expired.clone();
             state
                 .conn
                 .progress_handler(
                     1000,
-                    Some(move || cancelled.load(Ordering::Acquire) || Instant::now() >= deadline),
+                    Some(move || cancelled.load(Ordering::Acquire) || progress()),
                 )
                 .map_err(sql_error)?;
-            operation(&mut state).map_err(|d| attribute(state.file.owner(), d, execute))
+            operation(&mut state, &expired).map_err(|d| attribute(state.file.owner(), d, execute))
         });
         match tokio::time::timeout(limit + DISCARD_GRACE, work).await {
             Ok(result) => result
@@ -2352,11 +2412,23 @@ impl Sqlite {
         .await
     }
     pub async fn execute_captured(&self, migration: &Migration) -> Result<()> {
+        self.execute_with_clock(migration, Instant::now).await
+    }
+    async fn execute_with_clock(
+        &self,
+        migration: &Migration,
+        now: impl Fn() -> Instant + Clone + Send + 'static,
+    ) -> Result<()> {
         let source = migration.name.clone();
         let migration = migration.clone();
         let replay = self.statement_limit.is_none();
         let limit = self.statement_limit.unwrap_or(IO_TIMEOUT);
-        self.run_for(limit, move |s| {
+        self.run_with_clock(limit, now, move |s, expired| {
+            let budget = ScriptBudget {
+                limit,
+                replay,
+                expired,
+            };
             s.file.check_connection(&s.conn)?;
             if !s.writable || s.conn.is_autocommit() {
                 return Err(Diagnostic::new(
@@ -2377,7 +2449,11 @@ impl Sqlite {
             let guard = migration
                 .sqlite_rebuild
                 .as_deref()
-                .map(|table| RebuildGuard::capture(s, table))
+                .map(|table| {
+                    budget.during(Phase::Check("rebuild precheck"), || {
+                        RebuildGuard::capture(s, table)
+                    })
+                })
                 .transpose()?;
             if guard.is_some() {
                 // SQLite's native configuration API (unlike PRAGMA) supports this
@@ -2395,14 +2471,18 @@ impl Sqlite {
             }
             s.migration_sql = Some(migration.sql.clone());
             let outcome = (|| {
-                let dropped = execute_script(s, &migration.sql, limit, replay)?;
+                let dropped = execute_script(s, &migration.sql, &budget)?;
                 s.dropped = Some((migration.name.clone(), dropped));
-                s.history(None)?;
-                s.foreign_keys()?;
+                budget.during(Phase::Check("ledger check"), || s.history(None))?;
+                budget.during(Phase::Check("final foreign-key check"), || s.foreign_keys())?;
                 // Replay never commits, so SQLite never checks there the
                 // deferred foreign keys a migration leaves broken; the target
                 // does at its COMMIT (#458 review). Fail where it would.
-                if replay && deferred_foreign_keys(&s.conn)? {
+                if replay
+                    && budget.during(Phase::Check("deferred foreign-key check"), || {
+                        deferred_foreign_keys(&s.conn)
+                    })?
+                {
                     let tables = s
                         .dropped
                         .as_ref()
@@ -2419,7 +2499,7 @@ impl Sqlite {
                     return Err(d);
                 }
                 if let Some(guard) = guard {
-                    guard.verify(s)?;
+                    budget.during(Phase::Check("rebuild verification"), || guard.verify(s))?;
                 }
                 Ok(())
             })();
@@ -2512,6 +2592,9 @@ impl Sqlite {
             "guarantees":{"execution_transaction":"begin_immediate_before_inspection","atomic_target_ddl_checks_ledger":true,"checks":"native_authorizer_and_closed_expression_grammar","authority":"external_filesystem_and_secret_provider"}})
     }
 }
+
+#[cfg(test)]
+mod budget_tests;
 
 #[cfg(test)]
 mod tests {

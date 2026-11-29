@@ -14,6 +14,7 @@
 - PostgreSQL scope analysis distinguishes a stored SQL-standard `RETURN` expression from an executed statement and reads complete literal search-path expressions (#443).
 - Existing databases can be adopted at a matching release checkpoint even if a historical migration briefly left an unsupported catalog shape. Comment-only history entries retain their checksum and position, and PostgreSQL compares heap-backed materialized views instead of treating them as uncovered.
 - SQLite `sqlite_rebuild` can create and populate new related tables in the same migration while preserving pre-existing table counts and checking foreign keys before commit.
+- SQLite checks the whole-script budget between short statements and reports whether the migration reached its limit in a statement or the final foreign-key check (#442, #459).
 - SQLite migration `COMMIT` uses the reviewed `statement_seconds` instead of the five-second inspection limit (#459).
 - SQLite hot-journal diagnostics now point to a recovery procedure when the approved migration plan is lost (#459).
 - PostgreSQL `reconcile` can resolve an interrupted 0.6.3 index build, including histories spanning multiple schemas. Legacy plans with ambiguous catalog scope replay only already-applied migrations on disposable scratch; they cannot start new builds (#440).
