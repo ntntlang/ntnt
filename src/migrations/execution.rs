@@ -144,6 +144,8 @@ fn validate_descriptor(
         || plan["execution"]["format"]
             != if action.is_some() {
                 adoption::format(&inputs.config.engine)
+            } else if plan["execution"].get("outside_replacements").is_some() {
+                super::replacement::FORMAT
             } else {
                 adapter::execution_format(&inputs.config.engine)
             }
@@ -168,6 +170,7 @@ fn validate_descriptor(
         || b["managed_schema"] != inputs.config.schema
         || !limits_match(inputs, plan)
         || outside_objects(saved).is_err()
+        || super::replacement::descriptor(inputs, saved, base).is_err()
         || (plan["pending"] != pending(false)
             && !(pre_scope_eligible && plan["pending"] == pending(true)))
         || inputs.migrations.iter().take(end).any(|m| {
@@ -185,7 +188,7 @@ fn validate_descriptor(
 /// (`report::Replayed::outside`). A plan without the field inspects none:
 /// its history creates nothing there, or it was saved before plans recorded
 /// them and inspected none either.
-fn outside_objects(saved: &Value) -> Result<Vec<String>> {
+pub(super) fn outside_objects(saved: &Value) -> Result<Vec<String>> {
     let Some(list) = saved["plan"]["execution"].get("outside_objects") else {
         return Ok(vec![]);
     };
@@ -648,6 +651,7 @@ fn lock_backoff(attempt: u32) -> std::time::Duration {
 async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value) -> Result<()> {
     let action = Adoption::from_plan(inputs, saved)?;
     let base = validate(inputs, saved)?;
+    let replacements = super::replacement::descriptor(inputs, saved, base)?;
     let outside = outside_objects(saved)?;
     let db = connect(inputs, saved).await?;
     db.own_migrations(inputs.limits().migrator_wait()).await?;
@@ -656,6 +660,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
     // still-pending suffix *before* its first write, not the plan's original
     // base: a matching committed prefix may itself need a forward repair.
     let mut dates_checked_from = inputs.migrations.len();
+    let mut check_future_replacements = !replacements.is_empty();
     let mut lock_retries = 0u32;
     loop {
         let assertions_before = report["assertions"].clone();
@@ -688,6 +693,14 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
             }
         } else {
             mark_prefix(report, applied, &history);
+            if check_future_replacements {
+                // Don't commit an earlier step of an already stale approval.
+                // The immediately pending replacement is checked under its lock.
+                for e in replacements.iter().filter(|e| e.position > applied + 1) {
+                    super::replacement::check_before(&db, inputs, e, None).await?;
+                }
+                check_future_replacements = false;
+            }
             if inputs.config.engine == "sqlite" && applied < dates_checked_from {
                 for m in &inputs.migrations[applied..dates_checked_from] {
                     if let Err(d) = super::sqlite_sql::dates::validate(m) {
@@ -749,6 +762,12 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
                     report,
                 )
                 .await?;
+                // READ COMMITTED rechecks this specific input after obtaining
+                // its DDL lock, held through the destructive step and COMMIT.
+                let locked = match replacements.iter().find(|e| e.position == applied + 1) {
+                    Some(e) => Some(super::replacement::lock_before(&db, inputs, e).await?),
+                    None => None,
+                };
                 db.execute_captured(
                     migration,
                     &inputs.config.schema,
@@ -756,6 +775,23 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
                     inputs.limits().statement(),
                 )
                 .await?;
+                if let (Adapter::Postgres(pg), Some(heap)) = (&db, locked) {
+                    pg.confirm_replaced(heap.oid).await?;
+                    let observer = connect(inputs, saved).await?;
+                    observer.begin_readonly().await?;
+                    if json!(observer.identity(&inputs.endpoint).await?)
+                        != saved["plan"]["binding"]["target"]
+                    {
+                        return Err(stale());
+                    }
+                    let Adapter::Postgres(observer) = &observer else {
+                        return Err(stale());
+                    };
+                    if observer.heap_versions(heap.oid, Some(heap.writer)).await?.1 != heap.versions
+                    {
+                        return Err(plan_state::catalog(inputs, applied, &[]));
+                    }
+                }
                 // READ COMMITTED now sees foreign keys committed since the
                 // prefix check. PostgreSQL still holds the script's write
                 // locks, which conflict with adding a key to a written table.

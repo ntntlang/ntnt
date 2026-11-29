@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- PostgreSQL plans can review a pending replacement of a supported table outside the managed schema. Approved execution checks the existing definition under lock; no manual drop is needed (#439).
+- PostgreSQL scope analysis distinguishes a stored SQL-standard `RETURN` expression from an executed statement and reads complete literal search-path expressions (#443).
 - Existing databases can be adopted at a matching release checkpoint even if a historical migration briefly left an unsupported catalog shape. Comment-only history entries retain their checksum and position, and PostgreSQL compares heap-backed materialized views instead of treating them as uncovered.
 - SQLite `sqlite_rebuild` can create and populate new related tables in the same migration while preserving pre-existing table counts and checking foreign keys before commit.
 - SQLite migration `COMMIT` uses the reviewed `statement_seconds` instead of the five-second inspection limit (#459).

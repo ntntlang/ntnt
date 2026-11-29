@@ -999,6 +999,39 @@ each migration. A history that creates nothing outside the managed scope has nei
 field and keeps its catalogs and plan digests. A plan saved before these objects were
 inspected no longer matches; plan it again.
 
+A pending migration can explicitly **replace an existing table** in an outside
+schema. For example, with `app` managed, a migration can drop `public.legacy`
+with `IF EXISTS` and create its replacement under the same qualified name.
+`plan` identifies the existing table and warns that its rows will be lost; it
+does not drop anything. The existing definition is an input to this one step,
+not evidence that NTNT created the table. Review the SQL before approving: the
+fingerprint covers the table definition, **not** the contents of its rows.
+It also covers supported primary and unique keys, ordinary btree indexes on
+columns, and comments on the table's constraints. Changing a constraint comment
+requires a fresh approval; the plan contains a fingerprint, not the comment text.
+A view that depends on the table or one of those indexes blocks this
+replacement. Partitioned tables, owned sequences, and `DROP ... CASCADE` do not
+qualify for this check.
+
+The simplest recognized form starts the pending migration with `DROP TABLE IF
+EXISTS` followed by `CREATE TABLE` under the same qualified name. `CREATE TABLE
+IF NOT EXISTS` is also recognized **after the drop**, not as a replacement by
+itself. Before this pair or between its statements, NTNT recognizes only simple
+`CREATE TABLE` or `CREATE INDEX` declarations on qualified managed tables.
+Other preceding work, including `COMMENT ON`, `ALTER TABLE`, `INSERT`, or a table
+declaration with a computed default or identity column, can make the replacement
+unrecognizable. Later statements run as usual. Keep the pair first only when that
+preserves the migration's meaning; the refusal is not advice to drop the table
+by hand or edit applied history.
+
+For a supported replacement, `plan.execution.outside_replacements` records the
+step and its before-fingerprint. Scratch supplies the expected result after the
+step. `migrate` locks the table and rechecks the approved definition before the
+DROP. If the definition changed after review, generate and review a new plan.
+If the step already committed, the same approval recognizes the ledger entry
+and does not drop the table again. A name match alone is never approval for a
+replacement, and this is not a way to ignore drift in an already managed object.
+
 Two kinds of change stay refused with `DB_OUTSIDE_SCOPE`, because they would break
 NTNT's own guarantees: changes to `_ntnt`, the schema that holds NTNT's ledger, and to
 PostgreSQL's system schemas (`pg_catalog`, `information_schema`, `pg_toast` and other
@@ -1016,6 +1049,14 @@ names the migration and `objects` names what it would change:
   `DO`, `SET` and the like). The message gives the statement numbers; `objects` lists
   the names as written. Such a statement can be a no-op in scratch, which has no `_ntnt` and whose
   unprivileged role cannot change system schemas, yet act on the target.
+  When NTNT recognizes a SQL-standard function definition, its `RETURN`
+  expression is a stored body, not a statement executing at definition time.
+  An evaluated `set_config` is different: the scanner reports the complete
+  path for simple literal concatenations rather than naming the first fragment
+  as if it were the path. It does not evaluate arbitrary PostgreSQL expressions.
+  When an expression starts with a protected schema name and NTNT cannot prove
+  how PostgreSQL resolves the operator or cast, use the intended application
+  schema name as a single literal instead.
 - **After each replayed migration**: scratch must not have gained a schema `_ntnt`
   (`objects`: `schema:_ntnt`), as a `DO` block can create one, and NTNT's replay
   marker `_ntnt_replay` must be as replay committed it (`objects`:

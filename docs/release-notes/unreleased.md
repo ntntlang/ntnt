@@ -8,6 +8,12 @@
 
 A large SQLite write now gets the reviewed `statement_seconds` for `COMMIT`, within the overall work deadline. No new setting is needed. If the command loses the commit acknowledgement, rerun the same approved plan: NTNT checks the committed ledger before running more SQL (#459).
 
+## Reviewing PostgreSQL migrations
+
+A pending migration can replace a supported table outside the managed schema without a manual drop before planning. The plan names the table and warns that its rows will be lost. If its definition changes before execution, the approval no longer matches. See [objects in other schemas](../DATABASE_MIGRATIONS.md#objects-the-history-creates-in-other-schemas) for scope and limitations (#439).
+
+Defining a SQL function with a `RETURN` body no longer reports the stored expression as though it ran immediately. Search-path analysis also distinguishes a complete literal expression from its first fragment (#443).
+
 ## PostgreSQL plan failures
 
 A rejected SQL statement on scratch and a lost connection during rehearsal no longer imply the same next step. A confirmed SQL rejection makes the candidate `fail`; an inconclusive rehearsal leaves it `unknown`. Both block approval. For example, an undefined column can now report `Statement 2: undefined column (SQLSTATE 42703)` without exposing the query or data (#424).

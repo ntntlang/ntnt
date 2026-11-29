@@ -1455,7 +1455,7 @@ fn setting_list(value: &str) -> Vec<String> {
 /// The schemas one statement's significant tokens put on the search path:
 /// `SET [SESSION | LOCAL] search_path {TO | =} a, b` (a string literal is one
 /// name, verbatim), `SET [SESSION | LOCAL] SCHEMA 'a'`, and each
-/// `set_config('search_path', 'a, b', ...)` call with literal arguments.
+/// `set_config('search_path', 'a, b', ...)` call with a readable value.
 /// `DEFAULT` names none.
 fn search_path_schemas(t: &[&sqlparser::tokenizer::Token]) -> Vec<String> {
     use sqlparser::tokenizer::Token;
@@ -1501,14 +1501,50 @@ fn search_path_schemas(t: &[&sqlparser::tokenizer::Token]) -> Vec<String> {
                 .is_some_and(|name| name.eq_ignore_ascii_case("search_path"))
             && matches!(t.get(i + 3), Some(Token::Comma))
         {
-            // A value that is not a literal (an expression) names nothing
-            // NTNT can read.
-            if let Some(list) = t.get(i + 4).and_then(|token| string_literal(token)) {
+            let value = &t[i + 4..];
+            let Some(mut list) = value.first().and_then(|token| string_literal(token)) else {
+                continue;
+            };
+            let prefix_len = list.len();
+            let complete = literal_path_argument(&mut list, &value[1..]);
+            if !complete || list.len() != prefix_len {
+                // The first literal isn't the argument. Preserve the existing
+                // protected-name refusal: even an ordinary-looking operator
+                // or cast is resolved by PostgreSQL, not by the scope scan.
+                schemas.extend(
+                    setting_list(&list[..prefix_len])
+                        .into_iter()
+                        .filter(|s| ntnt_schema(s)),
+                );
+            }
+            if complete {
                 schemas.extend(setting_list(&list));
             }
         }
     }
     schemas
+}
+
+/// Finish a literal path argument, including simple text casts and literal
+/// concatenation. Only the argument delimiter establishes a complete value.
+fn literal_path_argument(list: &mut String, mut tail: &[&sqlparser::tokenizer::Token]) -> bool {
+    use sqlparser::tokenizer::Token;
+    loop {
+        if matches!(tail.first(), Some(Token::DoubleColon)) && keyword(tail.get(1), "text") {
+            tail = &tail[2..];
+        }
+        match tail {
+            [Token::Comma, ..] => return true,
+            [Token::StringConcat, token, rest @ ..] => {
+                let Some(s) = string_literal(token) else {
+                    return false;
+                };
+                list.push_str(&s);
+                tail = rest;
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// The value of a string-literal token, whatever its spelling: `'...'`,
@@ -1607,6 +1643,7 @@ fn before_routine_body<'a, 'b>(
     {
         return t;
     }
+
     let body = (kind + 1..t.len())
         .find(|&i| keyword(t.get(i), "BEGIN") && keyword(t.get(i + 1), "ATOMIC"))
         .unwrap_or(t.len());
@@ -1634,8 +1671,30 @@ fn schema_names(sql: &str) -> Vec<(usize, String, String, Via)> {
     let mut found = vec![];
     for (index, tokens) in statements(sql).unwrap_or_default().into_iter().enumerate() {
         let number = index + 1;
+        let parseable = tokens.len() <= 4096;
+        let mut parser = Parser::new(&dialect)
+            .with_recursion_limit(64)
+            .with_tokens_with_locations(tokens);
+        let parsed = parseable.then(|| parser.parse_statements().ok()).flatten();
+        let statement = match parsed.as_deref() {
+            Some([statement]) => Some(statement),
+            _ => None,
+        };
+        // RETURN can also be an identifier. Exclude only the parsed function's
+        // stored expression; absent or partial source spans leave more to scan.
+        let return_body = match statement {
+            Some(Statement::CreateFunction(f)) => match &f.function_body {
+                Some(CreateFunctionBody::Return(expr)) => Some(expr.span()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let tokens = parser.into_tokens();
         let t: Vec<&Token> = tokens
             .iter()
+            .filter(|t| {
+                !return_body.is_some_and(|s| s.start <= t.span.start && t.span.end <= s.end)
+            })
             .map(|t| &t.token)
             .filter(|t| !matches!(t, Token::Whitespace(_)))
             .collect();
@@ -1645,24 +1704,12 @@ fn schema_names(sql: &str) -> Vec<(usize, String, String, Via)> {
             found.push((number, schema.clone(), schema, Via::SearchPath));
         }
         let rows = matches!(t.first(), Some(Token::Word(w)) if w.quote_style.is_none() && ROW_STATEMENTS.iter().any(|k| w.value.eq_ignore_ascii_case(k)));
-        let moved: Vec<(String, String)> = (0..t.len())
-            .filter(|&i| i > 0 && keyword(t.get(i), "SET") && keyword(t.get(i + 1), "SCHEMA"))
-            .flat_map(|i| names_after_schema(&t, i + 2))
+        let moved: Vec<(String, String)> = (1..outer.len())
+            .filter(|&i| keyword(outer.get(i), "SET") && keyword(outer.get(i + 1), "SCHEMA"))
+            .flat_map(|i| names_after_schema(outer, i + 2))
             .collect();
         let shapes = if rows { vec![] } else { token_schemas(outer) };
-        let parsed = (tokens.len() <= 4096)
-            .then(|| {
-                Parser::new(&dialect)
-                    .with_recursion_limit(64)
-                    .with_tokens_with_locations(tokens)
-                    .parse_statements()
-                    .ok()
-            })
-            .flatten();
-        let named = match parsed.as_deref() {
-            Some([statement]) => targets(statement),
-            _ => None,
-        };
+        let named = statement.and_then(targets);
         match named {
             Some(named) => {
                 for (schema, written) in named.into_iter().chain(moved) {
@@ -3080,6 +3127,28 @@ mod tests {
         );
     }
     #[test]
+    fn return_is_a_body_only_in_a_routine_definition() {
+        let definition =
+            "CREATE OR REPLACE FUNCTION app.label_path(x text) RETURNS text LANGUAGE sql
+            RETURN set_config('search_path', 'stored', true) || app.return(x)";
+        let sql = format!(
+            "{definition}; SELECT app.return(set_config('search_path', 'evaluated', true))"
+        );
+        assert_eq!(
+            serde_json::to_value(outside_scope(&sql, "app", &[])).unwrap(),
+            serde_json::json!([{"statement": 2, "schema": "evaluated", "via": "search_path"}])
+        );
+        let saved = "CREATE FUNCTION app.saved() RETURNS text LANGUAGE sql RETURN
+            set_config('search_path', '_ntnt', true)";
+        assert!(protected_targets(saved).is_empty());
+        assert_eq!(
+            protected_targets(&format!(
+                "{saved}; SELECT set_config('search_path', '_ntnt', true)"
+            )),
+            [(2, "_ntnt".to_string())]
+        );
+    }
+    #[test]
     fn statements_outside_the_managed_scope_are_flagged() {
         let created = ["audit".to_string()];
         let flags = |sql: &str| serde_json::to_value(outside_scope(sql, "app", &created)).unwrap();
@@ -3219,6 +3288,23 @@ mod tests {
         assert_eq!(
             t("SELECT pg_catalog.set_config('search_path', ' Public , \"A\"\"B\", app', true), set_config('search_path', 'x', false)"),
             ["public", "A\"B", "app", "x"]
+        );
+        assert_eq!(
+            t("SELECT set_config('search_path', 'app_'::text || 're' || $$ports$$, true)"),
+            ["app_reports"]
+        );
+        // Don't publish a guessed schema for a dynamic suffix. A protected
+        // literal that previously triggered refusal remains a reason to stop.
+        assert!(t("SELECT set_config('search_path', 'app_' || current_schema(), true)").is_empty());
+        assert_eq!(
+            protected_targets(
+                "SELECT set_config('search_path', '_ntnt' || current_schema(), true)"
+            ),
+            [(1, "_ntnt".to_string())]
+        );
+        assert_eq!(
+            protected_targets("SELECT set_config('search_path', '_ntnt'::text, true)"),
+            [(1, "_ntnt".to_string())]
         );
         // A value that is not a literal names nothing NTNT can read.
         assert!(t("SELECT set_config('search_path', current_setting('x'), true)").is_empty());
