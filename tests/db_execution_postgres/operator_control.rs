@@ -20,6 +20,51 @@ fn observed<T>(mut inspect: impl FnMut() -> Option<T>) -> T {
 
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
+fn sigint_scratch_stops_server_work_and_cleans_committed_replay() {
+    let mut f = Fixture::new();
+    f.sql("0001_seed.sql", "CREATE TABLE app.seed(id int); INSERT INTO app.seed VALUES (1),(2),(3),(4),(5),(6),(7),(8);");
+    let from = (0..32)
+        .map(|i| format!("app.seed s{i}"))
+        .collect::<Vec<_>>()
+        .join(" CROSS JOIN ");
+    f.sql(
+        "0002_product.sql",
+        &format!("CREATE TABLE app.counts AS SELECT count(*) AS n FROM {from};"),
+    );
+    let mut child = Run::start(&mut f.process("plan"));
+    child.until(|e| e["phase"] == "postgres_script" && e["source"] == "0002_product.sql");
+    let pid: i32 = observed(|| f.admin.query_opt("SELECT pid FROM pg_stat_activity WHERE datname=$1 AND state='active' AND query LIKE 'CREATE TABLE app.counts%'", &[&f.scratch]).unwrap()).get(0);
+    child.interrupt();
+    let r = child.cancelled();
+    assert_eq!(r["scratch"]["cleanup"], "pass", "{r}");
+    observed(|| {
+        f.admin
+            .query_opt(
+                "SELECT 1 WHERE NOT EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1)",
+                &[&pid],
+            )
+            .unwrap()
+    });
+    let mut scratch = postgres::Client::connect(&f.scratch_url, postgres::NoTls).unwrap();
+    assert!(scratch
+        .query_one(
+            "SELECT to_regnamespace('_ntnt_replay') IS NULL AND to_regnamespace('app') IS NULL",
+            &[]
+        )
+        .unwrap()
+        .get::<_, bool>(0));
+    assert!(f
+        .target()
+        .query_one(
+            "SELECT to_regnamespace('_ntnt') IS NULL AND to_regclass('app.seed') IS NULL",
+            &[]
+        )
+        .unwrap()
+        .get::<_, bool>(0));
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn sigint_waiting_for_commit_ack_reads_the_committed_prefix() {
     let f = Fixture::new();
     f.sql(

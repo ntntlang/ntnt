@@ -249,6 +249,10 @@ connection_secret = "TARGET"
         assert!(d.message.contains(&format!("{seconds}-second")), "{d:?}");
         assert!(d.next_action.contains("migration"));
         assert_eq!(
+            d.next_action.contains("legacy plan"),
+            replay && case != BudgetCase::OperatorExplicit
+        );
+        assert_eq!(
             d.next_action.contains("raise `statement_seconds`"),
             !replay || case == BudgetCase::OperatorExplicit
         );

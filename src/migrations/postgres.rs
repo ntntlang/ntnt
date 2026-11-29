@@ -1,5 +1,6 @@
 //! Dedicated physical PostgreSQL sessions, bounded I/O and trusted catalog SQL.
 //! Authored DDL/checks require closed validation; inspection uses only fixed catalog SQL.
+use self::timeouts::work_classified;
 use super::inventory::{Endpoint, Migration};
 use super::work_policy::WorkPolicy;
 use super::{Diagnostic, Result};
@@ -32,7 +33,6 @@ const SERVER_LIMIT_MARGIN: Duration = Duration::from_secs(5);
 /// (`begin_migration`) and in scratch replay (`begin_replay_step`), after
 /// `synchronous_commit`.
 const MIGRATION_TRANSACTION: &str = "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL default_table_access_method=heap; SET LOCAL default_tablespace=''; SET LOCAL temp_tablespaces='';";
-use timeouts::work_classified;
 async fn bounded_for<T>(
     limit: Duration,
     future: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
@@ -618,10 +618,10 @@ impl Postgres {
         });
         config.connect_timeout(IO_TIMEOUT);
         config.application_name("ntnt-db-inspect-v1");
-        let options = "-c default_transaction_read_only=on -c search_path=pg_catalog -c idle_in_transaction_session_timeout=10000 -c standard_conforming_strings=on -c row_security=off";
+        let options = "-c default_transaction_read_only=on -c search_path=pg_catalog -c standard_conforming_strings=on -c row_security=off";
         if WorkPolicy::current() == WorkPolicy::Legacy {
             config.options(format!(
-                "{options} -c statement_timeout=5000 -c lock_timeout=2000"
+                "{options} -c statement_timeout=5000 -c lock_timeout=2000 -c idle_in_transaction_session_timeout=10000"
             ));
         } else {
             config.options(options);
@@ -662,7 +662,7 @@ impl Postgres {
         };
         let timeouts = timeouts::NativeLimits::for_login(&client).await?;
         if WorkPolicy::current() != WorkPolicy::Legacy {
-            bounded(client.batch_execute(&timeouts.metadata("SESSION"))).await?;
+            bounded(client.batch_execute(&timeouts.session_settings())).await?;
         }
         Ok(Self {
             timeouts,
@@ -1007,7 +1007,8 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
     /// default; lift that only for this call. Uses replay's storage settings
     /// so the result matches the plan's catalog. Settings are restored on
     /// every path, and a build error is reported in preference to a restore
-    /// error. `limit` bounds the statement, waits and table scan included.
+    /// error. A finite `limit` bounds the whole statement; `lock_limit`
+    /// keeps contention bounded even when the operator did not cap the scan.
     async fn outside_transaction(
         &self,
         sql: &str,
@@ -1040,8 +1041,8 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
         result.and(restored)
     }
     /// Build a reviewed CREATE INDEX CONCURRENTLY. It takes only SHARE UPDATE
-    /// EXCLUSIVE, which does not block reads or writes, and waits (up to
-    /// `limit`) for earlier transactions instead of timing out on them.
+    /// EXCLUSIVE, which does not block reads or writes. The scan and each lock
+    /// wait have separate policies; a cleanup DROP is always bounded.
     pub async fn build_concurrent_index(
         &self,
         migration: &Migration,
@@ -1865,8 +1866,9 @@ forced: r.get(2),
     /// Shared execution primitive: consumes captured bytes only, within a caller-
     /// owned transaction. Replay and authorized migration use exactly this
     /// primitive, each migration in its own transaction that commits.
-    /// `limit` bounds each statement and its deferred checks; the whole script
-    /// gets `SERVER_LIMIT_MARGIN` more on the client. `extra` are the schemas
+    /// With a finite limit, the server bounds each statement and its deferred
+    /// checks; the client allows `SERVER_LIMIT_MARGIN` beyond that limit for
+    /// the whole batch. Without one, neither adds a cutoff. `extra` are the schemas
     /// the history creates, which belong to the managed scope.
     pub async fn execute_captured(
         &self,
@@ -2030,7 +2032,7 @@ forced: r.get(2),
         // in replay and on the target alike, then restore NTNT's own.
         self.batch(&format!(
             "RESET ALL; {} SET LOCAL synchronous_commit=on; {MIGRATION_TRANSACTION} {}",
-            self.timeouts.metadata("SESSION"),
+            self.timeouts.session_settings(),
             self.timeouts.lock("LOCAL", Duration::from_secs(1))
         ))
         .await?;
@@ -2517,7 +2519,8 @@ mod tests {
                 pg.commit().await.unwrap();
                 pg.begin_replay_step().await.unwrap();
                 pg.batch(&format!("INSERT INTO {schema}.write VALUES (2)")).await.unwrap();
-                pg.finish_replay_step(None).await.unwrap();
+                let step = Migration { id: 1, name: "0001_write.sql".into(), checksum: String::new(), sql: String::new(), metadata: None, intent_ids: vec![], requires: Default::default(), ensures: Default::default(), sqlite_rebuild: None };
+                pg.finish_replay_step(Some(&step)).await.unwrap();
                 assert!(observer.rows(&format!("SELECT count(*)=2 AND bool_and(s=interval '{seconds} seconds') FROM {schema}.seen"), &[]).await.unwrap()[0].get::<_,bool>(0));
                 pg.begin_migration(&schema).await.unwrap();
                 pg.batch(&format!("DROP SCHEMA {schema} CASCADE; COMMIT")).await.unwrap();

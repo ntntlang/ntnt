@@ -1040,11 +1040,14 @@ impl Postgres {
             self.record_xids().await.map_err(attributed)?;
         }
         // RESET ALL after each migration restored synchronous_commit.
-        self.commit_work(
-            "SET LOCAL synchronous_commit=off; COMMIT",
-            Limits::default().statement() + SERVER_LIMIT_MARGIN,
-        )
-        .await
+        let sql = "SET LOCAL synchronous_commit=off; COMMIT";
+        let legacy_budget = Limits::default().statement() + SERVER_LIMIT_MARGIN;
+        if migration.is_some() {
+            self.commit_work(sql, legacy_budget).await
+        } else {
+            // Only NTNT setup/preflight ran; this is not an authored commit.
+            bounded_for(legacy_budget, self.client.batch_execute(sql)).await
+        }
         .map_err(attributed)?;
         // `refuse_lasting_effects` refused a migration that released the
         // replay lock; check again now that the commit released every

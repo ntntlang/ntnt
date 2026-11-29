@@ -2603,50 +2603,41 @@ fn attempt_state(f: &Fixture) -> Option<String> {
         .unwrap()
         .map(|r| r.get(0))
 }
-/// Kill `migrate` while its build waits on an open writer. The orphaned
-/// backend keeps the session (and the migrator lock) until it ends.
-fn interrupted_build(index_sql: &str) -> (Fixture, Value, postgres::Client) {
+/// Keep the writer locked until the build's physical backend has ended.
+/// An exit status alone cannot prove the state of a concurrent build.
+fn interrupted_build(index_sql: &str, check_owner: bool) -> (Fixture, Value, postgres::Client) {
     let (mut f, plan) = concurrent_fixture(index_sql);
     let mut writer = f.target();
     writer
         .batch_execute("BEGIN; INSERT INTO app.t VALUES (3)")
         .unwrap();
     let mut child = spawn_apply(&f, &plan);
-    wait_locked(&mut f, 1);
+    let blocker: i32 = writer
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let pid: i32 = wait_for("build waiting for fixture writer", || f.admin.query_opt("SELECT pid FROM pg_stat_progress_create_index WHERE datname=$1 AND current_locker_pid=$2::int4", &[&f.target, &blocker]).unwrap()).get(0);
+    if check_owner {
+        assert_eq!(reconcile(&f, &plan)["outcome"], "fail");
+    }
     child.kill().unwrap();
     child.wait().unwrap();
+    wait_for("disconnected build session ending", || {
+        f.admin
+            .query_opt(
+                "SELECT 1 WHERE NOT EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1)",
+                &[&pid],
+            )
+            .unwrap()
+    });
     assert_eq!(attempt_state(&f).as_deref(), Some("running"));
     (f, plan, writer)
 }
-fn build_backends(f: &mut Fixture) -> i64 {
-    f.admin
-        .query_one(
-            "SELECT count(*) FROM pg_stat_activity WHERE usename=$1 AND query ILIKE 'CREATE%INDEX%'",
-            &[&f.target],
-        )
-        .unwrap()
-        .get(0)
-}
-
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn interrupted_build_blocks_later_work_until_reconciled() {
-    let (mut f, plan, writer) = interrupted_build("CREATE INDEX CONCURRENTLY t_id ON app.t(id);");
-    // The build's session still owns the migrators' lock: no second run starts.
-    let r = reconcile(&f, &plan);
-    assert_ne!(r["outcome"], "pass", "{r}");
-    f.admin
-        .batch_execute(&format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='{}' AND query ILIKE 'CREATE%INDEX%'", f.target))
-        .unwrap();
+    let (f, plan, writer) = interrupted_build("CREATE INDEX CONCURRENTLY t_id ON app.t(id);", true);
     drop(writer);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while build_backends(&mut f) > 0 {
-        assert!(
-            std::time::Instant::now() < until,
-            "build backend did not end"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
     assert_eq!(index_state(&f, "t_id"), Some(false));
 
     // Inspection, planning and the same plan all refuse to continue.
@@ -2688,20 +2679,22 @@ fn interrupted_build_blocks_later_work_until_reconciled() {
     assert_eq!(index_state(&f, "t_id"), Some(true));
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn interrupted_build_that_finished_reconciles_as_completed() {
-    let (mut f, plan, writer) = interrupted_build("CREATE INDEX CONCURRENTLY t_id ON app.t(id);");
-    // Let the orphaned build finish on its own after migrate died.
-    writer.close().unwrap();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while build_backends(&mut f) > 0 || index_state(&f, "t_id") != Some(true) {
-        assert!(
-            std::time::Instant::now() < until,
-            "orphaned build did not finish"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let (mut f, plan) = concurrent_fixture("CREATE INDEX CONCURRENTLY t_id ON app.t(id);");
+    // Cut the wire *after* PostgreSQL completed CREATE INDEX; do not race
+    // the server's dead-client detection by timing the writer's release.
+    let proxy = db_proxy::Proxy::new(db_proxy::Fault::AfterCreateIndex, 0);
+    let direct = f.target_url.clone();
+    f.target_url = direct.replace(&std::env::var("NTNT_DB_TEST_HOST").unwrap(), proxy.host());
+    let interrupted = f.apply("upgrade.json", plan["plan_digest"].as_str());
+    assert_ne!(interrupted["outcome"], "pass");
+    assert!(proxy.fired.load(std::sync::atomic::Ordering::SeqCst));
+    f.target_url = direct;
+    assert_eq!(index_state(&f, "t_id"), Some(true));
+    assert_eq!(attempt_state(&f).as_deref(), Some("running"));
     let r = f.apply("upgrade.json", plan["plan_digest"].as_str());
     assert!(
         code(&r, "DB_ATTEMPT_UNRESOLVED"),
@@ -2768,22 +2761,8 @@ fn saved_by_0_6_1(f: &Fixture, path: &str) -> String {
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn attempt_interrupted_under_0_6_1_reconciles_with_its_plan() {
-    /// Only a hang reaches this: a terminated backend ends promptly.
-    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
-    let (mut f, _, writer) = interrupted_build("CREATE INDEX CONCURRENTLY t_id ON app.t(id);");
-    f.admin
-        .batch_execute(&format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='{}' AND query ILIKE 'CREATE%INDEX%'", f.target))
-        .unwrap();
+    let (f, _, writer) = interrupted_build("CREATE INDEX CONCURRENTLY t_id ON app.t(id);", false);
     drop(writer);
-    // Wait for the terminated build's session to disappear.
-    let guard = std::time::Instant::now() + HANG_GUARD;
-    while build_backends(&mut f) > 0 {
-        assert!(
-            std::time::Instant::now() < guard,
-            "build backend did not end within {HANG_GUARD:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
     assert_eq!(index_state(&f, "t_id"), Some(false));
     // After upgrading, no new plan can be made until the attempt is resolved,
     // so reconcile must accept the plan 0.6.1 saved.

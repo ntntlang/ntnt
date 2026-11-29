@@ -31,9 +31,23 @@ impl Control {
         source: Option<&str>,
         statement: Option<usize>,
     ) {
+        self.emit(phase, source, statement, None);
+    }
+
+    fn emit(
+        &self,
+        phase: &'static str,
+        source: Option<&str>,
+        statement: Option<usize>,
+        counts: Option<(usize, usize)>,
+    ) {
         if let Some(output) = &self.output {
-            let line = json!({"event":"db_progress", "phase":phase, "source":source,
+            let mut line = json!({"event":"db_progress", "phase":phase, "source":source,
                 "statement":statement, "elapsed_ms":self.start.map(|i| i.elapsed().as_millis())});
+            if let Some((done, total)) = counts {
+                line["completed_migrations"] = json!(done);
+                line["total_migrations"] = json!(total);
+            }
             let _ = output.try_send(line.to_string());
         }
     }
@@ -41,6 +55,15 @@ impl Control {
 
 pub(super) fn event(phase: &'static str, source: Option<&str>, statement: Option<usize>) {
     let _ = CONTROL.try_with(|c| c.event(phase, source, statement));
+}
+
+pub(super) fn migrations(
+    phase: &'static str,
+    source: Option<&str>,
+    completed: usize,
+    total: usize,
+) {
+    let _ = CONTROL.try_with(|c| c.emit(phase, source, None, Some((completed, total))));
 }
 
 pub(super) fn cancelled() -> Diagnostic {

@@ -37,6 +37,29 @@ fn progress_uses_stderr_not_the_plan_or_sql_payload() {
     }
 }
 
+#[test]
+fn completed_failure_report_needs_no_synchronous_stderr_write() {
+    let f = Fixture::new();
+    f.sql("0001_initial.sql", "CREATE TABLE t(id);");
+    f.plan("run.json");
+    let out = f
+        .process("migrate")
+        .args(["--plan", "run.json"])
+        .env("NTNT_DB_PROGRESS", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["diagnostics"][0]["code"], "DB_APPROVAL_REQUIRED");
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .lines()
+            .all(|line| serde_json::from_str::<Value>(line).is_ok()),
+        "redundant synchronous stderr diagnostic"
+    );
+}
+
 #[cfg(unix)]
 #[path = "support/operator_process.rs"]
 mod operator_process;

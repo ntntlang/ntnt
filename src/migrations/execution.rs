@@ -750,6 +750,7 @@ async fn apply_transactions(
         let (applied, history, identity, adopted) =
             match locked_prefix(db, inputs, saved, base, &mut digests).await {
                 Err(d) if d.code == "DB_LOCK_CONFLICT" && lock_retries + 1 < LOCK_ATTEMPTS => {
+                    operator::event("lock_conflict_retry", None, None);
                     db.rollback().await?;
                     tokio::time::sleep(lock_backoff(lock_retries)).await;
                     lock_retries += 1;
@@ -856,7 +857,7 @@ async fn apply_transactions(
                     Some(e) => Some(super::replacement::lock_before(db, inputs, e).await?),
                     None => None,
                 };
-                operator::event("target_execute", source, None);
+                operator::migrations("target_execute", source, applied, inputs.migrations.len());
                 db.execute_captured(
                     migration,
                     &inputs.config.schema,
@@ -953,6 +954,7 @@ async fn apply_transactions(
             operator::event("rollback", source, None);
             let cleanup = db.rollback().await;
             if d.code == "DB_LOCK_CONFLICT" && cleanup.is_ok() && lock_retries + 1 < LOCK_ATTEMPTS {
+                operator::event("lock_conflict_retry", source, None);
                 // Nothing committed. Forget this attempt's check results, wait,
                 // and run the whole migration transaction again.
                 report["assertions"] = assertions_before;
@@ -970,7 +972,11 @@ async fn apply_transactions(
         report["progress"][progress_index]["phase"] = json!("commit");
         operator::event("commit", source, None);
         db.commit().await?;
-        operator::event("committed", source, None);
+        if action.is_some() {
+            operator::event("adoption_committed", None, None);
+        } else {
+            operator::migrations("committed", source, applied + 1, inputs.migrations.len());
+        }
         report["progress"][progress_index]["state"] = json!("committed");
         report["progress"][progress_index]["lock_retries"] = json!(lock_retries);
         if let Some(locks) = locks {
@@ -1104,7 +1110,12 @@ async fn build_concurrent(
     progress["phase"] = json!("commit");
     operator::event("commit", Some(&migration.name), None);
     db.commit().await?;
-    operator::event("committed", Some(&migration.name), None);
+    operator::migrations(
+        "committed",
+        Some(&migration.name),
+        applied + 1,
+        inputs.migrations.len(),
+    );
     progress["state"] = json!("committed");
     Ok(())
 }

@@ -1184,7 +1184,11 @@ fn main() {
     ntnt::stdlib::shutdown_runtimes();
 
     if let Err(e) = result {
-        format_error(&e, file_hint.as_ref());
+        // A rendered DB report needs no second, synchronous write to a
+        // possibly backpressured progress pipe.
+        if !e.is::<ntnt::migrations::ReportedFailure>() {
+            format_error(&e, file_hint.as_ref());
+        }
         exit_with_runtime_cleanup(1);
     }
 }

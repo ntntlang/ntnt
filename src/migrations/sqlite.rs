@@ -1014,7 +1014,7 @@ impl ScriptBudget<'_> {
             Phase::Check(name) => format!("during the {name}"),
         };
         let (limit, advice) = if self.replay && self.policy == WorkPolicy::Legacy {
-            ("replay limit", "Reduce the migration's work on empty scratch, or split it if the steps can safely commit separately. The replay limit is fixed; changing statement_seconds will not extend it. Rerun plan.")
+            ("replay limit", "This legacy plan has a fixed replay limit. To change the work limit, generate a new plan and review and approve it before migrating. You can also reduce the migration's work on empty scratch or split steps that can safely commit separately.")
         } else if self.replay {
             ("replay limit (statement_seconds)", "Reduce the migration's work on empty scratch, or raise `statement_seconds` in [databases.<name>.limits] and rerun plan. Replay has not changed the target.")
         } else {

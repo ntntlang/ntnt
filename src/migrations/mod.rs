@@ -964,6 +964,11 @@ fn describe_transport(transport: &serde_json::Value) -> String {
     }
 }
 
+/// The CLI has already rendered the full report, including its diagnostics.
+#[derive(Debug, thiserror::Error)]
+#[error("Database operation did not pass")]
+pub struct ReportedFailure;
+
 /// Synchronous CLI entry point: capture inputs, inspect/replay, and render one result.
 ///
 /// Only `migrate` may mutate the target, after independent approval and locked
@@ -1472,7 +1477,7 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
     if report["outcome"] == "pass" {
         Ok(())
     } else {
-        anyhow::bail!("Database operation did not pass")
+        Err(ReportedFailure.into())
     }
 }
 

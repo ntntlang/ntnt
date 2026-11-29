@@ -791,7 +791,7 @@ async fn replay_prefix(
         let migration = index.checked_sub(1).map(|i| &inputs.migrations[i]);
         scratch.begin_replay_step().await?;
         if let Some(migration) = migration {
-            super::operator::event("scratch_replay", Some(&migration.name), None);
+            super::operator::migrations("scratch_replay", Some(&migration.name), index - 1, count);
             // A recorded or explicitly adopted prefix is evidence to reproduce,
             // not new target DDL. Keep the path to a forward repair open.
             if index > reference && inputs.config.engine == "sqlite" {
