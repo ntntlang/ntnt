@@ -451,8 +451,17 @@ async fn connect(inputs: &CapturedInputs, saved: &Value) -> Result<Adapter> {
         crate::stdlib::secrets::require_from_manifest(name, &inputs.document).map_err(|error| {
             super::report::unresolved_secret("target", name, &inputs.config.engine, error)
         })?;
+    connect_target(inputs, saved, &secret).await
+}
+
+/// Open the plan-bound session after resolving the selected deployment secret.
+pub(super) async fn connect_target(
+    inputs: &CapturedInputs,
+    saved: &Value,
+    secret: &crate::interpreter::SecretValue,
+) -> Result<Adapter> {
     Adapter::connect(
-        &secret,
+        secret,
         &inputs.endpoint,
         &inputs.config.engine,
         Access::Execute {

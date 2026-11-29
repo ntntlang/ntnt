@@ -62,15 +62,35 @@ async fn exercise(event: Event, replay: bool) {
         db.prepare_scratch(&identity).await.unwrap();
         db
     } else {
-        let db = Sqlite::connect(
-            &target,
-            Access::Execute {
-                target: bound,
-                statement_limit: Duration::from_secs(seconds),
-            },
+        // Use migrate's manifest-to-session path; only the file secret is
+        // supplied directly so concurrent tests need no process-wide env.
+        std::fs::create_dir(path("migrations")).unwrap();
+        let manifest = path("ntnt.toml");
+        std::fs::write(
+            &manifest,
+            r#"
+[databases.app]
+engine = "sqlite"
+schema = "main"
+migrations_dir = "migrations"
+[databases.app.targets.test]
+connection_secret = "TARGET"
+[databases.app.limits]
+statement_seconds = 2
+[secrets.TARGET]
+"#,
         )
-        .await
         .unwrap();
+        let inputs =
+            super::super::inventory::CapturedInputs::load(&manifest, "test", None).unwrap();
+        let saved = json!({"plan":{"binding":{"target":bound}}});
+        let super::super::adapter::Adapter::Sqlite(db) =
+            super::super::execution::connect_target(&inputs, &saved, &target)
+                .await
+                .unwrap()
+        else {
+            panic!("expected SQLite target");
+        };
         db.begin_migration().await.unwrap();
         db
     };
