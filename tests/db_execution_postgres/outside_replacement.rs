@@ -8,11 +8,13 @@ fn outside_replacement_binds_reviewed_table_until_its_step() {
         let mut target = f.target();
         target
             .batch_execute(
-                "CREATE TABLE public.legacy(id int); INSERT INTO public.legacy VALUES (19)",
+                "CREATE TABLE public.legacy(id int PRIMARY KEY, label text); \
+                 CREATE INDEX legacy_label ON public.legacy(label); \
+                 INSERT INTO public.legacy VALUES (19,'original')",
             )
             .unwrap();
         f.sql("0001_anchor.sql", "CREATE TABLE app.anchor(id int);");
-        f.sql("0002_replace.sql", "DROP TABLE IF EXISTS public.legacy; CREATE TABLE public.legacy(replacement_id bigint);");
+        f.sql("0002_replace.sql", "CREATE TABLE app.audit(id int); DROP TABLE IF EXISTS public.legacy RESTRICT; CREATE INDEX audit_id ON app.audit(id); CREATE TABLE public.legacy(replacement_id bigint);");
         let plan = f.plan("plan.json");
         let evidence = &plan["plan"]["execution"]["outside_replacements"][0];
         assert_eq!(evidence["object"], "public.relation:legacy");
@@ -22,19 +24,21 @@ fn outside_replacement_binds_reviewed_table_until_its_step() {
         assert_eq!(against()["plan_validation"]["outcome"], "pass");
         if stale {
             target
-                .batch_execute("ALTER TABLE public.legacy ADD COLUMN extra text")
+                .batch_execute("ALTER INDEX public.legacy_label SET (fillfactor=70)")
                 .unwrap();
         }
         let apply = || f.apply("plan.json", plan["plan_digest"].as_str());
         let result = apply();
         if stale {
             assert!(code(&result, "DB_PLAN_STALE"), "{result}");
-            let row = target.query_one("SELECT id, extra, to_regclass('_ntnt.schema_migrations_v2') IS NULL FROM public.legacy", &[]).unwrap();
+            let row = target.query_one("SELECT id, label, to_regclass('_ntnt.schema_migrations_v2') IS NULL FROM public.legacy JOIN pg_class ON oid='public.legacy_label'::regclass WHERE reloptions @> ARRAY['fillfactor=70']", &[]).unwrap();
             assert_eq!(row.get::<_, i32>(0), 19);
+            assert_eq!(row.get::<_, String>(1), "original");
             assert!(row.get::<_, bool>(2));
             assert!(code(&against(), "DB_PLAN_STALE"));
         } else {
             assert_eq!(result["outcome"], "pass", "{result}");
+            assert!(target.query_one("SELECT NOT EXISTS (SELECT FROM public.legacy) AND to_regclass('public.legacy_label') IS NULL AND to_regclass('public.legacy_pkey') IS NULL", &[]).unwrap().get::<_, bool>(0));
             target
                 .batch_execute("INSERT INTO public.legacy(replacement_id) VALUES (20)")
                 .unwrap();
@@ -147,4 +151,66 @@ fn outside_replacement_preserves_a_concurrent_column_grant() {
         ),
         (7, true, true)
     );
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
+fn outside_replacement_rejects_a_no_op_and_an_independent_index_dependent() {
+    let f = Fixture::new();
+    let mut target = f.target();
+    target.batch_execute("CREATE TABLE public.legacy(id int PRIMARY KEY, label text); CREATE INDEX label_idx ON public.legacy(label); INSERT INTO public.legacy VALUES (7,'kept')").unwrap();
+    f.sql(
+        "0001_replace.sql",
+        "CREATE TABLE IF NOT EXISTS public.legacy(id bigint)",
+    );
+    assert!(code(&f.command("plan"), "DB_DRIFT"));
+    f.sql(
+        "0001_replace.sql",
+        "DROP TABLE IF EXISTS public.legacy; CREATE TABLE public.legacy(id bigint)",
+    );
+    let approved = f.plan("plan.json");
+    // This view references the index itself, not the heap or its columns.
+    target
+        .batch_execute("CREATE VIEW public.lookup AS SELECT 'public.label_idx'::regclass AS idx")
+        .unwrap();
+    let blocked = f.command("plan");
+    assert!(code(&blocked, "DB_DRIFT"), "{blocked}");
+    assert!(blocked["plan"]["execution"]
+        .get("outside_replacements")
+        .is_none());
+    let stale = f.apply("plan.json", approved["plan_digest"].as_str());
+    assert!(code(&stale, "DB_PLAN_STALE"), "{stale}");
+    assert!(target.query_one("SELECT id=7 AND label='kept' AND idx='public.label_idx'::regclass AND to_regclass('_ntnt.schema_migrations_v2') IS NULL FROM public.legacy CROSS JOIN public.lookup", &[]).unwrap().get::<_,bool>(0));
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
+fn outside_replacement_preserves_an_index_comment_committed_during_drop() {
+    let mut f = Fixture::new();
+    let mut target = f.target();
+    target
+        .batch_execute(
+            "CREATE TABLE public.legacy(id int PRIMARY KEY); INSERT INTO public.legacy VALUES (7)",
+        )
+        .unwrap();
+    f.sql(
+        "0001_replace.sql",
+        "DROP TABLE IF EXISTS public.legacy; CREATE TABLE public.legacy(id bigint)",
+    );
+    let approved = f.plan("plan.json");
+    // COMMENT holds ShareUpdateExclusive on the backing index, not the heap.
+    // pg_class and pg_index are unchanged; the new row is in pg_description.
+    target
+        .batch_execute("BEGIN; COMMENT ON INDEX public.legacy_pkey IS 'revision'")
+        .unwrap();
+    let child = super::spawn_plan(&f, "plan.json", &approved);
+    let (_, _, waiting) = super::lock_waiter(&mut f);
+    target.batch_execute("COMMIT").unwrap();
+    let stale = super::result_within(child);
+    assert!(
+        waiting.contains("DROP TABLE IF EXISTS public.legacy"),
+        "{waiting}"
+    );
+    assert!(code(&stale, "DB_PLAN_STALE"), "{stale}");
+    assert!(target.query_one("SELECT id=7 AND obj_description('public.legacy_pkey'::regclass, 'pg_class')='revision' AND to_regclass('_ntnt.schema_migrations_v2') IS NULL FROM public.legacy", &[]).unwrap().get::<_,bool>(0));
 }

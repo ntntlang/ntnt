@@ -22,11 +22,28 @@ pub(super) struct Replacement {
 /// Only an explicit, non-cascading drop followed by creation under the same
 /// qualified name can consume a before-image. Replay must independently find
 /// the outside object at that boundary. Never infer intent from a name alone.
-fn subject(sql: &str) -> Option<(String, String)> {
+fn subject(sql: &str, managed: &str) -> Option<(String, String)> {
     use sqlparser::{
+        ast::{Ident, ObjectName, Statement},
         dialect::PostgreSqlDialect,
+        keywords::Keyword,
+        parser::Parser,
         tokenizer::{Token, Tokenizer},
     };
+    fn qualified(n: &ObjectName) -> Option<(String, String)> {
+        let id = |i: &Ident| {
+            if i.value.is_empty() || i.value.len() > 63 || i.value.contains('\0') {
+                return None;
+            }
+            match i.quote_style {
+                None => Some(i.value.to_ascii_lowercase()),
+                Some('"') => Some(i.value.clone()),
+                _ => None,
+            }
+        };
+        let [s, t] = n.0.as_slice() else { return None };
+        Some((id(s.as_ident()?)?, id(t.as_ident()?)?))
+    }
     if !sql
         .as_bytes()
         .windows(4)
@@ -34,45 +51,70 @@ fn subject(sql: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
-    let mut tokens = tokens
-        .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .peekable();
-    let kw = |t: Option<&Token>, s: &str| matches!(t,Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(s));
-    let id = |t: &Token| match t {
-        Token::Word(w) if !w.value.is_empty() && w.value.len() <= 63 && !w.value.contains('\0') => {
-            match w.quote_style {
-                None => Some(w.value.to_ascii_lowercase()),
-                Some('"') => Some(w.value.clone()),
-                _ => None,
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql).tokenize().ok()?;
+    let bounded = tokens.len() <= super::analysis::PARSER_TOKEN_LIMIT;
+    let mut p = Parser::new(&dialect)
+        .with_recursion_limit(64)
+        .with_tokens(tokens);
+    let mut dropped = None;
+    loop {
+        while p.consume_token(&Token::SemiColon) {}
+        if p.parse_keywords(&[Keyword::DROP, Keyword::TABLE, Keyword::IF, Keyword::EXISTS]) {
+            if dropped.is_some() {
+                return None;
+            }
+            dropped = Some(qualified(&p.parse_object_name(false).ok()?)?);
+            let _ = p.parse_keyword(Keyword::RESTRICT);
+        } else {
+            // Ask only for the name here. PostgreSQL parses the complete
+            // CREATE in replay even for options sqlparser doesn't understand.
+            if let Some(name) = &dropped {
+                if p.maybe_parse(|q| {
+                    q.expect_keywords(&[Keyword::CREATE, Keyword::TABLE])?;
+                    if qualified(&q.parse_object_name(false)?).as_ref() == Some(name) {
+                        Ok(())
+                    } else {
+                        Err(sqlparser::parser::ParserError::ParserError(
+                            "not the replacement".into(),
+                        ))
+                    }
+                })
+                .ok()?
+                .is_some()
+                {
+                    return dropped;
+                }
+            }
+            if !bounded || !managed_creation(&mut p, managed) {
+                return None;
             }
         }
-        _ => None,
-    };
-    for word in ["DROP", "TABLE", "IF", "EXISTS"] {
-        if !kw(tokens.next(), word) {
+        if !p.consume_token(&Token::SemiColon) {
             return None;
         }
     }
-    let schema = id(tokens.next()?)?;
-    if tokens.next()? != &Token::Period {
-        return None;
+
+    // Never search arbitrary SQL for a matching token sequence. Skip only a
+    // parsed, analyzed declaration confined to the managed schema; no second
+    // DROP, procedural body, CTAS or statement that can redirect the name.
+    fn managed_creation(p: &mut Parser<'_>, managed: &str) -> bool {
+        if !p.peek_keyword(Keyword::CREATE) {
+            return false;
+        }
+        let Ok(stmt) = p.parse_statement() else {
+            return false;
+        };
+        let name = match &stmt {
+            Statement::CreateTable(t) => &t.name,
+            Statement::CreateIndex(i) => &i.table_name,
+            _ => return false,
+        };
+        qualified(name).is_some_and(|(s, _)| s == managed)
+            && super::analysis::analyze(&stmt.to_string(), managed)
+                .unknowns
+                .is_empty()
     }
-    let table = id(tokens.next()?)?;
-    if kw(tokens.peek().copied(), "RESTRICT") {
-        tokens.next();
-    }
-    if tokens.next()? != &Token::SemiColon
-        || !kw(tokens.next(), "CREATE")
-        || !kw(tokens.next(), "TABLE")
-        || id(tokens.next()?)? != schema
-        || tokens.next()? != &Token::Period
-        || id(tokens.next()?)? != table
-    {
-        return None;
-    }
-    Some((schema, table))
 }
 
 fn outside(inputs: &CapturedInputs, schema: &str) -> bool {
@@ -90,15 +132,25 @@ pub(super) struct Heap {
     pub object: String,
     pub columns: String,
     pub constraints: String,
+    /// Both catalog projections (relation and index) for each native index.
+    pub index_keys: std::collections::BTreeSet<String>,
 }
 
 impl Heap {
     fn image(&self, mut catalog: Catalog) -> Option<Catalog> {
-        if !catalog.uncovered.is_empty() {
+        if !catalog.uncovered.is_empty()
+            || !self
+                .index_keys
+                .iter()
+                .all(|k| catalog.objects.contains_key(k))
+        {
             return None;
         }
         catalog.objects.retain(|k, _| {
-            k == &self.object || k.starts_with(&self.columns) || k.starts_with(&self.constraints)
+            k == &self.object
+                || k.starts_with(&self.columns)
+                || k.starts_with(&self.constraints)
+                || self.index_keys.contains(k)
         });
         catalog
             .stored
@@ -139,8 +191,15 @@ pub(super) async fn lock_before(
     let Adapter::Postgres(pg) = db else {
         return Err(super::plan_state::invalid());
     };
-    let heap = pg.lock_replacement(e).await?;
-    let (writer, versions) = pg.heap_versions(heap.oid, None).await?;
+    let oid = pg.lock_replacement(e).await?;
+    let (writer, versions) = pg.heap_versions(oid, None).await?;
+    // Bracket dependency eligibility as well as the catalog read: not every
+    // index catalog writer needs a conflicting lock on the heap.
+    let heap = pg
+        .reviewable_heap(&e.schema, &e.table)
+        .await?
+        .filter(|h| h.oid == oid && h.object == e.object)
+        .ok_or_else(|| super::plan_state::catalog(inputs, e.position - 1, &[]))?;
     if !heap
         .inspect(db, inputs)
         .await?
@@ -149,7 +208,7 @@ pub(super) async fn lock_before(
         return Err(super::plan_state::catalog(inputs, e.position - 1, &[]));
     }
     Ok(LockedHeap {
-        oid: heap.oid,
+        oid,
         writer,
         versions,
     })
@@ -168,13 +227,13 @@ pub(super) async fn capture(
         return Ok(images);
     };
     for (i, m) in inputs.migrations.iter().enumerate().skip(applied) {
-        let Some((schema, table)) = subject(&m.sql) else {
+        let Some((schema, table)) = subject(&m.sql, &inputs.config.schema) else {
             continue;
         };
         if !outside(inputs, &schema) {
             continue;
         }
-        let Some(heap) = pg.reviewable_heap(&schema, &table, false).await? else {
+        let Some(heap) = pg.reviewable_heap(&schema, &table).await? else {
             continue;
         };
         if images.contains_key(&heap.object) || base.objects.contains_key(&heap.object) {
@@ -230,8 +289,10 @@ pub(super) fn descriptor(
             || e.position <= base
             || e.position > inputs.migrations.len()
             || !outside(inputs, &e.schema)
-            || subject(&inputs.migrations[e.position - 1].sql)
-                != Some((e.schema.clone(), e.table.clone()))
+            || subject(
+                &inputs.migrations[e.position - 1].sql,
+                &inputs.config.schema,
+            ) != Some((e.schema.clone(), e.table.clone()))
             || !plan["execution"]["outside_objects"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v == &e.object))

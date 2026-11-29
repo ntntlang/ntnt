@@ -1539,7 +1539,7 @@ async fn inspect_observed(
                     })
                 })
         {
-            drift.message.push_str(" An existing outside object cannot be taken over by name. Reviewable replacements require a qualified DROP TABLE IF EXISTS (without CASCADE) followed by CREATE TABLE under that name; indexed tables, independently dependent objects and non-heap relations are not covered.");
+            drift.message.push_str(" An existing outside object cannot be taken over by name. Reviewable replacements require a qualified DROP TABLE IF EXISTS (without CASCADE) followed by CREATE TABLE under that name; ordinary btree indexes and immediate primary or unique keys can be reviewed with their heap. Independent dependents and unproven index definitions still block replacement.");
         }
         // An adoption refused for tables the history does not create says
         // how to retire an application's previous ledger (#431).

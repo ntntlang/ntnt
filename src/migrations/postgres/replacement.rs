@@ -2,65 +2,110 @@ use super::*;
 use crate::migrations::replacement::{Heap, Replacement};
 
 impl Postgres {
-    /// DROP RESTRICT still silently drops automatic dependents. Do not review
-    /// anything the heap lock and catalog cannot account for (e.g. an owned
-    /// sequence, partition, publication member, or independently mutable index).
+    /// DROP RESTRICT still drops automatic dependents. Admit only the native
+    /// ownership edges for a plain column index, either directly to its heap
+    /// or through its local primary/unique constraint. Check both ends: an
+    /// independent object can depend on the index rather than on the heap.
     pub(in crate::migrations) async fn reviewable_heap(
         &self,
         schema: &str,
         table: &str,
-        require_lock: bool,
     ) -> Result<Option<Heap>> {
-        Ok(self.rows(r#"SELECT c.oid,quote_ident(n.nspname)||'.relation:'||c.relname,
-       quote_ident(n.nspname)||'.column:'||quote_ident(c.relname)||'.',
-       quote_ident(n.nspname)||'.constraint:'||quote_ident(c.relname)||'.'
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND NOT c.relispartition
-AND (NOT $3 OR EXISTS (SELECT FROM pg_catalog.pg_locks WHERE pid=pg_backend_pid() AND locktype='relation' AND relation=c.oid AND mode='AccessExclusiveLock' AND granted))
-AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE c.oid IN (i.inhrelid,i.inhparent))
+        let rows = self.rows(r#"
+WITH heap AS (
+ SELECT c.*,quote_ident(n.nspname) AS ns FROM pg_catalog.pg_class c
+ JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND NOT c.relispartition
+), indexes AS (
+ SELECT i.*,x.relkind,x.relname,x.relam,x.relispartition FROM pg_catalog.pg_index i
+ JOIN pg_catalog.pg_class x ON x.oid=i.indexrelid WHERE i.indrelid IN (SELECT oid FROM heap)
+), keys AS (
+ SELECT k.oid,k.conindid FROM pg_catalog.pg_constraint k JOIN indexes i ON i.indexrelid=k.conindid
+ WHERE k.conrelid=i.indrelid AND k.contype IN ('p','u') AND k.conislocal AND k.conparentid=0
+), parts(classid,objid) AS (
+ SELECT 'pg_class'::regclass,indexrelid FROM indexes UNION ALL SELECT 'pg_constraint'::regclass,oid FROM keys
+), edges(classid,objid,refclassid,refobjid,deptype) AS (
+ SELECT 'pg_class'::regclass,indexrelid,'pg_class'::regclass,indrelid,'a'::"char" FROM indexes UNION ALL
+ SELECT 'pg_class'::regclass,conindid,'pg_constraint'::regclass,oid,'i' FROM keys UNION ALL
+ SELECT 'pg_constraint'::regclass,k.oid,'pg_class'::regclass,c.oid,'a' FROM keys k, heap c
+)
+SELECT c.oid,c.ns||'.relation:'||c.relname,
+       c.ns||'.column:'||quote_ident(c.relname)||'.', c.ns||'.constraint:'||quote_ident(c.relname)||'.',
+       ARRAY(SELECT c.ns||kind||i.relname FROM indexes i CROSS JOIN (VALUES ('.index:'),('.relation:')) v(kind))
+FROM heap c
+WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE c.oid IN (i.inhrelid,i.inhparent))
 AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype IN ('e','x'))
-AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.refclassid='pg_class'::regclass AND d.refobjid=c.oid AND NOT (
+-- Preserve the heap-only exceptions. Any other edge into the heap, or in
+-- either direction at an index/key, must be one of the ownership edges above.
+AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE (
+   (d.classid,d.objid) IN (SELECT * FROM parts) OR (d.refclassid,d.refobjid) IN (SELECT * FROM parts) OR
+   (d.refclassid='pg_class'::regclass AND d.refobjid=c.oid AND NOT (
     (d.classid='pg_type'::regclass AND d.objid=c.reltype AND d.deptype='i') OR
     (d.classid='pg_class'::regclass AND d.objid=c.reltoastrelid AND d.deptype='i') OR
     (d.classid='pg_attrdef'::regclass AND EXISTS (SELECT FROM pg_catalog.pg_attrdef a WHERE a.oid=d.objid AND a.adrelid=c.oid)) OR
-    (d.classid='pg_constraint'::regclass AND EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.oid=d.objid AND k.conrelid=c.oid AND k.contype IN ('c','n')))))"#, &[&schema,&table,&require_lock]).await?.first().map(|r|Heap{oid:r.get(0),object:r.get(1),columns:r.get(2),constraints:r.get(3)}))
+    (d.classid='pg_constraint'::regclass AND EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.oid=d.objid AND k.conrelid=c.oid AND k.contype IN ('c','n'))))))
+ AND (d.classid,d.objid,d.refclassid,d.refobjid,d.deptype) NOT IN (SELECT * FROM edges))
+AND NOT EXISTS (SELECT FROM indexes i WHERE i.relkind<>'i' OR i.relispartition
+    OR i.relam<>(SELECT oid FROM pg_catalog.pg_am WHERE amname='btree') OR i.indexprs IS NOT NULL OR i.indpred IS NOT NULL
+    OR NOT (i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate) OR i.indisexclusion)
+-- The constraint projection does not include constraint comments.
+AND NOT EXISTS (SELECT FROM keys k WHERE obj_description(k.oid,'pg_constraint') IS NOT NULL)
+"#, &[&schema,&table]).await?;
+        Ok(rows.first().map(|r| Heap {
+            oid: r.get(0),
+            object: r.get(1),
+            columns: r.get(2),
+            constraints: r.get(3),
+            index_keys: r.get::<_, Vec<String>>(4).into_iter().collect(),
+        }))
     }
-    pub(in crate::migrations) async fn lock_replacement(&self, e: &Replacement) -> Result<Heap> {
+
+    pub(in crate::migrations) async fn lock_replacement(&self, e: &Replacement) -> Result<u32> {
         let stale = || {
             Diagnostic::new("DB_PLAN_STALE","The reviewed outside table is absent, changed, or has dependencies the plan did not cover.")
         };
-        let lock = format!(
-            "LOCK TABLE ONLY {}.{} IN ACCESS EXCLUSIVE MODE",
-            quote(&e.schema),
-            quote(&e.table)
-        );
+        let name = format!("{}.{}", quote(&e.schema), quote(&e.table));
+        let lock = format!("LOCK TABLE ONLY {name} IN ACCESS EXCLUSIVE MODE");
         bounded_classified(IO_TIMEOUT, self.client.batch_execute(&lock), |err| {
             matches!(err.code()?.code(), "42P01" | "3F000" | "42809").then(stale)
         })
         .await?;
-        self.reviewable_heap(&e.schema, &e.table, true)
-            .await?
-            .filter(|h| h.object == e.object)
+        self.rows("SELECT to_regclass($1)::oid", &[&name]).await?[0]
+            .get::<_, Option<u32>>(0)
             .ok_or_else(stale)
     }
 
-    /// GRANT does not acquire a lock on the heap, even for column ACLs. Pin
-    /// the catalog tuple versions across the locked before-read and DROP.
-    /// After DROP an independent snapshot still sees the committed old rows;
-    /// their deletion now excludes even an ACL update until commit. Never
-    /// use a tuple version as a substitute for the reviewed catalog digest.
+    /// After DROP the observer can still read the committed old catalog tuples
+    /// without opening the deleted relations. Require the writer's DROP locks
+    /// on *all* those relations, and compare tuple versions across eligibility,
+    /// the definition/ACL read and deletion. No tuple identity is plan evidence.
     pub(in crate::migrations) async fn heap_versions(
         &self,
         oid: u32,
         writer: Option<i32>,
     ) -> Result<(i32, Vec<String>)> {
         self.rows(
-            r#"SELECT pg_backend_pid(), ARRAY[c.xmin::text] || ARRAY(
- SELECT a.xmin::text FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid ORDER BY a.attnum)
-FROM pg_catalog.pg_class c WHERE c.oid=$1 AND NOT pg_is_in_recovery()
-AND EXISTS (SELECT FROM pg_catalog.pg_locks WHERE locktype='relation' AND relation=c.oid
+            r#"WITH rels(oid) AS (
+ SELECT oid FROM pg_catalog.pg_class WHERE oid=$1 UNION ALL SELECT indexrelid FROM pg_catalog.pg_index WHERE indrelid=$1
+), objects(classid,objid) AS (
+ SELECT 'pg_class'::regclass,oid FROM rels UNION ALL
+ SELECT 'pg_constraint'::regclass,oid FROM pg_catalog.pg_constraint WHERE conrelid=$1 UNION ALL
+ SELECT 'pg_attrdef'::regclass,oid FROM pg_catalog.pg_attrdef WHERE adrelid=$1
+), versions AS (
+ SELECT tableoid,ctid,xmin FROM pg_catalog.pg_class WHERE oid IN (SELECT oid FROM rels) UNION ALL
+ SELECT tableoid,ctid,xmin FROM pg_catalog.pg_attribute WHERE attrelid IN (SELECT oid FROM rels) UNION ALL
+ SELECT tableoid,ctid,xmin FROM pg_catalog.pg_index WHERE indrelid=$1 UNION ALL
+ SELECT tableoid,ctid,xmin FROM pg_catalog.pg_constraint WHERE conrelid=$1 UNION ALL
+ SELECT tableoid,ctid,xmin FROM pg_catalog.pg_attrdef WHERE adrelid=$1 UNION ALL
+ SELECT tableoid,ctid,xmin FROM pg_catalog.pg_description WHERE (classoid,objoid) IN (SELECT * FROM objects) UNION ALL
+ SELECT tableoid,ctid,xmin FROM pg_catalog.pg_depend WHERE (classid,objid) IN (SELECT * FROM objects) OR (refclassid,refobjid) IN (SELECT * FROM objects)
+)
+SELECT pg_backend_pid(),ARRAY(SELECT format('%s:%s:%s',tableoid,ctid,xmin) FROM versions ORDER BY tableoid,ctid)
+WHERE NOT pg_is_in_recovery() AND $1 IN (SELECT oid FROM rels)
+AND NOT EXISTS (SELECT FROM rels r WHERE (r.oid=$1 OR $2::int IS NOT NULL) AND NOT EXISTS (
+ SELECT FROM pg_catalog.pg_locks WHERE locktype='relation' AND relation=r.oid
  AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
- AND pid=coalesce($2, pg_backend_pid()) AND granted AND mode='AccessExclusiveLock')"#,
+ AND pid=coalesce($2, pg_backend_pid()) AND granted AND mode='AccessExclusiveLock'))"#,
             &[&oid, &writer],
         )
         .await?
