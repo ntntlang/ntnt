@@ -1579,11 +1579,17 @@ async fn inspect_observed(
     } else {
         1
     };
-    let binding = json!({"format_version":1,"adapter":adapter::catalog_format(&inputs.config.engine),"canonicalization_version":canonicalization,
+    let mut binding = json!({"format_version":1,"adapter":adapter::catalog_format(&inputs.config.engine),"canonicalization_version":canonicalization,
         "input_digest":inputs.input_digest,"policy_digest":inputs.policy_digest,"database":inputs.database_name,"target_name":inputs.target_name,"target":identity,
         "managed_schema":inputs.config.schema,"base_history_digest":json_digest(&history),
         "base_catalog_digest":json_digest(&catalog),"applied_count":applied,
         "expected_base_digest":expected.as_ref().map(json_digest)});
+    let reviewed: Vec<_> = before.values().map(|(entry, _)| entry).collect();
+    if !reviewed.is_empty() {
+        // `verify --against` compares this binding without replaying pending
+        // SQL. Compare the destructive approvals as well as the ordinary catalog.
+        binding["outside_replacement_digest"] = json!(json_digest(&reviewed));
+    }
     // The same digests of the stored values, for `--against` a plan with
     // canonicalization_version 1 (`plan_state::against`); never output.
     if canonicalization == 2 {
@@ -1612,10 +1618,9 @@ async fn inspect_observed(
             applied
         }..];
         let mut execution = json!({"format":if adoption.is_some() {super::adoption::format(&inputs.config.engine)} else {adapter::execution_format(&inputs.config.engine)},"prefix_fingerprints":fingerprints});
-        if !before.is_empty() {
+        if !reviewed.is_empty() {
             execution["format"] = json!(super::replacement::FORMAT);
-            execution["outside_replacements"] =
-                json!(before.values().map(|(e, _)| e).collect::<Vec<_>>());
+            execution["outside_replacements"] = json!(reviewed);
         }
         if isolated && candidate_outcome == "pass" {
             execution["replay"] = json!("native-isolated-v1");

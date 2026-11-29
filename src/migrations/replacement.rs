@@ -125,8 +125,8 @@ fn outside(inputs: &CapturedInputs, schema: &str) -> bool {
         && !schema.starts_with("pg_")
 }
 
-/// Prior binaries must not accept a plan whose execution requires the new lock.
-pub(super) const FORMAT: &str = "postgresql-reviewed-replacement-v1";
+/// A runner that doesn't recheck constraint comments must not consume this approval.
+pub(super) const FORMAT: &str = "postgresql-reviewed-replacement-v2";
 
 pub(super) struct Heap {
     pub oid: u32,
@@ -135,9 +135,16 @@ pub(super) struct Heap {
     pub constraints: String,
     /// Both catalog projections (relation and index) for each native index.
     pub index_keys: std::collections::BTreeSet<String>,
+    /// The ordinary catalog omits constraint comments. Only the destructive
+    /// approval needs these additional name-to-content hashes.
+    pub constraint_comments: Option<Value>,
 }
 
 impl Heap {
+    fn before_fingerprint(&self, image: &Catalog) -> String {
+        json_digest(&(image, &self.constraint_comments))
+    }
+
     fn image(&self, mut catalog: Catalog) -> Option<Catalog> {
         if !catalog.uncovered.is_empty()
             || !self
@@ -196,23 +203,46 @@ pub(super) async fn lock_before(
     let (writer, versions) = pg.heap_versions(oid, None).await?;
     // Bracket dependency eligibility as well as the catalog read: not every
     // index catalog writer needs a conflicting lock on the heap.
-    let heap = pg
-        .reviewable_heap(&e.schema, &e.table)
-        .await?
-        .filter(|h| h.oid == oid && h.object == e.object)
-        .ok_or_else(|| super::plan_state::catalog(inputs, e.position - 1, &[]))?;
-    if !heap
-        .inspect(db, inputs)
-        .await?
-        .is_some_and(|image| json_digest(&image) == e.before_fingerprint)
-    {
-        return Err(super::plan_state::catalog(inputs, e.position - 1, &[]));
-    }
+    check_before(db, inputs, e, Some(oid)).await?;
     Ok(LockedHeap {
         oid,
         writer,
         versions,
     })
+}
+
+pub(super) async fn check_before(
+    db: &Adapter,
+    inputs: &CapturedInputs,
+    e: &Replacement,
+    locked_oid: Option<u32>,
+) -> Result<()> {
+    let Adapter::Postgres(pg) = db else {
+        return Err(super::plan_state::invalid());
+    };
+    let stale = || {
+        Diagnostic::new(
+            "DB_PLAN_STALE",
+            &format!(
+                "The existing table {} no longer matches the reviewed replacement.",
+                e.object
+            ),
+        )
+        .with_objects(std::slice::from_ref(&e.object))
+    };
+    let heap = pg
+        .reviewable_heap(&e.schema, &e.table)
+        .await?
+        .filter(|h| locked_oid.is_none_or(|oid| oid == h.oid) && h.object == e.object)
+        .ok_or_else(stale)?;
+    if !heap
+        .inspect(db, inputs)
+        .await?
+        .is_some_and(|image| heap.before_fingerprint(&image) == e.before_fingerprint)
+    {
+        return Err(stale());
+    }
+    Ok(())
 }
 
 pub(super) type Images = BTreeMap<String, (Replacement, Catalog)>;
@@ -243,8 +273,8 @@ pub(super) async fn capture(
         let Some(catalog) = heap.inspect(db, inputs).await? else {
             continue;
         };
+        let before_fingerprint = heap.before_fingerprint(&catalog);
         let object = heap.object;
-        let before_fingerprint = json_digest(&catalog);
         images.insert(
             object.clone(),
             (

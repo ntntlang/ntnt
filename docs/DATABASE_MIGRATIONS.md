@@ -1006,8 +1006,10 @@ with `IF EXISTS` and create its replacement under the same qualified name.
 does not drop anything. The existing definition is an input to this one step,
 not evidence that NTNT created the table. Review the SQL before approving: the
 fingerprint covers the table definition, **not** the contents of its rows.
-It also covers supported primary and unique keys and ordinary btree indexes on
-columns. A view that depends on the table or one of those indexes blocks this
+It also covers supported primary and unique keys, ordinary btree indexes on
+columns, and comments on the table's constraints. Changing a constraint comment
+requires a fresh approval; the plan contains a fingerprint, not the comment text.
+A view that depends on the table or one of those indexes blocks this
 replacement. Partitioned tables, owned sequences, and `DROP ... CASCADE` do not
 qualify for this check.
 

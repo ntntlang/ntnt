@@ -660,6 +660,7 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
     // still-pending suffix *before* its first write, not the plan's original
     // base: a matching committed prefix may itself need a forward repair.
     let mut dates_checked_from = inputs.migrations.len();
+    let mut check_future_replacements = !replacements.is_empty();
     let mut lock_retries = 0u32;
     loop {
         let assertions_before = report["assertions"].clone();
@@ -692,6 +693,14 @@ async fn apply_owned(inputs: &CapturedInputs, saved: &Value, report: &mut Value)
             }
         } else {
             mark_prefix(report, applied, &history);
+            if check_future_replacements {
+                // Don't commit an earlier step of an already stale approval.
+                // The immediately pending replacement is checked under its lock.
+                for e in replacements.iter().filter(|e| e.position > applied + 1) {
+                    super::replacement::check_before(&db, inputs, e, None).await?;
+                }
+                check_future_replacements = false;
+            }
             if inputs.config.engine == "sqlite" && applied < dates_checked_from {
                 for m in &inputs.migrations[applied..dates_checked_from] {
                     if let Err(d) = super::sqlite_sql::dates::validate(m) {

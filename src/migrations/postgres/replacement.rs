@@ -31,7 +31,11 @@ WITH heap AS (
 )
 SELECT c.oid,c.ns||'.relation:'||c.relname,
        c.ns||'.column:'||quote_ident(c.relname)||'.', c.ns||'.constraint:'||quote_ident(c.relname)||'.',
-       ARRAY(SELECT c.ns||kind||i.relname FROM indexes i CROSS JOIN (VALUES ('.index:'),('.relation:')) v(kind))
+       ARRAY(SELECT c.ns||kind||i.relname FROM indexes i CROSS JOIN (VALUES ('.index:'),('.relation:')) v(kind)),
+       (SELECT jsonb_object_agg(k.conname,encode(sha256(textsend(d.description)),'hex'))
+        FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_description d
+          ON d.classoid='pg_constraint'::regclass AND d.objoid=k.oid AND d.objsubid=0
+        WHERE k.conrelid=c.oid)
 FROM heap c
 WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE c.oid IN (i.inhrelid,i.inhparent))
 AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype IN ('e','x'))
@@ -48,8 +52,6 @@ AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE (
 AND NOT EXISTS (SELECT FROM indexes i WHERE i.relkind<>'i' OR i.relispartition
     OR i.relam<>(SELECT oid FROM pg_catalog.pg_am WHERE amname='btree') OR i.indexprs IS NOT NULL OR i.indpred IS NOT NULL
     OR NOT (i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate) OR i.indisexclusion)
--- The constraint projection does not include constraint comments.
-AND NOT EXISTS (SELECT FROM keys k WHERE obj_description(k.oid,'pg_constraint') IS NOT NULL)
 "#, &[&schema,&table]).await?;
         Ok(rows.first().map(|r| Heap {
             oid: r.get(0),
@@ -57,6 +59,7 @@ AND NOT EXISTS (SELECT FROM keys k WHERE obj_description(k.oid,'pg_constraint') 
             columns: r.get(2),
             constraints: r.get(3),
             index_keys: r.get::<_, Vec<String>>(4).into_iter().collect(),
+            constraint_comments: r.get(5),
         }))
     }
 

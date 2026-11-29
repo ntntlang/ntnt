@@ -2,6 +2,79 @@ use super::{code, Fixture};
 
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
+fn outside_replacement_binds_constraint_comments_to_the_approval() {
+    let f = Fixture::new();
+    let mut target = f.target();
+    target.batch_execute("CREATE TABLE public.legacy(id int PRIMARY KEY, CONSTRAINT positive CHECK (id>0)); INSERT INTO public.legacy VALUES (7); COMMENT ON CONSTRAINT positive ON public.legacy IS 'fixture-note-one'").unwrap();
+    f.sql("0001_anchor.sql", "CREATE TABLE app.anchor(id int)");
+    f.sql(
+        "0002_replace.sql",
+        "DROP TABLE IF EXISTS public.legacy; CREATE TABLE public.legacy(replacement_id bigint)",
+    );
+    let original = f.plan("original.json");
+    target
+        .batch_execute("COMMENT ON CONSTRAINT positive ON public.legacy IS 'fixture-note-two'")
+        .unwrap();
+    let old = f.apply("original.json", original["plan_digest"].as_str());
+    assert!(code(&old, "DB_PLAN_STALE"), "{}", old["diagnostics"]);
+    assert!(code(
+        &f.command_args("verify", &["--against", "original.json"]),
+        "DB_PLAN_STALE"
+    ));
+    assert!(target.query_one("SELECT id=7 AND to_regnamespace('_ntnt') IS NULL AND to_regclass('app.anchor') IS NULL AND obj_description(k.oid,'pg_constraint')='fixture-note-two' FROM public.legacy, pg_constraint k WHERE k.conrelid='public.legacy'::regclass AND k.conname='positive'", &[]).unwrap().get::<_,bool>(0));
+
+    let changed = f.plan("changed.json");
+    let fingerprint = |p: &serde_json::Value| {
+        p["plan"]["execution"]["outside_replacements"][0]["before_fingerprint"].clone()
+    };
+    assert_ne!(fingerprint(&changed), fingerprint(&original));
+    assert_ne!(changed["plan_digest"], original["plan_digest"]);
+    assert!(!changed.to_string().contains("fixture-note-"));
+    target
+        .batch_execute("COMMENT ON CONSTRAINT legacy_pkey ON public.legacy IS 'fixture-note-key'")
+        .unwrap();
+    let current = f.plan("current.json");
+    assert_ne!(fingerprint(&current), fingerprint(&changed));
+    assert_eq!(
+        f.command_args("verify", &["--against", "current.json"])["plan_validation"]["outcome"],
+        "pass"
+    );
+    // Resume with just the replacement pending: the lock-time check, not the
+    // preflight for a later step, must notice a removed comment as well.
+    let path = f.root.path().join("migrations/0002_replace.sql");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let anchor = f.plan("anchor.json");
+    assert_eq!(
+        f.apply("anchor.json", anchor["plan_digest"].as_str())["outcome"],
+        "pass"
+    );
+    std::fs::write(path, bytes).unwrap();
+    target
+        .batch_execute("COMMENT ON CONSTRAINT positive ON public.legacy IS NULL")
+        .unwrap();
+    let apply = || f.apply("current.json", current["plan_digest"].as_str());
+    assert!(code(&apply(), "DB_PLAN_STALE"));
+    assert!(target.query_one("SELECT id=7 AND (SELECT count(*) FROM _ntnt.schema_migrations_v2)=1 FROM public.legacy", &[]).unwrap().get::<_,bool>(0));
+    target
+        .batch_execute("COMMENT ON CONSTRAINT positive ON public.legacy IS 'fixture-note-two'")
+        .unwrap();
+    assert_eq!(apply()["outcome"], "pass");
+    target
+        .batch_execute("INSERT INTO public.legacy(replacement_id) VALUES (8)")
+        .unwrap();
+    assert_eq!(apply()["progress"][1]["state"], "already_applied");
+    assert_eq!(
+        target
+            .query_one("SELECT replacement_id FROM public.legacy", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        8
+    );
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn outside_replacement_binds_reviewed_table_until_its_step() {
     for stale in [false, true] {
         let f = Fixture::new();
