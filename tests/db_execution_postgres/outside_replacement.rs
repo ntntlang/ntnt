@@ -214,3 +214,96 @@ fn outside_replacement_preserves_an_index_comment_committed_during_drop() {
     assert!(code(&stale, "DB_PLAN_STALE"), "{stale}");
     assert!(target.query_one("SELECT id=7 AND obj_description('public.legacy_pkey'::regclass, 'pg_class')='revision' AND to_regclass('_ntnt.schema_migrations_v2') IS NULL FROM public.legacy", &[]).unwrap().get::<_,bool>(0));
 }
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
+fn outside_replacement_explains_statement_placement_and_accepts_guarded_create_after_drop() {
+    let f = Fixture::new();
+    let mut target = f.target();
+    target
+        .batch_execute("CREATE TABLE public.legacy(id int); INSERT INTO public.legacy VALUES (7)")
+        .unwrap();
+    let file = "0001_replace.sql";
+    let replace = "DROP TABLE IF EXISTS public.legacy; CREATE TABLE IF NOT EXISTS public.legacy(new_id bigint);";
+    let comment = "COMMENT ON SCHEMA app IS 'private-test-comment'";
+    f.sql(file, &format!("{comment}; {replace}"));
+    let blocked = f.command("plan");
+    let d = blocked["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "DB_DRIFT")
+        .unwrap();
+    let advice = d["next_action"].as_str().unwrap();
+    assert!(
+        advice.contains("COMMENT ON") && advice.contains("before"),
+        "{advice}"
+    );
+    assert!(!d.to_string().contains("private-test-comment"));
+    assert!(target
+        .query_one(
+            "SELECT id=7 AND to_regnamespace('_ntnt') IS NULL FROM public.legacy",
+            &[]
+        )
+        .unwrap()
+        .get::<_, bool>(0));
+
+    f.sql(file, &format!("{replace} {comment}"));
+    let plan = f.plan("review.json");
+    assert_eq!(
+        plan["plan"]["execution"]["outside_replacements"][0]["object"],
+        "public.relation:legacy"
+    );
+    assert_eq!(
+        f.apply("review.json", plan["plan_digest"].as_str())["outcome"],
+        "pass"
+    );
+    target
+        .batch_execute("INSERT INTO public.legacy(new_id) VALUES (8)")
+        .unwrap();
+    assert_eq!(
+        f.apply("review.json", plan["plan_digest"].as_str())["progress"][0]["state"],
+        "already_applied"
+    );
+    assert_eq!(
+        target
+            .query_one("SELECT new_id FROM public.legacy", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        8
+    );
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
+fn outside_replacement_reports_the_conflicting_step_and_object() {
+    let f = Fixture::new();
+    let mut target = f.target();
+    target
+        .batch_execute("CREATE TABLE public.legacy(id int); INSERT INTO public.legacy VALUES (7)")
+        .unwrap();
+    f.sql(
+        "0001_existing.sql",
+        "CREATE TABLE IF NOT EXISTS public.legacy(id int)",
+    );
+    f.sql(
+        "0002_replace.sql",
+        "DROP TABLE IF EXISTS public.legacy; CREATE TABLE public.legacy(new_id bigint)",
+    );
+    let blocked = f.command("plan");
+    let d = blocked["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "DB_DRIFT")
+        .unwrap();
+    assert_eq!(d["source"], "0001_existing.sql");
+    assert_eq!(d["objects"], serde_json::json!(["public.relation:legacy"]));
+    assert!(target
+        .query_one(
+            "SELECT id=7 AND to_regnamespace('_ntnt') IS NULL FROM public.legacy",
+            &[]
+        )
+        .unwrap()
+        .get::<_, bool>(0));
+}

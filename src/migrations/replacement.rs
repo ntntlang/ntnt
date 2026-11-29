@@ -72,6 +72,7 @@ fn subject(sql: &str, managed: &str) -> Option<(String, String)> {
             if let Some(name) = &dropped {
                 if p.maybe_parse(|q| {
                     q.expect_keywords(&[Keyword::CREATE, Keyword::TABLE])?;
+                    let _ = q.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
                     if qualified(&q.parse_object_name(false)?).as_ref() == Some(name) {
                         Ok(())
                     } else {
@@ -308,6 +309,8 @@ pub(super) fn descriptor(
     Ok(entries)
 }
 
-pub(super) fn unsupported() -> Diagnostic {
-    Diagnostic::new("DB_DRIFT", "No reviewed replacement boundary was established for this outside object. Only an explicit, non-cascading replacement of a covered ordinary table without independent dependents can bind an existing definition.")
+pub(super) fn conflict(key: &String, source: &str, reason: &str) -> Diagnostic {
+    let mut d = Diagnostic::new("DB_DRIFT", reason).with_objects(std::slice::from_ref(key));
+    d.source = Some(source.into());
+    d
 }

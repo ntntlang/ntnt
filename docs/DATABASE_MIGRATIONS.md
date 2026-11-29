@@ -1011,6 +1011,17 @@ columns. A view that depends on the table or one of those indexes blocks this
 replacement. Partitioned tables, owned sequences, and `DROP ... CASCADE` do not
 qualify for this check.
 
+The simplest recognized form starts the pending migration with `DROP TABLE IF
+EXISTS` followed by `CREATE TABLE` under the same qualified name. `CREATE TABLE
+IF NOT EXISTS` is also recognized **after the drop**, not as a replacement by
+itself. Before this pair or between its statements, NTNT recognizes only simple
+`CREATE TABLE` or `CREATE INDEX` declarations on qualified managed tables.
+Other preceding work, including `COMMENT ON`, `ALTER TABLE`, `INSERT`, or a table
+declaration with a computed default or identity column, can make the replacement
+unrecognizable. Later statements run as usual. Keep the pair first only when that
+preserves the migration's meaning; the refusal is not advice to drop the table
+by hand or edit applied history.
+
 For a supported replacement, `plan.execution.outside_replacements` records the
 step and its before-fingerprint. Scratch supplies the expected result after the
 step. `migrate` locks the table and rechecks the approved definition before the

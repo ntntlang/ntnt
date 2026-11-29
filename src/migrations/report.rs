@@ -825,11 +825,17 @@ async fn replay_prefix(
             for key in &outside {
                 replayed.before.remove(key);
             }
-        } else if replayed.before.iter().any(|(key, (e, _))| {
-            (index < e.position && outside.contains(key))
-                || (index == e.position && !outside.contains(key))
-        }) {
-            return Err(super::replacement::unsupported());
+        } else if let Some(m) = migration {
+            for (key, (e, _)) in &replayed.before {
+                if index < e.position && outside.contains(key) {
+                    return Err(super::replacement::conflict(key, &m.name,
+                        "Scratch replay already contains this outside table before its proposed replacement. It cannot also be treated as a pre-existing target table at this step."));
+                }
+                if index == e.position && !outside.contains(key) {
+                    return Err(super::replacement::conflict(key, &m.name,
+                        "Scratch replay did not leave the proposed outside replacement table at the end of this migration."));
+                }
+            }
         }
         if index < checkpoint {
             // These files must still run on independent scratch, with the
@@ -872,13 +878,14 @@ async fn replay_prefix(
                 .map_err(attribute)?;
             // Add only the separately observed heap components. Nothing from
             // the target may replace a native replay value, at any prefix.
-            for (_, image) in before {
-                if image
+            for (e, image) in before {
+                if let Some(key) = image
                     .objects
                     .keys()
-                    .any(|k| catalog.objects.contains_key(k))
+                    .find(|k| catalog.objects.contains_key(*k))
                 {
-                    return Err(super::replacement::unsupported());
+                    return Err(super::replacement::conflict(key, &inputs.migrations[e.position - 1].name,
+                        "The proposed outside replacement overlaps a catalog object already present in scratch replay. Its target definition cannot stand in for migration history."));
                 }
                 catalog.objects.extend(image.objects.clone());
                 catalog.stored.extend(image.stored.clone());
@@ -1540,6 +1547,7 @@ async fn inspect_observed(
                 })
         {
             drift.message.push_str(" An existing outside object cannot be taken over by name. Reviewable replacements require a qualified DROP TABLE IF EXISTS (without CASCADE) followed by CREATE TABLE under that name; ordinary btree indexes and immediate primary or unique keys can be reviewed with their heap. Independent dependents and unproven index definitions still block replacement.");
+            drift.next_action.push_str(" If a replacement is intended, check statement order: before the pair or between DROP and CREATE, NTNT recognizes only simple CREATE TABLE or CREATE INDEX declarations on qualified managed tables. COMMENT ON, ALTER TABLE, and data changes there prevent recognition. Keep the pair together at the start of the pending migration if that preserves its meaning; do not drop the target table manually.");
         }
         // An adoption refused for tables the history does not create says
         // how to retire an application's previous ledger (#431).
