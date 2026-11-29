@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls, Row};
 
+mod replacement;
 mod replay_catalog;
 mod restore;
 mod scratch;

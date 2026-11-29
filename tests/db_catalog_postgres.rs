@@ -1289,6 +1289,60 @@ fn statements_outside_the_managed_scope_are_not_refused() {
         .get::<_, bool>(0));
 }
 
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn return_definition_and_evaluated_search_paths() {
+    let f = Fixture::new();
+    f.sql(
+        "0001_paths.sql",
+        "CREATE FUNCTION app.saved_path() RETURNS text LANGUAGE SQL
+             RETURN pg_catalog.set_config('search_path', 'public', true);
+         CREATE TABLE app.observed (step integer, path text);
+         INSERT INTO app.observed VALUES (1, current_schema());
+         INSERT INTO app.observed VALUES (2, app.saved_path());
+         SELECT pg_catalog.set_config('search_path', 'app' || '_reports', true);
+         INSERT INTO app.observed VALUES (3, current_setting('search_path'));
+         SELECT pg_catalog.set_config('search_path', 'reporting', true);
+         CREATE FUNCTION app.return(label text) RETURNS text LANGUAGE sql RETURN label;
+         INSERT INTO app.observed VALUES (4, app.return(pg_catalog.set_config(
+             'search_path', 'runtime_' || lower('REPORTS'), true)));
+         CREATE FUNCTION app.unused_path() RETURNS text LANGUAGE sql RETURN
+             pg_catalog.set_config('search_path', '_ntnt', true);",
+    );
+    let plan = f.plan("paths.json");
+    assert_eq!(
+        plan["plan"]["pending"][0]["analysis"]["outside_scope"],
+        serde_json::json!([
+            {"statement": 5, "schema": "app_reports", "via": "search_path"},
+            {"statement": 7, "schema": "reporting", "via": "search_path"}
+        ])
+    );
+    let applied = f.apply("paths.json", plan["plan_digest"].as_str());
+    assert_eq!(applied["outcome"], "pass", "{}", applied["diagnostics"]);
+    let verify = f.command("verify");
+    assert_eq!(verify["outcome"], "pass", "{}", verify["diagnostics"]);
+    let paths: Vec<String> = f
+        .target()
+        .query("SELECT path FROM app.observed ORDER BY step", &[])
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(paths, ["app", "public", "app_reports", "runtime_reports"]);
+
+    // The same setting in a later evaluated statement is still refused.
+    f.sql(
+        "0002_path.sql",
+        "SELECT pg_catalog.set_config('search_path', '_ntnt'::text, true)",
+    );
+    let refused = f.command("plan");
+    assert!(
+        has_code(&refused, "DB_OUTSIDE_SCOPE"),
+        "{}",
+        refused["diagnostics"]
+    );
+}
+
 /// What would break NTNT's own guarantees stays refused: changes to `_ntnt`,
 /// the schema that holds NTNT's ledger, and to PostgreSQL's system schemas.
 /// Each statement is a no-op or fails in scratch, which has no `_ntnt` and

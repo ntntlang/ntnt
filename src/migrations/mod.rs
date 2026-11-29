@@ -11,6 +11,7 @@ mod model;
 mod plan_state;
 mod postgres;
 pub(crate) mod postgres_tls;
+mod replacement;
 mod report;
 mod scaffold;
 mod sqlite;
@@ -1153,9 +1154,12 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
                 if postgres {
                     deadline += report::SCRATCH_CLEANUP_RESERVE;
                 }
+                let reviewed_scope = prior.as_ref().and_then(|p|p.as_ref().ok())
+                    .filter(|p| stale_against.is_none() && p["plan"]["execution"].get("outside_replacements").is_some())
+                    .map(execution::outside_objects).transpose()?.unwrap_or_default();
                 database_runtime(
                     deadline,
-                    report::inspect(inputs, command, adopt_through, replay),
+                    report::inspect(inputs, command, adopt_through, replay, reviewed_scope),
                 )
                 .map_err(|mut d| {
                     if postgres && d.code == "DB_TIMEOUT" {
@@ -1322,6 +1326,20 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
             .flatten()
         {
             println!("Drift: {} {}", change["change"], change["object"]);
+        }
+        for e in report["plan"]["execution"]["outside_replacements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(position) = e["position"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+            {
+                println!("Outside replacement in {}: {} is an existing table; its rows will be dropped. Before table fingerprint: {}. After catalog fingerprint (scratch replay): {}.",
+                    report["source"]["migrations"][position-1]["source"], e["object"], e["before_fingerprint"], report["plan"]["execution"]["prefix_fingerprints"][position]);
+            }
         }
         for migration in report["plan"]["pending"].as_array().into_iter().flatten() {
             println!(

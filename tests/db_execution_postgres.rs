@@ -7,6 +7,8 @@ mod legacy_reconcile;
 mod native_replay;
 #[path = "support/native_scratch.rs"]
 mod native_scratch;
+#[path = "db_execution_postgres/outside_replacement.rs"]
+mod outside_replacement;
 use db_fixture::Fixture;
 use serde_json::Value;
 

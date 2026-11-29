@@ -671,6 +671,7 @@ struct Replayed {
     /// migration; only plans record them. Positions before an adopted
     /// checkpoint are not execution boundaries and have no fingerprint.
     fingerprints: Vec<Option<String>>,
+    before: super::replacement::Images,
     /// The catalog after `reference` migrations.
     expected: Option<Catalog>,
     /// For plans, the catalog after the last replayed migration.
@@ -818,6 +819,18 @@ async fn replay_prefix(
             vec![]
         };
         replayed.outside.extend(outside.iter().cloned());
+        if index <= reference {
+            // Even an object created and later removed in applied history is
+            // not an independent legacy input. Reappearance there is drift.
+            for key in &outside {
+                replayed.before.remove(key);
+            }
+        } else if replayed.before.iter().any(|(key, (e, _))| {
+            (index < e.position && outside.contains(key))
+                || (index == e.position && !outside.contains(key))
+        }) {
+            return Err(super::replacement::unsupported());
+        }
         if index < checkpoint {
             // These files must still run on independent scratch, with the
             // usual execution, scope and commit guards. No target migration
@@ -847,11 +860,29 @@ async fn replay_prefix(
             }
             d
         };
-        let (uncovered, catalog, fingerprint) = if keep {
-            let catalog = scratch
+        let mut before = replayed
+            .before
+            .values()
+            .filter(|(e, _)| reference <= index && index < e.position)
+            .peekable();
+        let (uncovered, catalog, fingerprint) = if keep || before.peek().is_some() {
+            let mut catalog = scratch
                 .catalog(schema, extra, &outside, role)
                 .await
                 .map_err(attribute)?;
+            // Add only the separately observed heap components. Nothing from
+            // the target may replace a native replay value, at any prefix.
+            for (_, image) in before {
+                if image
+                    .objects
+                    .keys()
+                    .any(|k| catalog.objects.contains_key(k))
+                {
+                    return Err(super::replacement::unsupported());
+                }
+                catalog.objects.extend(image.objects.clone());
+                catalog.stored.extend(image.stored.clone());
+            }
             let fingerprint = plan.then(|| digests.digest(&catalog));
             (catalog.uncovered.clone(), Some(catalog), fingerprint)
         } else if let Adapter::Postgres(pg) = scratch {
@@ -1187,6 +1218,7 @@ pub(super) async fn inspect(
     command: &str,
     adopt_through: Option<u64>,
     replay: Option<std::time::Duration>,
+    reviewed_scope: Vec<String>,
 ) -> Result<Value> {
     let replay_until = replay.map(|budget| tokio::time::Instant::now() + budget);
     if let Some(id) = adopt_through {
@@ -1195,11 +1227,22 @@ pub(super) async fn inspect(
     let name = &inputs.endpoint.connection_secret;
     let secret = crate::stdlib::secrets::require_from_manifest(name, &inputs.document)
         .map_err(|error| unresolved_secret("target", name, &inputs.config.engine, error))?;
-    let observed = observe(&inputs, &secret, &[]).await?;
+    let mut replayed = Replayed::default();
+    let capture_before = (command == "plan" || !reviewed_scope.is_empty())
+        && adopt_through.is_none()
+        && inputs.config.engine == "postgresql";
+    replayed.outside.extend(reviewed_scope);
+    let observed = observe(
+        &inputs,
+        &secret,
+        &[],
+        capture_before.then_some(&mut replayed.before),
+    )
+    .await?;
     inspect_observed(
         &inputs,
         command,
-        observed,
+        (observed, replayed),
         adopt_through,
         &secret,
         replay_until,
@@ -1216,6 +1259,7 @@ async fn observe(
     inputs: &CapturedInputs,
     secret: &crate::interpreter::SecretValue,
     outside: &[String],
+    before: Option<&mut super::replacement::Images>,
 ) -> Result<(Identity, Catalog, Result<History>)> {
     let target = Adapter::connect(
         secret,
@@ -1237,6 +1281,11 @@ async fn observe(
             )
             .await?;
         let history = target.history().await;
+        if let (Some(images), Ok(h)) = (before, &history) {
+            if let Ok(applied) = prefix(h, inputs) {
+                *images = super::replacement::capture(&target, inputs, applied, &catalog).await?;
+            }
+        }
         Ok::<_, Diagnostic>((identity, catalog, history))
     }
     .await;
@@ -1272,7 +1321,10 @@ fn second_snapshot(
 async fn inspect_observed(
     inputs: &CapturedInputs,
     command: &str,
-    (identity, mut catalog, history): (Identity, Catalog, Result<History>),
+    ((identity, mut catalog, history), mut replayed): (
+        (Identity, Catalog, Result<History>),
+        Replayed,
+    ),
     adopt_through: Option<u64>,
     target_secret: &crate::interpreter::SecretValue,
     replay_until: Option<tokio::time::Instant>,
@@ -1346,7 +1398,6 @@ async fn inspect_observed(
     // The target's coverage diagnostic goes here, before replay's, once its
     // catalog is final (below).
     let coverage_at = report["diagnostics"].as_array().map_or(0, Vec::len);
-    let mut replayed = Replayed::default();
     let probes = if command == "plan" {
         check_probes(
             inputs,
@@ -1431,10 +1482,11 @@ async fn inspect_observed(
     // the managed scope. The first snapshot could not know these objects, so
     // a second one reads the whole catalog with them; it must show the same
     // target and history, or nothing is compared.
+    replayed.outside.extend(replayed.before.keys().cloned());
     let outside: Vec<String> = replayed.outside.iter().cloned().collect();
     if !outside.is_empty() {
         report["target"]["outside_objects"] = json!(outside);
-        let second = observe(inputs, target_secret, &outside).await;
+        let second = observe(inputs, target_secret, &outside, None).await;
         match second_snapshot(&identity, &history, second) {
             Ok(observed) => {
                 catalog = observed;
@@ -1459,6 +1511,7 @@ async fn inspect_observed(
     }
     let Replayed {
         fingerprints,
+        before,
         expected,
         candidate,
         outside: _,
@@ -1474,6 +1527,20 @@ async fn inspect_observed(
     report["outcome"] = report["drift"]["outcome"].clone();
     if report["drift"]["outcome"] == "fail" {
         let mut drift = Diagnostic::new("DB_DRIFT","Observed managed catalog differs from the replayed applied prefix; inspect object-level differences.");
+        if command == "plan"
+            && report["drift"]["differences"]
+                .as_array()
+                .is_some_and(|diffs| {
+                    diffs.iter().any(|d| {
+                        d["change"] == "unexpected"
+                            && d["object"].as_str().is_some_and(|k| {
+                                outside.binary_search_by(|s| s.as_str().cmp(k)).is_ok()
+                            })
+                    })
+                })
+        {
+            drift.message.push_str(" An existing outside object cannot be taken over by name. Reviewable replacements require a qualified DROP TABLE IF EXISTS (without CASCADE) followed by CREATE TABLE under that name; indexed tables, independently dependent objects and non-heap relations are not covered.");
+        }
         // An adoption refused for tables the history does not create says
         // how to retire an application's previous ledger (#431).
         if let Some(advice) = adoption.as_ref().and_then(|action| {
@@ -1537,6 +1604,11 @@ async fn inspect_observed(
             applied
         }..];
         let mut execution = json!({"format":if adoption.is_some() {super::adoption::format(&inputs.config.engine)} else {adapter::execution_format(&inputs.config.engine)},"prefix_fingerprints":fingerprints});
+        if !before.is_empty() {
+            execution["format"] = json!(super::replacement::FORMAT);
+            execution["outside_replacements"] =
+                json!(before.values().map(|(e, _)| e).collect::<Vec<_>>());
+        }
         if isolated && candidate_outcome == "pass" {
             execution["replay"] = json!("native-isolated-v1");
         }
