@@ -361,8 +361,8 @@ impl Adapter {
             pg.cancel_running().await;
         }
     }
-    /// `limit` bounds the migration on a target: each PostgreSQL statement, or
-    /// the whole SQLite script. Scratch replay keeps SQLite's fixed bound.
+    /// `limit` bounds each PostgreSQL statement. SQLite bounds the whole script
+    /// with the limit from `Access::Execute` on the target, or a fixed limit on scratch.
     /// `extra` are the schemas the history creates (PostgreSQL only).
     pub async fn execute_captured(
         &self,
