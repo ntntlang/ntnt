@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- PostgreSQL recovery leaves interrupted scratch intact when it contains a large object: the scratch role can verify its metadata, but not which transactions wrote its data pages. Uninterrupted replay is unchanged (#466).
 - Operator-controlled migrations can connect to PostgreSQL servers running on Windows. Cancelling inspection before the required cross-schema snapshot no longer reports missing objects as drift.
 - PostgreSQL plans can review a pending replacement of a supported table outside the managed schema. Approved execution checks the existing definition under lock; no manual drop is needed (#439).
 - PostgreSQL scope analysis distinguishes a stored SQL-standard `RETURN` expression from an executed statement and reads complete literal search-path expressions (#443).

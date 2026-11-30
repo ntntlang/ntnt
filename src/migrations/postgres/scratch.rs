@@ -729,7 +729,7 @@ fn unproven(marker: &Marker, why: &str, objects: &[String]) -> Diagnostic {
         &format!("Scratch holds NTNT's marker of replay {}, started {}, but {why} So NTNT cannot prove that what the scratch role owns there is only what that replay committed, and nothing was dropped.", marker.id, marker.started_at),
     )
     .with_objects(objects);
-    d.next_action = "If this database really is only this configuration's scratch database, drop and recreate it (or drop what it holds) as its administrator, then rerun. If another project or application uses it, point [databases.<name>.scratch] at a dedicated empty database instead and leave this one alone.".into();
+    d.next_action = "Leave this database and its marker intact. Point [databases.<name>.scratch] at fresh, dedicated empty scratch and rerun.".into();
     d
 }
 
@@ -1382,6 +1382,22 @@ impl Postgres {
                 &marker,
                 &format!("{} object(s) there (its objects field names them) were created or last changed by a transaction the marker does not record, outside that replay.", unproven_rows.len()),
                 &unproven_rows,
+            ));
+        }
+        // The owner can read a large object's bytes, but not the xmin of
+        // each data page. Metadata provenance alone does not cover its data.
+        if self
+            .rows(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_largeobject_metadata)",
+                &[],
+            )
+            .await?[0]
+            .get::<_, bool>(0)
+        {
+            return Err(unproven(
+                &marker,
+                "scratch contains large-object data whose writers recovery cannot verify.",
+                &[],
             ));
         }
         self.check_leftover_rows(&marker).await?;

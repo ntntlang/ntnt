@@ -3509,6 +3509,65 @@ fn leftovers_of_an_unfinished_replay_are_cleaned_only_with_the_marker() {
         .get::<_, bool>(0));
 }
 
+/// Recovery can prove an ordinary table's catalog and rows, but the scratch
+/// role cannot inspect the writer of each pg_largeobject data page. This is
+/// a recovery limit, not a restriction on what an uninterrupted replay runs.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn interrupted_scratch_requires_proof_of_the_contents_it_would_remove() {
+    let f = Fixture::new();
+    let public = public_state(&f);
+    f.sql(
+        "0001_data.sql",
+        "CREATE TABLE app.data(id int); INSERT INTO app.data VALUES (7)",
+    );
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout = 0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    let recovered = f.command("plan");
+    assert_eq!(recovered["outcome"], "pass", "{recovered}");
+    assert!(recovered["scratch"]["recovered"]["replay_id"].is_string());
+    assert_eq!(scratch_leftovers(&f, &public), Vec::<String>::new());
+
+    f.sql("0001_data.sql", "CREATE TABLE app.data(id int); INSERT INTO app.data VALUES (7); SELECT pg_catalog.lo_from_bytea(4242, 'sample'::bytea);");
+    let ordinary = f.command("plan");
+    assert_eq!(ordinary["outcome"], "pass", "{ordinary}");
+    crash_during_replay(&f);
+    let mut admin = scratch_admin(&f);
+    let state = |client: &mut Client| -> (String, u32, i32, Vec<u8>) {
+        let row = client.query_one("SELECT id, 'app.data'::regclass::oid, (SELECT id FROM app.data), pg_catalog.lo_get(4242) FROM ONLY _ntnt_replay.replay_v1", &[]).unwrap();
+        (row.get(0), row.get(1), row.get(2), row.get(3))
+    };
+    let before = state(&mut admin);
+    let refused = f.command("plan");
+    let d = diagnostic(&refused, "DB_SCRATCH_NOT_EMPTY")
+        .expect("cannot prove large-object data provenance");
+    assert!(d["next_action"].as_str().unwrap().contains("fresh"), "{d}");
+    assert!(refused["scratch"]["recovered"].is_null());
+    assert_eq!(state(&mut admin), before);
+
+    // Follow the advice against the same target and inventory. Only the
+    // operator-provisioned scratch endpoint changes.
+    let fresh = Fixture::new();
+    let path = f.root.path().join("ntnt.toml");
+    let mut manifest: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    for field in ["database", "role"] {
+        manifest["databases"]["app"]["scratch"][field] = fresh.scratch.clone().into();
+    }
+    std::fs::write(path, toml::to_string(&manifest).unwrap()).unwrap();
+    let output = f
+        .process("plan")
+        .env("DB_SCRATCH", &fresh.scratch_url)
+        .output()
+        .unwrap();
+    let retry: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(retry["outcome"], "pass", "{retry}");
+    assert!(retry["scratch"]["recovered"].is_null());
+    assert_eq!(state(&mut admin), before);
+}
+
 /// A superuser session in `f`'s target database.
 fn target_admin(f: &Fixture) -> Client {
     let mut config = admin_config();
