@@ -428,6 +428,7 @@ return 1
 /// never guarded, so unrelated jobs never conflict (#228).
 struct Store<'a> {
     sql: Option<&'a Connection>,
+    expiry_clock: ExpiryClock,
     redis: Option<&'a mut redis::Connection>,
     writes: redis::Pipeline,
     index_checked: bool,
@@ -447,6 +448,7 @@ impl<'a> Store<'a> {
     fn new(sql: Option<&'a Connection>, redis: Option<&'a mut redis::Connection>) -> Self {
         Self {
             sql,
+            expiry_clock: ExpiryClock::default(),
             redis,
             writes: redis::pipe(),
             index_checked: false,
@@ -458,8 +460,11 @@ impl<'a> Store<'a> {
             fence: false,
         }
     }
-    fn sql(conn: &'a Connection) -> Self {
-        Self::new(Some(conn), None)
+    fn sql(conn: &'a Connection, expiry_clock: ExpiryClock) -> Self {
+        Self {
+            expiry_clock,
+            ..Self::new(Some(conn), None)
+        }
     }
     fn redis(conn: &'a mut redis::Connection) -> Self {
         Self::new(None, Some(conn))
@@ -538,7 +543,7 @@ impl<'a> Store<'a> {
     }
     fn read(&mut self, key: &str) -> R<Option<Snapshot>> {
         if let Some(conn) = self.sql {
-            return conditional::sql_read(conn, key).map_err(err);
+            return conditional::sql_read(conn, key, self.expiry_clock).map_err(err);
         }
         let type_key = format!("{key}:__type");
         self.prefetch(&[key.to_owned(), type_key.clone()], false)?;
@@ -821,11 +826,12 @@ fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) 
                 _ => conditional::error(error),
             };
             let result: Result<T> = (|| {
+                let clock = guard.clock;
                 let tx = guard
                     .conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sqlite_failure)?;
-                let result = call(&mut Store::sql(&tx)).map_err(conditional::error)?;
+                let result = call(&mut Store::sql(&tx, clock)).map_err(conditional::error)?;
                 tx.commit().map_err(sqlite_failure)?;
                 Ok(result)
             })();
@@ -1141,13 +1147,20 @@ fn transition(
 
 pub(super) fn sql_transition(
     conn: &Connection,
+    clock: ExpiryClock,
     key: &str,
     expected: Option<&Snapshot>,
     next: &Snapshot,
     require_lease: bool,
 ) -> Result<bool> {
-    transition(&mut Store::sql(conn), key, expected, next, require_lease)
-        .map_err(conditional::error)
+    transition(
+        &mut Store::sql(conn, clock),
+        key,
+        expected,
+        next,
+        require_lease,
+    )
+    .map_err(conditional::error)
 }
 /// Redis side of `conditional::write`: one read round trip, then one commit
 /// script that re-checks every value read and applies all writes or none.
