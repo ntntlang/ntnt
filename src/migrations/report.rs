@@ -1454,7 +1454,7 @@ async fn inspect_observed(
                 .then_some(m.name.as_str())
         });
     let isolated = native_source.is_some();
-    let failures = scratch_replay(
+    let mut failures = scratch_replay(
         inputs,
         &identity,
         ScratchReplay {
@@ -1500,28 +1500,41 @@ async fn inspect_observed(
         }
     }
     let rejected = failures.first().is_some_and(|d| d.rejected_migration_sql);
-    for d in failures {
-        diagnostic(&mut report, d);
-    }
+
     // Inspect on the target what replay found the history creates outside
     // the managed scope. The first snapshot could not know these objects, so
     // a second one reads the whole catalog with them; it must show the same
     // target and history, or nothing is compared.
     replayed.outside.extend(replayed.before.keys().cloned());
     let outside: Vec<String> = replayed.outside.iter().cloned().collect();
-    if !outside.is_empty() && !super::operator::current().is_cancelled() {
-        report["target"]["outside_objects"] = json!(outside);
+    if !outside.is_empty() {
+        // observe checks a latched cancellation before connecting. Its failure
+        // must invalidate comparison just like a failed read of this scope.
         let second = observe(inputs, target_secret, &outside, None).await;
         match second_snapshot(&identity, &history, second) {
             Ok(observed) => {
                 catalog = observed;
+                report["target"]["outside_objects"] = json!(outside);
                 report["catalog"] = json!(&catalog);
             }
-            Err(d) => {
-                diagnostic(&mut report, d);
+            Err(mut d) => {
                 replayed.expected = None;
+                if d.code == "DB_CANCELLED" {
+                    d.message = "Inspection was cancelled before the required second target snapshot completed. Drift was not compared.".into();
+                    d.next_action = "Check scratch.cleanup, discard externally managed scratch if required, and rerun inspection.".into();
+                }
+                match failures
+                    .iter_mut()
+                    .find(|prior| prior.code == "DB_CANCELLED")
+                {
+                    Some(prior) if d.code == "DB_CANCELLED" => *prior = d,
+                    _ => failures.push(d),
+                }
             }
         }
+    }
+    for d in failures {
+        diagnostic(&mut report, d);
     }
     if !catalog.uncovered.is_empty() {
         report["diagnostics"].as_array_mut().unwrap().insert(

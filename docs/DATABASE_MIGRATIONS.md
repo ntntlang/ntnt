@@ -1550,7 +1550,9 @@ migrator_wait_seconds = 60   # PostgreSQL only; wait for another migrator
 
 **Watching or stopping a run.** On a terminal, progress goes to stderr. For a pipe or agent, set `NTNT_DB_PROGRESS=1` to receive one JSON event per line on stderr; stdout still carries the final `--json` report. Events identify the phase, migration filename and, when available, statement number. PostgreSQL submits an ordinary script intact: there may be no update until the server returns. Absence of an update is not a hang. The event stream is best effort so that a blocked reader cannot hold a transaction open.
 
-Ctrl-C requests cancellation. A `commit` event means the commit was *started*, not acknowledged. Read the final report: keep a confirmed prefix, and use the same approved plan to reconcile an unknown outcome. Do not replay SQL by hand to find out whether it ran.
+Ctrl-C requests cancellation. A `commit` event means the commit was *started*, not acknowledged. Read the final report: keep a confirmed prefix, and use the same approved plan to reconcile an unknown outcome. Do not replay SQL by hand to find out whether it ran. If inspection stops before NTNT can read objects the history creates outside the managed schema, drift is unknown. Rerun inspection to get the comparison; the interrupted run is not evidence that an object disappeared.
+
+On servers that support it, PostgreSQL also checks for a lost client during long queries. On Windows servers this optional check is unavailable: an abrupt disconnect may go unnoticed until PostgreSQL next uses the socket. Ctrl-C still requests cancellation explicitly. Neither mechanism proves what committed.
 
 The plan records the choice under `plan.execution.limits`: `runtime: "operator-v1"` and `statement_seconds: null` means NTNT sets no work deadline. A numeric value is the reviewed limit. Changing this choice requires a new plan and approval. **Existing approved plans keep their original semantics**: the previous implicit or explicit statement limit, scratch bounds and aggregate deadline. Run the old plan as approved, or prepare and review a new one; do not edit a saved plan.
 
