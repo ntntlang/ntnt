@@ -545,9 +545,22 @@ fn sqlite_commit_busy_reconciles_on_a_fresh_locked_connection() {
         "once"
     );
 }
+fn explicit_check_limit(f: &Fixture) {
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(f.root.path().join("ntnt.toml"))
+            .unwrap(),
+        "\n[databases.app.limits]\nstatement_seconds = 2"
+    )
+    .unwrap();
+}
+
 #[test]
 fn sqlite_statement_timeout_discards_session_and_preserves_prefix() {
     let f = Fixture::new();
+    explicit_check_limit(&f);
     f.sql(
         "0001_initial.sql",
         "CREATE TABLE a(id INTEGER); CREATE TABLE b(value INTEGER);",
@@ -561,14 +574,12 @@ fn sqlite_statement_timeout_discards_session_and_preserves_prefix() {
     f.sql("0002_add.sql", "ALTER TABLE a ADD COLUMN guarded TEXT;");
     f.sql("0002_add.toml","[requires]\nexpensive='SELECT NOT EXISTS (SELECT 1 FROM main.a WHERE (SELECT count(*) FROM main.b WHERE value > id) < 0)'");
     let plan = f.plan("upgrade.json");
-    let start = std::time::Instant::now();
     let failed = f.apply("upgrade.json", plan["plan_digest"].as_str());
     assert!(code(&failed, "DB_TIMEOUT"), "{failed}");
     assert_ne!(failed["outcome"], "pass");
     assert_eq!(failed["assertions"]["executed"], 1);
     assert_eq!(failed["assertions"]["outcome"], "fail");
     assert_eq!(failed["progress"][0]["state"], "already_applied");
-    assert!(start.elapsed() < std::time::Duration::from_secs(12));
     let c = f.target();
     c.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
     assert_eq!(
@@ -1075,6 +1086,7 @@ fn sqlite_adoption_cancellation_and_timeout_leave_no_checkpoint() {
     use std::io::Write;
     for kill in [true, false] {
         let f = Fixture::new();
+        explicit_check_limit(&f);
         let schema = "CREATE TABLE a(id INTEGER); CREATE TABLE b(value INTEGER);";
         f.sql("0001_baseline.sql", schema);
         f.target().execute_batch(schema).unwrap();
@@ -1101,12 +1113,10 @@ fn sqlite_adoption_cancellation_and_timeout_leave_no_checkpoint() {
             });
             child.kill();
         } else {
-            let start = std::time::Instant::now();
             let failed = f.apply("adopt.json", plan["plan_digest"].as_str());
             assert!(code(&failed, "DB_TIMEOUT"), "{failed}");
             assert_eq!(failed["assertions"]["executed"], 1);
             assert_eq!(failed["assertions"]["outcome"], "fail");
-            assert!(start.elapsed() < std::time::Duration::from_secs(12));
         }
         let c = f.target();
         c.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
@@ -2181,92 +2191,27 @@ fn sqlite_failed_statement_is_numbered() {
     assert_eq!(d["source"], "0001_initial.sql", "{d}");
 }
 
-/// Longest the replay-timeout test waits for `ntnt db plan` to exit. The plan
-/// stops at the replay's statement deadline after a few seconds; only a
-/// deadline that never fires reaches this guard, which then fails the test
-/// instead of leaving CI waiting on a query that would run for hours.
-const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Hang guard for the target statement-limit test: below the 90-second default,
-/// so a configured limit that is not applied shows as a hang (#429).
-const LIMIT_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The JSON `command` prints, failing the test if it outlives `guard`.
-fn json_within_hang_guard(mut command: std::process::Command, guard: std::time::Duration) -> Value {
-    use std::io::Read;
-    let mut child = command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Drain both pipes on their own threads, so a full pipe never stalls the child.
-    let drain = |mut pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes).map(|_| bytes)
-        })
-    };
-    let stdout = drain(Box::new(child.stdout.take().unwrap()));
-    let stderr = drain(Box::new(child.stderr.take().unwrap()));
-    let started = std::time::Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > guard {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("`ntnt db` still ran after its hang guard ({guard:?}): a deadline never fired");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let (stdout, stderr) = (
-        stdout.join().unwrap().unwrap(),
-        stderr.join().unwrap().unwrap(),
-    );
-    serde_json::from_slice(&stdout)
-        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&stderr)))
-}
-
-/// A replay that runs out of time is reported as DB_TIMEOUT, not as its
-/// cleanup's error. SQLite rolls back the transaction of an INSERT it
-/// interrupts, so the cleanup finds none open; before 0.6.4 its failing
-/// ROLLBACK replaced the timeout with DB_SQLITE code 1 (#413). When the
-/// session's outer deadline fires first, the session is discarded and the
-/// cleanup fails with DB_CANCELLED, listed after the timeout (that order is
-/// unit-tested in `report.rs`; which deadline fires first is not fixed). The
-/// statement is a cross join of 10^12 rows that never writes, so it always
-/// reaches a deadline. The tables are qualified because SQLite gives a read
-/// that names no column no database, which the migration authorizer refuses.
+/// A real SQLite transaction rollback during scratch replay has nothing left
+/// to clean up. Preserve the original failure rather than a second ROLLBACK
+/// error (#413). Script-limit interruption is exercised with native trace
+/// events in sqlite::budget_tests, not a cross join raced against a clock.
 #[test]
-fn sqlite_replay_timeout_is_not_masked_by_its_cleanup() {
+fn sqlite_replay_rollback_is_not_masked_by_its_cleanup() {
     let f = Fixture::new();
-    let rows = (1..=100)
-        .map(|i| format!("({i})"))
-        .collect::<Vec<_>>()
-        .join(",");
-    f.sql(
-        "0001_initial.sql",
-        &format!(
-            "CREATE TABLE a(x INTEGER); INSERT INTO a VALUES {rows}; CREATE TABLE b(n INTEGER); \
-             INSERT INTO b SELECT count(*) FROM main.a, main.a AS a2, main.a AS a3, main.a AS a4, main.a AS a5, main.a AS a6;"
-        ),
-    );
-    let r = json_within_hang_guard(f.process("plan"), HANG_GUARD);
+    f.sql("0001_initial.sql", "CREATE TABLE a(x INTEGER); CREATE TRIGGER stop BEFORE INSERT ON a BEGIN SELECT RAISE(ROLLBACK, 'fixture stop'); END; INSERT INTO a VALUES (1);");
+    let r = f.command("plan", &[]);
     assert_ne!(r["outcome"], "pass", "{r}");
-    let codes: Vec<&str> = r["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d["code"].as_str().unwrap())
-        .collect();
-    assert_eq!(codes.first(), Some(&"DB_STATEMENT_LIMIT"), "{r}");
-    let message = r["diagnostics"][0]["message"].as_str().unwrap();
+    let ds = r["diagnostics"].as_array().unwrap();
+    assert_eq!(ds.len(), 1, "{r}");
+    assert_eq!(ds[0]["code"], "DB_SQLITE", "{r}");
     assert!(
-        message.starts_with("Statement 4 did not finish within the 5-second replay limit"),
-        "{message}"
+        ds[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SQLITE_CONSTRAINT_TRIGGER"),
+        "{r}"
     );
-    // Anything after the timeout is the failed cleanup of a discarded session.
-    assert!(codes[1..].iter().all(|c| *c == "DB_CANCELLED"), "{r}");
-    let cleanup = if codes.len() == 1 { "pass" } else { "unknown" };
-    assert_eq!(r["scratch"]["cleanup"], cleanup, "{r}");
+    assert_eq!(r["scratch"]["cleanup"], "pass", "{r}");
     assert_eq!(
         f.target()
             .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r
@@ -2419,33 +2364,22 @@ fn sqlite_drops_that_run_no_on_delete_actions_stay_allowed() {
     assert_eq!(applied["outcome"], "pass", "{applied}");
 }
 
-/// #429: on a target, a SQLite migration runs under the plan's statement limit
-/// (`statement_seconds`, 90 seconds by default) instead of a fixed 5 seconds.
-/// The plan binds a declared limit; a statement past it fails with
-/// DB_STATEMENT_LIMIT naming it, nothing from that migration is committed, and
-/// a changed limit makes the plan stale. The migration's second statement is a
-/// cross join of 2.7 * 10^13 rows on the target's data (instant on the empty
-/// scratch), so it always reaches the limit; the row its first statement
-/// wrote is rolled back with it.
+/// The target limit is bound to approval. Native phase/rollback tests live
+/// in sqlite::budget_tests, where SQLite events drive the worker's clock.
 #[test]
-fn sqlite_target_migration_runs_under_the_plans_statement_limit() {
+fn sqlite_target_statement_limit_is_bound_to_the_plan() {
     let f = Fixture::new();
-    f.sql(
-        "0001_initial.sql",
-        "CREATE TABLE a(x INTEGER); CREATE TABLE b(n INTEGER);",
-    );
+    f.sql("0001_initial.sql", "CREATE TABLE a(x INTEGER);");
     let initial = f.plan("initial.json");
-    assert!(
-        initial["plan"]["execution"].get("limits").is_none(),
+    assert_eq!(
+        initial["plan"]["execution"]["limits"],
+        serde_json::json!({"runtime": "operator-v1", "statement_seconds": null}),
         "{initial}"
     );
     assert_eq!(
         f.apply("initial.json", initial["plan_digest"].as_str())["outcome"],
         "pass"
     );
-    f.target()
-        .execute_batch("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 30000) INSERT INTO a SELECT x FROM n;")
-        .unwrap();
     let manifest = f.root.path().join("ntnt.toml");
     let text = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(
@@ -2455,32 +2389,13 @@ fn sqlite_target_migration_runs_under_the_plans_statement_limit() {
     .unwrap();
     f.sql(
         "0002_count.sql",
-        "INSERT INTO b VALUES (0); INSERT INTO b SELECT count(*) FROM main.a, main.a AS a2, main.a AS a3;",
+        "INSERT INTO a VALUES (1); INSERT INTO a VALUES (2);",
     );
     let plan = f.plan("limit.json");
     assert_eq!(
         plan["plan"]["execution"]["limits"],
-        serde_json::json!({"statement_seconds": 2}),
+        serde_json::json!({"runtime":"operator-v1", "statement_seconds": 2}),
         "{plan}"
-    );
-    let mut migrate = f.process("migrate");
-    migrate
-        .args(["--plan", "limit.json"])
-        .env("DB_APPROVAL", plan["plan_digest"].as_str().unwrap());
-    let r = json_within_hang_guard(migrate, LIMIT_HANG_GUARD);
-    assert_ne!(r["outcome"], "pass", "{r}");
-    let d = diagnostic(&r, "DB_STATEMENT_LIMIT");
-    let message = d["message"].as_str().unwrap();
-    assert!(
-        message.starts_with("Statement 2 did not finish within the 2-second statement limit"),
-        "{message}"
-    );
-    assert_eq!(d["source"], "0002_count.sql", "{d}");
-    assert_eq!(
-        f.target()
-            .query_row("SELECT count(*) FROM b", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        0
     );
     // The limit is part of the plan: a different declared limit makes it stale.
     std::fs::write(
@@ -2490,6 +2405,12 @@ fn sqlite_target_migration_runs_under_the_plans_statement_limit() {
     .unwrap();
     let stale = f.apply("limit.json", plan["plan_digest"].as_str());
     assert!(code(&stale, "DB_PLAN_STALE"), "{stale}");
+    assert_eq!(
+        f.target()
+            .query_row("SELECT count(*) FROM a", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 /// A fixture command's report, after `configure` changes its environment.

@@ -8,6 +8,7 @@ mod execution;
 mod input_file;
 mod inventory;
 mod model;
+mod operator;
 mod plan_state;
 mod postgres;
 pub(crate) mod postgres_tls;
@@ -19,8 +20,10 @@ mod sqlite_cache;
 mod sqlite_errors;
 mod sqlite_file;
 mod sqlite_sql;
+mod work_policy;
 use serde::Serialize;
 use std::path::PathBuf;
+use work_policy::WorkPolicy;
 
 #[derive(Debug, Clone, Serialize)]
 /// Machine-readable failure with a stable code and an actionable, non-secret explanation.
@@ -407,7 +410,7 @@ impl Diagnostic {
             "DB_RECONCILE_MISMATCH" => "The database does not match either outcome the plan predicts for this attempt. Nothing was changed. Inspect the named object with an operator; never edit the ledger to force a state.",
             "DB_REBUILD_REQUIRED" => "If the migration rebuilds the named table (creates its replacement and copies the rows), add a `sqlite_rebuild = \"<table>\"` sidecar (docs/DATABASE_MIGRATIONS.md, Explicit one-table rebuild, under SQLite native files and rebuilds), which runs the migration with foreign-key actions off and checks the rebuilt table. If it retires the table, the sidecar cannot help, because a rebuild must keep every table: first remove the foreign keys that reference it from the tables the message names, or drop those tables, earlier in the migration or in an earlier one. SQLite removes a foreign key only by rebuilding its table: create the table again without the key, copy its rows, drop the old table and rename the new one. The DROP TABLE did not run; statements before it in the migration may have run, but the migration was rolled back, so none of their changes were committed.",
             "DB_MIGRATION_EMPTY" => "Write the migration's SQL below its header comment, or delete the file if it is not needed yet. Nothing was run.",
-            "DB_STATEMENT_LIMIT" => "Make the statement cheaper. For migrate on a target, raise statement_seconds in [databases.<name>.limits] (docs/DATABASE_MIGRATIONS.md, Time limits) and review a new plan, since the limit is part of the plan; replay's limit on the empty scratch database is fixed.",
+            "DB_STATEMENT_LIMIT" => "Review where the configured limit was reached. To allow longer work, change or omit statement_seconds in [databases.<name>.limits], then make and review a new plan. Do not edit the approved artifact.",
             "DB_BUSY" => "Retry once the writer finishes: wait for the other connection's write transaction to end, or close the connection that set PRAGMA locking_mode=EXCLUSIVE (it keeps the lock until it closes), then rerun the same command. Nothing was committed by the operation that hit the lock; migrate, rerun with the same plan, skips any migration already committed.",
             "DB_ENUM_VALUE_UNCOMMITTED" => "PostgreSQL cannot use an enum value in the transaction that added it, so put ALTER TYPE ... ADD VALUE in its own migration and use the value in a later one, then plan again. Replay commits each migration as migrate does, so that fixes plan and migrate alike, on PostgreSQL 16 too. The failed migration's transaction was rolled back.",
             "DB_LOCK_CONFLICT" => "Another session held a conflicting lock; nothing was committed for this migration. Retry the same reviewed plan when application or migrator load allows.",
@@ -647,10 +650,10 @@ pub struct NewArgs {
     pub json: bool,
 }
 
-/// Run one database operation with an outer deadline and bounded runtime teardown.
+/// Run one database operation with optional outer deadline and bounded runtime teardown.
 /// Dedicated sessions are discarded; uncancellable resolver work cannot keep the CLI alive.
 fn database_runtime<T>(
-    deadline: std::time::Duration,
+    deadline: impl Into<Option<std::time::Duration>>,
     future: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
     database_runtime_on(
@@ -664,7 +667,7 @@ fn database_runtime<T>(
 /// starts with a paused clock.
 fn database_runtime_on<T>(
     mut builder: tokio::runtime::Builder,
-    deadline: std::time::Duration,
+    deadline: impl Into<Option<std::time::Duration>>,
     future: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
     let runtime = builder
@@ -673,7 +676,8 @@ fn database_runtime_on<T>(
         .thread_stack_size(sqlite::OPERATION_STACK)
         .build()
         .map_err(|_| Diagnostic::new("DB_RUNTIME", "Cannot create database I/O runtime."))?;
-    let result = runtime.block_on(async {
+    let result = runtime.block_on(operator::scope(async {
+        let Some(deadline) = deadline.into() else { return future.await };
         tokio::time::timeout(deadline, future)
             .await
             .map_err(|_| {
@@ -682,7 +686,7 @@ fn database_runtime_on<T>(
                     "Total database operation deadline exceeded; dedicated sessions discarded. Retain reported committed progress and reconcile unknown work using the same plan.",
                 )
             })?
-    });
+    }));
     // Tokio's OS resolver can outlive a cancelled connect future. Runtime Drop
     // otherwise waits indefinitely for blocking work and defeats our I/O bound.
     // No client/connection is recycled; detached resolver work cannot issue SQL.
@@ -960,6 +964,11 @@ fn describe_transport(transport: &serde_json::Value) -> String {
     }
 }
 
+/// The CLI has already rendered the full report, including its diagnostics.
+#[derive(Debug, thiserror::Error)]
+#[error("Database operation did not pass")]
+pub struct ReportedFailure;
+
 /// Synchronous CLI entry point: capture inputs, inspect/replay, and render one result.
 ///
 /// Only `migrate` may mutate the target, after independent approval and locked
@@ -1065,21 +1074,28 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
                 return Err(d);
             }
             let bytes = inventory::file_bytes(inventory::Input::Plan(&path, "--plan"))?;
-            let saved = serde_json::from_slice(&bytes).map_err(|_| {
+            let saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
                 Diagnostic::new("DB_PLAN_INVALID", "Invalid saved execution plan JSON.")
             })?;
             // Refuse a stale plan before any I/O, naming what changed (#423).
-            let deadline = inputs.limits().total_deadline();
+            let policy = WorkPolicy::for_descriptor(&inputs, &saved["plan"]);
+            let deadline = policy.outer(inputs.limits().total_deadline());
             if command == "reconcile" {
                 database_runtime(
                     deadline,
-                    execution::reconcile_attempt(&inputs, &saved, files, &rerun, &mut progress),
+                    policy.scope(execution::reconcile_attempt(
+                        &inputs,
+                        &saved,
+                        files,
+                        &rerun,
+                        &mut progress,
+                    )),
                 )
             } else {
                 execution::validate_named(&inputs, &saved, files)?;
                 database_runtime(
                     deadline,
-                    execution::migrate(&inputs, &saved, &rerun, &mut progress),
+                    policy.scope(execution::migrate(&inputs, &saved, &rerun, &mut progress)),
                 )
             }
         });
@@ -1139,10 +1155,9 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
                         }
                     }
                 }
-                // Inspection keeps the default bounds: its replay runs on an
-                // empty scratch database, not the target's large tables. On
-                // PostgreSQL it may first wait for another replay of the same
-                // scratch database (#430), up to the migrator wait.
+                // Preserve the original total and cleanup reserve only for
+                // comparisons that use a legacy approval. New plans have no
+                // aggregate time limit; lock and cleanup bounds are separate.
                 let mut deadline = inventory::Limits::default().total_deadline();
                 let postgres = inputs.config.engine == "postgresql";
                 if postgres {
@@ -1150,7 +1165,14 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
                 }
                 // Replay on PostgreSQL commits on scratch, so it stops at this
                 // deadline and cleanup gets its own time after it (#430).
-                let replay = postgres.then_some(deadline);
+                // A fresh plan always reviews the current policy. Verification of
+                // an intact prior plan can reproduce that plan's original bounds.
+                let policy = if stale_against.is_none() {
+                    prior.as_ref().and_then(|v| v.as_ref().ok())
+                        .map(|saved| WorkPolicy::for_descriptor(&inputs, &saved["plan"]))
+                        .unwrap_or_else(|| WorkPolicy::new_plan(&inputs))
+                } else { WorkPolicy::new_plan(&inputs) };
+                let replay = postgres.then(|| policy.outer(deadline)).flatten();
                 if postgres {
                     deadline += report::SCRATCH_CLEANUP_RESERVE;
                 }
@@ -1158,8 +1180,8 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
                     .filter(|p| stale_against.is_none() && p["plan"]["execution"].get("outside_replacements").is_some())
                     .map(execution::outside_objects).transpose()?.unwrap_or_default();
                 database_runtime(
-                    deadline,
-                    report::inspect(inputs, command, adopt_through, replay, reviewed_scope),
+                    policy.outer(deadline),
+                    policy.scope(report::inspect(inputs, command, adopt_through, replay, reviewed_scope)),
                 )
                 .map_err(|mut d| {
                     if postgres && d.code == "DB_TIMEOUT" {
@@ -1327,6 +1349,15 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
         {
             println!("Drift: {} {}", change["change"], change["object"]);
         }
+        let limits = report["plan"]["execution"]
+            .get("limits")
+            .or_else(|| report.get("limits"));
+        if let Some(limits) = limits.filter(|v| v["runtime"] == work_policy::FORMAT) {
+            match limits["statement_seconds"].as_u64() {
+                Some(n) => println!("Migration work: {n} seconds per work unit on scratch and target; no whole-history deadline."),
+                None => println!("Migration work: no NTNT time limit on scratch or target; access waits remain bounded."),
+            }
+        }
         for e in report["plan"]["execution"]["outside_replacements"]
             .as_array()
             .into_iter()
@@ -1446,7 +1477,7 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
     if report["outcome"] == "pass" {
         Ok(())
     } else {
-        anyhow::bail!("Database operation did not pass")
+        Err(ReportedFailure.into())
     }
 }
 
@@ -1721,6 +1752,20 @@ mod tests {
         assert!(run(deadline - Duration::from_secs(1)).is_ok());
         let error = run(deadline + Duration::from_secs(1)).unwrap_err();
         assert_eq!(error.code, "DB_TIMEOUT");
+        // Identical future crosses the old aggregate bound in virtual time.
+        // A reviewed per-file limit must not become a whole-history limit.
+        for policy in [
+            super::WorkPolicy::Operator(None),
+            super::WorkPolicy::Operator(Some(deadline)),
+        ] {
+            let mut paused = tokio::runtime::Builder::new_current_thread();
+            paused.start_paused(true);
+            super::database_runtime_on(paused, policy.outer(deadline), async {
+                tokio::time::sleep(deadline + Duration::from_secs(1)).await;
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[test]
