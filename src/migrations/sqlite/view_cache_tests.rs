@@ -40,9 +40,10 @@ async fn view_dependents_match_fresh_inspection_after_a_base_change() {
             "CREATE TABLE base(x INTEGER); CREATE VIEW middle AS SELECT x FROM base;
         CREATE VIEW lhs AS SELECT x FROM middle; CREATE VIEW rhs AS SELECT x FROM middle;
         CREATE VIEW tip AS SELECT x FROM lhs UNION ALL SELECT x FROM rhs;
+        CREATE VIEW top AS SELECT x FROM tip;
         CREATE VIEW independent AS SELECT 1 AS x;
         CREATE TABLE consumer(y INTEGER);
-        CREATE TRIGGER observe_tip AFTER INSERT ON consumer BEGIN SELECT x FROM tip; END;",
+        CREATE TRIGGER observe_top AFTER INSERT ON consumer BEGIN SELECT x FROM top; END;",
         )
         .unwrap();
     assert!(inspect.coverage().await.unwrap().is_empty());
@@ -57,14 +58,15 @@ async fn view_dependents_match_fresh_inspection_after_a_base_change() {
             "view:\"lhs\"",
             "view:\"middle\"",
             "view:\"rhs\"",
-            "view:\"tip\""
+            "view:\"tip\"",
+            "view:\"top\""
         ]
     );
-    // Four view programs and six programs for the table with the trigger.
+    // Five view programs and six programs for the table with the trigger.
     // The independent view was not recompiled.
     assert_eq!(
         inspect.stats().await.unwrap().programs_compiled - previous.programs_compiled,
-        10
+        11
     );
     writer
         .execute_batch("CREATE TABLE base(x INTEGER)")
