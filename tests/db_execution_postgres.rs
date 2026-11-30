@@ -2976,7 +2976,16 @@ fn operator_work_uses_native_timeouts_on_scratch_and_target() {
         [(None, 0, 0), (Some(7), 0, 7), (Some(7), 3, 3), (None, 3, 3)]
     {
         let mut f = Fixture::new();
-        let probe_ms = if native == 0 { 1000 } else { 250 };
+        // Capability belongs to the server, not the machine running this CLI.
+        let probe_ms = match f
+            .target()
+            .batch_execute("SET client_connection_check_interval=1000")
+        {
+            Ok(()) if native == 0 => 1000,
+            Ok(()) => 250,
+            Err(e) if e.code() == Some(&postgres::error::SqlState::INVALID_PARAMETER_VALUE) => 0,
+            Err(e) => panic!("unexpected disconnect probe error: {:?}", e.code()),
+        };
         for db in [&f.scratch, &f.target] {
             f.admin
                 .batch_execute(&format!(

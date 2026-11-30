@@ -660,10 +660,7 @@ impl Postgres {
                 (client, task, utf8_positions)
             }
         };
-        let timeouts = timeouts::NativeLimits::for_login(&client).await?;
-        if WorkPolicy::current() != WorkPolicy::Legacy {
-            bounded(client.batch_execute(&timeouts.session_settings())).await?;
-        }
+        let timeouts = timeouts::NativeLimits::configure_login(&client).await?;
         Ok(Self {
             timeouts,
             utf8_positions,

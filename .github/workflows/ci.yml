@@ -122,6 +122,33 @@ jobs:
         env:
           RUST_MIN_STACK: 8388608
 
+      - name: Run native Windows PostgreSQL execution smoke tests
+        if: matrix.os == 'windows-latest'
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          RUST_MIN_STACK: 8388608
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $data = Join-Path $env:RUNNER_TEMP "ntnt-pg-$([guid]::NewGuid())"
+          $pgCtl = Join-Path $env:PGBIN 'pg_ctl.exe'
+          $log = Join-Path $data 'postgres.log'
+          $port = 15432
+          New-Item -ItemType Directory -Path $data | Out-Null
+          try {
+            & "$env:PGBIN/initdb.exe" -D $data -U ntnt_fixture -A trust --locale=C --encoding=UTF8
+            & $pgCtl -D $data -l $log -o "-h 127.0.0.1 -p $port -c unix_socket_directories=" -w start
+            $env:NTNT_DB_TEST_HOST = "127.0.0.1 port=$port"
+            $env:NTNT_DB_TEST_ADMIN = "host=$env:NTNT_DB_TEST_HOST user=ntnt_fixture dbname=postgres sslmode=disable"
+            foreach ($test in 'exact_authority_fresh_execution_and_unchanged_rerun', 'operator_work_uses_native_timeouts_on_scratch_and_target') {
+              cargo nextest run --locked --test db_execution_postgres --run-ignored only --no-tests fail -E "test(=$test)"
+            }
+          } finally {
+            if (Test-Path "$data/postmaster.pid") { & $pgCtl -D $data -m fast -w stop }
+            Remove-Item -LiteralPath $data -Recurse -Force
+          }
+
       # nextest does not run doctests; keep them covered (currently zero,
       # this guards any future additions).
       - name: Run doctests
