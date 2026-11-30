@@ -2647,6 +2647,9 @@ impl Sqlite {
 mod budget_tests;
 
 #[cfg(test)]
+mod view_cache_tests;
+
+#[cfg(test)]
 mod tests {
     #[tokio::test]
     async fn target_commit_uses_its_statement_limit() {

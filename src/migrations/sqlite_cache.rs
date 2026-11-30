@@ -300,13 +300,14 @@ struct Compiled {
     signature: [u8; 32],
 }
 
-/// What the last plan found for a group's programs, and every group it read
-/// to find it.
+/// What the last plan found for a group's programs.
 struct Planned {
     signature: [u8; 32],
     /// Groups whose programs must compile now for these to be reused after a
     /// change below them, sorted.
     certifiers: Vec<String>,
+    /// Groups to watch directly. Dependencies below a read view are shared
+    /// via `Cache::mentions`, not retained once for every ancestor.
     reads: Vec<String>,
 }
 
@@ -366,7 +367,7 @@ pub(super) struct Cache {
     resolve: HashMap<String, BTreeSet<String>>,
     /// Each name, to the groups whose stored SQL has it.
     mentions: HashMap<String, HashSet<String>>,
-    /// Each group, to the groups whose last plan read it.
+    /// Reverse index of `Planned::reads`.
     readers: HashMap<String, HashSet<String>>,
     /// Groups whose rows, facts, resolved names or keys into them changed
     /// since the last plan.
@@ -375,6 +376,17 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    #[cfg(test)]
+    pub(super) fn retained_read_edges(&self) -> (usize, usize) {
+        let forward = self
+            .groups
+            .values()
+            .filter_map(|g| g.planned.as_ref())
+            .map(|p| p.reads.len())
+            .sum();
+        let reverse = self.readers.values().map(HashSet::len).sum();
+        (forward, reverse)
+    }
     /// Start an inspection of these `sqlite_schema` rows (type, name,
     /// tbl_name, sql, bounds): keep each group whose rows are unchanged and
     /// forget the others. Returns each row's group and position in it.
@@ -641,10 +653,25 @@ impl Cache {
                 group.resolved = Some((resolved(&group.names), resolved(&group.trigger_names)));
             }
         }
-        // Plans to redo: those of changed groups and of every group whose
-        // plan read one.
+        // A read of a view expands its named groups transitively. Walk the
+        // existing direct name index backwards, including views without a
+        // cached plan. refresh already dirtied mentions of retired names.
+        let mut dirty = std::mem::take(&mut self.dirty);
+        let mut pending: Vec<_> = dirty.iter().cloned().collect();
+        while let Some(key) = pending.pop() {
+            let Some(group) = self.groups.get(&key) else {
+                continue;
+            };
+            for name in group.object_names.iter().chain([&key]) {
+                for reader in self.mentions.get(name).into_iter().flatten() {
+                    if self.groups[reader].view && dirty.insert(reader.clone()) {
+                        pending.push(reader.clone());
+                    }
+                }
+            }
+        }
         let mut stale: BTreeSet<String> = BTreeSet::new();
-        for key in std::mem::take(&mut self.dirty) {
+        for key in dirty {
             if let Some(readers) = self.readers.get(&key) {
                 stale.extend(readers.iter().cloned());
             }
@@ -872,14 +899,13 @@ impl Cache {
         }
     }
     /// The signature of what `root`'s programs read outside certified
-    /// subtrees, the certifiers of those subtrees, and every group read.
+    /// subtrees, the certifiers of those subtrees, and the groups to watch.
     fn signature(&self, root: &str) -> Planned {
         let mut reads: BTreeSet<&str> = BTreeSet::new();
         let mut seen: HashSet<(Use, &str)> = HashSet::from([(Use::Written, root)]);
         let mut stack = vec![(Use::Written, root)];
         let mut certifiers = BTreeSet::new();
         while let Some((use_, group)) = stack.pop() {
-            reads.insert(group);
             let mut visit = |node| {
                 if seen.insert(node) {
                     stack.push(node);
@@ -896,8 +922,12 @@ impl Cache {
                 }
                 continue;
             }
+            // Hash the full expansion as before, but only keep the entry
+            // points into read views. A change below one dirties the view.
+            reads.insert(group);
             visit((Use::Read, group));
             for named in names {
+                reads.insert(named);
                 visit((Use::Read, named));
             }
             for named in triggers {
