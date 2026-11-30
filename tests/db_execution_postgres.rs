@@ -2996,14 +2996,19 @@ fn operator_work_uses_native_timeouts_on_scratch_and_target() {
         if let Some(seconds) = explicit {
             set_limits(&f, &format!("statement_seconds = {seconds}"));
         }
-        // The constraint must accept the worker's setting both in replay and on the target.
-        f.sql("0001_settings.sql", &format!("CREATE TABLE app.settings(ok boolean CHECK (ok)); INSERT INTO app.settings VALUES (pg_catalog.current_setting('statement_timeout')::interval = interval '{expected} seconds' AND pg_catalog.current_setting('lock_timeout')::interval = interval '750 ms' AND pg_catalog.current_setting('idle_in_transaction_session_timeout')::interval = interval '8s' AND pg_catalog.current_setting('client_connection_check_interval')::interval = interval '{probe_ms} ms');"));
+        // Check both sides of RESET ALL on scratch and on the target.
+        let check = format!("INSERT INTO app.settings VALUES (pg_catalog.current_setting('statement_timeout')::interval = interval '{expected} seconds' AND pg_catalog.current_setting('lock_timeout')::interval = interval '750 ms' AND pg_catalog.current_setting('idle_in_transaction_session_timeout')::interval = interval '8s' AND pg_catalog.current_setting('client_connection_check_interval')::interval = interval '{probe_ms} ms');");
+        f.sql(
+            "0001_settings.sql",
+            &format!("CREATE TABLE app.settings(ok boolean CHECK (ok)); {check}"),
+        );
+        f.sql("0002_after_reset.sql", &check);
         let plan = f.plan("p.json");
         assert_eq!(
             f.apply("p.json", plan["plan_digest"].as_str())["outcome"],
             "pass"
         );
-        assert_eq!(ledger_rows(&f), 1);
+        assert_eq!(ledger_rows(&f), 2);
     }
 }
 

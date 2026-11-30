@@ -131,12 +131,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $data = Join-Path $env:RUNNER_TEMP "ntnt-pg-$([guid]::NewGuid())"
+          $root = Join-Path $env:LOCALAPPDATA "ntnt-pg-$([guid]::NewGuid())"
+          $data = Join-Path $root 'data'
           $pgCtl = Join-Path $env:PGBIN 'pg_ctl.exe'
           $log = Join-Path $data 'postgres.log'
           $port = 15432
-          New-Item -ItemType Directory -Path $data | Out-Null
+          New-Item -ItemType Directory -Path $root | Out-Null
           try {
+            # initdb drops the Administrators SID. Grant only this account access
+            # to its disposable fixture and let initdb create the data directory.
+            $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            icacls $root /grant "*${sid}:(OI)(CI)F" | Out-Null
             & "$env:PGBIN/initdb.exe" -D $data -U ntnt_fixture -A trust --locale=C --encoding=UTF8
             & $pgCtl -D $data -l $log -o "-h 127.0.0.1 -p $port -c unix_socket_directories=" -w start
             $env:NTNT_DB_TEST_HOST = "127.0.0.1 port=$port"
@@ -146,7 +151,7 @@ jobs:
             }
           } finally {
             if (Test-Path "$data/postmaster.pid") { & $pgCtl -D $data -m fast -w stop }
-            Remove-Item -LiteralPath $data -Recurse -Force
+            Remove-Item -LiteralPath $root -Recurse -Force
           }
 
       # nextest does not run doctests; keep them covered (currently zero,
