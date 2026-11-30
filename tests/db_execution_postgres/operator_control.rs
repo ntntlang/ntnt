@@ -64,6 +64,88 @@ fn sigint_scratch_stops_server_work_and_cleans_committed_replay() {
 }
 
 #[test]
+#[ignore = "requires disposable PostgreSQL and Docker; mandatory CI execution lane"]
+fn sigint_before_outside_snapshot_leaves_drift_unknown() {
+    let f = Fixture::new();
+    f.sql(
+        "0001_tables.sql",
+        "CREATE TABLE app.t(id int); CREATE TABLE public.audit(id int);",
+    );
+    super::migrate_all(&f, "initial.json");
+    f.sql(
+        "0002_idx.sql",
+        "CREATE INDEX CONCURRENTLY t_idx ON app.t(id);",
+    );
+
+    let cancelled = {
+        let scratch = super::native_scratch::NativeScratch::new(&f);
+        let mut holder = scratch.observer();
+        holder
+            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        let locker: i32 = holder
+            .query_one("SELECT pg_backend_pid(), pg_current_snapshot()::text", &[])
+            .unwrap()
+            .get(0);
+        let mut observer = scratch.observer();
+        let mut child = Run::start(&mut scratch.process(&f, "plan"));
+        // The applied prefix (including public.audit) has been replayed. The
+        // pending build cannot finish, or start the second target read, until
+        // this old snapshot ends.
+        observed(|| {
+            observer.query_opt(
+                "SELECT 1 FROM pg_stat_progress_create_index WHERE index_relid=to_regclass('app.t_idx')
+                 AND phase='waiting for old snapshots' AND current_locker_pid=$1::int4",
+                &[&locker],
+            ).unwrap()
+        });
+        child.interrupt();
+        child.cancelled()
+    };
+    let outside = "public.relation:audit";
+    assert_eq!(
+        cancelled["drift"]["outcome"], "unknown",
+        "{}",
+        cancelled["drift"]
+    );
+    assert_eq!(cancelled["drift"]["differences"], serde_json::json!([]));
+    assert_eq!(cancelled["outcome"], "unknown");
+    assert_eq!(
+        super::native_scratch::diagnostic_codes(&cancelled),
+        ["DB_CANCELLED"]
+    );
+    assert_eq!(cancelled["history"]["covered_count"], 1);
+    assert!(cancelled["catalog"]["objects"].get("relation:t").is_some());
+    assert!(cancelled["target"].get("outside_objects").is_none());
+    assert_eq!(cancelled["scratch"]["cleanup"], "external");
+    assert_eq!(cancelled["plan"]["classification"], "blocked");
+    assert!(cancelled["plan"]["execution"]["prefix_fingerprints"][1].is_string());
+    assert_eq!(
+        cancelled["plan"]["execution"]["outside_objects"],
+        serde_json::json!([outside])
+    );
+
+    // Same history, no interrupt: the expanded snapshot finds the table.
+    let complete = f.isolated_command("plan", &[]);
+    assert_eq!(complete["outcome"], "pass", "{}", complete["diagnostics"]);
+    assert_eq!(complete["drift"]["outcome"], "pass");
+    assert!(complete["catalog"]["objects"].get(outside).is_some());
+    assert_eq!(super::ledger_rows(&f), 1);
+    assert_eq!(super::index_state(&f, "t_idx"), None);
+
+    f.target()
+        .batch_execute("ALTER TABLE public.audit ADD COLUMN extra int")
+        .unwrap();
+    let changed = f.command("verify");
+    assert!(super::code(&changed, "DB_DRIFT"));
+    assert_eq!(
+        changed["drift"]["differences"][0]["object"],
+        "public.column:audit.extra"
+    );
+    assert_eq!(changed["drift"]["differences"][0]["change"], "unexpected");
+}
+
+#[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn sigint_waiting_for_commit_ack_reads_the_committed_prefix() {
     let f = Fixture::new();
