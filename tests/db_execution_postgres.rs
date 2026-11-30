@@ -669,33 +669,69 @@ fn data_snapshot_is_taken_after_native_lock_acquisition() {
 
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
-fn expensive_supported_check_times_out_and_rolls_back() {
+fn authored_check_uses_reviewed_timeout_and_rolls_back_only_on_failure() {
     let f = Fixture::new();
     f.sql(
         "0001_initial.sql",
-        "CREATE TABLE app.a(id INTEGER); CREATE TABLE app.b(val INTEGER);",
+        "CREATE TABLE app.links(id integer PRIMARY KEY, successor integer, expected interval NOT NULL);\n\
+         CREATE VIEW app.walk AS WITH RECURSIVE path(id) AS (\n\
+           VALUES (1) UNION ALL SELECT l.successor FROM path p JOIN app.links l ON l.id = p.id\n\
+         ) SELECT id FROM path;\n\
+         CREATE VIEW app.check_policy AS SELECT current_setting('statement_timeout')::interval <> expected AS wrong FROM app.links;",
     );
     let first = f.plan("first.json");
     assert_eq!(
         f.apply("first.json", first["plan_digest"].as_str())["outcome"],
         "pass"
     );
-    f.target().batch_execute("INSERT INTO app.a SELECT generate_series(1,30000); INSERT INTO app.b SELECT generate_series(1,30000)").unwrap();
-    f.sql(
-        "0002_expand.sql",
-        "ALTER TABLE app.a ADD COLUMN label TEXT;",
-    );
-    std::fs::write(f.root.path().join("migrations/0002_expand.toml"),"[requires]\nscan='SELECT NOT EXISTS (SELECT 1 FROM app.a WHERE (SELECT count(*) FROM app.b WHERE val > id) < 0)'").unwrap();
-    let plan = f.plan("plan.json");
-    let start = std::time::Instant::now();
-    let r = f.apply("plan.json", plan["plan_digest"].as_str());
-    assert!(code(&r, "DB_TIMEOUT") || code(&r, "DB_POSTGRES"), "{r}");
-    assert_eq!(r["assertions"]["executed"], 1);
-    assert_eq!(r["assertions"]["outcome"], "fail");
-    assert!(start.elapsed() < std::time::Duration::from_secs(12));
+    f.sql("0002_marker.sql", "CREATE TABLE app.marker(id integer);");
+    let sidecar = f.root.path().join("migrations/0002_marker.toml");
+    std::fs::write(
+        sidecar,
+        "[ensures]\npolicy='SELECT NOT EXISTS (SELECT 1 FROM app.check_policy WHERE wrong = true)'\n\
+         walk='SELECT NOT EXISTS (SELECT 1 FROM app.walk WHERE id < 0)'\n",
+    )
+    .unwrap();
+    // No finite scan is guaranteed to take longer than a particular deadline.
+    // A self-loop, on the other hand, has no last row. Only use it in the
+    // explicitly bounded case; keep the test-process hang guard for regressions.
+    let manifest = f.root.path().join("ntnt.toml");
+    let original = std::fs::read(&manifest).unwrap();
+    set_limits(&f, "statement_seconds = 2");
     f.target()
-        .batch_execute("SET lock_timeout='2s'; ALTER TABLE app.a ADD COLUMN canary INTEGER")
+        .batch_execute("INSERT INTO app.links VALUES (1, 1, interval '2 seconds')")
         .unwrap();
+    let limited = f.plan("limited.json");
+    let r = result_within(spawn_plan(&f, "limited.json", &limited));
+    assert!(statement_timed_out(&r), "{r}");
+    assert_eq!(r["assertions"]["executed"], 2);
+    assert_eq!(r["assertions"]["checks"][0]["outcome"], "pass");
+    assert_eq!(r["assertions"]["checks"][1]["name"], "walk");
+    assert_eq!(r["assertions"]["outcome"], "fail");
+    let marker_exists = || {
+        f.target()
+            .query_one("SELECT to_regclass('app.marker') IS NOT NULL", &[])
+            .unwrap()
+            .get::<_, bool>(0)
+    };
+    assert!(!marker_exists());
+    assert_eq!(ledger_rows(&f), 1);
+
+    // Now the walk terminates. Read the native setting inside the check, so
+    // a short successful run cannot conceal a reintroduced default timeout.
+    f.target()
+        .batch_execute(
+            "UPDATE app.links SET successor = 2, expected = interval '0 seconds' WHERE id = 1",
+        )
+        .unwrap();
+    std::fs::write(&manifest, original).unwrap();
+
+    let plan = f.plan("unbounded.json");
+    let r = f.apply("unbounded.json", plan["plan_digest"].as_str());
+    assert_eq!(r["outcome"], "pass", "{r}");
+    assert_eq!(r["assertions"]["executed"], 2);
+    assert!(marker_exists());
+    assert_eq!(ledger_rows(&f), 2);
 }
 
 #[test]
