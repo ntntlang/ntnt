@@ -5,6 +5,7 @@
 
 use super::super::{bounded, Postgres};
 use super::{declared_owned, Diagnostic, Marker, Result};
+use std::collections::{BTreeSet, HashMap};
 use tokio_postgres::error::SqlState;
 
 // pg_shdepend supplies candidate roots, never authority. Keep an unmatched
@@ -59,10 +60,21 @@ commands(phase, classid, objid, ddl) AS (
     FROM relations c JOIN pg_catalog.pg_trigger t ON t.tgrelid=c.oid WHERE NOT t.tgisinternal
   UNION ALL SELECT 1, p.tableoid, p.oid, pg_catalog.format('DROP POLICY %I ON %I.%I RESTRICT', p.polname,c.nspname,c.relname)
     FROM relations c JOIN pg_catalog.pg_policy p ON p.polrelid=c.oid)
-SELECT phase, ddl FROM commands c
+SELECT phase, ddl, objid FROM commands c
 WHERE NOT EXISTS (SELECT FROM declared d WHERE (d.classid,d.objid)=(c.classid,c.objid))
 ORDER BY phase NULLS FIRST, classid, objid LIMIT 10001"#
 );
+
+// A view's dependencies belong to its rewrite rules. Collapse per-column
+// references and ignore the rule's dependency on its own view. Both endpoints
+// must already be named drops; edges never add targets.
+const VIEW_DEPENDENCIES: &str = r#"WITH views AS (SELECT pg_catalog.unnest($1::pg_catalog.oid[]) AS oid)
+SELECT DISTINCT r.ev_class, d.refobjid
+FROM views v JOIN pg_catalog.pg_rewrite r ON r.ev_class=v.oid
+JOIN pg_catalog.pg_depend d ON d.classid=r.tableoid AND d.objid=r.oid
+JOIN views p ON p.oid=d.refobjid
+WHERE d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype='n'
+  AND d.refobjid<>r.ev_class LIMIT 150001"#;
 
 // Mappings for PUBLIC have no owner edge. DROP USER MAPPING has no RESTRICT
 // form, and even an owner cannot use the public view to prove tuple writers.
@@ -83,6 +95,51 @@ fn refuse(reason: &'static str) -> Diagnostic {
 struct Manifest {
     objects: Vec<String>,
     marker: [String; 2],
+}
+
+#[derive(Default)]
+struct View {
+    ddl: String,
+    prerequisites: Vec<u32>,
+    dependents: usize,
+}
+
+fn order_views(
+    mut views: HashMap<u32, View>,
+    edges: impl Iterator<Item = (u32, u32)>,
+) -> Result<Vec<String>> {
+    for (dependent, prerequisite) in edges {
+        let unknown = || refuse("A view dependency is missing from the scratch removal manifest.");
+        views
+            .get_mut(&dependent)
+            .ok_or_else(unknown)?
+            .prerequisites
+            .push(prerequisite);
+        views.get_mut(&prerequisite).ok_or_else(unknown)?.dependents += 1;
+    }
+    // Break ties by OID, but release a prerequisite only after its last dependent.
+    let mut ready: BTreeSet<_> = views
+        .iter()
+        .filter_map(|(&oid, v)| (v.dependents == 0).then_some(oid))
+        .collect();
+    let mut ordered = Vec::with_capacity(views.len());
+    while let Some(oid) = ready.pop_first() {
+        let view = views.remove(&oid).expect("ready view in manifest");
+        ordered.push(view.ddl);
+        for oid in view.prerequisites {
+            let prerequisite = views.get_mut(&oid).expect("prerequisite still pending");
+            prerequisite.dependents -= 1;
+            if prerequisite.dependents == 0 {
+                ready.insert(oid);
+            }
+        }
+    }
+    if !views.is_empty() {
+        return Err(refuse(
+            "A cycle prevents completing the named scratch view removals with RESTRICT.",
+        ));
+    }
+    Ok(ordered)
 }
 
 async fn manifest(pg: &Postgres, marker: &Marker) -> Result<Manifest> {
@@ -107,6 +164,8 @@ async fn manifest(pg: &Postgres, marker: &Marker) -> Result<Manifest> {
         ));
     }
     let mut objects = Vec::new();
+    let mut views = HashMap::new();
+    let mut after_views = Vec::new();
     let mut table = None;
     let mut schema = None;
     for row in rows {
@@ -118,7 +177,17 @@ async fn manifest(pg: &Postgres, marker: &Marker) -> Result<Manifest> {
         match row.get::<_, i32>(0) {
             90 if table.is_none() => table = Some(ddl),
             91 if schema.is_none() => schema = Some(ddl),
-            1 | 10 | 20 | 30 | 40 | 50 | 60 => objects.push(ddl),
+            1 => objects.push(ddl),
+            10 => {
+                let view = View {
+                    ddl,
+                    ..View::default()
+                };
+                if views.insert(row.get::<_, u32>(2), view).is_some() {
+                    return Err(refuse("The scratch removal manifest is ambiguous."));
+                }
+            }
+            20 | 30 | 40 | 50 | 60 => after_views.push(ddl),
             _ => return Err(refuse("The scratch removal manifest is ambiguous.")),
         }
     }
@@ -127,6 +196,21 @@ async fn manifest(pg: &Postgres, marker: &Marker) -> Result<Manifest> {
             "The verified replay marker is missing from the scratch removal manifest.",
         ));
     };
+    if !views.is_empty() {
+        let oids: Vec<_> = views.keys().copied().collect();
+        let edges = pg.rows(VIEW_DEPENDENCIES, &[&oids]).await?;
+        // The effect witness already caps all catalog versions at 150,000.
+        if edges.len() > 150_000 {
+            return Err(refuse(
+                "The scratch view dependencies exceed the supported bound.",
+            ));
+        }
+        objects.extend(order_views(
+            views,
+            edges.iter().map(|r| (r.get(0), r.get(1))),
+        )?);
+    }
+    objects.append(&mut after_views);
     Ok(Manifest {
         objects,
         marker: [table, schema],
@@ -193,4 +277,51 @@ pub(super) async fn remove(pg: &Postgres, marker: &Marker) -> Result<()> {
     }
     pg.batch("RELEASE SAVEPOINT ntnt_named_removals").await?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn views(oids: impl IntoIterator<Item = u32>) -> HashMap<u32, View> {
+        oids.into_iter()
+            .map(|oid| {
+                (
+                    oid,
+                    View {
+                        ddl: oid.to_string(),
+                        ..View::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn view_chain_has_one_dependent_first_command_per_view() {
+        let n = 10_000;
+        let edges = (1..n).map(|v| (v, v - 1));
+        let order = order_views(views(0..n), edges).unwrap();
+        assert!(order.into_iter().eq((0..n).rev().map(|v| v.to_string())));
+    }
+
+    #[test]
+    fn diamond_releases_the_shared_view_only_after_both_readers() {
+        // CREATE OR REPLACE can point an older view at a newer view. Neither
+        // ascending nor descending OID order suffices for this diamond.
+        let edges = [(3, 2), (1, 4), (4, 2), (1, 3)];
+        assert_eq!(
+            order_views(views(1..=4), edges.into_iter()).unwrap(),
+            ["1", "3", "4", "2"]
+        );
+    }
+
+    #[test]
+    fn cyclic_or_unknown_view_dependencies_return_no_partial_order() {
+        // View 3 is independent and can be scheduled even with a cycle.
+        for edges in [vec![(1, 2), (2, 1)], vec![(4, 2)], vec![(2, 4)]] {
+            let err = order_views(views(1..=3), edges.into_iter()).unwrap_err();
+            assert_eq!(err.code, "DB_SCRATCH_NOT_EMPTY");
+        }
+    }
 }
