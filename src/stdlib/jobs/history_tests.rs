@@ -79,7 +79,7 @@ fn conditional_contract(handle: &Value) {
     assert!(release(handle, unique, "new-owner").unwrap());
 }
 
-fn expiry_contract(handle: &Value) {
+fn expiry_contract(handle: &Value, failed_ttl: i64, expire_history: impl FnOnce()) {
     conditional_contract(handle);
     for (state, ttl) in [
         ("completed", Some(30 * 86400)),
@@ -111,23 +111,28 @@ fn expiry_contract(handle: &Value) {
     cancel_job_by_id("active", true).unwrap();
     assert_ttl(handle, "jobs:data:active", Some(30 * 86400));
 
-    // Short test-only TTL: actual expiry, not a mocked backend response.
-    JOB_RUNTIME
-        .history_retention
-        .write()
-        .unwrap()
-        .completed_secs = Some(1);
-    // A terminal job renewed into live state must survive its former deadline.
-    JOB_RUNTIME.history_retention.write().unwrap().failed_secs = Some(1);
+    JOB_RUNTIME.history_retention.write().unwrap().failed_secs = Some(failed_ttl);
     history::save(handle, "jobs:data:renewed", data("renewed", "dead")).unwrap();
-    retry_job_by_id("renewed").unwrap();
+    assert_ttl(handle, "jobs:data:renewed", Some(failed_ttl));
+    assert!(matches!(
+        retry_job_by_id("renewed").unwrap(),
+        RetryResult::Requeued(_)
+    ));
     assert_ttl(handle, "jobs:data:renewed", None);
-    history::save(handle, "jobs:data:short", data("short", "completed")).unwrap();
+    let key = "jobs:data:short";
+    history::save(handle, key, data("short", "dead")).unwrap();
+    let expected = kv::conditional::read(handle, key)
+        .unwrap()
+        .expect("live history");
+    let mut next = data("short", "pending");
+    let pending = "jobs:pending:50:00000000000000000000:short";
+    next.insert("pending_key".into(), Value::String(pending.into()));
+    let stale = history::Prepared::new(handle, key, Some(expected), next).unwrap();
     kv::kv_set(
         handle,
         "jobs:unique:short",
         &Value::String("short".into()),
-        Some(60),
+        Some(3600),
     )
     .unwrap();
     kv::kv_set(
@@ -137,11 +142,21 @@ fn expiry_contract(handle: &Value) {
         None,
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !matches!(kv::kv_get(handle, "jobs:data:short").unwrap(), Value::Unit) {
-        assert!(Instant::now() < deadline, "history did not expire");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Disabled retention affects future writes, not deadlines already assigned.
+    let disabled = Value::Map(HashMap::from([("enabled".into(), Value::Bool(false))]));
+    *JOB_RUNTIME.history_retention.write().unwrap() =
+        HistoryRetention::parse(Some(&disabled)).unwrap();
+    history::save(handle, "jobs:data:forever", data("forever", "completed")).unwrap();
+    assert_ttl(handle, "jobs:data:forever", None);
+    assert_ttl(handle, "jobs:data:completed", Some(30 * 86400));
+    expire_history();
+    assert!(matches!(kv::kv_get(handle, key).unwrap(), Value::Unit));
+    assert!(
+        !stale.apply(handle).unwrap(),
+        "expired history must fence a stale retry"
+    );
+    assert!(matches!(kv::kv_get(handle, key).unwrap(), Value::Unit));
+    assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::Unit));
     assert!(!kv::kv_list(handle, Some("jobs:data:"))
         .unwrap()
         .contains(&"jobs:data:short".into()));
@@ -150,28 +165,32 @@ fn expiry_contract(handle: &Value) {
     );
     for key in [
         "jobs:data:dead",
-        "jobs:data:renewed",
         "jobs:data:scheduled",
         "jobs:data:retrying",
         "jobs:data:legacy",
+        "jobs:data:forever",
     ] {
         assert!(
             matches!(kv::kv_get(handle, key).unwrap(), Value::Map(_)),
             "{key} must survive"
         );
     }
-    // Disabled retention affects future writes, not already assigned TTLs.
-    let disabled = Value::Map(HashMap::from([("enabled".into(), Value::Bool(false))]));
-    *JOB_RUNTIME.history_retention.write().unwrap() =
-        HistoryRetention::parse(Some(&disabled)).unwrap();
-    history::save(handle, "jobs:data:forever", data("forever", "completed")).unwrap();
-    assert_ttl(handle, "jobs:data:forever", None);
-    assert_ttl(handle, "jobs:data:completed", Some(30 * 86400));
+    let Value::Map(renewed) = kv::kv_get(handle, "jobs:data:renewed").unwrap() else {
+        panic!("renewed job expired")
+    };
+    assert!(matches!(renewed.get("status"), Some(Value::String(s)) if s == "pending"));
+    let Some(Value::String(queue_key)) = renewed.get("pending_key") else {
+        panic!("missing queue key")
+    };
+    assert!(matches!(kv::kv_get(handle, queue_key).unwrap(), Value::String(id) if id == "renewed"));
 }
 
 #[test]
 fn history_ttl_sqlite_contract() {
-    with_store("sqlite::memory:", expiry_contract);
+    with_store("sqlite::memory:", |handle| {
+        kv::set_sqlite_test_time(handle, 100);
+        expiry_contract(handle, 1, || kv::set_sqlite_test_time(handle, 101));
+    });
 }
 
 #[test]
@@ -183,7 +202,12 @@ fn history_ttl_redis_contract() {
             panic!()
         };
         flush(std::slice::from_ref(handle)).unwrap();
-        expiry_contract(handle);
+        // Redis owns its clock; use its native immediate expiry instead of racing it.
+        expiry_contract(
+            handle,
+            HistoryRetention::default().failed_secs.unwrap(),
+            || assert!(kv::kv_expire(handle, "jobs:data:short", 0).unwrap()),
+        );
         kv::conditional::check_redis_reconnect(handle);
         kv::conditional::check_redis_acl_abort(handle);
         flush(std::slice::from_ref(handle)).unwrap();
