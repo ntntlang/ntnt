@@ -70,9 +70,12 @@ impl Adapter {
         extensions: &[String],
     ) -> Result<Self> {
         match engine {
-            "postgresql" => Postgres::connect(secret, endpoint)
-                .await
-                .map(|pg| Self::Postgres(pg.with_declared_extensions(extensions))),
+            "postgresql" => Postgres::connect(secret, endpoint).await.map(|mut pg| {
+                if matches!(access, Access::Scratch(_)) {
+                    pg.set_recovery_connection(secret, endpoint);
+                }
+                Self::Postgres(pg.with_declared_extensions(extensions))
+            }),
             "sqlite" => Sqlite::connect(secret, access).await.map(Self::Sqlite),
             _ => Err(Diagnostic::new(
                 "DB_ENGINE",

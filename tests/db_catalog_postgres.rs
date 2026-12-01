@@ -3568,6 +3568,194 @@ fn interrupted_scratch_requires_proof_of_the_contents_it_would_remove() {
     assert_eq!(state(&mut admin), before);
 }
 
+/// The database settings path may commit recovery before reporting a mismatch.
+/// An independently committed grant must veto that transaction too, not just
+/// stop the next replay after cleanup has already committed.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn interrupted_recovery_preserves_new_public_grants_in_both_paths() {
+    for changed_login in [false, true] {
+        let f = Fixture::new();
+        let timezone = if changed_login {
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone = ''Pacific/Chatham''', current_database()); END $$;"
+        } else {
+            ""
+        };
+        f.sql("0001_data.sql", &format!("CREATE TABLE app.data(id int); INSERT INTO app.data VALUES (7); GRANT CREATE ON SCHEMA public TO PUBLIC; {timezone}"));
+        f.sql(
+            "0002_wait.sql",
+            "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+        );
+        crash_during_replay(&f);
+        // Same ACL row as the replay's grant; a different grantee and option.
+        let mut independent = scratch_admin(&f);
+        independent
+            .batch_execute(&format!(
+                "GRANT USAGE ON SCHEMA public TO {} WITH GRANT OPTION",
+                f.target
+            ))
+            .unwrap();
+        let read = |c: &mut Client| -> (String, u32, i32, String) {
+            let row = c.query_one("SELECT id,'app.data'::regclass::oid,(SELECT id FROM app.data),(SELECT nspacl::text FROM pg_namespace WHERE nspname='public') FROM ONLY _ntnt_replay.replay_v1",&[]).unwrap();
+            (row.get(0), row.get(1), row.get(2), row.get(3))
+        };
+        let before = read(&mut independent);
+        let settings = database_state(&f);
+        let r = f.command("plan");
+        let d = diagnostic(&r, "DB_SCRATCH_NOT_EMPTY").unwrap_or_else(|| panic!("{r}"));
+        assert!(d["next_action"].as_str().unwrap().contains("fresh"), "{d}");
+        assert!(r["scratch"]["recovered"].is_null());
+        assert_eq!(read(&mut independent), before);
+        assert_eq!(database_state(&f), settings);
+    }
+}
+
+/// A role change is a veto even when new login settings differ and recovery
+/// would otherwise commit immediately before reporting that mismatch.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn interrupted_recovery_checks_role_before_committing_a_settings_repair() {
+    let f = Fixture::new();
+    f.sql("0001_data.sql", "CREATE TABLE app.t (v int); INSERT INTO app.t VALUES (7); DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone = ''Pacific/Chatham''', current_database()); END $$;");
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    let mut scratch = scratch_admin(&f);
+    let state = |c: &mut Client| -> (String, u32, i32) {
+        let r=c.query_one("SELECT id,'app.t'::regclass::oid,(SELECT v FROM app.t) FROM ONLY _ntnt_replay.replay_v1",&[]).unwrap();
+        (r.get(0), r.get(1), r.get(2))
+    };
+    let before = state(&mut scratch);
+    let settings = database_state(&f);
+    scratch
+        .batch_execute(&format!("ALTER ROLE {} BYPASSRLS", f.scratch))
+        .unwrap();
+    let r = f.command("plan");
+    assert!(diagnostic(&r, "DB_SCRATCH_NOT_EMPTY").is_some(), "{r}");
+    assert_eq!(state(&mut scratch), before);
+    assert_eq!(database_state(&f), settings);
+    scratch
+        .batch_execute(&format!("ALTER ROLE {} NOBYPASSRLS", f.scratch))
+        .unwrap();
+    let r = f.command("plan");
+    assert!(diagnostic(&r, "DB_SCRATCH_MISMATCH").is_some(), "{r}");
+    assert!(scratch
+        .query_one(
+            "SELECT to_regclass('_ntnt_replay.replay_v1') IS NULL AND to_regclass('app.t') IS NULL",
+            &[]
+        )
+        .unwrap()
+        .get::<_, bool>(0));
+}
+
+/// An explicit baseline can refer to an ordinary role. Preserve its OID,
+/// privilege and grant option, not merely the spelling of the role's name.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn interrupted_recovery_restores_the_original_acl_principal() {
+    let f = Fixture::new();
+    let mut scratch = scratch_admin(&f);
+    as_scratch_role(
+        &f,
+        &format!(
+            "GRANT CREATE ON DATABASE {} TO {} WITH GRANT OPTION",
+            f.scratch, f.target
+        ),
+    );
+    let grant = |c: &mut Client| -> (u32, u32, bool) {
+        let r=c.query_one("SELECT a.grantor,a.grantee,a.is_grantable FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a WHERE d.datname=current_database() AND a.privilege_type='CREATE' AND a.grantee<>d.datdba AND a.grantee<>0", &[]).unwrap();
+        (r.get(0), r.get(1), r.get(2))
+    };
+    let before = grant(&mut scratch);
+    assert!(before.2);
+    f.sql("0001_grant.sql",&format!("DO $$ BEGIN EXECUTE format('REVOKE GRANT OPTION FOR CREATE ON DATABASE %I FROM %I RESTRICT',current_database(),'{}'); END $$;",f.target));
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    assert_eq!(grant(&mut scratch), (before.0, before.1, false));
+    let r = f.command("plan");
+    assert!(r["scratch"]["recovered"]["replay_id"].is_string(), "{r}");
+    assert_eq!(r["outcome"], "pass", "{r}");
+    assert_eq!(grant(&mut scratch), before);
+}
+
+/// Exercise the manifest with overloaded signatures, a domain, and another
+/// trusted extension. None of these names or signatures is a recovery rule.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn named_recovery_handles_types_routines_and_trusted_extensions() {
+    let f = Fixture::new();
+    let public = public_state(&f);
+    f.sql("0001_objects.sql", "CREATE DOMAIN app.amount AS bigint CHECK (VALUE > 0); CREATE TABLE app.t (n app.amount); CREATE FUNCTION app.copy_value(app.amount) RETURNS bigint LANGUAGE SQL IMMUTABLE AS 'SELECT $1::bigint'; CREATE FUNCTION app.copy_value(text) RETURNS text LANGUAGE SQL IMMUTABLE AS 'SELECT $1'; CREATE EXTENSION hstore WITH SCHEMA app;");
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    let r = f.command("plan");
+    assert_eq!(r["outcome"], "pass", "{r}");
+    assert!(r["scratch"]["recovered"]["replay_id"].is_string());
+    assert_eq!(scratch_leftovers(&f, &public), Vec::<String>::new());
+}
+
+/// ANALYZE stores per-column data in a catalog the scratch login cannot
+/// inspect. Its table is replay-proven, but deleting these catalog rows isn't.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn interrupted_recovery_vetoes_unclassified_catalog_writes() {
+    let f = Fixture::new();
+    f.sql(
+        "0001_data.sql",
+        "CREATE TABLE app.data(id int); INSERT INTO app.data VALUES (7);",
+    );
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    let mut independent = scratch_admin(&f);
+    independent.batch_execute("ANALYZE app.data").unwrap();
+    let read = |c: &mut Client| -> (String, u32, i32, i64) {
+        let r=c.query_one("SELECT id,'app.data'::regclass::oid,(SELECT id FROM app.data),(SELECT count(*) FROM pg_statistic WHERE starelid='app.data'::regclass) FROM ONLY _ntnt_replay.replay_v1",&[]).unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3))
+    };
+    let before = read(&mut independent);
+    assert!(before.3 > 0);
+    let r = f.command("plan");
+    let d = diagnostic(&r, "DB_SCRATCH_NOT_EMPTY").unwrap_or_else(|| panic!("{r}"));
+    assert!(d["next_action"].as_str().unwrap().contains("fresh"));
+    assert!(r["scratch"]["recovered"].is_null());
+    assert_eq!(read(&mut independent), before);
+}
+
+/// `RESTRICT` on the table would implicitly remove its identity sequence.
+/// A sequence's catalog writer cannot attest to who advanced its counter.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn interrupted_recovery_preserves_owned_sequence_state() {
+    let f = Fixture::new();
+    f.sql("0001_data.sql", "CREATE TABLE app.t(id bigint GENERATED ALWAYS AS IDENTITY); INSERT INTO app.t DEFAULT VALUES;");
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    let mut admin = scratch_admin(&f);
+    let read = |c: &mut Client| -> (String, u32, i64, i64) {
+        let r=c.query_one("SELECT id,'app.t_id_seq'::regclass::oid,(SELECT last_value FROM app.t_id_seq),(SELECT id FROM app.t) FROM ONLY _ntnt_replay.replay_v1",&[]).unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3))
+    };
+    let before = read(&mut admin);
+    let r = f.command("plan");
+    assert!(has_code(&r, "DB_SCRATCH_NOT_EMPTY"), "{r}");
+    assert!(r["scratch"]["recovered"].is_null());
+    assert_eq!(read(&mut admin), before);
+}
+
 /// A superuser session in `f`'s target database.
 fn target_admin(f: &Fixture) -> Client {
     let mut config = admin_config();
@@ -4347,7 +4535,17 @@ fn recovery_never_drops_what_it_cannot_prove_the_replay_committed() {
     assert!(!objects.iter().any(|o| o.contains("app.")), "{d}");
     assert_eq!(kept(&mut owner), (2, true));
     as_scratch_role(&f, "DROP SCHEMA b CASCADE");
-    // A marker that names another database or cluster.
+    // The genuine marker still authorizes the replay's subtransaction table.
+    let r = f.command("plan");
+    assert_eq!(r["outcome"], "pass", "{r}");
+    assert!(r["scratch"]["recovered"]["replay_id"].is_string(), "{r}");
+    assert_eq!(scratch_leftovers(&f, &public), Vec::<String>::new());
+    let r = command_on_scratch_as_target(&f, "status");
+    assert!(diagnostic(&r, "DB_TARGET_IS_SCRATCH").is_none(), "{r}");
+
+    // A different interrupted replay: check a marker that names another
+    // database or cluster, then restore its original bytes, but not its writer.
+    crash_during_replay(&f);
     let mut admin = scratch_admin(&f);
     for (column, tamper, cast) in [
         (
@@ -4391,11 +4589,9 @@ fn recovery_never_drops_what_it_cannot_prove_the_replay_committed() {
             .unwrap();
     }
     let r = f.command("plan");
-    assert_eq!(r["outcome"], "pass", "{r}");
-    assert!(r["scratch"]["recovered"]["replay_id"].is_string(), "{r}");
-    assert_eq!(scratch_leftovers(&f, &public), Vec::<String>::new());
-    let r = command_on_scratch_as_target(&f, "status");
-    assert!(diagnostic(&r, "DB_TARGET_IS_SCRATCH").is_none(), "{r}");
+    assert!(diagnostic(&r, "DB_SCRATCH_NOT_EMPTY").is_some(), "{r}");
+    assert!(r["scratch"]["recovered"].is_null(), "{r}");
+    assert!(admin.query_one("SELECT to_regclass('_ntnt_replay.replay_v1') IS NOT NULL AND to_regclass('app.in_block') IS NOT NULL", &[]).unwrap().get::<_,bool>(0));
 }
 
 /// #430 review: cleanup drops nothing without the replay lock. A migration
