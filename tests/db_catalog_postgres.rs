@@ -3650,6 +3650,124 @@ fn interrupted_recovery_checks_role_before_committing_a_settings_repair() {
         .get::<_, bool>(0));
 }
 
+/// A rolled-back registration never fires or becomes visible. Its catalog
+/// page distinguishes physical evidence from two identical empty snapshots.
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn recovery_requires_proof_that_event_trigger_storage_stayed_empty() {
+    let f = Fixture::new();
+    f.sql(
+        "0001_t.sql",
+        "CREATE TABLE app.t (v int); INSERT INTO app.t VALUES (7);",
+    );
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    let mut admin = scratch_admin(&f);
+    admin.batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_event_trigger IN ACCESS SHARE MODE; SAVEPOINT inert; CREATE FUNCTION public.noop_event() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN RETURN; END'; CREATE EVENT TRIGGER inert ON ddl_command_end EXECUTE FUNCTION public.noop_event(); ROLLBACK TO SAVEPOINT inert;").unwrap();
+    let inspect = |c: &mut Client| -> (String, u32, i32) {
+        let row=c.query_one("SELECT id, 'app.t'::regclass::oid, (SELECT v FROM app.t) FROM ONLY _ntnt_replay.replay_v1",&[]).unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    };
+    let before = inspect(&mut scratch_admin(&f));
+    assert!(admin.query_one("SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_event_trigger) AND pg_relation_size('pg_catalog.pg_event_trigger')>0", &[]).unwrap().get::<_,bool>(0));
+    let result = f.command("plan");
+    let d = diagnostic(&result, "DB_SCRATCH_NOT_EMPTY").unwrap_or_else(|| panic!("{result}"));
+    assert!(
+        d["message"].as_str().unwrap().contains("event trigger"),
+        "{d}"
+    );
+    assert_eq!(inspect(&mut scratch_admin(&f)), before);
+    admin.batch_execute("ROLLBACK").unwrap();
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn recovery_explains_its_two_connection_requirement() {
+    for (scope, slots) in [("role", 1), ("database", 1), ("database", 2)] {
+        let mut f = Fixture::new();
+        let limit = if scope == "database" {
+            format!("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT {slots}',current_database()); END $$;")
+        } else {
+            f.admin
+                .batch_execute(&format!(
+                    "ALTER ROLE {} CONNECTION LIMIT {slots}",
+                    f.scratch
+                ))
+                .unwrap();
+            String::new()
+        };
+        f.sql(
+            "0001_t.sql",
+            &format!("CREATE TABLE app.t(v int); INSERT INTO app.t VALUES (7); {limit}"),
+        );
+        assert_eq!(
+            f.command("plan")["outcome"],
+            "pass",
+            "one slot supports uninterrupted replay"
+        );
+        f.sql(
+            "0002_wait.sql",
+            "SET LOCAL lock_timeout=0; SELECT pg_advisory_xact_lock(4242);",
+        );
+        crash_during_replay(&f);
+        let inspect = || -> (String, u32, i32) {
+            let row=scratch_admin(&f).query_one("SELECT id,'app.t'::regclass::oid,(SELECT v FROM app.t) FROM ONLY _ntnt_replay.replay_v1",&[]).unwrap();
+            (row.get(0), row.get(1), row.get(2))
+        };
+        let before = inspect();
+        let result = f.command("plan");
+        if slots == 1 {
+            let d =
+                diagnostic(&result, "DB_SCRATCH_NOT_EMPTY").unwrap_or_else(|| panic!("{result}"));
+            assert!(
+                d["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{scope} connection limit is 1")),
+                "{d}"
+            );
+            assert!(d["next_action"].as_str().unwrap().contains("fresh"));
+            assert_eq!(inspect(), before);
+        } else {
+            assert_eq!(result["outcome"], "pass", "{result}");
+            assert_eq!(result["scratch"]["recovered"]["replay_id"], before.0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn recovery_restores_a_missing_setting_in_its_original_position() {
+    let f = Fixture::new();
+    scratch_admin(&f)
+        .batch_execute(&format!(
+            "ALTER DATABASE {0} SET work_mem='5MB'; ALTER DATABASE {0} SET statement_timeout=0",
+            f.scratch
+        ))
+        .unwrap();
+    let before = database_state(&f);
+    f.sql("0001_reset.sql","DO $$ BEGIN EXECUTE format('ALTER DATABASE %I RESET work_mem',current_database()); EXECUTE format('ALTER DATABASE %I SET timezone=%L',current_database(),'Pacific/Chatham'); END $$;");
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    assert_ne!(database_state(&f), before);
+    let result = f.command("plan");
+    assert!(
+        diagnostic(&result, "DB_SCRATCH_MISMATCH").is_some(),
+        "{result}"
+    );
+    assert_eq!(database_state(&f), before);
+    assert!(scratch_admin(&f)
+        .query_one("SELECT to_regnamespace('_ntnt_replay') IS NULL", &[])
+        .unwrap()
+        .get::<_, bool>(0));
+}
+
 /// An explicit baseline can refer to an ordinary role. Preserve its OID,
 /// privilege and grant option, not merely the spelling of the role's name.
 #[test]
@@ -4744,7 +4862,8 @@ fn a_lock_on_a_replayed_table_fails_cleanup_fast_and_the_next_plan_recovers() {
         d["next_action"]
             .as_str()
             .unwrap()
-            .contains("rerun plan, status or verify"),
+            .contains("rerun plan, status or verify")
+            && d["next_action"].as_str().unwrap().contains("fresh"),
         "{d}"
     );
     assert_eq!(r["scratch"]["cleanup"], "unknown", "{r}");

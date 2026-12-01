@@ -112,6 +112,7 @@ declared(classid, objid) AS (
 }
 
 mod effects;
+pub(super) use effects::check_event_storage;
 mod lineage;
 mod recovery_restore;
 mod removals;
@@ -705,7 +706,7 @@ ORDER BY l.pid"#;
 
 /// `DB_SCRATCH_CLEANUP` for a `DROP OWNED` that could not take its locks
 /// within the lock limit: it names the sessions that hold locks on what the
-/// replay committed, and says the next replay recovers once they are gone.
+/// replay committed, and explains how to retry verified recovery after they release the locks.
 fn cleanup_blocked(holders: &[(i32, Option<String>, Option<bool>)], attempts: usize) -> Diagnostic {
     let named: Vec<String> = holders
         .iter()
@@ -735,7 +736,7 @@ fn cleanup_blocked(holders: &[(i32, Option<String>, Option<bool>)], attempts: us
     } else {
         ""
     };
-    d.next_action = format!("Let the sessions named in the message finish, or end them as the scratch database's administrator (pg_terminate_backend), then rerun plan, status or verify: the next one finds NTNT's marker and cleans up what this replay committed before it replays.{own} The target was not changed.");
+    d.next_action = format!("Let the sessions named in the message finish, or end them as the scratch database's administrator (pg_terminate_backend), then rerun plan, status or verify: this retries recovery and cleans up only if the remaining checks pass.{own} If recovery cannot prove what it would remove, leave this database and its marker intact and point scratch at a fresh, dedicated empty database. The target was not changed.");
     d
 }
 
@@ -1990,26 +1991,19 @@ mod tests {
         assert_eq!(preload_settings("x", 5, 9), None);
     }
 
-    /// #458 review: after a cleanup that failed, the advice to drop or
-    /// recreate scratch applies only to a database nothing else uses.
+    /// An unproven database is kept even if it was provisioned for scratch.
     #[test]
-    fn cleanup_advice_keeps_a_shared_scratch_database() {
+    fn cleanup_advice_preserves_unproven_scratch() {
         let d = Diagnostic::new("DB_SCRATCH_CLEANUP", "x");
-        assert!(
-            d.next_action
-                .contains("only this configuration's scratch database"),
-            "{}",
-            d.next_action
-        );
-        assert!(
-            d.next_action.contains("leave this one as it is"),
-            "{}",
-            d.next_action
-        );
+        assert!(d.next_action.contains("attempt verified recovery"));
+        assert!(d
+            .next_action
+            .contains("leave the database and its marker intact"));
+        assert!(d.next_action.contains("fresh, dedicated empty scratch"));
     }
 
     /// #430 round 2: a cleanup that gave up on a lock names each session
-    /// that holds one, and says how the next replay recovers.
+    /// that holds one, and says how to retry verified recovery.
     #[test]
     fn a_blocked_cleanup_names_the_sessions_that_hold_locks() {
         let d = cleanup_blocked(

@@ -1330,6 +1330,7 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
                 // a new marker. Apply the same post-removal emptiness checks.
                 self.check_empty(target_bypasses_rls, None).await?;
                 self.scratch_baseline().await?;
+                scratch::check_event_storage(self).await?;
                 self.batch("COMMIT").await?;
                 mismatch.message.push_str(" Scratch held the leftovers of a replay that never finished, which NTNT cleaned up first, restoring the scratch database's and role's settings for new sessions: rerun.");
             }
@@ -1374,6 +1375,9 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
             self.record_xids().await?;
+        }
+        if recovered.is_some() {
+            scratch::check_event_storage(self).await?;
         }
         self.batch("COMMIT").await?;
         self.scratch

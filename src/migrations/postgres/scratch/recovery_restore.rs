@@ -203,19 +203,7 @@ async fn settings(pg: &Postgres, plan: &mut Plan<'_>, db: &str, me: u32) -> Resu
         if original.as_deref() == Some(config.as_slice()) {
             continue;
         }
-        let before = match original {
-            Some(config) => entries(&config).ok_or_else(invalid)?,
-            None => Entries::new(),
-        };
-        if before == have {
-            // Key-by-key SET cannot restore a change just in assignment
-            // order. Do not reset an entire row to rearrange settings.
-            return Err(unproven(
-                marker,
-                "the settings entries differ in order or spelling.",
-                &[],
-            ));
-        }
+        let desired = original.unwrap_or_default();
         let target = match key {
             (d, 0) if d == db_oid => format!("DATABASE {db}"),
             (0, role) if role == me => "ROLE CURRENT_USER".into(),
@@ -229,22 +217,66 @@ async fn settings(pg: &Postgres, plan: &mut Plan<'_>, db: &str, me: u32) -> Resu
             }
         };
         let xmin: i64 = r.get(3);
-        // SET before RESET so an intermediate empty row is never deleted and
-        // recreated when one group of keys replaces another.
-        for (name, value) in before.iter().filter(|(k, v)| have.get(*k) != Some(*v)) {
+        let initial_len = plan.sql.len();
+        // SET replaces in place but appends an absent setting. Keep the longest
+        // baseline prefix already in relative order; reposition only the suffix.
+        // When no first key survives, seed it before RESET so a surviving
+        // settings row never has to be deleted and recreated.
+        let ordered = |config: &[String]| -> Result<Vec<String>> {
+            config
+                .iter()
+                .map(|entry| {
+                    entry
+                        .split_once('=')
+                        .map(|(k, _)| k.to_ascii_lowercase())
+                        .ok_or_else(invalid)
+                })
+                .collect()
+        };
+        let desired_order = ordered(&desired)?;
+        let values = if desired.is_empty() {
+            Entries::new()
+        } else {
+            entries(&desired).ok_or_else(invalid)?
+        };
+        let mut prefix = 0;
+        for name in ordered(&config)? {
+            if desired_order.get(prefix) == Some(&name) {
+                prefix += 1;
+            }
+        }
+        if prefix == 0 && !desired.is_empty() {
+            prefix = 1;
+        }
+        let (keep, append) = desired_order.split_at(prefix);
+        let set = |plan: &mut Plan<'_>, name: &str| -> Result<()> {
             let ident = setting_name(name).ok_or_else(invalid)?;
             plan.change(
                 Some(xmin),
                 format!(
                     "ALTER {target} SET {ident} TO {}",
-                    setting_value(name, value)
+                    setting_value(name, &values[name])
                 ),
                 &target,
-            )?;
+            )
+        };
+        for name in keep {
+            if have.get(name) != values.get(name) {
+                set(plan, name)?;
+            }
         }
-        for name in have.keys().filter(|k| !before.contains_key(*k)) {
+        let keep: BTreeSet<_> = keep.iter().collect();
+        for name in have.keys().filter(|k| !keep.contains(k)) {
             let ident = setting_name(name).ok_or_else(invalid)?;
             plan.change(Some(xmin), format!("ALTER {target} RESET {ident}"), &target)?;
+        }
+        for name in append {
+            set(plan, name)?;
+        }
+        if initial_len == plan.sql.len() {
+            // The raw arrays differ but no supported operation would change
+            // them (for example, only the spelling of a setting differs).
+            return Err(invalid());
         }
     }
     if !want.is_empty() {

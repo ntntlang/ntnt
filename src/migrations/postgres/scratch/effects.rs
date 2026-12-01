@@ -137,6 +137,21 @@ async fn observe(pg: &Postgres, marker: &Marker, xids: &str) -> Result<Image> {
     })
 }
 
+// A row can disappear from both MVCC images. A zero-length heap cannot
+// have contained even a transient row while an ACCESS SHARE lock is held:
+// an insert allocates a page, DELETE does not deallocate it, and truncating
+// or replacing the heap needs ACCESS EXCLUSIVE. pg_relation_size reads the
+// current fork length, not the transaction snapshot or statistics.
+pub(in crate::migrations::postgres) async fn check_event_storage(pg: &Postgres) -> Result<()> {
+    let empty = pg.rows("SELECT pg_catalog.pg_relation_size('pg_catalog.pg_event_trigger'::pg_catalog.regclass,'main') = 0", &[]).await?[0].get::<_,Option<bool>>(0);
+    if empty != Some(true) {
+        let mut d=super::Diagnostic::new("DB_SCRATCH_NOT_EMPTY", "Recovery cannot prove that the event trigger catalog stayed empty. No recovery changes were committed.");
+        d.next_action="Leave this database and its marker intact. Point scratch at a fresh, dedicated empty database and rerun.".into();
+        return Err(d);
+    }
+    Ok(())
+}
+
 pub(super) struct Witness {
     peer: Postgres,
     before: Image,
@@ -155,6 +170,11 @@ impl Witness {
                 &[],
             )
         };
+        // Keep this explicit transaction lock through both prepare commit paths,
+        // including the new marker/schema DDL after the removals were verified.
+        pg.batch("LOCK TABLE ONLY pg_catalog.pg_event_trigger IN ACCESS SHARE MODE")
+            .await?;
+        check_event_storage(pg).await?;
         let bypass_rls = pg.replay.bypass_rls.get().copied().ok_or_else(refuse)?;
         if !pg
             .rows(ADMIT, &[&marker.database_oid, &bypass_rls])
@@ -180,9 +200,16 @@ impl Witness {
             .collect::<BTreeSet<_>>();
         let other_heaps = heaps(pg).await?.difference(&checked).copied().collect();
         let (secret, endpoint) = pg.replay.connection.as_ref().ok_or_else(refuse)?;
-        let peer = Postgres::connect(secret, endpoint)
-            .await
-            .map_err(|_| refuse())?;
+        let caps = pg.rows("SELECT d.datconnlimit, r.rolconnlimit FROM pg_catalog.pg_database d,pg_catalog.pg_roles r WHERE d.oid=$1 AND r.rolname=session_user", &[&marker.database_oid]).await?;
+        let [caps] = caps.as_slice() else {
+            return Err(refuse());
+        };
+        for (idx, scope) in [(0, "database"), (1, "role")] {
+            if caps.get::<_, i32>(idx) == 1 {
+                return Err(unproven(marker,&format!("the scratch {scope} connection limit is 1; interrupted recovery needs two simultaneous scratch connections (writer and independent reader)."), &[]));
+            }
+        }
+        let peer = Postgres::connect(secret, endpoint).await.map_err(|_| unproven(marker,"the independent reader could not connect; interrupted recovery needs two available scratch connections, including capacity under the database, role and server limits.", &[]))?;
         // Physical clones can share a system identifier. The observer must
         // see a fresh challenge in this writer's actual primary lock manager.
         let (a, b) = (rand::random::<i32>(), rand::random::<i32>());
