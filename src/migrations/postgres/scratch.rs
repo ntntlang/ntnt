@@ -520,9 +520,13 @@ struct Progress {
 }
 
 impl Replay {
+    fn marker_progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.progress.lock().expect("scratch marker progress")
+    }
+
     pub(super) fn mark_external(&self) {
         // CREATE_MARKER starts with an empty xid8 array. Never add writers.
-        self.progress.lock().expect("scratch marker progress").xids = "{}".into();
+        self.marker_progress().xids = "{}".into();
     }
     pub(super) fn new(tls: Option<super::super::postgres_tls::MakeRustls>) -> Self {
         Self {
@@ -924,11 +928,7 @@ impl Postgres {
     /// that wrote the catalog (`record_xids_sql`), inside it.
     pub(super) async fn record_xids(&self) -> Result<()> {
         let (previous, xmin) = {
-            let progress = self
-                .replay
-                .progress
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let progress = self.replay.marker_progress();
             (progress.lineage.clone(), progress.xmin.clone())
         };
         // A subtransaction's ID is above every ID assigned before it.
@@ -963,11 +963,7 @@ impl Postgres {
         let [row] = rows.as_slice() else {
             return Err(not_empty());
         };
-        *self
-            .replay
-            .progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Progress {
+        *self.replay.marker_progress() = Progress {
             xids: row.get(0),
             xmin: Some(row.get(1)),
             lineage: seal,
@@ -1159,12 +1155,10 @@ impl Postgres {
                 vec![],
             ));
         }
-        let expected = self
-            .replay
-            .progress
-            .lock()
-            .map(|x| (x.xids.clone(), x.lineage.clone()))
-            .unwrap_or_default();
+        let expected = {
+            let progress = self.replay.marker_progress();
+            (progress.xids.clone(), progress.lineage.clone())
+        };
         if self.read_marker().await?.as_ref() != Some(&scope.marker)
             || self.rows("SELECT coalesce(xids::text,''), lineage::text FROM ONLY _ntnt_replay.replay_v1", &[]).await?.first().map(|r| (r.get(0), r.get(1))) != Some(expected)
         {
@@ -1989,6 +1983,19 @@ mod tests {
             ]
         );
         assert_eq!(preload_settings("x", 5, 9), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch marker progress")]
+    fn poisoned_marker_progress_cannot_be_used_as_evidence() {
+        let replay = super::Replay::default();
+        let mutex = &replay.progress;
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("interrupted state update");
+        });
+        assert!(poisoned.is_err());
+        drop(replay.marker_progress());
     }
 
     /// An unproven database is kept even if it was provisioned for scratch.
