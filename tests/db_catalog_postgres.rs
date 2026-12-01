@@ -3820,6 +3820,44 @@ fn named_recovery_handles_types_routines_and_trusted_extensions() {
     assert_eq!(scratch_leftovers(&f, &public), Vec::<String>::new());
 }
 
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn interrupted_recovery_removes_toasted_routine_source() {
+    let f = Fixture::new();
+    let public = public_state(&f);
+    f.sql(
+        "0001_function.sql",
+        "DO $$ DECLARE body text; BEGIN
+           SELECT 'SELECT 7 /*' || string_agg(md5(i::text), '' ORDER BY i) || '*/' INTO body
+           FROM generate_series(1, 2048) AS s(i);
+           EXECUTE format('CREATE FUNCTION app.seven() RETURNS int LANGUAGE sql AS %L', body);
+         END $$;",
+    );
+    f.sql(
+        "0002_wait.sql",
+        "SET LOCAL lock_timeout=0; SELECT pg_catalog.pg_advisory_xact_lock(4242);",
+    );
+    crash_during_replay(&f);
+    let mut admin = scratch_admin(&f);
+    // The stored (possibly compressed) value cannot fit on a single heap page.
+    let row = admin
+        .query_one(
+            "SELECT m.id, pg_column_size(p.prosrc) > current_setting('block_size')::int
+             FROM ONLY _ntnt_replay.replay_v1 m, pg_proc p WHERE p.oid='app.seven()'::regprocedure",
+            &[],
+        )
+        .unwrap();
+    let replay_id: String = row.get(0);
+    assert!(
+        row.get::<_, bool>(1),
+        "the routine source must be out of line"
+    );
+    let result = f.command("plan");
+    assert_eq!(result["outcome"], "pass", "{result}");
+    assert_eq!(result["scratch"]["recovered"]["replay_id"], replay_id);
+    assert!(scratch_leftovers(&f, &public).is_empty());
+}
+
 /// ANALYZE stores per-column data in a catalog the scratch login cannot
 /// inspect. Its table is replay-proven, but deleting these catalog rows isn't.
 #[test]

@@ -86,10 +86,25 @@ pub(super) fn tracked(sql: &str) -> String {
     format!("SELECT 1 / pg_catalog.current_setting('track_counts')::bool::int; {sql}")
 }
 
-const UNCLASSIFIED_WRITES: &str = r#"SELECT NOT current_setting('track_counts')::bool OR EXISTS (
+// Native DROP deletes external values through the parent's reltoastrelid;
+// a TOAST heap is not itself a SQL DML target. If the parent had no updates,
+// each vanished version required one delete. Match the *entire* parent delete
+// count so an out-of-scope or transient row cannot explain any chunk deletes.
+// Chunk counts need not equal row counts: one value can span many chunks.
+const UNCLASSIFIED_WRITES: &str = r#"WITH classified AS (
+ SELECT oid, reltoastrelid FROM pg_catalog.pg_class
+ WHERE relkind='r' AND relnamespace='pg_catalog'::regnamespace AND relname::text=ANY($1::text[])
+), removed AS (
+ SELECT split_part(v, ':', 1)::oid AS parent, count(*) AS deletes FROM unnest($2::text[]) v GROUP BY 1
+)
+SELECT NOT current_setting('track_counts')::bool OR EXISTS (
  SELECT FROM pg_catalog.pg_class c WHERE c.relkind IN ('r','t')
- AND NOT (c.relnamespace='pg_catalog'::regnamespace AND c.relname::text=ANY($1::text[]))
- AND (pg_stat_get_xact_tuples_inserted(c.oid)>0 OR pg_stat_get_xact_tuples_updated(c.oid)>0 OR pg_stat_get_xact_tuples_deleted(c.oid)>0))"#;
+ AND NOT EXISTS (SELECT FROM classified p WHERE p.oid=c.oid)
+ AND (pg_stat_get_xact_tuples_inserted(c.oid)>0 OR pg_stat_get_xact_tuples_updated(c.oid)>0 OR
+      (pg_stat_get_xact_tuples_deleted(c.oid)>0 AND NOT EXISTS (
+       SELECT FROM classified p JOIN removed r ON p.oid=r.parent
+       WHERE c.relkind='t' AND c.relnamespace='pg_toast'::regnamespace AND p.reltoastrelid=c.oid
+       AND pg_stat_get_xact_tuples_updated(p.oid)=0 AND pg_stat_get_xact_tuples_deleted(p.oid)=r.deletes))))"#;
 
 async fn heaps(pg: &Postgres) -> Result<BTreeSet<u32>> {
     Ok(pg
@@ -256,7 +271,11 @@ impl Witness {
             .copied()
             .chain(SHARED.iter().map(|s| s.0))
             .collect();
-        if pg.rows(UNCLASSIFIED_WRITES, &[&classified]).await?[0].get::<_, bool>(0)
+        let removed: Vec<_> = self.before.all.difference(&result.all).collect();
+        if pg
+            .rows(UNCLASSIFIED_WRITES, &[&classified, &removed])
+            .await?[0]
+            .get::<_, bool>(0)
             || !self.other_heaps.is_subset(&heaps(pg).await?)
             || committed.all != self.before.all
             || !self.before.protected.is_subset(&result.all)
