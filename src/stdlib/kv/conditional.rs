@@ -132,10 +132,14 @@ fn lock_redis_store(
         }
     }
 }
-pub(super) fn sql_read(conn: &Connection, key: &str) -> Result<Option<Snapshot>> {
+pub(super) fn sql_read(
+    conn: &Connection,
+    key: &str,
+    clock: ExpiryClock,
+) -> Result<Option<Snapshot>> {
     conn.query_row(
         "SELECT value,type FROM _kv WHERE key=? AND (expires_at IS NULL OR expires_at>?)",
-        params![key, now_unix()],
+        params![key, clock.now()],
         |r| {
             Ok(Snapshot {
                 raw: r.get(0)?,
@@ -243,7 +247,11 @@ pub(super) fn redis_call<T>(
 }
 pub(crate) fn read(handle: &Value, key: &str) -> Result<Option<Snapshot>> {
     match get_backend_type(handle)? {
-        KVBackend::SQLite => sql_read(&get_sqlite_kv(handle)?.lock().map_err(error)?.conn, key),
+        KVBackend::SQLite => {
+            let store = get_sqlite_kv(handle)?;
+            let store = store.lock().map_err(error)?;
+            sql_read(&store.conn, key, store.clock)
+        }
         KVBackend::Redis => redis_call(handle, |conn| {
             let (raw, kind): (Option<String>, Option<String>) = redis::cmd("MGET")
                 .arg(key)
@@ -297,24 +305,25 @@ pub(crate) fn write(
         KVBackend::SQLite => {
             let store = get_sqlite_kv(handle)?;
             let mut store = store.lock().map_err(error)?;
+            let clock = store.clock;
             let tx = store
                 .conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(error)?;
-            let current = sql_read(&tx, key)?;
+            let current = sql_read(&tx, key, clock)?;
             if current.as_ref() == Some(next) {
                 if require_lease && execution_receipt(next) {
-                    return job_leases::sql_transition(&tx, key, expected, next, true);
+                    return job_leases::sql_transition(&tx, clock, key, expected, next, true);
                 }
                 return Ok(true);
             }
             if current.as_ref() != expected {
                 return Ok(false);
             }
-            if !job_leases::sql_transition(&tx, key, expected, next, require_lease)? {
+            if !job_leases::sql_transition(&tx, clock, key, expected, next, require_lease)? {
                 return Ok(false);
             }
-            tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,next.raw,next.kind,ttl.map(|t|now_unix()+t)]).map_err(error)?;
+            tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,next.raw,next.kind,ttl.map(|t|clock.now()+t)]).map_err(error)?;
             for key in remove {
                 tx.execute(
                     "DELETE FROM _kv WHERE key=? AND value=? AND type='string'",

@@ -98,7 +98,7 @@ fn sweep_sqlite_ttl() {
     for store in stores {
         if let Ok(kv) = store.try_lock() {
             // Contention/errors are retried on the next tick, not in a job queue.
-            let _ = kv.delete_expired(now_unix());
+            let _ = kv.delete_expired(kv.clock.now());
         }
     }
 }
@@ -113,6 +113,30 @@ pub enum KVBackend {
 /// Wrapper for SQLite connection
 pub struct SQLiteKV {
     conn: Connection,
+    clock: ExpiryClock,
+}
+
+// A fixture's foreground reads, conditional writes and background sweeper must
+// all observe the same expiry time. Normal stores always use the system clock.
+#[derive(Clone, Copy, Default)]
+struct ExpiryClock {
+    #[cfg(test)]
+    fixed: Option<i64>,
+}
+
+impl ExpiryClock {
+    fn now(self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = self.fixed {
+            return now;
+        }
+        now_unix()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_sqlite_test_time(handle: &Value, now: i64) {
+    get_sqlite_kv(handle).unwrap().lock().unwrap().clock.fixed = Some(now);
 }
 
 /// Wrapper for Redis connection
@@ -320,7 +344,10 @@ impl SQLiteKV {
             .ok();
 
         start_sqlite_ttl_maintenance()?;
-        Ok(SQLiteKV { conn })
+        Ok(SQLiteKV {
+            conn,
+            clock: ExpiryClock::default(),
+        })
     }
 
     /// Bounded, indexed deletion in one statement keeps renewed keys safe.
@@ -345,7 +372,7 @@ impl SQLiteKV {
 
     /// Get a value by key
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
-        let now = now_unix();
+        let now = self.clock.now();
 
         let result: std::result::Result<(String, String), rusqlite::Error> = self.conn.query_row(
             "SELECT value, type FROM _kv WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
@@ -368,7 +395,7 @@ impl SQLiteKV {
         }
 
         let (serialized, type_hint) = serialize_value(value)?;
-        let expires_at = ttl_seconds.map(|ttl| now_unix() + ttl);
+        let expires_at = ttl_seconds.map(|ttl| self.clock.now() + ttl);
 
         self.conn
             .execute(
@@ -385,7 +412,7 @@ impl SQLiteKV {
     /// First deletes any expired entry for the key, then attempts INSERT OR IGNORE.
     /// Returns `Ok(true)` if the key was set, `Ok(false)` if it already existed (and is not expired).
     pub fn set_nx(&self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<bool> {
-        let now = now_unix();
+        let now = self.clock.now();
 
         // Delete any expired entry for this key first (treat expired as non-existent)
         self.conn
@@ -423,7 +450,7 @@ impl SQLiteKV {
 
     /// Check if a key exists (and is not expired)
     pub fn has(&self, key: &str) -> Result<bool> {
-        let now = now_unix();
+        let now = self.clock.now();
 
         let count: i64 = self
             .conn
@@ -439,7 +466,7 @@ impl SQLiteKV {
 
     /// List keys with optional prefix
     pub fn list(&self, prefix: Option<&str>) -> Result<Vec<String>> {
-        let now = now_unix();
+        let now = self.clock.now();
 
         let mut stmt = match prefix {
             Some(_) => self
@@ -480,7 +507,7 @@ impl SQLiteKV {
 
     /// Set TTL on existing key
     pub fn expire(&self, key: &str, seconds: i64) -> Result<bool> {
-        let now = now_unix();
+        let now = self.clock.now();
         let expires_at = now + seconds;
 
         let changes = self
@@ -496,7 +523,7 @@ impl SQLiteKV {
 
     /// Get remaining TTL in seconds
     pub fn ttl(&self, key: &str) -> Result<Option<i64>> {
-        let now = now_unix();
+        let now = self.clock.now();
 
         let result: std::result::Result<Option<i64>, rusqlite::Error> = self.conn.query_row(
             "SELECT expires_at FROM _kv WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
@@ -523,7 +550,7 @@ impl SQLiteKV {
 
     /// Atomically increment an integer value. Creates key if missing; preserves existing TTL.
     pub fn incr(&self, key: &str, amount: i64) -> Result<i64> {
-        let now = now_unix();
+        let now = self.clock.now();
 
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
@@ -623,7 +650,7 @@ impl SQLiteKV {
         floor: Option<&str>,
         ceiling: Option<&str>,
     ) -> Result<Option<(String, Value)>> {
-        let now = now_unix();
+        let now = self.clock.now();
         let pattern = format!("{}%", prefix);
 
         // BEGIN IMMEDIATE ensures no other writer can interleave
