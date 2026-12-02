@@ -20,8 +20,9 @@
 //!   identifier) and records every transaction of the replay that wrote the
 //!   catalog or a row of the scratch role's tables, in the same transaction
 //!   as the write.
-//! - A marker that a replay which never finished left behind is cleaned
-//!   the same way, but only when it was written in this database, scratch
+//! - A later session never runs DROP OWNED on an old marker. It names
+//!   the removals, verifies actual effects before commit, and requires that
+//!   the marker was written in this database, scratch
 //!   holds no `_ntnt` ledger, no other role owns anything in scratch, every
 //!   catalog row there was last written by one of the marker's transactions,
 //!   so was every row of the scratch role's tables, and no other session of
@@ -65,17 +66,20 @@ const OTHER_SESSIONS: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_ac
 /// the state `public` had before the first migration, which cleanup
 /// restores, also after a replay that never finished.
 pub(super) const MARKER_SCHEMA: &str = "_ntnt_replay";
-const CREATE_MARKER: &str = "CREATE SCHEMA _ntnt_replay; CREATE TABLE _ntnt_replay.replay_v1 (id text, started_at timestamptz, system_identifier text, database_oid oid, public_oid oid, public_owner text, public_acl text, public_comment text, database_acl text, database_connlimit integer, database_comment text, settings text, xids xid8[]);";
+const CREATE_MARKER: &str = "CREATE SCHEMA _ntnt_replay; CREATE TABLE _ntnt_replay.replay_v1 (id text, started_at timestamptz, system_identifier text, database_oid oid, public_oid oid, public_owner text, public_acl text, public_comment text, database_acl text, database_connlimit integer, database_comment text, settings text, xids xid8[], lineage varchar(128));";
 
 /// The marker's shape: `_ntnt_replay` and `replay_v1` owned by this role,
 /// a plain table whose reads run no code (no rules, triggers or row
 /// security), with exactly these columns, and nothing else in the schema.
 /// A table's row type depends on the table, not the schema.
 const MARKER_SHAPE: &str = r#"SELECT n.oid, c.oid, n.nspowner=me.oid AND c.relowner=me.oid AND c.relkind='r' AND c.relpersistence='p'
- AND NOT c.relhasrules AND NOT c.relhastriggers AND NOT c.relrowsecurity
+ AND NOT c.relhasrules AND NOT c.relhastriggers AND NOT c.relrowsecurity AND NOT c.relhasindex
+ AND c.relam=(SELECT oid FROM pg_catalog.pg_am WHERE amname='heap')
+ AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid)
+ AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND (a.attisdropped OR a.atthasdef OR a.attidentity<>'' OR a.attgenerated<>''))
  AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_depend d WHERE d.refclassid='pg_catalog.pg_namespace'::pg_catalog.regclass AND d.refobjid=n.oid)=1
- AND (SELECT pg_catalog.array_agg(a.attname::text||':'||a.atttypid::pg_catalog.regtype::text ORDER BY a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)
-  = ARRAY['id:text','started_at:timestamp with time zone','system_identifier:text','database_oid:oid','public_oid:oid','public_owner:text','public_acl:text','public_comment:text','database_acl:text','database_connlimit:integer','database_comment:text','settings:text','xids:xid8[]']
+ AND (SELECT pg_catalog.array_agg(a.attname::text||':'||a.atttypid::pg_catalog.regtype::text ORDER BY a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT (a.attnum=14 AND a.attname='lineage' AND a.atttypid='pg_catalog.varchar'::pg_catalog.regtype AND a.atttypmod=132))
+  = ARRAY['id:text','started_at:timestamp with time zone','system_identifier:text','database_oid:oid','public_oid:oid','public_owner:text','public_acl:text','public_comment:text','database_acl:text','database_connlimit:integer','database_comment:text','settings:text','xids:xid8[]'], c.relnatts=14 AS has_lineage
 FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles me ON me.rolname=session_user
 LEFT JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname='replay_v1'
 WHERE n.nspname='_ntnt_replay'"#;
@@ -106,6 +110,12 @@ declared(classid, objid) AS (
         )
     };
 }
+
+mod effects;
+pub(super) use effects::check_event_storage;
+mod lineage;
+mod recovery_restore;
+mod removals;
 
 /// The catalog rows of this database's objects that `initdb` did not create
 /// (OIDs from 16384, and every large object and default privilege), with
@@ -167,14 +177,19 @@ fn record_xids_sql(tables: &[String]) -> String {
         .collect();
     format!(
         r#"WITH {CATALOG_ROWS},
-written(x) AS (SELECT c.x FROM cat c{data}),
+written(x) AS (SELECT c.x FROM cat c{data}
+ UNION ALL SELECT xmin FROM pg_catalog.pg_namespace WHERE nspname='public'
+ UNION ALL SELECT xmin FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()
+ UNION ALL SELECT xmin FROM pg_catalog.pg_db_role_setting WHERE setdatabase=(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()) OR setrole=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=session_user)
+ UNION ALL SELECT xmin FROM pg_catalog.pg_shdescription WHERE classoid='pg_catalog.pg_database'::pg_catalog.regclass AND objoid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())
+ UNION ALL SELECT xmin FROM pg_catalog.pg_description WHERE classoid='pg_catalog.pg_namespace'::pg_catalog.regclass AND objoid=(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public') AND objsubid=0),
 top AS (SELECT pg_catalog.pg_current_xact_id()::text::numeric AS x),
 bound AS (SELECT t.x, ($1::text::numeric - t.x % 4294967296 + 4294967296) % 4294967296 AS upto FROM top t),
 d AS (SELECT DISTINCT (w.x::text::numeric - t.x % 4294967296 + 4294967296) % 4294967296 AS d FROM written w, top t UNION SELECT 0),
 mine AS (SELECT (t.x + d.d)::text::pg_catalog.xid8 AS x FROM d, bound t
   WHERE CASE WHEN d.d <= t.upto THEN pg_catalog.pg_xact_status((t.x + d.d)::text::pg_catalog.xid8) = 'in progress' ELSE false END)
-UPDATE ONLY _ntnt_replay.replay_v1 r SET xids = r.xids || ARRAY(SELECT m.x FROM mine m WHERE m.x <> ALL (r.xids) ORDER BY m.x)
-RETURNING coalesce(r.xids::text, '')"#
+UPDATE ONLY _ntnt_replay.replay_v1 r SET lineage=$2::text, xids = r.xids || ARRAY(SELECT m.x FROM mine m WHERE m.x <> ALL (r.xids) ORDER BY m.x)
+RETURNING coalesce(r.xids::text, ''), r.xmin::text"#
     )
 }
 
@@ -203,7 +218,7 @@ pub(super) const LEFTOVER_TABLES: &str = r#"SELECT pg_catalog.format('%I.%I', n.
   AND l.mode IN ('ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')),
  c.relrowsecurity AND c.relforcerowsecurity,
  pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'UPDATE, DELETE, TRUNCATE'),
- NOT pg_catalog.has_table_privilege(c.oid, 'SELECT')
+ NOT pg_catalog.has_table_privilege(c.oid, 'SELECT'), c.oid
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 JOIN pg_catalog.pg_roles me ON me.oid=c.relowner AND me.rolname=session_user
 WHERE c.relkind='r' AND n.nspname<>'_ntnt_replay' AND n.nspname !~ '^pg_(toast_)?temp_[0-9]+$'
@@ -483,23 +498,35 @@ const SHARED_WRITES: &str = concat!("SELECT c.relname::text", protected_shared_c
 /// What a scratch session's replay set up, for cleanup.
 #[derive(Default)]
 pub(super) struct Replay {
+    connection: Option<(crate::interpreter::SecretValue, super::Endpoint)>,
     /// The marker this session creates, set just before it is committed.
     id: std::sync::OnceLock<String>,
     /// Whether scratch may bypass row-level security, for the emptiness
     /// check after cleanup.
     pub(super) bypass_rls: std::sync::OnceLock<bool>,
-    /// The transactions the marker records, as each replayed migration must
-    /// leave them (`MARKER_XIDS`).
-    xids: std::sync::Mutex<String>,
+    /// Dynamic fields a migration must leave intact, and the version NTNT
+    /// wrote. Never adopt progress from the row that the step is validating.
+    progress: std::sync::Mutex<Progress>,
     /// The TLS connector this session connected with, to cancel a statement
     /// that replay's deadline interrupted.
     pub(super) tls: Option<super::super::postgres_tls::MakeRustls>,
 }
 
+#[derive(Default)]
+struct Progress {
+    xids: String,
+    lineage: Option<String>,
+    xmin: Option<String>,
+}
+
 impl Replay {
+    fn marker_progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.progress.lock().expect("scratch marker progress")
+    }
+
     pub(super) fn mark_external(&self) {
         // CREATE_MARKER starts with an empty xid8 array. Never add writers.
-        *self.xids.lock().expect("scratch marker XIDs") = "{}".into();
+        self.marker_progress().xids = "{}".into();
     }
     pub(super) fn new(tls: Option<super::super::postgres_tls::MakeRustls>) -> Self {
         Self {
@@ -533,6 +560,7 @@ pub(super) struct DatabaseState {
 /// migration dropped and recreated it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Marker {
+    has_lineage: bool,
     schema_oid: u32,
     table_oid: u32,
     id: String,
@@ -682,7 +710,7 @@ ORDER BY l.pid"#;
 
 /// `DB_SCRATCH_CLEANUP` for a `DROP OWNED` that could not take its locks
 /// within the lock limit: it names the sessions that hold locks on what the
-/// replay committed, and says the next replay recovers once they are gone.
+/// replay committed, and explains how to retry verified recovery after they release the locks.
 fn cleanup_blocked(holders: &[(i32, Option<String>, Option<bool>)], attempts: usize) -> Diagnostic {
     let named: Vec<String> = holders
         .iter()
@@ -712,7 +740,7 @@ fn cleanup_blocked(holders: &[(i32, Option<String>, Option<bool>)], attempts: us
     } else {
         ""
     };
-    d.next_action = format!("Let the sessions named in the message finish, or end them as the scratch database's administrator (pg_terminate_backend), then rerun plan, status or verify: the next one finds NTNT's marker and cleans up what this replay committed before it replays.{own} The target was not changed.");
+    d.next_action = format!("Let the sessions named in the message finish, or end them as the scratch database's administrator (pg_terminate_backend), then rerun plan, status or verify: this retries recovery and cleans up only if the remaining checks pass.{own} If recovery cannot prove what it would remove, leave this database and its marker intact and point scratch at a fresh, dedicated empty database. The target was not changed.");
     d
 }
 
@@ -729,7 +757,7 @@ fn unproven(marker: &Marker, why: &str, objects: &[String]) -> Diagnostic {
         &format!("Scratch holds NTNT's marker of replay {}, started {}, but {why} So NTNT cannot prove that what the scratch role owns there is only what that replay committed, and nothing was dropped.", marker.id, marker.started_at),
     )
     .with_objects(objects);
-    d.next_action = "If this database really is only this configuration's scratch database, drop and recreate it (or drop what it holds) as its administrator, then rerun. If another project or application uses it, point [databases.<name>.scratch] at a dedicated empty database instead and leave this one alone.".into();
+    d.next_action = "Leave this database and its marker intact. Point [databases.<name>.scratch] at fresh, dedicated empty scratch and rerun.".into();
     d
 }
 
@@ -759,6 +787,14 @@ fn cleanup_failed(cause: Diagnostic) -> Diagnostic {
 }
 
 impl Postgres {
+    pub(in crate::migrations) fn set_recovery_connection(
+        &mut self,
+        secret: &crate::interpreter::SecretValue,
+        endpoint: &super::Endpoint,
+    ) {
+        self.replay.connection = Some((secret.clone(), endpoint.clone()));
+    }
+
     /// Sample across the server's internal commits, which end the per-xact
     /// counters. Force this backend to flush at the *preceding* commit. The
     /// isolated instance has no unrelated workload; interference fails closed.
@@ -862,6 +898,7 @@ impl Postgres {
             return Ok(None);
         }
         Ok(Some(Marker {
+            has_lineage: shape.get(3),
             schema_oid: shape.get(0),
             table_oid: shape.get(1),
             id,
@@ -890,26 +927,47 @@ impl Postgres {
     /// Record in the marker the transactions of the one about to commit
     /// that wrote the catalog (`record_xids_sql`), inside it.
     pub(super) async fn record_xids(&self) -> Result<()> {
+        let (previous, xmin) = {
+            let progress = self.replay.marker_progress();
+            (progress.lineage.clone(), progress.xmin.clone())
+        };
         // A subtransaction's ID is above every ID assigned before it.
         self.batch("SAVEPOINT ntnt_replay_xids").await?;
-        let bound: Option<String> = self
+        let rows = self
             .rows(
-                "UPDATE ONLY _ntnt_replay.replay_v1 SET xids = xids RETURNING xmin::text",
-                &[],
+                "UPDATE ONLY _ntnt_replay.replay_v1 SET xids = xids WHERE $1::text IS NULL OR xmin::text=$1 RETURNING xmin::text",
+                &[&xmin],
             )
-            .await?
-            .first()
-            .map(|r| r.get(0));
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(not_empty());
+        };
+        let bound: &str = row.get(0);
         self.batch("RELEASE SAVEPOINT ntnt_replay_xids").await?;
-        let bound = bound.ok_or_else(not_empty)?;
         let tables: Vec<String> = self
             .rows(WRITTEN_TABLES, &[])
             .await?
             .iter()
             .map(|r| r.get(0))
             .collect();
-        let xids: String = self.rows(&record_xids_sql(&tables), &[&bound]).await?[0].get(0);
-        *self.replay.xids.lock().unwrap_or_else(|e| e.into_inner()) = xids;
+        let seal = if self.scratch.get().is_none() {
+            // Prepare's RR transaction has created the marker and the managed
+            // schema, but no authored migration or isolated replay runs here.
+            lineage::baseline(self).await?
+        } else {
+            lineage::advance(self, previous.as_deref()).await?
+        };
+        let rows = self
+            .rows(&record_xids_sql(&tables), &[&bound, &seal])
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(not_empty());
+        };
+        *self.replay.marker_progress() = Progress {
+            xids: row.get(0),
+            xmin: Some(row.get(1)),
+            lineage: seal,
+        };
         Ok(())
     }
 
@@ -1097,14 +1155,12 @@ impl Postgres {
                 vec![],
             ));
         }
-        let xids = self
-            .replay
-            .xids
-            .lock()
-            .map(|x| x.clone())
-            .unwrap_or_default();
+        let expected = {
+            let progress = self.replay.marker_progress();
+            (progress.xids.clone(), progress.lineage.clone())
+        };
         if self.read_marker().await?.as_ref() != Some(&scope.marker)
-            || self.marker_xids().await? != Some(xids)
+            || self.rows("SELECT coalesce(xids::text,''), lineage::text FROM ONLY _ntnt_replay.replay_v1", &[]).await?.first().map(|r| (r.get(0), r.get(1))) != Some(expected)
         {
             return Err(protected_schema(
                 migration,
@@ -1314,7 +1370,7 @@ impl Postgres {
 
     /// A replay that never finished left its marker: clean scratch up, inside
     /// the caller's transaction, and say so, but only when it can prove that
-    /// everything `DROP OWNED` would drop is what that replay committed: the
+    /// the named removals and restoration are attributable to that replay: the
     /// marker was written in this database of this cluster (`cluster`,
     /// `database_oid`), scratch holds no `_ntnt` ledger, nothing in it has
     /// another owner, every catalog row there was last written by one of the
@@ -1384,8 +1440,33 @@ impl Postgres {
                 &unproven_rows,
             ));
         }
+        // The owner can read a large object's bytes, but not the xmin of
+        // each data page. Metadata provenance alone does not cover its data.
+        if self
+            .rows(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_largeobject_metadata)",
+                &[],
+            )
+            .await?[0]
+            .get::<_, bool>(0)
+        {
+            return Err(unproven(
+                &marker,
+                "scratch contains large-object data whose writers recovery cannot verify.",
+                &[],
+            ));
+        }
+        self.check_cleanable(marker.public.oid).await.map_err(|d| {
+            if d.code == "DB_SCRATCH_UNSAFE" {
+                unproven(&marker, "the scratch role’s grants or catalog write tracking no longer permit verified recovery.", &d.objects)
+            } else { d }
+        })?;
+        let witness = effects::Witness::begin(self, &marker).await?;
+        lineage::verify(self, &marker).await?;
         self.check_leftover_rows(&marker).await?;
-        self.clean(&marker).await?;
+        recovery_restore::restore(self, &marker).await?;
+        removals::remove(self, &marker).await?;
+        witness.verify(self, &marker).await?;
         Ok(Some(
             json!({"replay_id":marker.id,"started_at":marker.started_at}),
         ))
@@ -1427,14 +1508,16 @@ impl Postgres {
             ));
         }
         for name in &unreadable {
-            self.batch(&format!("GRANT SELECT ON TABLE {name} TO CURRENT_USER"))
-                .await?;
+            self.batch(&effects::tracked(&format!(
+                "GRANT SELECT ON TABLE {name} TO CURRENT_USER"
+            )))
+            .await?;
         }
         for (name, _, _, forced) in &tables {
             if *forced {
-                self.batch(&format!(
+                self.batch(&effects::tracked(&format!(
                     "ALTER TABLE ONLY {name} NO FORCE ROW LEVEL SECURITY"
-                ))
+                )))
                 .await?;
             }
         }
@@ -1902,26 +1985,32 @@ mod tests {
         assert_eq!(preload_settings("x", 5, 9), None);
     }
 
-    /// #458 review: after a cleanup that failed, the advice to drop or
-    /// recreate scratch applies only to a database nothing else uses.
     #[test]
-    fn cleanup_advice_keeps_a_shared_scratch_database() {
+    #[should_panic(expected = "scratch marker progress")]
+    fn poisoned_marker_progress_cannot_be_used_as_evidence() {
+        let replay = super::Replay::default();
+        let mutex = &replay.progress;
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("interrupted state update");
+        });
+        assert!(poisoned.is_err());
+        drop(replay.marker_progress());
+    }
+
+    /// An unproven database is kept even if it was provisioned for scratch.
+    #[test]
+    fn cleanup_advice_preserves_unproven_scratch() {
         let d = Diagnostic::new("DB_SCRATCH_CLEANUP", "x");
-        assert!(
-            d.next_action
-                .contains("only this configuration's scratch database"),
-            "{}",
-            d.next_action
-        );
-        assert!(
-            d.next_action.contains("leave this one as it is"),
-            "{}",
-            d.next_action
-        );
+        assert!(d.next_action.contains("attempt verified recovery"));
+        assert!(d
+            .next_action
+            .contains("leave the database and its marker intact"));
+        assert!(d.next_action.contains("fresh, dedicated empty scratch"));
     }
 
     /// #430 round 2: a cleanup that gave up on a lock names each session
-    /// that holds one, and says how the next replay recovers.
+    /// that holds one, and says how to retry verified recovery.
     #[test]
     fn a_blocked_cleanup_names_the_sessions_that_hold_locks() {
         let d = cleanup_blocked(

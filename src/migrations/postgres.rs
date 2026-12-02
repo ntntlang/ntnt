@@ -1294,13 +1294,16 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
         // against writes before this transaction's snapshot, which its first
         // query takes, so that what committed before is visible and nothing
         // commits there until it ends.
-        let leftovers: Vec<String> = self
+        let mut leftovers: Vec<String> = self
             .rows(scratch::LEFTOVER_TABLES, &[])
             .await?
             .iter()
             .filter(|r| r.get::<_, bool>(4))
             .map(|r| r.get(0))
             .collect();
+        if !isolated && self.rows("SELECT EXISTS (SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='_ntnt_replay' AND c.relname='replay_v1' AND c.relkind='r' AND c.relowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user))", &[]).await?[0].get::<_,bool>(0) {
+            leftovers.push("_ntnt_replay.replay_v1".into());
+        }
         self.batch("BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE; SET LOCAL search_path=pg_catalog; SET LOCAL default_table_access_method=heap; SET LOCAL default_tablespace=''; SET LOCAL temp_tablespaces='';").await?;
         if !leftovers.is_empty() {
             let only: Vec<String> = leftovers.iter().map(|t| format!("ONLY {t}")).collect();
@@ -1323,6 +1326,11 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
                 .await?
                 .is_some()
             {
+                // Unlike normal prepare below, this path commits without creating
+                // a new marker. Apply the same post-removal emptiness checks.
+                self.check_empty(target_bypasses_rls, None).await?;
+                self.scratch_baseline().await?;
+                scratch::check_event_storage(self).await?;
                 self.batch("COMMIT").await?;
                 mismatch.message.push_str(" Scratch held the leftovers of a replay that never finished, which NTNT cleaned up first, restoring the scratch database's and role's settings for new sessions: rerun.");
             }
@@ -1367,6 +1375,9 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
             self.record_xids().await?;
+        }
+        if recovered.is_some() {
+            scratch::check_event_storage(self).await?;
         }
         self.batch("COMMIT").await?;
         self.scratch
