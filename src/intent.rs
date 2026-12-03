@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::error::IntentError;
+use crate::error::{safe_truncate, IntentError};
 use crate::ial::{self, standard_vocabulary, Context as IalContext, Term, Vocabulary};
 use crate::interpreter::Interpreter;
 use crate::lexer::Lexer;
@@ -2769,22 +2769,6 @@ fn run_assertion_legacy(
             return None;
         }
     })
-}
-
-/// Safely truncate a string to at most `max_chars` characters,
-/// appending "..." if truncated. Never panics on multi-byte UTF-8.
-/// Single-pass: only iterates up to max_chars+1, avoids scanning the entire string.
-fn safe_truncate(s: &str, max_chars: usize) -> String {
-    let mut end_byte = 0;
-    for (count, ch) in s.chars().enumerate() {
-        if count >= max_chars {
-            // There's at least one more char — needs truncation
-            return format!("{}...", &s[..end_byte]);
-        }
-        end_byte += ch.len_utf8();
-    }
-    // Reached the end without exceeding max_chars
-    s.to_string()
 }
 
 /// Truncate body for display

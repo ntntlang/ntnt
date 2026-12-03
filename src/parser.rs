@@ -3,7 +3,7 @@
 //! Transforms a stream of tokens into an Abstract Syntax Tree.
 
 use crate::ast::*;
-use crate::error::{IntentError, Result};
+use crate::error::{safe_truncate, IntentError, Result};
 use crate::lexer::{
     StringPart as LexerStringPart, TemplatePart as LexerTemplatePart, Token, TokenKind,
 };
@@ -12,6 +12,9 @@ use crate::lexer::{
 pub const MAX_PARSE_ERRORS: usize = 5;
 /// Minimum token distance between recorded errors (cascade suppression)
 const MIN_ERROR_TOKEN_GAP: usize = 2;
+
+/// Longest interpolation source, in characters, quoted in an error message.
+const INTERPOLATION_PREVIEW_CHARS: usize = 30;
 
 /// Parser for Intent source code
 pub struct Parser {
@@ -2339,11 +2342,7 @@ impl Parser {
                                 IntentError::ParserError { message, .. } => message.clone(),
                                 _ => e.to_string(),
                             };
-                            let preview = if expr_str.len() > 30 {
-                                format!("{}...", &expr_str[..30])
-                            } else {
-                                expr_str.clone()
-                            };
+                            let preview = safe_truncate(expr_str, INTERPOLATION_PREVIEW_CHARS);
                             return Err(IntentError::ParserError {
                                 line,
                                 column: 0,
@@ -2397,11 +2396,7 @@ impl Parser {
                                 IntentError::ParserError { message, .. } => message.clone(),
                                 _ => e.to_string(),
                             };
-                            let preview = if expr_str.len() > 30 {
-                                format!("{}...", &expr_str[..30])
-                            } else {
-                                expr_str.clone()
-                            };
+                            let preview = safe_truncate(expr_str, INTERPOLATION_PREVIEW_CHARS);
                             return Err(IntentError::ParserError {
                                 line,
                                 column: 0,
@@ -3126,6 +3121,45 @@ mod tests {
         let tokens: Vec<_> = lexer.collect();
         let mut parser = Parser::new(tokens);
         parser.parse_with_recovery()
+    }
+
+    fn parser_error_message(source: &str) -> String {
+        match parse(source) {
+            Err(IntentError::ParserError { message, .. }) => message,
+            other => panic!("expected a parser error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interpolation_error_preview_cuts_on_a_character_boundary() {
+        // 'é' is two bytes and straddles byte 30 of the interpolation source.
+        let source = format!("let s = \"#{{{}é + + }}\"", "a".repeat(29));
+        let message = parser_error_message(&source);
+        let expected = format!("'#{{{}é...}}'", "a".repeat(29));
+        assert!(message.contains(&expected), "{message}");
+    }
+
+    #[test]
+    fn template_error_preview_cuts_on_a_character_boundary() {
+        let source = format!("let s = \"\"\"{{{{{}é + + }}}}\"\"\"", "a".repeat(29));
+        let message = parser_error_message(&source);
+        let expected = format!("'{{{{{}é...}}}}'", "a".repeat(29));
+        assert!(message.contains(&expected), "{message}");
+    }
+
+    #[test]
+    fn interpolation_error_preview_keeps_ascii_output_unchanged() {
+        let long = format!("let s = \"#{{{} + + }}\"", "a".repeat(40));
+        let expected = format!("'#{{{}...}}'", "a".repeat(30));
+        assert!(parser_error_message(&long).contains(&expected));
+
+        // Exactly 30 characters: quoted whole, no ellipsis.
+        let exact = format!("let s = \"#{{{} + +}}\"", "a".repeat(26));
+        let message = parser_error_message(&exact);
+        assert!(
+            message.contains(&format!("'#{{{} + +}}'", "a".repeat(26))),
+            "{message}"
+        );
     }
 
     #[test]

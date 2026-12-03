@@ -42,6 +42,7 @@
 - `ntnt db` (PostgreSQL): reduce repeated catalog work when planning and
   applying long histories with similar tables. Existing plans still work;
   `migrate` still checks the live schema before and after each script (#421).
+- A syntax error inside a string or template interpolation that contains non-ASCII text is reported as a parser error. It used to stop `ntnt` with a panic when the 30-character preview in the message ended inside a multi-byte character. Intent check results that quote a string value longer than 100 bytes are fixed the same way (#492).
 
 ## 0.6.5
 
