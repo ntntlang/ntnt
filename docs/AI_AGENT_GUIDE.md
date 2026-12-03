@@ -3965,6 +3965,8 @@ if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 | `req.id` | String | Unique request ID |
 | `req.context` | Map | Middleware-injected context |
 
+Request bodies are limited to 10MB. Set `NTNT_MAX_BODY_SIZE` (bytes, or a `KB`, `MB` or `GB` suffix, e.g. `1MB`) to change the limit, no higher than the largest body the app needs. A larger request never reaches middleware or the handler: `ntnt run` answers `413` with `{"error":"payload_too_large","max_body_size":<bytes>,"message":"..."}`.
+
 ### Response Helpers
 
 ```ntnt

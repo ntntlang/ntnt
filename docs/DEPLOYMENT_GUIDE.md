@@ -577,7 +577,7 @@ sudo systemctl start ntnt-web ntnt-worker
 |----------|---------|-------------|
 | `NTNT_ENV` | `development` | `production` disables hot-reload, detailed errors |
 | `NTNT_TIMEOUT` | `30` | Request timeout in seconds |
-| `NTNT_MAX_BODY_SIZE` | `10MB` | Maximum request body size |
+| `NTNT_MAX_BODY_SIZE` | `10MB` | Maximum request body size, in bytes or with a `KB`, `MB` or `GB` suffix. A larger request gets `413`. |
 | `NTNT_SECURITY_HEADERS` | `true` | Auto security headers (HSTS, X-Frame-Options, etc.) |
 | `NTNT_SSRF_PROTECTION` | `true` (prod) | Block SSRF in `fetch()` |
 | `NTNT_DB_POOL_SIZE` | `5` | Database connections per pool per worker |
