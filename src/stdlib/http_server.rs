@@ -66,18 +66,19 @@ impl Default for SecurityConfig {
     }
 }
 
-/// Parse a size string like "10MB", "1GB", "500KB" into bytes
+/// Parse a size string like "10MB", "1GB", "500KB" into bytes.
+///
+/// A size too large to count is not a size: the multiplication would wrap in
+/// a release build and turn an absurd value into a small limit, or into zero.
 fn parse_size(s: &str) -> Option<usize> {
     let s = s.trim().to_uppercase();
+    let scaled = |num: &str, unit: usize| num.trim().parse::<usize>().ok()?.checked_mul(unit);
     if let Some(num) = s.strip_suffix("GB") {
-        num.trim()
-            .parse::<usize>()
-            .ok()
-            .map(|n| n * 1024 * 1024 * 1024)
+        scaled(num, 1024 * 1024 * 1024)
     } else if let Some(num) = s.strip_suffix("MB") {
-        num.trim().parse::<usize>().ok().map(|n| n * 1024 * 1024)
+        scaled(num, 1024 * 1024)
     } else if let Some(num) = s.strip_suffix("KB") {
-        num.trim().parse::<usize>().ok().map(|n| n * 1024)
+        scaled(num, 1024)
     } else if let Some(num) = s.strip_suffix('B') {
         num.trim().parse::<usize>().ok()
     } else {
@@ -5384,6 +5385,32 @@ mod tests {
             headers.get("cache-control").is_none(),
             "Should not add duplicate lowercase cache-control"
         );
+    }
+
+    #[test]
+    fn test_parse_size_reads_suffixes_and_refuses_what_it_cannot_count() {
+        assert_eq!(parse_size("2048"), Some(2048));
+        assert_eq!(parse_size("2048B"), Some(2048));
+        assert_eq!(parse_size("500KB"), Some(500 * 1024));
+        assert_eq!(parse_size(" 10mb "), Some(10 * 1024 * 1024));
+        assert_eq!(parse_size("1GB"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_size("0"), Some(0));
+        assert_eq!(parse_size("64MiB"), None);
+        assert_eq!(parse_size("1.5GB"), None);
+
+        // The largest count each unit can hold, and one more. Unchecked, the
+        // second of each pair wraps: to zero for these three.
+        let most = usize::MAX;
+        for (suffix, unit) in [
+            ("KB", 1024usize),
+            ("MB", 1024 * 1024),
+            ("GB", 1024 * 1024 * 1024),
+        ] {
+            let fits = most / unit;
+            assert_eq!(parse_size(&format!("{fits}{suffix}")), Some(fits * unit));
+            assert_eq!(parse_size(&format!("{}{suffix}", fits + 1)), None);
+            assert_eq!(parse_size(&format!("{most}{suffix}")), None);
+        }
     }
 
     #[test]
