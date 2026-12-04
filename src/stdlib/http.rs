@@ -3588,7 +3588,7 @@ mod tests {
         opts.remove("headers");
         opts.insert(
             "ignored".into(),
-            Value::Array(vec![Value::Secret(
+            Value::array(vec![Value::Secret(
                 crate::interpreter::SecretValue::new("TEST", "canary").unwrap(),
             )]),
         );

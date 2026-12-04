@@ -496,7 +496,7 @@ fn runtime_session_ssl(url: &str) -> Result<bool, String> {
         &[
             db.clone(),
             Ntnt::String("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()".into()),
-            Ntnt::Array(vec![]),
+            Ntnt::array(vec![]),
         ],
     );
     let _ = runtime("close", &[db]);

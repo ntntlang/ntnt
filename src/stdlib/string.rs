@@ -42,7 +42,7 @@ pub fn init() -> HashMap<String, Value> {
                         .split(delim.as_str())
                         .map(|p| Value::String(p.to_string()))
                         .collect();
-                    Ok(Value::Array(parts))
+                    Ok(Value::array(parts))
                 }
                 _ => Err(IntentError::type_error(
                     "split() requires two strings".to_string(),
@@ -1138,7 +1138,7 @@ pub fn init() -> HashMap<String, Value> {
                             .find_iter(s)
                             .map(|m| Value::String(m.as_str().to_string()))
                             .collect();
-                        Ok(Value::Array(matches))
+                        Ok(Value::array(matches))
                     }
                     Err(e) => Err(IntentError::runtime_error(format!(
                         "Invalid regex pattern: {}",
@@ -1175,7 +1175,7 @@ pub fn init() -> HashMap<String, Value> {
                     Ok(re) => {
                         let parts: Vec<Value> =
                             re.split(s).map(|p| Value::String(p.to_string())).collect();
-                        Ok(Value::Array(parts))
+                        Ok(Value::array(parts))
                     }
                     Err(e) => Err(IntentError::runtime_error(format!(
                         "Invalid regex pattern: {}",
@@ -1224,7 +1224,7 @@ pub fn init() -> HashMap<String, Value> {
                                     )
                                 })
                                 .collect();
-                            Ok(Value::some(Value::Array(groups)))
+                            Ok(Value::some(Value::array(groups)))
                         }
                         None => Ok(Value::none()),
                     },
@@ -1277,10 +1277,10 @@ pub fn init() -> HashMap<String, Value> {
                                         )
                                     })
                                     .collect();
-                                Value::Array(groups)
+                                Value::array(groups)
                             })
                             .collect();
-                        Ok(Value::Array(all_matches))
+                        Ok(Value::array(all_matches))
                     }
                     Err(e) => Err(IntentError::runtime_error(format!(
                         "Invalid regex pattern: {}",
@@ -1445,7 +1445,7 @@ pub fn init() -> HashMap<String, Value> {
                 Value::String(s) => {
                     let chars: Vec<Value> =
                         s.chars().map(|c| Value::String(c.to_string())).collect();
-                    Ok(Value::Array(chars))
+                    Ok(Value::array(chars))
                 }
                 _ => Err(IntentError::type_error(
                     "chars() requires a string".to_string(),
@@ -1474,7 +1474,7 @@ pub fn init() -> HashMap<String, Value> {
                 Value::String(s) => {
                     let lines: Vec<Value> =
                         s.lines().map(|l| Value::String(l.to_string())).collect();
-                    Ok(Value::Array(lines))
+                    Ok(Value::array(lines))
                 }
                 _ => Err(IntentError::type_error(
                     "lines() requires a string".to_string(),
@@ -1505,7 +1505,7 @@ pub fn init() -> HashMap<String, Value> {
                         .split_whitespace()
                         .map(|w| Value::String(w.to_string()))
                         .collect();
-                    Ok(Value::Array(words))
+                    Ok(Value::array(words))
                 }
                 _ => Err(IntentError::type_error(
                     "words() requires a string".to_string(),

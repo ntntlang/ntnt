@@ -270,7 +270,7 @@ fn temporal_postgres_all_query_paths() {
                 match result_ok(pg_query(&db.0, &sql, &params).unwrap()) {
                     Value::Array(mut rows) => {
                         assert_eq!(rows.len(), 1);
-                        assert_true_map(rows.remove(0));
+                        assert_true_map(rows.make_dense().remove(0));
                     }
                     other => panic!("expected rows, got {other:?}"),
                 }

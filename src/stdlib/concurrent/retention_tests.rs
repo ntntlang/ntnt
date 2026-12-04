@@ -108,7 +108,7 @@ fn identifying_handler() -> Value {
 
 #[test]
 fn parallel_children_leave_neither_execution_entries_nor_history() {
-    let Value::Array(results) = concurrent_parallel(&Value::Array(vec![
+    let Value::Array(results) = concurrent_parallel(&Value::array(vec![
         identifying_handler(),
         identifying_handler(),
     ]))

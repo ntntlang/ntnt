@@ -840,7 +840,7 @@ fn ial_value_to_interpreter_value(value: &Value) -> crate::interpreter::Value {
         Value::Null => crate::interpreter::Value::Unit,
         Value::Array(arr) => {
             let items: Vec<_> = arr.iter().map(ial_value_to_interpreter_value).collect();
-            crate::interpreter::Value::Array(items)
+            crate::interpreter::Value::array(items)
         }
         Value::Map(map) => {
             let mut hm = std::collections::HashMap::new();
@@ -851,7 +851,7 @@ fn ial_value_to_interpreter_value(value: &Value) -> crate::interpreter::Value {
         }
         Value::Range(min, max) => {
             // Represent range as an array [min, max]
-            crate::interpreter::Value::Array(vec![
+            crate::interpreter::Value::array(vec![
                 crate::interpreter::Value::Float(*min),
                 crate::interpreter::Value::Float(*max),
             ])

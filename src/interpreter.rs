@@ -20,6 +20,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+mod array;
+#[cfg(test)]
+mod compact_array_tests;
+pub use array::Array;
 mod cycles;
 pub use cycles::Closure;
 mod error_trace;
@@ -71,7 +75,7 @@ pub enum Value {
     Secret(SecretValue),
 
     /// Array value
-    Array(Vec<Value>),
+    Array(Array),
 
     /// Map value
     Map(HashMap<String, Value>),
@@ -198,6 +202,23 @@ pub struct FunctionContract {
 }
 
 impl Value {
+    pub fn array(values: Vec<Value>) -> Self {
+        Self::Array(values.into())
+    }
+
+    /// Construct an ordinary integer array backed by the supplied bytes.
+    pub fn byte_array(bytes: Vec<u8>) -> Self {
+        Self::Array(Array::packed(std::sync::Arc::new(bytes)))
+    }
+
+    /// Borrow the bytes without conversion; dense arrays (even integer arrays) return None.
+    pub fn as_packed_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Array(a) => a.shared_bytes().map(|bytes| bytes.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Create an Option::None value
     pub fn none() -> Self {
         Value::EnumValue {
@@ -298,7 +319,9 @@ impl Value {
     pub fn contains_secret(&self) -> bool {
         match self {
             Value::Secret(_) => true,
-            Value::Array(values) => values.iter().any(Value::contains_secret),
+            Value::Array(values) => values
+                .dense_values()
+                .is_some_and(|v| v.iter().any(Value::contains_secret)),
             Value::Map(values) => values.values().any(Value::contains_secret),
             Value::Struct { fields, .. } => fields.values().any(Value::contains_secret),
             Value::EnumValue { values, .. } => values.iter().any(Value::contains_secret),
@@ -318,8 +341,14 @@ impl fmt::Display for Value {
             Value::String(s) => write!(f, "{}", s),
             Value::Secret(secret) => write!(f, "{}", secret),
             Value::Array(arr) => {
-                let items: Vec<String> = arr.iter().map(|v| v.to_string()).collect();
-                write!(f, "[{}]", items.join(", "))
+                f.write_str("[")?;
+                for (index, value) in arr.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{value}")?;
+                }
+                f.write_str("]")
             }
             Value::Map(map) => {
                 let items: Vec<String> = map.iter().map(|(k, v)| format!("{}: {}", k, v)).collect();
@@ -680,12 +709,12 @@ impl Environment {
         }
     }
 
-    fn append_to_array_binding(&mut self, name: &str, mut items: Vec<Value>) -> bool {
+    fn append_to_array_binding(&mut self, name: &str, items: Vec<Value>) -> bool {
         let scope = self as *const Self as usize;
         if let Some(value) = self.values.get_mut(name) {
             if let Value::Array(arr) = value {
                 let _mutation = cycles::bindings_changed(scope, None, &items);
-                arr.append(&mut items);
+                arr.concat(items.into());
                 true
             } else {
                 false
@@ -1994,10 +2023,7 @@ impl Interpreter {
             CallbackEvent::Message(data) => {
                 let (kind, data) = match data {
                     WsData::Text(text) => ("text", Value::String(text)),
-                    WsData::Binary(bytes) => (
-                        "binary",
-                        Value::Array(bytes.into_iter().map(|b| Value::Int(b.into())).collect()),
-                    ),
+                    WsData::Binary(bytes) => ("binary", Value::byte_array(bytes)),
                 };
                 let mut message = HashMap::new();
                 message.insert("kind".to_string(), Value::String(kind.to_string()));
@@ -2570,7 +2596,8 @@ impl Interpreter {
                     self.loaded_sources.source_less();
                     return;
                 }
-                Value::Array(values) | Value::EnumValue { values, .. } => {
+                Value::Array(values) => pending.extend(values.dense_values().unwrap_or_default()),
+                Value::EnumValue { values, .. } => {
                     pending.extend(values);
                 }
                 Value::Map(values) | Value::Struct { fields: values, .. } => {
@@ -6840,17 +6867,17 @@ impl Interpreter {
                 //   strict    → RuntimeError (halts)
                 //   warn      → [WARN] to stderr, then empty iteration (default)
                 //   forgiving → empty iteration, silently
-                let items_result: Result<Vec<Value>> = match &iterable_value {
-                    Value::Array(arr) => Ok(arr.clone()),
+                let items_result: Result<Array> = match iterable_value {
+                    Value::Array(arr) => Ok(arr),
                     Value::Range {
                         start,
                         end,
                         inclusive,
                     } => {
-                        let end_val = if *inclusive { *end + 1 } else { *end };
-                        Ok((*start..end_val).map(Value::Int).collect())
+                        let end_val = if inclusive { end + 1 } else { end };
+                        Ok((start..end_val).map(Value::Int).collect())
                     }
-                    Value::Map(map) => Ok(map.keys().map(|k| Value::String(k.clone())).collect()),
+                    Value::Map(map) => Ok(map.into_keys().map(Value::String).collect()),
                     // String and non-collection types: behaviour depends on TypeMode.
                     // Use chars() builtin for explicit string character iteration.
                     _ => match get_type_mode() {
@@ -6882,9 +6909,9 @@ impl Interpreter {
                                 &format!("for_in:{}", iterable_value.type_name()),
                                 &msg,
                             );
-                            Ok(vec![])
+                            Ok(Vec::new().into())
                         }
-                        TypeMode::Forgiving => Ok(vec![]),
+                        TypeMode::Forgiving => Ok(Vec::new().into()),
                     },
                 };
                 let items = items_result?;
@@ -7704,7 +7731,7 @@ impl Interpreter {
             Expression::Array(elements) => {
                 let vals: Result<Vec<Value>> =
                     elements.iter().map(|e| self.eval_expression(e)).collect();
-                Ok(Value::Array(vals?))
+                Ok(Value::array(vals?))
             }
 
             Expression::Index { object, index } => {
@@ -8164,7 +8191,7 @@ impl Interpreter {
                                                     length: arr.len(),
                                                 });
                                             }
-                                            arr[index] = val.clone();
+                                            arr.set(index, val.clone());
                                         }
                                         Value::Map(map) => {
                                             let key = match idx_val {
@@ -8203,7 +8230,7 @@ impl Interpreter {
                                                     length: arr.len(),
                                                 });
                                             }
-                                            &mut arr[index]
+                                            &mut arr.make_dense()[index]
                                         }
                                         Value::Map(map) => {
                                             let key = match idx_val {
@@ -8560,7 +8587,7 @@ impl Interpreter {
         match value {
             Value::Array(_) => Ok(value.clone()),
             Value::Map(map) if map.contains_key("_provider") => {
-                Ok(Value::Array(vec![value.clone()]))
+                Ok(Value::array(vec![value.clone()]))
             }
             _ => Err(IntentError::type_error(format!(
                 "enable_auth() providers must be a provider or provider array, got {}",
@@ -9254,7 +9281,7 @@ impl Interpreter {
                             let length = map.len();
                             let pairs = map
                                 .into_iter()
-                                .map(|(k, v)| Value::Array(vec![Value::String(k), v]));
+                                .map(|(k, v)| Value::array(vec![Value::String(k), v]));
                             self.render_template_loop_values(
                                 var,
                                 length,
@@ -9526,7 +9553,7 @@ impl Interpreter {
                     Value::Array(arr) => {
                         let end = end.unwrap_or(arr.len()).min(arr.len());
                         let start = start.min(end);
-                        Ok(Value::Array(arr[start..end].to_vec()))
+                        Ok(Value::Array(arr.slice(start..end)))
                     }
                     Value::String(s) => {
                         let chars: Vec<char> = s.chars().collect();
@@ -9666,7 +9693,7 @@ impl Interpreter {
                     }
                     // Bind rest variable to remaining elements
                     if let Some(rest_name) = rest {
-                        let remaining: Vec<Value> = values[elements.len()..].to_vec();
+                        let remaining = values.slice(elements.len()..values.len());
                         bindings.push((rest_name.clone(), Value::Array(remaining)));
                     }
                     return Ok(Some(bindings));
@@ -11146,8 +11173,7 @@ impl Interpreter {
     ) -> crate::stdlib::http_bridge::BridgeResponse {
         use crate::stdlib::http_bridge::BridgeResponse;
 
-        let method = &request.method;
-        let path = &request.path;
+        let (method, path) = (request.method.clone(), request.path.clone());
 
         // Get request Origin header for CORS
         let request_origin = request.headers.get("origin").cloned();
@@ -11162,7 +11188,7 @@ impl Interpreter {
         }
 
         // Try to find a matching route with typed param validation
-        let route_result = self.server_state.find_route_typed(method, path);
+        let route_result = self.server_state.find_route_typed(&method, &path);
 
         // Handle typed parameter validation failure with 400 Bad Request
         if let crate::stdlib::http_server::RouteMatchResult::TypeMismatch {
@@ -11202,7 +11228,7 @@ impl Interpreter {
             if lib_modules_changed || self.server_state.needs_reload(route_index) {
                 if let Some(source) = self.server_state.get_route_source(route_index).cloned() {
                     if let Some(file_path) = &source.file_path {
-                        match self.reload_route_handler(file_path, method) {
+                        match self.reload_route_handler(file_path, &method) {
                             Ok((new_handler, new_imports)) => {
                                 self.server_state.update_route_handler(
                                     route_index,
@@ -11224,13 +11250,13 @@ impl Interpreter {
             }
 
             // Merge route params with request params
-            let mut full_request = request.clone();
+            let mut full_request = request;
             for (k, v) in route_params {
                 full_request.params.insert(k, v);
             }
 
             // Convert to NTNT Value
-            let req_value = full_request.to_value();
+            let req_value = full_request.into_value();
 
             // The auth guard exempts std/auth's public routes by the handler
             // selected here; it applies to middleware and the handler.
@@ -11801,7 +11827,11 @@ impl Interpreter {
             Value::Bool(b) => StoredValue::Bool(*b),
             Value::String(s) => StoredValue::String(s.clone()),
             Value::Array(arr) => {
-                StoredValue::Array(arr.iter().map(|v| self.value_to_stored(v)).collect())
+                if let Some(bytes) = arr.shared_bytes() {
+                    StoredValue::PackedArray(bytes.clone())
+                } else {
+                    StoredValue::Array(arr.iter().map(|v| self.value_to_stored(v)).collect())
+                }
             }
             Value::Unit => StoredValue::Unit,
             _ => StoredValue::Unit, // Functions and other complex types stored as Unit
@@ -11816,6 +11846,7 @@ impl Interpreter {
             StoredValue::Float(f) => Value::Float(*f),
             StoredValue::Bool(b) => Value::Bool(*b),
             StoredValue::String(s) => Value::String(s.clone()),
+            StoredValue::PackedArray(bytes) => Value::Array(Array::packed(bytes.clone())),
             StoredValue::Array(arr) => {
                 Value::Array(arr.iter().map(|v| self.stored_to_value(v)).collect())
             }
@@ -12284,7 +12315,7 @@ impl Interpreter {
 
             // Array concatenation
             (BinaryOp::Add, Value::Array(mut a), Value::Array(b)) => {
-                a.extend(b);
+                a.concat(b);
                 Ok(Value::Array(a))
             }
 
@@ -12619,6 +12650,9 @@ impl Default for Interpreter {
 
 #[cfg(test)]
 mod fast_path_tests;
+
+#[cfg(test)]
+mod multipart_tests;
 
 mod context_builtins;
 
@@ -12959,7 +12993,7 @@ mod tests {
         let root = Rc::new(RefCell::new(Environment::new()));
         root.borrow_mut().define(
             "rows".to_string(),
-            Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+            Value::array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
         );
 
         let child = Environment::with_parent(Rc::new(RefCell::new(Environment::with_parent(root))));
@@ -12974,7 +13008,7 @@ mod tests {
         let root = Rc::new(RefCell::new(Environment::new()));
         root.borrow_mut().define(
             "rows".to_string(),
-            Value::Array(vec![Value::Int(1), Value::Int(2)]),
+            Value::array(vec![Value::Int(1), Value::Int(2)]),
         );
         let alias = root.borrow().get("rows").unwrap();
         root.borrow_mut().define("alias".to_string(), alias);
@@ -12985,12 +13019,12 @@ mod tests {
         assert!(matches!(
             root.borrow().get("rows"),
             Some(Value::Array(ref values))
-                if matches!(values.as_slice(), [Value::Int(1), Value::Int(2), Value::Int(3)])
+                if matches!(values.to_vec().as_slice(), [Value::Int(1), Value::Int(2), Value::Int(3)])
         ));
         assert!(matches!(
             root.borrow().get("alias"),
             Some(Value::Array(ref values))
-                if matches!(values.as_slice(), [Value::Int(1), Value::Int(2)])
+                if matches!(values.to_vec().as_slice(), [Value::Int(1), Value::Int(2)])
         ));
         assert!(!child.append_to_array_binding("missing", vec![Value::Int(4)]));
     }
@@ -13311,7 +13345,7 @@ mod tests {
         assert!(matches!(result, Err(IntentError::DivisionByZero { .. })));
         assert!(matches!(
             interpreter.environment.borrow().get("rows"),
-            Some(Value::Array(ref values)) if matches!(values.as_slice(), [Value::Int(1)])
+            Some(Value::Array(ref values)) if matches!(values.to_vec().as_slice(), [Value::Int(1)])
         ));
     }
 
@@ -19095,7 +19129,7 @@ page
         );
         map.insert(
             "scopes".to_string(),
-            Value::Array(vec![Value::String("openid".to_string())]),
+            Value::array(vec![Value::String("openid".to_string())]),
         );
         map.insert(
             "user_id_field".to_string(),
@@ -19115,7 +19149,7 @@ page
     #[test]
     fn enable_auth_accepts_provider_array_plus_options() {
         let interp = Interpreter::new();
-        let providers = Value::Array(vec![test_auth_provider("google")]);
+        let providers = Value::array(vec![test_auth_provider("google")]);
         let mut options = HashMap::new();
         options.insert(
             "after_login".to_string(),
@@ -19140,7 +19174,7 @@ page
     #[test]
     fn enable_auth_rejects_unknown_config_keys_with_suggestion() {
         let interp = Interpreter::new();
-        let providers = Value::Array(vec![test_auth_provider("google")]);
+        let providers = Value::array(vec![test_auth_provider("google")]);
         let mut options = HashMap::new();
         options.insert("session_tt".to_string(), Value::Int(3_600));
 
@@ -19156,7 +19190,7 @@ page
     #[test]
     fn enable_auth_rejects_wrong_option_types() {
         let interp = Interpreter::new();
-        let providers = Value::Array(vec![test_auth_provider("google")]);
+        let providers = Value::array(vec![test_auth_provider("google")]);
         let mut options = HashMap::new();
         options.insert(
             "cookie_secure".to_string(),
@@ -19175,7 +19209,7 @@ page
     #[test]
     fn enable_auth_defaults_empty_sqlite_store_path() {
         let interp = Interpreter::new();
-        let providers = Value::Array(vec![test_auth_provider("google")]);
+        let providers = Value::array(vec![test_auth_provider("google")]);
         let mut options = HashMap::new();
         options.insert(
             "session_store".to_string(),
@@ -19197,7 +19231,7 @@ page
     #[test]
     fn enable_auth_accepts_refresh_ttl_in_options() {
         let interp = Interpreter::new();
-        let providers = Value::Array(vec![test_auth_provider("google")]);
+        let providers = Value::array(vec![test_auth_provider("google")]);
         let mut options = HashMap::new();
         options.insert("refresh_ttl".to_string(), Value::Int(86_400 * 30));
 
@@ -19211,11 +19245,11 @@ page
     #[test]
     fn enable_auth_accepts_protected_paths() {
         let interp = Interpreter::new();
-        let providers = Value::Array(vec![test_auth_provider("google")]);
+        let providers = Value::array(vec![test_auth_provider("google")]);
         let mut options = HashMap::new();
         options.insert(
             "protected_paths".to_string(),
-            Value::Array(vec![
+            Value::array(vec![
                 Value::String("/admin/*".to_string()),
                 Value::String("/settings".to_string()),
             ]),
@@ -19253,7 +19287,7 @@ page
             ),
         ]);
         let config = interp
-            .parse_auth_config(&[Value::Array(vec![]), Value::Map(options)])
+            .parse_auth_config(&[Value::array(vec![]), Value::Map(options)])
             .unwrap();
         assert!(config.providers.is_empty());
         assert_eq!(config.session_secret, "s");
@@ -19266,11 +19300,11 @@ page
     fn enable_auth_accepts_preset_forms_in_interpreter_path() {
         let interp = Interpreter::new();
         let preset = interp
-            .parse_auth_config(&[Value::Array(vec![]), Value::String("admin".to_string())])
+            .parse_auth_config(&[Value::array(vec![]), Value::String("admin".to_string())])
             .unwrap();
         let overridden = interp
             .parse_auth_config(&[
-                Value::Array(vec![]),
+                Value::array(vec![]),
                 Value::String("admin".to_string()),
                 Value::Map(HashMap::from([(
                     "cookie_http_only".to_string(),
@@ -19288,7 +19322,7 @@ page
         let interp = Interpreter::new();
         let config = interp
             .parse_auth_config(&[Value::Map(HashMap::from([
-                ("providers".to_string(), Value::Array(vec![])),
+                ("providers".to_string(), Value::array(vec![])),
                 (
                     "cookie_same_site".to_string(),
                     Value::String("lax".to_string()),
@@ -19312,7 +19346,7 @@ page
         let interp = Interpreter::new();
         let err = interp
             .parse_auth_config(&[
-                Value::Array(vec![]),
+                Value::array(vec![]),
                 Value::Map(HashMap::from([(
                     "login_url".to_string(),
                     Value::String("/login".to_string()),
@@ -19325,11 +19359,11 @@ page
     #[test]
     fn enable_auth_rejects_non_string_protected_paths() {
         let interp = Interpreter::new();
-        let providers = Value::Array(vec![test_auth_provider("google")]);
+        let providers = Value::array(vec![test_auth_provider("google")]);
         let mut options = HashMap::new();
         options.insert(
             "protected_paths".to_string(),
-            Value::Array(vec![Value::Int(42)]),
+            Value::array(vec![Value::Int(42)]),
         );
 
         let err = interp

@@ -459,14 +459,13 @@ fn parse_bytes(value: &Value, context: &str) -> Result<Vec<u8>> {
         return Err(type_error(format!("{context} must be an Array<Int>")));
     };
     values
-        .iter()
-        .map(|value| match value {
-            Value::Int(byte) if (0..=255).contains(byte) => Ok(*byte as u8),
-            _ => Err(type_error(format!(
+        .checked_bytes()
+        .map(|bytes| bytes.into_owned())
+        .ok_or_else(|| {
+            type_error(format!(
                 "{context} must contain only byte integers from 0 through 255"
-            ))),
+            ))
         })
-        .collect()
 }
 
 fn parse_stdin(value: Option<&Value>) -> Result<StdinMode> {
@@ -2032,7 +2031,7 @@ mod tests {
     }
 
     fn run_args(program: String, args: Vec<Value>) -> Vec<Value> {
-        vec![Value::String(program), Value::Array(args)]
+        vec![Value::String(program), Value::array(args)]
     }
 
     fn run_args_with_options(
@@ -2042,7 +2041,7 @@ mod tests {
     ) -> Vec<Value> {
         vec![
             Value::String(program),
-            Value::Array(args),
+            Value::array(args),
             Value::Map(options),
         ]
     }

@@ -63,6 +63,7 @@ pub enum StoredValue {
     Bool(bool),
     String(String),
     Array(Vec<StoredValue>),
+    PackedArray(std::sync::Arc<Vec<u8>>),
     Unit,
 }
 
@@ -73,6 +74,7 @@ impl fmt::Display for StoredValue {
             StoredValue::Float(n) => write!(f, "{}", n),
             StoredValue::Bool(b) => write!(f, "{}", b),
             StoredValue::String(s) => write!(f, "\"{}\"", s),
+            StoredValue::PackedArray(bytes) => write!(f, "{bytes:?}"),
             StoredValue::Array(arr) => {
                 let items: Vec<String> = arr.iter().map(|v| v.to_string()).collect();
                 write!(f, "[{}]", items.join(", "))

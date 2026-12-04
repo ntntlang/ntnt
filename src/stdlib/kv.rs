@@ -2137,7 +2137,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
 
                 let key_values: Vec<Value> = keys.into_iter().map(Value::String).collect();
 
-                Ok(Value::ok(Value::Array(key_values)))
+                Ok(Value::ok(Value::array(key_values)))
             },
         },
     );

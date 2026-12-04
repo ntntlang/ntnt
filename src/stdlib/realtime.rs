@@ -1028,7 +1028,7 @@ pub(crate) mod tests {
             ("b", Value::String("line1\nline2 ✓".into())),
             (
                 "a",
-                Value::Array(vec![Value::Int(1), Value::Float(1.5), Value::Unit]),
+                Value::array(vec![Value::Int(1), Value::Float(1.5), Value::Unit]),
             ),
         ]);
         let frame = encode_frame(&value, Some("tick"), Some("7")).unwrap();
@@ -1044,7 +1044,7 @@ pub(crate) mod tests {
     #[test]
     fn secrets_handles_oversize_and_deep_values_are_rejected() {
         let secret = Value::Secret(crate::secret::SecretValue::new("TEST", "s").unwrap());
-        let nested = map(&[("inner", Value::Array(vec![secret]))]);
+        let nested = map(&[("inner", Value::array(vec![secret]))]);
         assert!(encode_frame(&nested, None, None)
             .unwrap_err()
             .contains("Secret"));
@@ -1055,7 +1055,7 @@ pub(crate) mod tests {
             .contains("exceeds"));
         let mut deep = Value::Int(0);
         for _ in 0..=MAX_DEPTH + 1 {
-            deep = Value::Array(vec![deep]);
+            deep = Value::array(vec![deep]);
         }
         assert!(encode_frame(&deep, None, None).is_err());
     }
@@ -1270,9 +1270,9 @@ pub(crate) mod tests {
             .map(|i| (i.to_string(), Value::Int(0)))
             .collect();
         assert!(encode_frame(&Value::Map(wide), None, None).is_err());
-        let long = Value::Array(vec![Value::Int(0); 40_000]);
+        let long = Value::array(vec![Value::Int(0); 40_000]);
         assert!(encode_frame(&long, None, None).is_err());
-        let fits = Value::Array(vec![Value::Int(0); 1000]);
+        let fits = Value::array(vec![Value::Int(0); 1000]);
         assert!(encode_frame(&fits, None, None).is_ok());
     }
 

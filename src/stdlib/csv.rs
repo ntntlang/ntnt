@@ -56,7 +56,7 @@ pub fn init() -> HashMap<String, Value> {
                     .map(|row| Value::Array(row.into_iter().map(Value::String).collect()))
                     .collect();
 
-                Ok(Value::Array(result))
+                Ok(Value::array(result))
             },
         },
     );
@@ -104,7 +104,7 @@ pub fn init() -> HashMap<String, Value> {
                 let rows = parse_csv_string(&csv_string, delimiter)?;
 
                 if rows.is_empty() {
-                    return Ok(Value::Array(vec![]));
+                    return Ok(Value::array(vec![]));
                 }
 
                 let headers = &rows[0];
@@ -122,7 +122,7 @@ pub fn init() -> HashMap<String, Value> {
                     })
                     .collect();
 
-                Ok(Value::Array(result))
+                Ok(Value::array(result))
             },
         },
     );

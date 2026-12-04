@@ -2752,7 +2752,7 @@ pub fn init() -> HashMap<String, Value> {
                                     Value::Map(map)
                                 })
                                 .collect();
-                            Ok(make_ok(Value::Array(session_values)))
+                            Ok(make_ok(Value::array(session_values)))
                         }
                         Err(e) => Ok(make_err(Value::String(e))),
                     }
@@ -10239,7 +10239,7 @@ mod tests {
                             ("theme".to_string(), Value::String("light".to_string())),
                             (
                                 "group_ids".to_string(),
-                                Value::Array(vec![Value::String("admins".to_string())]),
+                                Value::array(vec![Value::String("admins".to_string())]),
                             ),
                         ])),
                     )])),
@@ -10706,7 +10706,7 @@ mod tests {
                     "data".to_string(),
                     Value::Map(HashMap::from([(
                         "group_ids".to_string(),
-                        Value::Array(vec![Value::String("admins".to_string())]),
+                        Value::array(vec![Value::String("admins".to_string())]),
                     )])),
                 ),
             ])),
@@ -10770,7 +10770,7 @@ mod tests {
         }
         match has_group(&[
             session_to_value(&session),
-            Value::Array(vec![
+            Value::array(vec![
                 Value::String("operators".to_string()),
                 Value::String("billing".to_string()),
             ]),
@@ -10785,7 +10785,7 @@ mod tests {
             "data".to_string(),
             Value::Map(HashMap::from([(
                 "group_ids".to_string(),
-                Value::Array(vec![Value::String("admins".to_string())]),
+                Value::array(vec![Value::String("admins".to_string())]),
             )])),
         )]);
         let err = has_group(&[
@@ -11784,7 +11784,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::String("admin".to_string()),
         ])
         .expect("enable_auth should accept preset string");
@@ -11806,7 +11806,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::String("consumer".to_string()),
             Value::Map(HashMap::from([
                 ("session_ttl".to_string(), Value::Int(7200)),
@@ -11837,7 +11837,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::String("wizard-mode".to_string()),
         ])
         .expect_err("enable_auth should reject unknown preset");
@@ -11854,7 +11854,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([
                 ("sliding_sessions".to_string(), Value::Bool(true)),
                 ("refresh_throttle".to_string(), Value::Int(120)),
@@ -11881,7 +11881,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "sliding_sessions".to_string(),
                 Value::String("yes".to_string()),
@@ -11892,7 +11892,7 @@ mod tests {
 
         let provider = github_test_provider_value();
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "cookie_http_only".to_string(),
                 Value::String("yes".to_string()),
@@ -11912,7 +11912,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "refresh_throttle".to_string(),
                 Value::Int(-1),
@@ -11932,7 +11932,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "max_session_ttl".to_string(),
                 Value::Int(0),
@@ -11952,7 +11952,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "max_session_ttl".to_string(),
                 Value::EnumValue {

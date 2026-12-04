@@ -272,6 +272,9 @@ impl SerializedValue {
         }
         match self {
             Self::String(value) => value.capacity(),
+            Self::PackedArray(bytes) => bytes
+                .capacity()
+                .saturating_add(std::mem::size_of::<Vec<u8>>() + 2 * std::mem::size_of::<usize>()),
             Self::Array(values) => array(values),
             Self::Map(fields) => map(fields),
             Self::Struct { name, fields } => name.capacity().saturating_add(map(fields)),

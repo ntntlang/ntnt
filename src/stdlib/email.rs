@@ -495,7 +495,7 @@ pub fn init() -> HashMap<String, Value> {
                     };
                     results.push(result);
                 }
-                Ok(Value::ok(Value::Array(results)))
+                Ok(Value::ok(Value::array(results)))
             },
         },
     );
@@ -592,7 +592,7 @@ mod tests {
         let (message, id) = build_message(
             &config,
             &map(vec![
-                ("to", Value::Array(vec![s("a@b.co"), s("c@d.co")])),
+                ("to", Value::array(vec![s("a@b.co"), s("c@d.co")])),
                 ("cc", s("cc@b.co")),
                 ("reply_to", s("reply@b.co")),
                 ("subject", s("Hello")),

@@ -268,7 +268,7 @@ fn ordinary_host_data_and_file_backed_calls_keep_their_source_snapshot() {
     let mut interpreter = Interpreter::new();
     run(&mut interpreter, &root);
     let before = interpreter.source_snapshot().unwrap();
-    interpreter.define_variable("data".into(), Value::Array(vec![Value::Int(1)]));
+    interpreter.define_variable("data".into(), Value::array(vec![Value::Int(1)]));
     interpreter.define_global("other".into(), Value::ok(Value::Int(2)));
     assert!(matches!(
         interpreter.get_global("answer").unwrap(),
