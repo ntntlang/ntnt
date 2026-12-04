@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- `on_error` now handles route errors on secondary HTTP workers as well as the primary (#496).
 - `ntnt run`: the HTTP server applies `NTNT_MAX_BODY_SIZE`. It used a fixed
   10 MB limit whatever the setting said. A request over the limit gets `413`
   with a JSON body instead of a `400` HTML page. A value that was being

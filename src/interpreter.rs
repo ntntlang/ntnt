@@ -1115,8 +1115,8 @@ pub enum ExecutionMode {
     Normal,
     /// Hot-reload mode - skip listen(), re-register routes
     HotReload,
-    /// Worker mode - skip listen(), on_shutdown(), on_error() but keep route registrations
-    /// Used when spawning worker interpreters that process requests from the shared channel
+    /// Worker bootstrap - replay app setup without binding a listener or running shutdown hooks.
+    /// Used by both secondary HTTP workers and job/CLI interpreters.
     Worker,
     /// Job mode - only job-related functions run; HTTP server functions are skipped
     Job,
@@ -1166,6 +1166,13 @@ impl ExecutionMode {
     }
 }
 
+/// Only secondary HTTP workers enter these phases; job bootstrap also uses Worker mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpWorkerPhase {
+    Setup,
+    Serving,
+}
+
 /// Accepted argument count range for a server action.
 struct AritySpec {
     min: usize,
@@ -1191,7 +1198,7 @@ impl AritySpec {
 /// 2. Otherwise → call `handler(self, args)`
 ///
 /// `requires: None` means the handler itself decides based on execution mode
-/// (used for listen/on_shutdown/on_error which must skip in Worker/HotReload/Job/UnitTest).
+/// (e.g. listen, on_shutdown and on_error have different lifecycle rules).
 struct ServerAction {
     requires: Option<RuntimeCapability>,
     arity: AritySpec,
@@ -1309,10 +1316,7 @@ pub struct Interpreter {
     request_timeout_secs: u64,
     /// Execution mode controls how server-related functions behave
     execution_mode: ExecutionMode,
-    /// Secondary HTTP request phase adds only task/scheduling/job-enqueue
-    /// capabilities (worker 0 already has them in Normal mode); Worker mode
-    /// continues to suppress server lifecycle actions and bootstrap effects.
-    http_worker_request_tasks: bool,
+    http_worker_phase: Option<HttpWorkerPhase>,
     /// Lib modules for file-based routing (stored for hot-reload)
     lib_modules: HashMap<String, HashMap<String, Value>>,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
@@ -1615,7 +1619,7 @@ impl Interpreter {
             imported_files: HashMap::new(),
             request_timeout_secs: 30,
             execution_mode: ExecutionMode::Normal,
-            http_worker_request_tasks: false,
+            http_worker_phase: None,
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
             lib_module_files: HashMap::new(),
@@ -1692,13 +1696,13 @@ impl Interpreter {
     /// Set the execution mode for the interpreter
     pub fn set_execution_mode(&mut self, mode: ExecutionMode) {
         self.execution_mode = mode;
-        self.http_worker_request_tasks = false;
+        self.http_worker_phase = None;
     }
 
     fn has_runtime_capability(&self, cap: RuntimeCapability) -> bool {
         self.execution_mode.has(cap)
             || (self.execution_mode == ExecutionMode::Worker
-                && self.http_worker_request_tasks
+                && self.http_worker_phase == Some(HttpWorkerPhase::Serving)
                 && matches!(
                     cap,
                     RuntimeCapability::TaskSpawning
@@ -2240,8 +2244,12 @@ impl Interpreter {
     }
 
     fn sa_on_error(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        // on_error() is a no-op outside Normal mode (no server to handle errors for)
-        if !matches!(interp.execution_mode, ExecutionMode::Normal) {
+        // A secondary worker replays past listen(), where the primary would
+        // already be serving. Only replay registrations made before that point.
+        let replay = interp.execution_mode == ExecutionMode::Worker
+            && interp.http_worker_phase == Some(HttpWorkerPhase::Setup)
+            && interp.listen_source.is_none();
+        if interp.execution_mode != ExecutionMode::Normal && !replay {
             return Ok(Value::Unit);
         }
         let handler = interp.eval_expression(&args[0])?;
@@ -11511,6 +11519,7 @@ impl Interpreter {
         // Create a new interpreter in Worker mode
         let mut interpreter = Interpreter::new();
         interpreter.set_execution_mode(ExecutionMode::Worker);
+        interpreter.http_worker_phase = Some(HttpWorkerPhase::Setup);
         interpreter.server_state.hot_reload = false; // Workers don't hot-reload
         interpreter.set_current_file(source_file);
 
@@ -11522,7 +11531,7 @@ impl Interpreter {
 
         // Worker mode suppresses once-only side effects during initialization.
         // Requests need task APIs, not Normal-mode server lifecycle authority.
-        interpreter.http_worker_request_tasks = true;
+        interpreter.http_worker_phase = Some(HttpWorkerPhase::Serving);
 
         // Realtime workers report the source they loaded where setup reached
         // listen. After startup, a restarted worker that loaded different
@@ -17076,7 +17085,7 @@ c")
                 ExecutionMode::Worker.has(*cap)
             );
         }
-        interpreter.http_worker_request_tasks = true;
+        interpreter.http_worker_phase = Some(HttpWorkerPhase::Serving);
         for cap in ExecutionMode::Normal.capabilities() {
             assert_eq!(
                 interpreter.has_runtime_capability(*cap),
@@ -17091,7 +17100,7 @@ c")
             );
         }
         interpreter.set_execution_mode(ExecutionMode::Worker);
-        assert!(!interpreter.http_worker_request_tasks);
+        assert_eq!(interpreter.http_worker_phase, None);
         assert!(!interpreter.has_runtime_capability(RuntimeCapability::TaskSpawning));
         assert!(!interpreter.has_runtime_capability(RuntimeCapability::JobEnqueue));
         for mode in [
@@ -17101,7 +17110,7 @@ c")
             ExecutionMode::HotReload,
         ] {
             interpreter.set_execution_mode(mode);
-            interpreter.http_worker_request_tasks = true;
+            interpreter.http_worker_phase = Some(HttpWorkerPhase::Serving);
             for cap in ExecutionMode::Normal.capabilities() {
                 assert_eq!(interpreter.has_runtime_capability(*cap), mode.has(*cap));
             }
@@ -17146,13 +17155,12 @@ c")
         }
     }
 
-    fn worker_get(
+    fn enqueue_worker_get(
         tx: &flume::Sender<crate::stdlib::http_bridge::HandlerRequest>,
         path: &str,
-        timeout: std::time::Duration,
-    ) -> Option<crate::stdlib::http_bridge::BridgeResponse> {
+    ) -> tokio::sync::oneshot::Receiver<crate::stdlib::http_bridge::BridgeResponse> {
         use crate::stdlib::http_bridge::{BridgeRequest, HandlerRequest};
-        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         tx.send(HandlerRequest {
             request: BridgeRequest {
                 method: "GET".into(),
@@ -17173,6 +17181,15 @@ c")
             reply_tx,
         })
         .unwrap();
+        reply_rx
+    }
+
+    fn worker_get(
+        tx: &flume::Sender<crate::stdlib::http_bridge::HandlerRequest>,
+        path: &str,
+        timeout: std::time::Duration,
+    ) -> Option<crate::stdlib::http_bridge::BridgeResponse> {
+        let mut reply_rx = enqueue_worker_get(tx, path);
         let deadline = std::time::Instant::now() + timeout;
         loop {
             match reply_rx.try_recv() {
@@ -18242,6 +18259,54 @@ page
     }
 
     // === on_error global error handler ===
+
+    #[test]
+    fn secondary_http_worker_uses_its_startup_on_error_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.tnt");
+        std::fs::write(
+            &path,
+            r#"
+            import { status } from "std/http/server"
+            let prefix = "handled:"
+            on_error(fn(req, message) { status(503, prefix + req.path) })
+            get("/boom", fn(req) { unwrap(None) })
+            listen(0)
+            // The primary blocks in listen; this is not part of serving setup.
+            on_error(assert(false))
+        "#,
+        )
+        .unwrap();
+
+        let (tx, rx) = flume::unbounded();
+        let reply = enqueue_worker_get(&tx, "/boom");
+        drop(tx);
+        let exit = Interpreter::run_worker(
+            1,
+            rx,
+            None,
+            path.to_str().unwrap(),
+            &mut None,
+            &Default::default(),
+        );
+        assert_eq!(exit, WorkerExit::Shutdown);
+        let response = reply.blocking_recv().unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.body, "handled:/boom");
+    }
+
+    #[test]
+    fn on_error_skips_argument_outside_http_worker_startup_or_normal_mode() {
+        for mode in [
+            ExecutionMode::Worker,
+            ExecutionMode::Job,
+            ExecutionMode::UnitTest,
+            ExecutionMode::HotReload,
+        ] {
+            let result = eval_in_mode("on_error(assert(false))", mode).unwrap();
+            assert!(matches!(result, Value::Unit), "{mode:?}");
+        }
+    }
 
     #[test]
     fn test_on_error_registers_without_error() {
