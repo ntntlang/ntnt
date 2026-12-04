@@ -5302,6 +5302,149 @@ match encrypted {
 }
 
 #[test]
+fn oauth_validate_requires_trusted_configuration() {
+    let (out, err, status) = run_ntnt_code(
+        r#"
+import { oauth_validate } from "std/auth"
+print(match oauth_validate("", map { "issuer": "urn:issuer", "audience": "service" }) {
+    Ok(_) => "unexpected success"
+    Err(reason) => reason
+})
+"#,
+    );
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("public_key"), "{out}");
+}
+
+#[test]
+fn oauth_validate_checks_the_signature_type_and_recipient_before_returning_claims() {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use serde_json::json;
+
+    let issuer = rcgen::KeyPair::generate().unwrap();
+    let signing = EncodingKey::from_ec_der(&issuer.serialize_der());
+    let public = issuer.public_key_pem();
+    let other_public = rcgen::KeyPair::generate().unwrap().public_key_pem();
+    let claims = json!({"iss":"urn:test:issuer", "aud":["orders","stock"], "exp":i64::MAX, "sub":"fixture-user"});
+    let mut header = Header::new(Algorithm::ES256);
+    header.typ = Some("at+jwt".to_owned());
+    let sign = |h: &Header, c: &serde_json::Value| encode(h, c, &signing).unwrap();
+    let valid = sign(&header, &claims);
+    // All tokens are routine issuer-signed synthetic fixtures. Change just one
+    // trust input or claim at a time; no external issuer or network is involved.
+    let mut script = String::from(
+        r#"
+import { oauth_validate } from "std/auth"
+fn check(token, pem, issuer, audience, algorithm) {
+    let options = map { "public_key": pem, "issuer": issuer, "audience": audience, "algorithm": algorithm }
+    return match oauth_validate(token, options) {
+        Ok(claims) => claims.sub
+        Err(_) => "rejected"
+    }
+}
+"#,
+    );
+    let mut expected = Vec::new();
+    let mut case = |token: &str, pem: &str, iss: &str, aud: &str, alg: &str, outcome| {
+        script.push_str(&format!(
+            "print(check({}, {}, {}, {}, {}))\n",
+            json!(token),
+            json!(pem),
+            json!(iss),
+            json!(aud),
+            json!(alg)
+        ));
+        expected.push(outcome);
+    };
+    case(
+        &valid,
+        &public,
+        "urn:test:issuer",
+        "orders",
+        "ES256",
+        "fixture-user",
+    );
+    case(
+        &format!("Bearer {valid}"),
+        &public,
+        "urn:test:issuer",
+        "stock",
+        "ES256",
+        "fixture-user",
+    );
+    case(
+        &valid,
+        &other_public,
+        "urn:test:issuer",
+        "orders",
+        "ES256",
+        "rejected",
+    );
+    case(
+        &valid,
+        &public,
+        "urn:test:other",
+        "orders",
+        "ES256",
+        "rejected",
+    );
+    case(
+        &valid,
+        &public,
+        "urn:test:issuer",
+        "other",
+        "ES256",
+        "rejected",
+    );
+    case(
+        &valid,
+        &public,
+        "urn:test:issuer",
+        "orders",
+        "ES384",
+        "rejected",
+    );
+    case(
+        &valid,
+        &public,
+        "urn:test:issuer",
+        "orders",
+        "HS256",
+        "rejected",
+    );
+    let mut not_access = header.clone();
+    not_access.typ = Some("JWT".to_owned());
+    case(
+        &sign(&not_access, &claims),
+        &public,
+        "urn:test:issuer",
+        "orders",
+        "ES256",
+        "rejected",
+    );
+    for (field, value) in [
+        ("exp", json!(1)),
+        ("exp", json!(null)),
+        ("nbf", json!(i64::MAX)),
+        ("iss", json!(["urn:test:issuer"])),
+    ] {
+        let mut different = claims.clone();
+        different[field] = value;
+        case(
+            &sign(&header, &different),
+            &public,
+            "urn:test:issuer",
+            "orders",
+            "ES256",
+            "rejected",
+        );
+    }
+    let (out, err, status) = run_ntnt_code(&script);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out.trim().lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn test_auth_jwt_backend_roundtrip_rejects_wrong_secret_and_expiration() {
     let code = r#"
 import { jwt_sign, jwt_verify } from "std/auth"

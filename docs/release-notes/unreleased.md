@@ -1,5 +1,9 @@
 # Unreleased
 
+## OAuth bearer-token validation
+
+`std/auth.oauth_validate()` now requires the trusted issuer, API audience, issuer public key (`public_key`, PEM), and expected signing `algorithm`. Existing calls with only issuer and audience return `Err`; configure trust before upgrading. The helper verifies signed JWT access tokens marked `at+jwt` or `application/at+jwt`, including expiration and optional not-before time. For other token profiles, use the provider’s authenticated HTTPS introspection endpoint and check `active`, the audience, and the permissions your API requires. Use `jwt_decode()` only to inspect untrusted claims, never to authorize a request.
+
 ## Adopting existing migration histories
 
 `plan --adopt-through` compares the release you are taking over, not temporary schemas repaired before that point. Intentional comment-only files retain their place in history. PostgreSQL now compares materialized views without refreshing or reading them. Follow the [runner handoff](../DATABASE_MIGRATIONS.md#taking-over-from-another-migration-runner) to keep an old ledger without inventing applied entries. Pending SQL still needs its own approved plan. On SQLite the existing `sqlite_rebuild` sidecar now supports rebuilding a table and adding a related table in the same migration, without giving up row-count or foreign-key checks.

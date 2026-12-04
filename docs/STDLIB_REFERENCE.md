@@ -2014,7 +2014,7 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 | [`oauth_m2m`](#oauth_m2m) | Get an access token using client credentials grant (M2M authentication). |
 | [`oauth_refresh`](#oauth_refresh) | Refresh the access token for the current session. |
 | [`oauth_start`](#oauth_start) | Generate an OAuth authorization URL for manual flow control. |
-| [`oauth_validate`](#oauth_validate) | Validate an incoming bearer token (for APIs acting as resource servers). |
+| [`oauth_validate`](#oauth_validate) | Verify an issuer-signed JWT access token locally. No key is taken from the token or fetched over the network. |
 | [`require_auth`](#require_auth) | Protect routes with the configured auth session. |
 | [`reset_totp`](#reset_totp) | Clear a local user's pending or confirmed TOTP enrollment. |
 | [`rotate_session`](#rotate_session) | Rotate the current session ID and attach the new auth cookie to a response. |
@@ -3275,24 +3275,27 @@ oauth_start(github, "https://myapp.com/callback")  // => Ok("https://github.com/
 oauth_validate(token: String, options: Map) -> Result<Map, String>
 ```
 
-Validate an incoming bearer token (for APIs acting as resource servers).
-
-Decodes and validates the token claims without calling the provider. For full validation, use oauth_introspect().
+Verify an issuer-signed JWT access token locally. No key is taken from the token or fetched over the network.
 
 **Parameters:**
 
-- `token` — The bearer token to validate
-- `options` — Map with issuer, audience for validation
+- `token` — An at+jwt or application/at+jwt access token, optionally preceded by Bearer
+- `options` — Trusted application settings: issuer, audience, public_key (PEM), and algorithm (RS256/384/512, PS256/384/512, ES256/384, or EdDSA)
 
-**Returns:** Result containing token claims or error
+**Returns:** Verified claims for this issuer and API audience. Check scopes and permissions separately.
 
 **Examples:**
 
 ```ntnt
-oauth_validate(token, map { "issuer": "https://...", "audience": "my-api" })  // Validate bearer token
+oauth_validate(token, trusted_options)  // Verify an access token using the configured issuer key
+oauth_validate(bearer_header, map { "issuer": issuer, "audience": "orders", "algorithm": "RS256", "public_key": issuer_pem })  // Verify the Authorization header for the orders API
 ```
 
-**See also:** `oauth_introspect`, `jwt_verify`
+**Errors:**
+
+- **Err**: Missing verification settings or invalid access token — *Fix: Configure trusted issuer, audience, public_key and algorithm; do not authorize a request on Err*
+
+**See also:** `jwt_decode`, `oauth_introspect`
 
 *Since v0.3.11*
 
