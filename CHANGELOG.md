@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+No changes recorded since 0.6.6.
+
+## 0.6.6
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.6.md).
+
+### Security
+
+- OAuth bearer-token validation now requires the trusted issuer's public key and expected signing algorithm, in addition to issuer and audience. Update callers before upgrading.
+- Multipart request and file bytes use compact storage without changing their integer-array APIs or lowering the default HTTP body-size limit.
+
 ### Added
 
 - New PostgreSQL and SQLite migration plans make elapsed-work limits opt-in on scratch and target. Old approved plans keep their original limits.

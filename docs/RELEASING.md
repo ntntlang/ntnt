@@ -27,6 +27,11 @@ The release job remains tag-push-only: PR builds can upload test artifacts but
 cannot publish a release. After tagging, verify the release body, binary versions,
 expected assets and checksums rather than treating a pushed tag as a finished release.
 
+For a security release, check each draft advisory’s affected range against the
+published tags. Do not mark a development build or an affected release as fixed.
+Once the fixed binaries are published and verified, set the first
+patched release and verify the metadata before publishing the advisory.
+
 When release preparation changes `docs/AI_AGENT_GUIDE.md`, rebuild the binary and run
 `ntnt learn codex` followed by `ntnt learn --check` in an empty temporary directory.
 Check the generated `.agents/skills/ntnt/SKILL.md` for the new guidance: the CLI
