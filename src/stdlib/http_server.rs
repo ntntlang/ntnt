@@ -3576,12 +3576,17 @@ pub fn start_server_with_timeout(
 /// Read request body and create request Value
 /// Enforces the configured max body size limit (NTNT_MAX_BODY_SIZE, default 10MB)
 pub fn process_request(
-    mut request: tiny_http::Request,
+    request: tiny_http::Request,
     params: HashMap<String, String>,
 ) -> Result<(Value, tiny_http::Request)> {
-    let config = get_security_config();
-    let max_size = config.max_body_size;
+    process_request_with_limit(request, params, get_security_config().max_body_size)
+}
 
+fn process_request_with_limit(
+    mut request: tiny_http::Request,
+    params: HashMap<String, String>,
+    max_size: usize,
+) -> Result<(Value, tiny_http::Request)> {
     // Check Content-Length header first for early rejection
     if let Some(content_length) = request
         .headers()
@@ -3602,7 +3607,9 @@ pub fn process_request(
     // multipart/file uploads; expose a best-effort String body for text routes.
     use std::io::Read;
     let mut body_bytes = Vec::new();
-    let mut limited_reader = request.as_reader().take((max_size + 1) as u64);
+    let mut limited_reader = request
+        .as_reader()
+        .take((max_size as u64).saturating_add(1));
 
     match limited_reader.read_to_end(&mut body_bytes) {
         Ok(n) => {
@@ -5385,6 +5392,17 @@ mod tests {
             headers.get("cache-control").is_none(),
             "Should not add duplicate lowercase cache-control"
         );
+    }
+
+    #[test]
+    fn sync_body_reader_preserves_a_small_body_at_the_largest_valid_limit() {
+        let req = tiny_http::TestRequest::new().with_body("ok");
+        let (value, _) =
+            process_request_with_limit(req.into(), HashMap::new(), usize::MAX).unwrap();
+        let Value::Map(map) = value else {
+            panic!("expected request map")
+        };
+        assert_eq!(get_map_string(&map, "body"), "ok");
     }
 
     #[test]
