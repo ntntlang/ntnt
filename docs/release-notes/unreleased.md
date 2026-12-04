@@ -86,5 +86,29 @@ all 1,024 in 97 seconds using the old saved plan. It still checks the live
 schema before and after each migration, so it still detects changes made by
 another connection between commits. More complex histories can still time out.
 
+## HTTP request body limit
+
+`NTNT_MAX_BODY_SIZE` now changes the limit under `ntnt run`. The server used
+to stop at 10 MB whatever the setting said, so raising it did nothing, and a
+larger upload or JSON body failed with a `400` HTML error page.
+
+A request over the limit now gets `413` with a JSON body, and the server logs
+a `[WARN]` line that names the setting:
+
+```json
+{"error":"payload_too_large","max_body_size":10485760,"message":"Request body too large: 11104419 bytes exceeds limit of 10485760 bytes"}
+```
+
+Check the value your deployment already sets before you upgrade, because it
+starts to apply. A value below 10MB lowers the limit, and a value above 10MB
+raises it: a body is held in memory while its request is handled, so make sure
+the server has room for the limit you set. A value that is not a
+size in the accepted form, such as `64MiB` or `1.5GB`, is still ignored and
+leaves the 10MB default. A client that looked for `400` on an oversized upload
+should look for `413`. The
+[runtime reference](../RUNTIME_REFERENCE.md#environment-variables) lists the
+accepted forms and says what a client sees when it sends far more than the
+limit.
+
 See [NTNT v0.6.5](v0.6.5.md) for the latest release announcement and upgrade
 guidance.

@@ -459,12 +459,117 @@ pub struct AppState {
     pub csp_header: Option<(String, String)>,
 }
 
-/// Convert Axum request to BridgeRequest
+/// A request body over the configured limit (`NTNT_MAX_BODY_SIZE`).
+#[derive(Debug, PartialEq)]
+struct BodyTooLarge {
+    limit: usize,
+    /// The length the request declared, when that alone was over the limit.
+    declared: Option<u64>,
+}
+
+/// Why a request body could not be read.
+#[derive(Debug)]
+enum BodyReadError {
+    TooLarge(BodyTooLarge),
+    Failed(IntentError),
+}
+
+/// Read a request body, refusing one over `limit` bytes.
+///
+/// hyper closes a connection whose request body was left unread, and a client
+/// that is still sending then gets a broken connection instead of the 413. So
+/// a refused body of at most twice the limit is read to its end and
+/// discarded. A larger one is refused where it stands: unread if its length
+/// was declared, otherwise once twice the limit has been read.
+///
+/// `expects_continue` says the client sent `Expect: 100-continue`: it is
+/// waiting for the answer before it sends the body, so a declared length over
+/// the limit is refused unread, and hyper never sends the `100 Continue`.
+///
+/// Memory follows the data received. A body that arrives in pieces is
+/// gathered into one buffer, so what is held depends on the body's size and
+/// not on how it was split. Nothing is allocated from the limit or from a
+/// declared length, and a refused body is not kept.
+async fn read_limited_body(
+    body: Body,
+    limit: usize,
+    expects_continue: bool,
+) -> std::result::Result<axum::body::Bytes, BodyReadError> {
+    use axum::body::HttpBody as _;
+    use futures_util::StreamExt as _;
+
+    let max_read = (limit as u64).saturating_mul(2);
+    // hyper reports a Content-Length as the body's exact size, so the lower
+    // bound is the declared length. A chunked body reports none.
+    let declared = body.size_hint().lower();
+    let mut refused = None;
+    if declared > limit as u64 {
+        let too_large = BodyTooLarge {
+            limit,
+            declared: Some(declared),
+        };
+        if declared > max_read || expects_continue {
+            return Err(BodyReadError::TooLarge(too_large));
+        }
+        refused = Some(too_large);
+    }
+
+    // The usual small body arrives as one chunk and is passed on as it is.
+    // Further chunks are copied into `rest`: a list of chunks would cost a
+    // handle for each, which for a body sent in tiny chunks is many times
+    // the body.
+    let mut only: Option<axum::body::Bytes> = None;
+    let mut rest: Vec<u8> = Vec::new();
+    let mut read = 0u64;
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            // Already refused: a client that gave up does not change the answer.
+            Err(_) if refused.is_some() => break,
+            Err(e) => {
+                return Err(BodyReadError::Failed(IntentError::runtime_error(format!(
+                    "Failed to read body: {}",
+                    e
+                ))))
+            }
+        };
+        read = read.saturating_add(chunk.len() as u64);
+        if refused.is_none() && read > limit as u64 {
+            refused = Some(BodyTooLarge {
+                limit,
+                declared: None,
+            });
+            only = None;
+            rest = Vec::new();
+        }
+        if refused.is_none() {
+            match only.take() {
+                None if rest.is_empty() => only = Some(chunk),
+                first => {
+                    if let Some(first) = first {
+                        rest.extend_from_slice(&first);
+                    }
+                    rest.extend_from_slice(&chunk);
+                }
+            }
+        } else if read > max_read {
+            break;
+        }
+    }
+    match refused {
+        Some(too_large) => Err(BodyReadError::TooLarge(too_large)),
+        None => Ok(only.unwrap_or_else(|| rest.into())),
+    }
+}
+
+/// Convert Axum request to BridgeRequest. The body is read up to the
+/// configured maximum body size.
 async fn axum_to_bridge_request(
     req: Request<Body>,
     params: HashMap<String, String>,
     peer_addr: SocketAddr,
-) -> Result<BridgeRequest> {
+) -> std::result::Result<BridgeRequest, BodyReadError> {
     let method = req.method().to_string();
     let uri = req.uri();
     let path = uri.path().to_string();
@@ -508,9 +613,14 @@ async fn axum_to_bridge_request(
     });
 
     // Read body
-    let body_bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024)
-        .await
-        .map_err(|e| IntentError::runtime_error(format!("Failed to read body: {}", e)))?;
+    let max_body_size = super::http_server::get_security_config().max_body_size;
+    let expects_continue = req
+        .headers()
+        .get(axum::http::header::EXPECT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().eq_ignore_ascii_case("100-continue"))
+        .unwrap_or(false);
+    let body_bytes = read_limited_body(req.into_body(), max_body_size, expects_continue).await?;
     let is_multipart = headers
         .get("content-type")
         .map(|content_type| {
@@ -984,7 +1094,10 @@ async fn dispatch_dynamic(
                 )
             }
         },
-        Err(e) => {
+        Err(BodyReadError::TooLarge(too_large)) => {
+            body_too_large_response(&too_large, method.as_ref(), path, csp_ref)
+        }
+        Err(BodyReadError::Failed(e)) => {
             let error_msg = format!("{}", e);
             eprintln!(
                 "[ERROR] {} {} | request parse | {}",
@@ -1052,6 +1165,48 @@ fn too_many_requests_response(
         .unwrap_or_else(|_| Response::new(Body::empty()));
     add_rate_headers(&mut response, d);
     // Same protection headers (CSP, HSTS in production, ...) as other responses.
+    apply_async_security_headers(&mut response, csp);
+    response
+}
+
+/// 413 for a body over `NTNT_MAX_BODY_SIZE`, as JSON. The refusal is logged
+/// with the setting's name: the request never reaches the application, so
+/// this line is the only trace of it.
+fn body_too_large_response(
+    too_large: &BodyTooLarge,
+    method: &str,
+    path: &str,
+    csp: Option<(&str, &str)>,
+) -> Response<Body> {
+    let message = match too_large.declared {
+        Some(declared) => format!(
+            "Request body too large: {} bytes exceeds limit of {} bytes",
+            declared, too_large.limit
+        ),
+        None => format!(
+            "Request body too large: exceeds limit of {} bytes",
+            too_large.limit
+        ),
+    };
+    eprintln!(
+        "[WARN] {} {} | {}. Configure with NTNT_MAX_BODY_SIZE environment variable.",
+        method, path, message
+    );
+    let body = serde_json::json!({
+        "error": "payload_too_large",
+        "message": message,
+        "max_body_size": too_large.limit,
+    })
+    .to_string();
+    let mut response = Response::builder()
+        .status(StatusCode::PAYLOAD_TOO_LARGE)
+        .header("content-type", "application/json")
+        // Past twice the limit the body is left unread, and hyper then closes
+        // the connection without saying so. Say so, and close in every case.
+        .header("connection", "close")
+        .header("server", "ntnt-async")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
     apply_async_security_headers(&mut response, csp);
     response
 }
@@ -1213,7 +1368,10 @@ async fn handle_request(
                         )
                     }
                 },
-                Err(e) => {
+                Err(BodyReadError::TooLarge(too_large)) => {
+                    body_too_large_response(&too_large, method.as_ref(), &path, csp_ref)
+                }
+                Err(BodyReadError::Failed(e)) => {
                     let error_msg = format!("{}", e);
                     eprintln!(
                         "[ERROR] {} {} | fallback request parse | {}",
@@ -2056,5 +2214,207 @@ mod tests {
             ..CorsConfig::default()
         };
         let _layer = cors_layer_from_config(&config);
+    }
+
+    /// A request body that arrives as `chunks` and counts the chunks taken. It
+    /// declares a length the way hyper does for a Content-Length, or none, as
+    /// for a chunked body.
+    struct TestBody {
+        chunks: std::collections::VecDeque<std::io::Result<&'static str>>,
+        declared: Option<u64>,
+        taken: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl hyper::body::Body for TestBody {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>> {
+            let this = self.get_mut();
+            let chunk = this.chunks.pop_front();
+            if chunk.is_some() {
+                this.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            std::task::Poll::Ready(chunk.map(|chunk| {
+                chunk.map(|text| hyper::body::Frame::data(axum::body::Bytes::from(text)))
+            }))
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            match self.declared {
+                Some(declared) => hyper::body::SizeHint::with_exact(declared),
+                None => hyper::body::SizeHint::default(),
+            }
+        }
+    }
+
+    /// Read `chunks` under a limit of 8 bytes. Returns the result and the
+    /// number of chunks taken.
+    async fn read_with_limit_8(
+        declared: Option<u64>,
+        chunks: Vec<std::io::Result<&'static str>>,
+    ) -> (std::result::Result<axum::body::Bytes, BodyReadError>, usize) {
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = Body::new(TestBody {
+            chunks: chunks.into(),
+            declared,
+            taken: taken.clone(),
+        });
+        let read = read_limited_body(body, 8, false).await;
+        (read, taken.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// What `read_limited_body` refused, or a panic if it did not refuse.
+    fn refusal(read: std::result::Result<axum::body::Bytes, BodyReadError>) -> BodyTooLarge {
+        match read {
+            Err(BodyReadError::TooLarge(too_large)) => too_large,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_body_up_to_the_limit_is_read_whole() {
+        let (declared, _) = read_with_limit_8(Some(8), vec![Ok("1234"), Ok("5678")]).await;
+        assert_eq!(&declared.unwrap()[..], b"12345678");
+
+        let (undeclared, _) = read_with_limit_8(None, vec![Ok("123"), Ok("45"), Ok("678")]).await;
+        assert_eq!(&undeclared.unwrap()[..], b"12345678");
+
+        let empty = read_limited_body(Body::empty(), 0, false).await.unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_body_in_many_small_chunks_is_gathered_in_order() {
+        // 4 KiB sent a byte at a time, with an empty chunk first and in the middle.
+        let text: Vec<u8> = (0..4096u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut chunks: Vec<std::io::Result<axum::body::Bytes>> =
+            vec![Ok(axum::body::Bytes::new())];
+        for (i, byte) in text.iter().enumerate() {
+            if i == 2000 {
+                chunks.push(Ok(axum::body::Bytes::new()));
+            }
+            chunks.push(Ok(axum::body::Bytes::copy_from_slice(&[*byte])));
+        }
+        let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let read = read_limited_body(body, 4096, false).await.unwrap();
+        assert_eq!(&read[..], &text[..]);
+    }
+
+    #[tokio::test]
+    async fn test_expect_continue_over_the_limit_is_refused_unread() {
+        // Within twice the limit, where a body sent without `Expect` is read
+        // to its end: this client has sent nothing yet, so nothing is taken.
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = Body::new(TestBody {
+            chunks: vec![Ok("12345"), Ok("6789")].into(),
+            declared: Some(9),
+            taken: taken.clone(),
+        });
+        let refused = refusal(read_limited_body(body, 8, true).await);
+        assert_eq!(
+            refused,
+            BodyTooLarge {
+                limit: 8,
+                declared: Some(9)
+            }
+        );
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // At or under the limit it is read as usual.
+        let body = Body::new(TestBody {
+            chunks: vec![Ok("1234"), Ok("5678")].into(),
+            declared: Some(8),
+            taken: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let read = read_limited_body(body, 8, true).await.unwrap();
+        assert_eq!(&read[..], b"12345678");
+    }
+
+    #[tokio::test]
+    async fn test_refused_body_within_twice_the_limit_is_read_to_its_end() {
+        // 16 bytes against the limit of 8, with and without a declared length.
+        for declared in [Some(16), None] {
+            let chunks = vec![Ok("1234"), Ok("5678"), Ok("9"), Ok("0123456")];
+            let (read, taken) = read_with_limit_8(declared, chunks).await;
+            assert_eq!(refusal(read), BodyTooLarge { limit: 8, declared });
+            assert_eq!(taken, 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_declared_length_past_twice_the_limit_is_refused_unread() {
+        let chunks = vec![Ok("12345678"), Ok("123456789")];
+        let (read, taken) = read_with_limit_8(Some(17), chunks).await;
+        assert_eq!(
+            refusal(read),
+            BodyTooLarge {
+                limit: 8,
+                declared: Some(17)
+            }
+        );
+        assert_eq!(taken, 0);
+    }
+
+    #[tokio::test]
+    async fn test_undeclared_body_is_cut_off_past_twice_the_limit() {
+        let chunks = vec![Ok("12345678"), Ok("12345678"), Ok("9"), Ok("never taken")];
+        let (read, taken) = read_with_limit_8(None, chunks).await;
+        assert_eq!(
+            refusal(read),
+            BodyTooLarge {
+                limit: 8,
+                declared: None
+            }
+        );
+        assert_eq!(taken, 3);
+    }
+
+    #[tokio::test]
+    async fn test_body_read_failure_is_reported_as_such_unless_already_refused() {
+        let lost = || Err(std::io::Error::other("connection lost"));
+
+        let (read, _) = read_with_limit_8(None, vec![Ok("12"), lost()]).await;
+        match read {
+            Err(BodyReadError::Failed(e)) => {
+                assert!(e.to_string().contains("Failed to read body"), "{e}")
+            }
+            other => panic!("expected a read failure, got {other:?}"),
+        }
+
+        let (read, _) = read_with_limit_8(None, vec![Ok("123456789"), lost()]).await;
+        refusal(read);
+    }
+
+    #[tokio::test]
+    async fn test_body_too_large_response_is_413_json_that_closes_the_connection() {
+        for (declared, message) in [
+            (
+                Some(9),
+                "Request body too large: 9 bytes exceeds limit of 8 bytes",
+            ),
+            (None, "Request body too large: exceeds limit of 8 bytes"),
+        ] {
+            let too_large = BodyTooLarge { limit: 8, declared };
+            let response = body_too_large_response(&too_large, "POST", "/upload", None);
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            assert_eq!(response.headers()["connection"], "close");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "error": "payload_too_large",
+                    "message": message,
+                    "max_body_size": 8,
+                })
+            );
+        }
     }
 }

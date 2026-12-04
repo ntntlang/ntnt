@@ -29,6 +29,7 @@ Environment variables that control NTNT runtime behavior. Host security policy (
 | `NTNT_DB_POOL_SIZE` | `any positive integer` | 5 | Maximum number of connections per shared PostgreSQL database pool. Each worker keeps its own process-local pools keyed by connection string, so total connections = num_workers × num_databases × pool_size. Repeated connect(url) calls within a worker reuse the same shared pool. For multi-worker production deployments with multiple databases, keep this low (2-5) to avoid exhausting PostgreSQL max_connections. |
 | `NTNT_ENV` | `development`, `production`, `prod` | development (when unset) | Controls runtime mode. Production mode disables hot-reload for better performance. |
 | `NTNT_LINT_MODE` | `default`, `warn`, `strict` | default | Controls lint strictness for type annotations. `default`: only check annotated code. `warn`: also warn about missing annotations (non-fatal). `strict`: missing annotations are errors. CLI flags (`--strict`, `--warn-untyped`) override this. |
+| `NTNT_MAX_BODY_SIZE` | size: bytes, or a number with a KB, MB or GB suffix | 10MB | Largest request body the HTTP server accepts. Suffixes are multiples of 1024. Under `ntnt run`, a larger request gets `413` with `{"error":"payload_too_large","max_body_size":<bytes>,"message":"..."}` before middleware or the handler runs, and the server logs a `[WARN]` line that names this setting. For a refused body of up to twice the limit, the server normally lets the client finish sending and discards the body before returning `413`. If `NTNT_TIMEOUT` expires during that read, the server stops waiting; the client may see a timeout or a closed connection instead of `413`. A larger one is refused without reading the rest, and a client that only reads after it has sent everything may see the connection close instead of the `413`. A client that declares a length over the limit and sends `Expect: 100-continue` gets the `413` before it uploads anything. A value that is not a size in that form (`64MiB`, `1.5GB`), or is too large to count in bytes, is ignored and the default applies. Set it in the environment or with `load_env` before `listen()`. A body is held in memory while its request is handled, so set the limit no higher than the largest body the application needs. |
 | `NTNT_MAX_RECURSION` | integer | 256 | Maximum recursion depth for function calls. Prevents stack overflow from runaway recursion. |
 | `NTNT_NETMON_ENABLE` | `1`, `true`, `yes`, `on` | unset (disabled — std/netmon protocol calls rejected) | Explicitly enables std/netmon protocol calls for the process. This gate is required for public and private targets. Private/internal targets additionally require NTNT_NET_ALLOW_PRIVATE=1 and per-call allow_private: true. |
 | `NTNT_NET_ALLOW_PRIVATE` | `1`, `true`, `yes` | unset (disabled — private targets blocked) | Process-level opt-in for `std/net` probes (`ping`, `tcp_connect`, `reachable`, `port_scan`, `tls_info`, `traceroute`) and `std/netmon` protocol calls against private/internal targets. Each call must also pass `allow_private: true`; std/netmon independently requires `NTNT_NETMON_ENABLE=1`. Special-purpose targets such as cloud metadata, multicast, broadcast, unspecified, and documentation ranges remain blocked. This is separate from `NTNT_ALLOW_PRIVATE_IPS`, which only applies to `fetch()`. |
@@ -74,6 +75,9 @@ NTNT_ENV=production ntnt run server.tnt
 
 # Controls lint strictness for type annotations
 NTNT_LINT_MODE=strict ntnt lint server.tnt
+
+# Largest request body the HTTP server accepts
+NTNT_MAX_BODY_SIZE=1MB ntnt run server.tnt
 
 # Maximum recursion depth for function calls
 NTNT_MAX_RECURSION=512 ntnt run server.tnt
@@ -269,6 +273,7 @@ Built-in HTTP server runtime behavior. Global listen(port, options?) supports li
 
 ### Defaults
 
+- **max_body_size:** 10MB (override with NTNT_MAX_BODY_SIZE)
 - **port:** 8080 (convention, set in listen() call)
 - **timeout:** 30 seconds (override with NTNT_TIMEOUT or --timeout)
 
