@@ -9,6 +9,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use super::primitives::{CheckOp, Primitive, PropertyType, Value};
+use crate::error::safe_truncate;
 use std::path::Path;
 
 /// Execution context - holds results of actions for checks to verify.
@@ -751,13 +752,7 @@ fn format_value(value: Option<&Value>) -> String {
     match value {
         Some(Value::Native(value)) => format!("{value:?}"),
         None => "null".to_string(),
-        Some(Value::String(s)) => {
-            if s.len() > 100 {
-                format!("\"{}...\"", &s[..100])
-            } else {
-                format!("\"{}\"", s)
-            }
-        }
+        Some(Value::String(s)) => format!("\"{}\"", safe_truncate(s, 100)),
         Some(Value::Number(n)) => {
             if n.fract() == 0.0 {
                 format!("{}", *n as i64)
@@ -1077,6 +1072,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn format_value_truncates_long_strings_on_a_character_boundary() {
+        // 'é' is two bytes and straddles byte 100.
+        let long = format!("{}é{}", "a".repeat(99), "b".repeat(20));
+        assert_eq!(
+            format_value(Some(&Value::String(long))),
+            format!("\"{}é...\"", "a".repeat(99))
+        );
+
+        let ascii = "a".repeat(101);
+        assert_eq!(
+            format_value(Some(&Value::String(ascii))),
+            format!("\"{}...\"", "a".repeat(100))
+        );
+        assert_eq!(
+            format_value(Some(&Value::String("short".to_string()))),
+            "\"short\""
+        );
+    }
 
     #[test]
     fn test_context_set_get() {

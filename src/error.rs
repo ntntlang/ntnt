@@ -336,6 +336,22 @@ pub const METHOD_ALIAS_HINTS: &[(&str, &str)] = &[
     ("lower", "to_lower"),
 ];
 
+/// Safely truncate a string to at most `max_chars` characters,
+/// appending "..." if truncated. Never panics on multi-byte UTF-8.
+/// Single-pass: only iterates up to max_chars+1, avoids scanning the entire string.
+pub(crate) fn safe_truncate(s: &str, max_chars: usize) -> String {
+    let mut end_byte = 0;
+    for (count, ch) in s.chars().enumerate() {
+        if count >= max_chars {
+            // There's at least one more char — needs truncation
+            return format!("{}...", &s[..end_byte]);
+        }
+        end_byte += ch.len_utf8();
+    }
+    // Reached the end without exceeding max_chars
+    s.to_string()
+}
+
 /// Compute the Levenshtein edit distance between two strings
 pub fn levenshtein_distance(a: &str, b: &str) -> usize {
     let a_len = a.len();
