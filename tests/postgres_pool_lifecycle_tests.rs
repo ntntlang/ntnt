@@ -68,7 +68,7 @@ impl Db {
             &[
                 self.0.clone(),
                 Value::String(sql.into()),
-                Value::Array(vec![]),
+                Value::array(vec![]),
             ],
         ));
     }
@@ -90,7 +90,7 @@ fn query_one(handle: &Value, sql: &str) -> Value {
         &[
             handle.clone(),
             Value::String(sql.into()),
-            Value::Array(vec![]),
+            Value::array(vec![]),
         ],
     )
 }

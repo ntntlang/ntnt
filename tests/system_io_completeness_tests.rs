@@ -194,10 +194,10 @@ fn binary_codecs_preserve_exact_bytes_and_reject_invalid_inputs() {
         assert!(call(
             "crypto",
             "base64url_encode_bytes",
-            &[Value::Array(vec![invalid.clone()])]
+            &[Value::array(vec![invalid.clone()])]
         )
         .is_err());
-        let result = call("crypto", "utf8_decode", &[Value::Array(vec![invalid])]);
+        let result = call("crypto", "utf8_decode", &[Value::array(vec![invalid])]);
         assert!(result.is_err() || is_err(result.unwrap()));
     }
     equal(
@@ -222,7 +222,7 @@ fn binary_hashes_and_hmac_verify_rfc_vectors() {
             call("crypto", name, std::slice::from_ref(&data)).unwrap(),
             call("crypto", name, &[string("abc")]).unwrap(),
         );
-        assert!(call("crypto", name, &[Value::Array(vec![Value::Int(256)])]).is_err());
+        assert!(call("crypto", name, &[Value::array(vec![Value::Int(256)])]).is_err());
     }
     let key = bytes(&[0x0b; 20]);
     let tag = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
@@ -264,7 +264,7 @@ fn binary_hashes_and_hmac_verify_rfc_vectors() {
         string(&"g".repeat(64)),
         bytes(&[0; 31]),
         bytes(&[0; 33]),
-        Value::Array(vec![Value::Int(256); 32]),
+        Value::array(vec![Value::Int(256); 32]),
     ] {
         assert!(is_err(
             call(
@@ -389,7 +389,7 @@ fn atomic_write_publishes_complete_bytes_and_preserves_old_on_failure() {
     .unwrap());
     assert_eq!(std::fs::read(&file).unwrap(), [0, 255]);
     for (content, options) in [
-        (Value::Array(vec![Value::Int(256)]), atomic_options()),
+        (Value::array(vec![Value::Int(256)]), atomic_options()),
         (string("bad"), map(&[("sync", string("yes"))])),
         (string("bad"), map(&[("mode", Value::Int(512))])),
         (string("bad"), map(&[("unknown", Value::Bool(true))])),
@@ -521,7 +521,7 @@ fn owned_temporary_resources_share_identity_cleanup_and_reject_transfer() {
         if name == "temp_file" {
             ok(call("fs", "write_file", &[string(&p), string("use owned path")]).unwrap());
         }
-        let nested = Value::ok(map(&[("resource", Value::Array(vec![alias.clone()]))]));
+        let nested = Value::ok(map(&[("resource", Value::array(vec![alias.clone()]))]));
         assert!(ntnt::stdlib::json::intent_value_to_json_reject(&nested).is_err());
         let Value::Array(channel) = call("concurrent", "channel", &[]).unwrap() else {
             panic!()
@@ -786,7 +786,7 @@ fn tcp_reader_errors_preserve_frames_and_shutdown_is_local_eof() {
             "tcp_read_until",
             &[
                 reader.clone(),
-                Value::Array(vec![Value::Int(-1)]),
+                Value::array(vec![Value::Int(-1)]),
                 Value::Int(3)
             ]
         )
@@ -937,9 +937,9 @@ fn process_handle_captures_fail_before_spawn_even_when_nested() {
     // not on a registry lookup or a live process identifier.
     for resource in [
         Value::ProcessHandle(0),
-        Value::Array(vec![Value::ProcessHandle(0)]),
+        Value::array(vec![Value::ProcessHandle(0)]),
         map(&[("process", Value::ProcessHandle(0))]),
-        Value::ok(Value::Array(vec![Value::ProcessHandle(0)])),
+        Value::ok(Value::array(vec![Value::ProcessHandle(0)])),
     ] {
         let mut interpreter = ntnt::interpreter::Interpreter::new();
         interpreter.define_global("resource".into(), resource);
@@ -964,7 +964,7 @@ fn task_capture_rejects_nested_owned_authority_before_spawn() {
     let mut interpreter = ntnt::interpreter::Interpreter::new();
     interpreter.define_global(
         "resource".into(),
-        Value::ok(Value::Array(vec![resource.clone()])),
+        Value::ok(Value::array(vec![resource.clone()])),
     );
     let result = eval(
         &mut interpreter,

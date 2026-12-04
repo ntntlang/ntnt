@@ -38,7 +38,7 @@ fn execute(db: &Db, sql: &str) {
         &[
             db.0.clone(),
             Value::String(sql.into()),
-            Value::Array(vec![]),
+            Value::array(vec![]),
         ],
     ));
 }
@@ -48,7 +48,7 @@ fn applied(db: &Db) -> i64 {
         &[
             db.0.clone(),
             Value::String("SELECT count(*) AS n FROM migrations".into()),
-            Value::Array(vec![]),
+            Value::array(vec![]),
         ],
     ));
     let Value::Map(row) = row else {

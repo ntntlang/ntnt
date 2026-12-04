@@ -23,6 +23,7 @@
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::json_to_intent_value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::SystemTime;
@@ -1359,19 +1360,13 @@ pub fn request_to_value(
         .unwrap_or(false);
     req_map.insert("headers".to_string(), Value::Map(headers));
 
-    // Body. Raw byte materialization is intentionally limited to multipart
-    // requests; converting every request body into Array<Int> is extremely
-    // expensive for JSON/form routes that never read it.
     req_map.insert("body".to_string(), Value::String(body));
     let exposed_body_bytes = if is_multipart {
-        body_bytes.as_slice()
+        Value::byte_array(body_bytes)
     } else {
-        &[]
+        Value::array(Vec::new())
     };
-    req_map.insert(
-        "body_bytes".to_string(),
-        bytes_to_value_array(exposed_body_bytes),
-    );
+    req_map.insert("body_bytes".to_string(), exposed_body_bytes);
 
     // Preserve the socket peer independently from proxy-derived compatibility fields.
     let peer_ip = request
@@ -2844,7 +2839,7 @@ pub fn init() -> HashMap<String, Value> {
                         // Convert single value to array
                         headers.insert(
                             set_cookie_key,
-                            Value::Array(vec![
+                            Value::array(vec![
                                 Value::String(existing.clone()),
                                 Value::String(cookie_str),
                             ]),
@@ -2910,7 +2905,7 @@ pub fn init() -> HashMap<String, Value> {
                                     if bytes.is_empty() {
                                         match map.get("body") {
                                             Some(Value::String(b)) if !b.is_empty() => {
-                                                b.as_bytes().to_vec()
+                                                Cow::Borrowed(b.as_bytes())
                                             }
                                             _ => bytes,
                                         }
@@ -2921,7 +2916,7 @@ pub fn init() -> HashMap<String, Value> {
                                 Err(e) => return Ok(Value::err(Value::String(e))),
                             },
                             None => match map.get("body") {
-                                Some(Value::String(b)) => b.as_bytes().to_vec(),
+                                Some(Value::String(b)) => Cow::Borrowed(b.as_bytes()),
                                 _ => {
                                     return Ok(Value::err(Value::String(
                                         "Request has no body".to_string(),
@@ -3026,7 +3021,7 @@ pub fn init() -> HashMap<String, Value> {
                             Err(e) => return Ok(Value::err(Value::String(e))),
                         },
                         None => match map.get("data") {
-                            Some(Value::String(d)) => d.as_bytes().to_vec(),
+                            Some(Value::String(d)) => Cow::Borrowed(d.as_bytes()),
                             _ => {
                                 return Ok(Value::err(Value::String(
                                     "File field has no data".to_string(),
@@ -3321,10 +3316,16 @@ fn build_kmp_table(needle: &[u8]) -> Vec<usize> {
 }
 
 fn bytes_to_value_array(bytes: &[u8]) -> Value {
-    Value::Array(bytes.iter().map(|byte| Value::Int(*byte as i64)).collect())
+    Value::byte_array(bytes.to_vec())
 }
 
-fn value_array_to_bytes(value: &Value, key: &str) -> std::result::Result<Vec<u8>, String> {
+fn value_array_to_bytes<'a>(
+    value: &'a Value,
+    key: &str,
+) -> std::result::Result<Cow<'a, [u8]>, String> {
+    if let Some(bytes) = value.as_packed_bytes() {
+        return Ok(Cow::Borrowed(bytes));
+    }
     match value {
         Value::Array(items) => items
             .iter()
@@ -3337,7 +3338,8 @@ fn value_array_to_bytes(value: &Value, key: &str) -> std::result::Result<Vec<u8>
                     key, index, other
                 )),
             })
-            .collect(),
+            .collect::<std::result::Result<Vec<u8>, _>>()
+            .map(Cow::Owned),
         other => Err(format!("{} must be Array<Int>, got {:?}", key, other)),
     }
 }
@@ -4609,7 +4611,7 @@ mod tests {
 
     #[test]
     fn test_intent_value_to_json_array() {
-        let value = Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        let value = Value::array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
         let json = intent_value_to_json(&value);
         assert_eq!(json, serde_json::json!([1, 2, 3]));
     }
@@ -4643,7 +4645,7 @@ mod tests {
         map.insert("address".to_string(), Value::Map(inner_map));
         map.insert(
             "scores".to_string(),
-            Value::Array(vec![Value::Int(100), Value::Int(95)]),
+            Value::array(vec![Value::Int(100), Value::Int(95)]),
         );
 
         let value = Value::Map(map);
@@ -5163,7 +5165,7 @@ mod tests {
         assert_eq!(parse_static_extensions(None).unwrap(), None);
         let value = Value::Map(HashMap::from([(
             "extensions".to_string(),
-            Value::Array(vec![
+            Value::array(vec![
                 Value::String(".CSS".to_string()),
                 Value::String("png".to_string()),
                 Value::String("css".to_string()),
@@ -5175,10 +5177,10 @@ mod tests {
         );
         for bad in [
             Value::String("css".to_string()),
-            Value::Map(HashMap::from([("ext".to_string(), Value::Array(vec![]))])),
+            Value::Map(HashMap::from([("ext".to_string(), Value::array(vec![]))])),
             Value::Map(HashMap::from([(
                 "extensions".to_string(),
-                Value::Array(vec![]),
+                Value::array(vec![]),
             )])),
             Value::Map(HashMap::from([(
                 "extensions".to_string(),
@@ -5186,7 +5188,7 @@ mod tests {
             )])),
             Value::Map(HashMap::from([(
                 "extensions".to_string(),
-                Value::Array(vec![Value::String("c/ss".to_string())]),
+                Value::array(vec![Value::String("c/ss".to_string())]),
             )])),
         ] {
             assert!(parse_static_extensions(Some(&bad)).is_err(), "{bad:?}");
@@ -5456,7 +5458,7 @@ mod tests {
         let (value, _request) = process_request(request.into(), HashMap::new()).unwrap();
         match value {
             Value::Map(map) => match map.get("body_bytes") {
-                Some(Value::Array(bytes)) => assert_eq!(bytes.len(), body.len()),
+                Some(value) => assert_eq!(value.as_packed_bytes(), Some(body.as_bytes())),
                 other => panic!("Expected populated body_bytes array, got {:?}", other),
             },
             other => panic!("Expected request map, got {:?}", other),
@@ -5500,7 +5502,22 @@ mod tests {
 
         let parsed_bytes =
             value_array_to_bytes(file.get("data_bytes").unwrap(), "data_bytes").unwrap();
+        assert!(matches!(parsed_bytes, Cow::Borrowed(_)));
         assert_eq!(parsed_bytes, binary);
+    }
+
+    #[test]
+    fn multipart_manual_arrays_still_validate_each_byte() {
+        let bytes = Value::array(vec![Value::Int(0), Value::Int(255)]);
+        assert_eq!(
+            value_array_to_bytes(&bytes, "body_bytes").unwrap().as_ref(),
+            &[0, 255]
+        );
+        let invalid = Value::array(vec![Value::Int(1), Value::Int(256)]);
+        assert_eq!(
+            value_array_to_bytes(&invalid, "data_bytes").unwrap_err(),
+            "data_bytes[1] byte 256 is outside 0..255"
+        );
     }
 
     #[test]

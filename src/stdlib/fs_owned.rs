@@ -37,14 +37,10 @@ pub(super) fn write_atomic(args: &[Value]) -> R<Value> {
     let destination = Path::new(text(&args[0])?);
     // Complete validation precedes any filesystem mutation.
     let content = match &args[1] {
-        Value::String(s) => s.as_bytes().to_vec(),
+        Value::String(s) => s.as_bytes().into(),
         Value::Array(a) => a
-            .iter()
-            .map(|v| match v {
-                Value::Int(n) if (0..=255).contains(n) => Ok(*n as u8),
-                _ => Err("invalid_argument: expected integer bytes in 0..255".to_string()),
-            })
-            .collect::<R<Vec<_>>>()?,
+            .checked_bytes()
+            .ok_or_else(|| "invalid_argument: expected integer bytes in 0..255".to_string())?,
         _ => return Err("invalid_argument: content must be String or Array<Int>".into()),
     };
     let mut sync = true;

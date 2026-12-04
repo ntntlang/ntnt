@@ -87,57 +87,50 @@ fn is_multipart_request(headers: &HashMap<String, String>) -> bool {
 impl BridgeRequest {
     /// Convert to NTNT Value for handler invocation
     pub fn to_value(&self) -> Value {
+        self.clone().into_value()
+    }
+
+    pub fn into_value(self) -> Value {
         let mut map: HashMap<String, Value> = HashMap::new();
 
-        map.insert("method".to_string(), Value::String(self.method.clone()));
-        map.insert("path".to_string(), Value::String(self.path.clone()));
-        map.insert("url".to_string(), Value::String(self.url.clone()));
-        map.insert("query".to_string(), Value::String(self.query.clone()));
-        map.insert("body".to_string(), Value::String(self.body.clone()));
-        let exposed_body_bytes: &[u8] = if is_multipart_request(&self.headers) {
-            &self.body_bytes
+        map.insert("method".to_string(), Value::String(self.method));
+        map.insert("path".to_string(), Value::String(self.path));
+        map.insert("url".to_string(), Value::String(self.url));
+        map.insert("query".to_string(), Value::String(self.query));
+        map.insert("body".to_string(), Value::String(self.body));
+        let exposed_body_bytes = if is_multipart_request(&self.headers) {
+            Value::byte_array(self.body_bytes)
         } else {
-            &[]
+            Value::array(Vec::new())
         };
-        map.insert(
-            "body_bytes".to_string(),
-            Value::Array(
-                exposed_body_bytes
-                    .iter()
-                    .map(|byte| Value::Int(*byte as i64))
-                    .collect(),
-            ),
-        );
-        map.insert("id".to_string(), Value::String(self.id.clone()));
-        map.insert("ip".to_string(), Value::String(self.ip.clone()));
-        map.insert("peer_ip".to_string(), Value::String(self.peer_ip.clone()));
-        map.insert(
-            "client_ip".to_string(),
-            Value::String(self.client_ip.clone()),
-        );
-        map.insert("protocol".to_string(), Value::String(self.protocol.clone()));
+        map.insert("body_bytes".to_string(), exposed_body_bytes);
+        map.insert("id".to_string(), Value::String(self.id));
+        map.insert("ip".to_string(), Value::String(self.ip));
+        map.insert("peer_ip".to_string(), Value::String(self.peer_ip));
+        map.insert("client_ip".to_string(), Value::String(self.client_ip));
+        map.insert("protocol".to_string(), Value::String(self.protocol));
 
         // Query params
         let query_params: HashMap<String, Value> = self
             .query_params
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
             .collect();
         map.insert("query_params".to_string(), Value::Map(query_params));
 
         // Route params
         let params: HashMap<String, Value> = self
             .params
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
             .collect();
         map.insert("params".to_string(), Value::Map(params));
 
         // Headers
         let headers: HashMap<String, Value> = self
             .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
             .collect();
         map.insert("headers".to_string(), Value::Map(headers));
 
@@ -363,10 +356,12 @@ mod tests {
             "content-type".to_string(),
             "multipart/form-data; boundary=ntnt".to_string(),
         );
-        let value = req.to_value();
+        let raw = req.body_bytes.as_ptr();
+        let value = req.into_value();
         match value {
             Value::Map(map) => match map.get("body_bytes") {
-                Some(Value::Array(bytes)) => {
+                Some(value @ Value::Array(bytes)) => {
+                    assert_eq!(value.as_packed_bytes().unwrap().as_ptr(), raw);
                     let parsed: Vec<i64> = bytes
                         .iter()
                         .map(|value| match value {
@@ -464,7 +459,7 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert(
             "set-cookie".to_string(),
-            Value::Array(vec![
+            Value::array(vec![
                 Value::String("session=abc123; Path=/".to_string()),
                 Value::String("theme=dark; Path=/".to_string()),
             ]),

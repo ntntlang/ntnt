@@ -5352,6 +5352,11 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("stringify_with_headers", ["data" => Type::Array(Box::new(Type::Any)), "headers" => Type::Array(Box::new(Type::String))], Type::String);
         }
         "std/auth" => {
+            let claims_map = Type::Map {
+                key_type: Box::new(Type::String),
+                value_type: Box::new(Type::Any),
+            };
+            sig!("oauth_validate", ["token" => Type::String, "options" => claims_map.clone()], Type::Generic { name: "Result".into(), args: vec![claims_map, Type::String] });
             sig!(
                 "totp_qr_svg",
                 ["uri" => Type::String],

@@ -43,6 +43,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use totp_rs::{Algorithm as TotpAlgorithm, Secret, TOTP};
 
+mod bearer;
 mod config;
 mod cookies;
 mod guards;
@@ -1667,17 +1668,16 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt oauth_validate
     // @module std/auth
     // @signature oauth_validate(token: String, options: Map) -> Result<Map, String>
-    // Validate an incoming bearer token (for APIs acting as resource servers).
-    //
-    // Decodes and validates the token claims without calling the provider.
-    // For full validation, use oauth_introspect().
-    // @param token The bearer token to validate
-    // @param options Map with issuer, audience for validation
-    // @returns Result containing token claims or error
-    // @see_also oauth_introspect, jwt_verify
+    // Verify an issuer-signed JWT access token locally. No key is taken from the token or fetched over the network.
+    // @param token An at+jwt or application/at+jwt access token, optionally preceded by Bearer
+    // @param options Trusted application settings: issuer, audience, public_key (PEM), and algorithm (RS256/384/512, PS256/384/512, ES256/384, or EdDSA)
+    // @returns Verified claims for this issuer and API audience. Check scopes and permissions separately.
+    // @error Err ~ "Missing verification settings or invalid access token" fix: "Configure trusted issuer, audience, public_key and algorithm; do not authorize a request on Err"
+    // @see_also jwt_decode, oauth_introspect
     // @since v0.3.11
     // @tags #auth, #oauth, #validation
-    // @example oauth_validate(token, map { "issuer": "https://...", "audience": "my-api" }) ~ "Validate bearer token"
+    // @example oauth_validate(token, trusted_options) ~ "Verify an access token using the configured issuer key"
+    // @example oauth_validate(bearer_header, map { "issuer": issuer, "audience": "orders", "algorithm": "RS256", "public_key": issuer_pem }) ~ "Verify the Authorization header for the orders API"
     module.insert(
         "oauth_validate".to_string(),
         Value::NativeFunction {
@@ -1685,69 +1685,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 2,
             max_arity: 2,
             requires: None,
-            func: |args| {
-                if args.len() < 2 {
-                    return Err(IntentError::type_error(
-                        "[auth] oauth_validate() requires token and options".to_string(),
-                    ));
-                }
-
-                let token = match &args[0] {
-                    Value::String(s) => {
-                        // Handle "Bearer <token>" format
-                        if s.to_lowercase().starts_with("bearer ") {
-                            s[7..].to_string()
-                        } else {
-                            s.clone()
-                        }
-                    }
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] token must be a string".to_string(),
-                        ))
-                    }
-                };
-
-                let options = match &args[1] {
-                    Value::Map(m) => m.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] options must be a map".to_string(),
-                        ))
-                    }
-                };
-
-                // Decode the token
-                let claims = match decode_id_token(&token) {
-                    Ok(c) => c,
-                    Err(e) => return Ok(make_err(Value::String(e.to_string()))),
-                };
-
-                let issuer = options.get("issuer").and_then(|v| {
-                    if let Value::String(s) = v {
-                        Some(s.as_str())
-                    } else {
-                        None
-                    }
-                });
-                let audience = options
-                    .get("audience")
-                    .and_then(|v| {
-                        if let Value::String(s) = v {
-                            Some(s.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-
-                // Validate claims
-                if let Err(e) = validate_id_token_claims(&claims, issuer, &audience, None) {
-                    return Ok(make_err(Value::String(e.to_string())));
-                }
-
-                Ok(make_ok(Value::Map(claims)))
-            },
+            func: bearer::oauth_validate,
         },
     );
 
@@ -2814,7 +2752,7 @@ pub fn init() -> HashMap<String, Value> {
                                     Value::Map(map)
                                 })
                                 .collect();
-                            Ok(make_ok(Value::Array(session_values)))
+                            Ok(make_ok(Value::array(session_values)))
                         }
                         Err(e) => Ok(make_err(Value::String(e))),
                     }
@@ -10301,7 +10239,7 @@ mod tests {
                             ("theme".to_string(), Value::String("light".to_string())),
                             (
                                 "group_ids".to_string(),
-                                Value::Array(vec![Value::String("admins".to_string())]),
+                                Value::array(vec![Value::String("admins".to_string())]),
                             ),
                         ])),
                     )])),
@@ -10768,7 +10706,7 @@ mod tests {
                     "data".to_string(),
                     Value::Map(HashMap::from([(
                         "group_ids".to_string(),
-                        Value::Array(vec![Value::String("admins".to_string())]),
+                        Value::array(vec![Value::String("admins".to_string())]),
                     )])),
                 ),
             ])),
@@ -10832,7 +10770,7 @@ mod tests {
         }
         match has_group(&[
             session_to_value(&session),
-            Value::Array(vec![
+            Value::array(vec![
                 Value::String("operators".to_string()),
                 Value::String("billing".to_string()),
             ]),
@@ -10847,7 +10785,7 @@ mod tests {
             "data".to_string(),
             Value::Map(HashMap::from([(
                 "group_ids".to_string(),
-                Value::Array(vec![Value::String("admins".to_string())]),
+                Value::array(vec![Value::String("admins".to_string())]),
             )])),
         )]);
         let err = has_group(&[
@@ -11846,7 +11784,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::String("admin".to_string()),
         ])
         .expect("enable_auth should accept preset string");
@@ -11868,7 +11806,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::String("consumer".to_string()),
             Value::Map(HashMap::from([
                 ("session_ttl".to_string(), Value::Int(7200)),
@@ -11899,7 +11837,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::String("wizard-mode".to_string()),
         ])
         .expect_err("enable_auth should reject unknown preset");
@@ -11916,7 +11854,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([
                 ("sliding_sessions".to_string(), Value::Bool(true)),
                 ("refresh_throttle".to_string(), Value::Int(120)),
@@ -11943,7 +11881,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "sliding_sessions".to_string(),
                 Value::String("yes".to_string()),
@@ -11954,7 +11892,7 @@ mod tests {
 
         let provider = github_test_provider_value();
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "cookie_http_only".to_string(),
                 Value::String("yes".to_string()),
@@ -11974,7 +11912,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "refresh_throttle".to_string(),
                 Value::Int(-1),
@@ -11994,7 +11932,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         let err = enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "max_session_ttl".to_string(),
                 Value::Int(0),
@@ -12014,7 +11952,7 @@ mod tests {
         let provider = github_test_provider_value();
 
         enable_auth(&[
-            Value::Array(vec![provider]),
+            Value::array(vec![provider]),
             Value::Map(HashMap::from([(
                 "max_session_ttl".to_string(),
                 Value::EnumValue {

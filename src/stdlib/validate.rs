@@ -17,7 +17,7 @@
 //! `default(value)` supplies one.
 
 use crate::error::{IntentError, Result};
-use crate::interpreter::Value;
+use crate::interpreter::{Array, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -32,7 +32,7 @@ pub type ClosureInvoker<'a> = dyn FnMut(&Value, Vec<Value>) -> Result<Value> + '
 fn make_validator(rule: &str, args: Vec<Value>) -> Value {
     let mut fields = HashMap::new();
     fields.insert("rule".to_string(), Value::String(rule.to_string()));
-    fields.insert("args".to_string(), Value::Array(args));
+    fields.insert("args".to_string(), Value::array(args));
     Value::Struct {
         name: VALIDATOR_STRUCT.to_string(),
         fields,
@@ -40,7 +40,7 @@ fn make_validator(rule: &str, args: Vec<Value>) -> Value {
 }
 
 /// Extract (rule, args) from a Validator struct value
-fn as_validator(value: &Value) -> Option<(String, Vec<Value>)> {
+fn as_validator(value: &Value) -> Option<(String, Array)> {
     let Value::Struct { name, fields } = value else {
         return None;
     };
@@ -53,7 +53,7 @@ fn as_validator(value: &Value) -> Option<(String, Vec<Value>)> {
     };
     let args = match fields.get("args") {
         Some(Value::Array(a)) => a.clone(),
-        _ => Vec::new(),
+        _ => Vec::new().into(),
     };
     Some((rule, args))
 }
@@ -256,7 +256,7 @@ fn apply_rule(rule: &Value, value: Value, invoke: &mut ClosureInvoker) -> Result
         "one_of" => {
             let options = match args.first() {
                 Some(Value::Array(opts)) => opts.clone(),
-                _ => Vec::new(),
+                _ => Vec::new().into(),
             };
             if options.iter().any(|opt| values_loosely_equal(opt, &value)) {
                 Pass(value)
@@ -342,15 +342,15 @@ fn value_kind(value: &Value) -> String {
 }
 
 /// Normalize a field's rules to a list (a single rule is allowed)
-fn field_rules(rules_value: &Value) -> Vec<Value> {
+fn field_rules(rules_value: &Value) -> Array {
     match rules_value {
         Value::Array(rules) => rules.clone(),
-        single => vec![single.clone()],
+        single => vec![single.clone()].into(),
     }
 }
 
 /// Find a validator by rule name in a field's rules
-fn find_rule(rules: &[Value], name: &str) -> Option<(usize, Vec<Value>)> {
+fn find_rule(rules: &Array, name: &str) -> Option<(usize, Array)> {
     rules.iter().enumerate().find_map(|(i, r)| {
         as_validator(r).and_then(|(rule, args)| (rule == name).then_some((i, args)))
     })
@@ -814,7 +814,7 @@ mod tests {
     fn optional_absent_field_is_omitted() {
         let schema = rules_map(vec![(
             "nickname",
-            Value::Array(vec![
+            Value::array(vec![
                 make_validator("optional", vec![]),
                 make_validator("string", vec![]),
             ]),
@@ -828,7 +828,7 @@ mod tests {
     fn default_fills_absent_and_runs_remaining_rules() {
         let schema = rules_map(vec![(
             "page",
-            Value::Array(vec![
+            Value::array(vec![
                 make_validator("default", vec![Value::String("1".to_string())]),
                 // no coercion here; string default should surface
                 make_validator("string", vec![]),
@@ -851,7 +851,7 @@ mod tests {
     fn min_max_value_bounds() {
         let schema = rules_map(vec![(
             "age",
-            Value::Array(vec![
+            Value::array(vec![
                 make_validator("min_value", vec![Value::Int(13)]),
                 make_validator("max_value", vec![Value::Int(120)]),
             ]),
@@ -894,7 +894,7 @@ mod tests {
                 "role",
                 make_validator(
                     "one_of",
-                    vec![Value::Array(vec![
+                    vec![Value::array(vec![
                         Value::String("admin".to_string()),
                         Value::String("user".to_string()),
                     ])],
@@ -930,7 +930,7 @@ mod tests {
     fn first_failure_per_field_wins() {
         let schema = rules_map(vec![(
             "name",
-            Value::Array(vec![
+            Value::array(vec![
                 make_validator("string", vec![]),
                 make_validator("min_length", vec![Value::Int(5)]),
             ]),

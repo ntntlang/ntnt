@@ -2014,7 +2014,7 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 | [`oauth_m2m`](#oauth_m2m) | Get an access token using client credentials grant (M2M authentication). |
 | [`oauth_refresh`](#oauth_refresh) | Refresh the access token for the current session. |
 | [`oauth_start`](#oauth_start) | Generate an OAuth authorization URL for manual flow control. |
-| [`oauth_validate`](#oauth_validate) | Validate an incoming bearer token (for APIs acting as resource servers). |
+| [`oauth_validate`](#oauth_validate) | Verify an issuer-signed JWT access token locally. No key is taken from the token or fetched over the network. |
 | [`require_auth`](#require_auth) | Protect routes with the configured auth session. |
 | [`reset_totp`](#reset_totp) | Clear a local user's pending or confirmed TOTP enrollment. |
 | [`rotate_session`](#rotate_session) | Rotate the current session ID and attach the new auth cookie to a response. |
@@ -3275,24 +3275,27 @@ oauth_start(github, "https://myapp.com/callback")  // => Ok("https://github.com/
 oauth_validate(token: String, options: Map) -> Result<Map, String>
 ```
 
-Validate an incoming bearer token (for APIs acting as resource servers).
-
-Decodes and validates the token claims without calling the provider. For full validation, use oauth_introspect().
+Verify an issuer-signed JWT access token locally. No key is taken from the token or fetched over the network.
 
 **Parameters:**
 
-- `token` — The bearer token to validate
-- `options` — Map with issuer, audience for validation
+- `token` — An at+jwt or application/at+jwt access token, optionally preceded by Bearer
+- `options` — Trusted application settings: issuer, audience, public_key (PEM), and algorithm (RS256/384/512, PS256/384/512, ES256/384, or EdDSA)
 
-**Returns:** Result containing token claims or error
+**Returns:** Verified claims for this issuer and API audience. Check scopes and permissions separately.
 
 **Examples:**
 
 ```ntnt
-oauth_validate(token, map { "issuer": "https://...", "audience": "my-api" })  // Validate bearer token
+oauth_validate(token, trusted_options)  // Verify an access token using the configured issuer key
+oauth_validate(bearer_header, map { "issuer": issuer, "audience": "orders", "algorithm": "RS256", "public_key": issuer_pem })  // Verify the Authorization header for the orders API
 ```
 
-**See also:** `oauth_introspect`, `jwt_verify`
+**Errors:**
+
+- **Err**: Missing verification settings or invalid access token — *Fix: Configure trusted issuer, audience, public_key and algorithm; do not authorize a request on Err*
+
+**See also:** `jwt_decode`, `oauth_introspect`
 
 *Since v0.3.11*
 
@@ -5255,11 +5258,11 @@ import { base64_decode_bytes, base64url_encode_bytes, base64url_decode_bytes } f
 | [`argon2_hash`](#argon2_hash) | Hashes a password using Argon2id, the recommended password hashing algorithm. Returns a PHC-format string that includes the salt and parameters. Uses OWASP-recommended defaults: m=19456 KiB, t=2 iterations, p=1 parallelism. |
 | [`argon2_verify`](#argon2_verify) | Verifies a password against an Argon2 hash in PHC format. Returns true if the password matches, false otherwise (including for invalid hashes). |
 | [`base64_decode`](#base64_decode) | Decodes a standard Base64-encoded string back to plaintext. Returns Err if the input is not valid Base64 or not valid UTF-8. |
-| [`base64_decode_bytes`](#base64_decode_bytes) | Decode standard padded Base64 without interpreting UTF-8. Decoded payload is limited to 16 MiB; Value arrays use more heap memory. |
+| [`base64_decode_bytes`](#base64_decode_bytes) | Decode standard padded Base64 without interpreting UTF-8. Decoded payload is limited to 16 MiB. |
 | [`base64_encode`](#base64_encode) | Encodes a string using standard Base64 encoding (RFC 4648). |
 | [`base64_encode_bytes`](#base64_encode_bytes) | RFC4648 standard padded base64 of checked raw bytes. |
 | [`base64url_decode`](#base64url_decode) | Decodes a URL-safe Base64-encoded string (no padding) back to plaintext. Returns Err if the input is not valid URL-safe Base64 or not valid UTF-8. |
-| [`base64url_decode_bytes`](#base64url_decode_bytes) | Decode unpadded URL-safe Base64; decoded payload cap 16 MiB (Value arrays use more heap). |
+| [`base64url_decode_bytes`](#base64url_decode_bytes) | Decode unpadded URL-safe Base64; decoded payload cap 16 MiB. |
 | [`base64url_encode`](#base64url_encode) | Encodes a string using URL-safe Base64 encoding (no padding). Uses the URL_SAFE_NO_PAD alphabet, suitable for URLs and filenames. |
 | [`base64url_encode_bytes`](#base64url_encode_bytes) | Encode checked raw bytes as URL-safe Base64 without padding. |
 | [`csrf_generate`](#csrf_generate) | Generate a CSRF token and its HMAC signature for stateless CSRF protection. |
@@ -5447,7 +5450,7 @@ base64_decode("!!!invalid!!!")  // => Err("...")  // Invalid base64 returns Err
 base64_decode_bytes(encoded: String) -> Result<Array<Int>, String>
 ```
 
-Decode standard padded Base64 without interpreting UTF-8. Decoded payload is limited to 16 MiB; Value arrays use more heap memory.
+Decode standard padded Base64 without interpreting UTF-8. Decoded payload is limited to 16 MiB.
 
 **Parameters:**
 
@@ -5546,7 +5549,7 @@ base64url_decode("!!!")  // => Err("...")  // Invalid input returns Err
 base64url_decode_bytes(encoded: String) -> Result<Array<Int>, String>
 ```
 
-Decode unpadded URL-safe Base64; decoded payload cap 16 MiB (Value arrays use more heap).
+Decode unpadded URL-safe Base64; decoded payload cap 16 MiB.
 
 **Parameters:**
 

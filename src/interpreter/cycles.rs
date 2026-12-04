@@ -249,7 +249,12 @@ fn edges(value: &Value, output: &mut Vec<usize>, work: &mut usize) {
     *work = work.saturating_add(1);
     match value {
         Value::Function { closure, .. } => output.push(id(closure)),
-        Value::Array(values) | Value::EnumValue { values, .. } => {
+        Value::Array(values) => {
+            for value in values.dense_values().unwrap_or_default() {
+                edges(value, output, work);
+            }
+        }
+        Value::EnumValue { values, .. } => {
             for value in values {
                 edges(value, output, work);
             }

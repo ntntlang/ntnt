@@ -89,7 +89,7 @@ pub fn init() -> HashMap<String, Value> {
                             None => Value::none(),
                         };
                         // Return tuple of (new array, popped value)
-                        Ok(Value::Array(vec![Value::Array(new_arr), opt_val]))
+                        Ok(Value::array(vec![Value::Array(new_arr), opt_val]))
                     }
                     _ => Err(IntentError::type_error(
                         "pop() requires an array".to_string(),
@@ -352,7 +352,7 @@ pub fn init() -> HashMap<String, Value> {
                                 _ => std::cmp::Ordering::Equal,
                             });
                         } else {
-                            new_arr.sort_by_key(|a| a.to_string());
+                            new_arr.make_dense().sort_by_key(|a| a.to_string());
                         }
 
                         Ok(Value::Array(new_arr))
@@ -480,7 +480,7 @@ pub fn init() -> HashMap<String, Value> {
                             "Invalid slice range".to_string(),
                         ));
                     }
-                    Ok(Value::Array(arr[start..end].to_vec()))
+                    Ok(Value::Array(arr.slice(start..end)))
                 }
                 _ => Err(IntentError::type_error(
                     "slice() requires array, int, int".to_string(),
@@ -514,7 +514,7 @@ pub fn init() -> HashMap<String, Value> {
             func: |args| match (&args[0], &args[1]) {
                 (Value::Array(arr1), Value::Array(arr2)) => {
                     let mut new_arr = arr1.clone();
-                    new_arr.extend(arr2.clone());
+                    new_arr.concat(arr2.clone());
                     Ok(Value::Array(new_arr))
                 }
                 _ => Err(IntentError::type_error(
@@ -581,7 +581,7 @@ pub fn init() -> HashMap<String, Value> {
             func: |args| match &args[0] {
                 Value::Map(map) => {
                     let keys: Vec<Value> = map.keys().map(|k| Value::String(k.clone())).collect();
-                    Ok(Value::Array(keys))
+                    Ok(Value::array(keys))
                 }
                 _ => Err(IntentError::type_error("keys() requires a map".to_string())),
             },
@@ -612,7 +612,7 @@ pub fn init() -> HashMap<String, Value> {
             func: |args| match &args[0] {
                 Value::Map(map) => {
                     let values: Vec<Value> = map.values().cloned().collect();
-                    Ok(Value::Array(values))
+                    Ok(Value::array(values))
                 }
                 _ => Err(IntentError::type_error(
                     "values() requires a map".to_string(),
@@ -654,7 +654,7 @@ pub fn init() -> HashMap<String, Value> {
                             Value::Map(entry)
                         })
                         .collect();
-                    Ok(Value::Array(entries))
+                    Ok(Value::array(entries))
                 }
                 _ => Err(IntentError::type_error(
                     "entries() requires a map".to_string(),

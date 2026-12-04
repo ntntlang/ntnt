@@ -1,5 +1,9 @@
 # Unreleased
 
+## OAuth bearer-token validation
+
+`std/auth.oauth_validate()` now requires the trusted issuer, API audience, issuer public key (`public_key`, PEM), and expected signing `algorithm`. Existing calls with only issuer and audience return `Err`; configure trust before upgrading. The helper verifies signed JWT access tokens marked `at+jwt` or `application/at+jwt`, including expiration and optional not-before time. For other token profiles, use the provider’s authenticated HTTPS introspection endpoint and check `active`, the audience, and the permissions your API requires. Use `jwt_decode()` only to inspect untrusted claims, never to authorize a request.
+
 ## Adopting existing migration histories
 
 `plan --adopt-through` compares the release you are taking over, not temporary schemas repaired before that point. Intentional comment-only files retain their place in history. PostgreSQL now compares materialized views without refreshing or reading them. Follow the [runner handoff](../DATABASE_MIGRATIONS.md#taking-over-from-another-migration-runner) to keep an old ledger without inventing applied entries. Pending SQL still needs its own approved plan. On SQLite the existing `sqlite_rebuild` sidecar now supports rebuilding a table and adding a related table in the same migration, without giving up row-count or foreign-key checks.
@@ -7,6 +11,10 @@
 ## Operator-controlled migration work
 
 New PostgreSQL and SQLite plans let healthy work run without an NTNT elapsed-time cutoff, including during scratch replay. To impose a limit, set `statement_seconds` before planning and approve that plan. Waiting for access is still bounded. Watch phase changes on stderr (`NTNT_DB_PROGRESS=1` in a pipe); Ctrl-C requests cancellation. Use the independent reconciliation result, not the last event, to determine what committed. On SQLite an explicitly limited script reports whether it stopped in a statement, between statements or during the final foreign-key check (#442, #459). Old approvals keep their original limits; upgrading the CLI does not silently change what was approved. See [time limits](../DATABASE_MIGRATIONS.md#time-limits).
+
+## Multipart uploads
+
+Multipart handlers still receive `req.body_bytes` and each file’s `data_bytes` as integer arrays. NTNT now stores their bytes compactly instead of allocating a runtime value for every byte. The HTTP body-size limit is unchanged; existing upload handlers do not need to change.
 
 ## Reviewing PostgreSQL migrations
 

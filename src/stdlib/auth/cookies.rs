@@ -271,7 +271,7 @@ pub(super) fn add_set_cookie_header(
         Some(Value::String(existing)) => {
             headers.insert(
                 set_cookie_key,
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String(existing.clone()),
                     Value::String(cookie.to_string()),
                 ]),

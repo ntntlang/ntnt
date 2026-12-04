@@ -1131,7 +1131,7 @@ fn subnet_split_fn(args: &[Value]) -> Result<Value, IntentError> {
                 .cidr_string(),
             ));
         }
-        Ok(Value::Array(subnets))
+        Ok(Value::array(subnets))
     })()))
 }
 
@@ -1208,7 +1208,7 @@ fn subnet_summarize_fn(args: &[Value]) -> Result<Value, IntentError> {
         }
 
         if ranges.is_empty() {
-            return Ok(Value::Array(vec![]));
+            return Ok(Value::array(vec![]));
         }
 
         let family = ranges[0].0;
@@ -1237,7 +1237,7 @@ fn subnet_summarize_fn(args: &[Value]) -> Result<Value, IntentError> {
                 output.push(Value::String(network.cidr_string()));
             }
         }
-        Ok(Value::Array(output))
+        Ok(Value::array(output))
     })()))
 }
 
@@ -2736,7 +2736,11 @@ fn parse_port_scan_concurrency(opts: Option<&HashMap<String, Value>>) -> Result<
     }
 }
 
-fn parse_explicit_ports(values: &[Value], fn_name: &str, label: &str) -> Result<Vec<u16>, String> {
+fn parse_explicit_ports(
+    values: &crate::interpreter::Array,
+    fn_name: &str,
+    label: &str,
+) -> Result<Vec<u16>, String> {
     if values.is_empty() {
         return Err(format!("{}() {} cannot be empty", fn_name, label));
     }
@@ -2769,15 +2773,15 @@ fn parse_reachable_tcp_ports(
     opts: Option<&HashMap<String, Value>>,
     fn_name: &str,
 ) -> Result<Vec<u16>, String> {
-    let extra_ports: &[Value] = match opts.and_then(|m| m.get("tcp_ports")) {
-        Some(Value::Array(values)) => values.as_slice(),
+    let extra_ports = match opts.and_then(|m| m.get("tcp_ports")) {
+        Some(Value::Array(values)) => values,
         Some(_) => {
             return Err(format!(
                 "{}() option 'tcp_ports' must be Array<Int>",
                 fn_name
             ));
         }
-        None => &[],
+        None => return Ok(DEFAULT_REACHABLE_TCP_PORTS.to_vec()),
     };
 
     let mut ports = DEFAULT_REACHABLE_TCP_PORTS.to_vec();
@@ -3090,7 +3094,7 @@ mod tests {
         let ports = parse_reachable_tcp_ports(
             Some(&HashMap::from([(
                 "tcp_ports".to_string(),
-                Value::Array(vec![Value::Int(8080), Value::Int(443), Value::Int(8443)]),
+                Value::array(vec![Value::Int(8080), Value::Int(443), Value::Int(8443)]),
             )])),
             "reachable",
         )
@@ -3122,16 +3126,19 @@ mod tests {
     #[test]
     fn port_scan_ports_reject_duplicates_and_preserve_order() {
         let ports = parse_explicit_ports(
-            &[Value::Int(443), Value::Int(80), Value::Int(22)],
+            &vec![Value::Int(443), Value::Int(80), Value::Int(22)].into(),
             "port_scan",
             "argument 2",
         )
         .unwrap();
         assert_eq!(ports, vec![443, 80, 22]);
 
-        let err =
-            parse_explicit_ports(&[Value::Int(80), Value::Int(80)], "port_scan", "argument 2")
-                .unwrap_err();
+        let err = parse_explicit_ports(
+            &vec![Value::Int(80), Value::Int(80)].into(),
+            "port_scan",
+            "argument 2",
+        )
+        .unwrap_err();
         assert!(err.contains("duplicate port 80"));
     }
 

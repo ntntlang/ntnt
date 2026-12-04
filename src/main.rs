@@ -1643,7 +1643,7 @@ fn run_worker_command(
             .collect();
         opts.insert(
             "queues".to_string(),
-            ntnt::interpreter::Value::Array(queue_vals),
+            ntnt::interpreter::Value::array(queue_vals),
         );
     }
 
