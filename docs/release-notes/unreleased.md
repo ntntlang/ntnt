@@ -8,6 +8,10 @@
 
 New PostgreSQL and SQLite plans let healthy work run without an NTNT elapsed-time cutoff, including during scratch replay. To impose a limit, set `statement_seconds` before planning and approve that plan. Waiting for access is still bounded. Watch phase changes on stderr (`NTNT_DB_PROGRESS=1` in a pipe); Ctrl-C requests cancellation. Use the independent reconciliation result, not the last event, to determine what committed. On SQLite an explicitly limited script reports whether it stopped in a statement, between statements or during the final foreign-key check (#442, #459). Old approvals keep their original limits; upgrading the CLI does not silently change what was approved. See [time limits](../DATABASE_MIGRATIONS.md#time-limits).
 
+## Multipart uploads
+
+Multipart handlers still receive `req.body_bytes` and each file’s `data_bytes` as integer arrays. NTNT now stores their bytes compactly instead of allocating a runtime value for every byte. The HTTP body-size limit is unchanged; existing upload handlers do not need to change.
+
 ## Reviewing PostgreSQL migrations
 
 A pending migration can replace a supported table outside the managed schema without a manual drop before planning. The plan names the table and warns that its rows will be lost. If its definition changes before execution, the approval no longer matches. See [objects in other schemas](../DATABASE_MIGRATIONS.md#objects-the-history-creates-in-other-schemas) for scope and limitations (#439).

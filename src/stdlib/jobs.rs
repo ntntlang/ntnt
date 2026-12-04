@@ -3853,7 +3853,7 @@ pub(crate) fn list_batches_impl(status: Option<&str>, limit: usize) -> Result<Va
         limit,
     })?;
     let list: Vec<Value> = batches.into_iter().map(Value::Map).collect();
-    Ok(Value::Array(list))
+    Ok(Value::array(list))
 }
 
 // ============================================================================
@@ -3956,7 +3956,7 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
         read_paused_cache().into_iter().map(Value::String).collect();
 
     let mut result = HashMap::new();
-    result.insert("bands".to_string(), Value::Array(band_entries));
+    result.insert("bands".to_string(), Value::array(band_entries));
     result.insert("pending".to_string(), Value::Int(pending_count));
     result.insert(
         "redis_transaction_conflicts".to_string(),
@@ -3964,7 +3964,7 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
     );
     result.insert(
         "paused_queues".to_string(),
-        Value::Array(paused_queue_names),
+        Value::array(paused_queue_names),
     );
     Ok(Value::Map(result))
 }
@@ -4772,7 +4772,7 @@ pub fn init() -> HashMap<String, Value> {
                     .map_err(|e| IntentError::runtime_error(e.to_string()))?;
                 let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
                 let (handles, _) = start_worker_pool(kv_handle, bands, queues, control)?;
-                Ok(Value::Array(handles))
+                Ok(Value::array(handles))
             },
         },
     );
@@ -5569,7 +5569,7 @@ pub fn init() -> HashMap<String, Value> {
 
                 // Empty array — return immediately
                 if items.is_empty() {
-                    return Ok(Value::ok(Value::Array(vec![])));
+                    return Ok(Value::ok(Value::array(vec![])));
                 }
 
                 // Guard against pathological batch sizes — each item is a KV write
@@ -5632,7 +5632,7 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 }
 
-                Ok(Value::ok(Value::Array(ids)))
+                Ok(Value::ok(Value::array(ids)))
             },
         },
     );
@@ -6357,7 +6357,7 @@ pub(crate) mod tests {
             eval(&mut interp, "let worker_handle = test_probe_open()").unwrap();
             let payload = Value::Map(HashMap::from([(
                 "nested".into(),
-                Value::Array(vec![interp.get_global("worker_handle").unwrap()]),
+                Value::array(vec![interp.get_global("worker_handle").unwrap()]),
             )]));
             assert!(reject_secret_job_payload(&payload)
                 .unwrap_err()
@@ -7206,7 +7206,7 @@ pub(crate) mod tests {
             Value::String("emails".to_string()),
             Value::String("payments".to_string()),
         ];
-        opts.insert("queues".to_string(), Value::Array(queues_arr));
+        opts.insert("queues".to_string(), Value::array(queues_arr));
 
         let (poll, concurrency, queues) = parse_work_opts(&[Value::Map(opts)]).unwrap();
         assert_eq!(poll, 500);
@@ -7913,7 +7913,7 @@ pub(crate) mod tests {
             ];
 
             let result =
-                batch_fn(&[Value::String("BatchJob".to_string()), Value::Array(items)]).unwrap();
+                batch_fn(&[Value::String("BatchJob".to_string()), Value::array(items)]).unwrap();
 
             match result {
                 Value::EnumValue {
@@ -7955,7 +7955,7 @@ pub(crate) mod tests {
 
             let result = batch_fn(&[
                 Value::String("BatchEmpty".to_string()),
-                Value::Array(vec![]),
+                Value::array(vec![]),
             ])
             .unwrap();
 
@@ -7983,7 +7983,7 @@ pub(crate) mod tests {
 
             let result = batch_fn(&[
                 Value::String("NoSuchJob".to_string()),
-                Value::Array(vec![Value::Map(HashMap::new())]),
+                Value::array(vec![Value::Map(HashMap::new())]),
             ]);
             assert!(result.is_err(), "Unregistered job should error");
             let err = format!("{}", result.unwrap_err());
@@ -8005,7 +8005,7 @@ pub(crate) mod tests {
             // Second item is a string, not a map
             let result = batch_fn(&[
                 Value::String("BatchBad".to_string()),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::Map(HashMap::new()),
                     Value::String("not a map".to_string()),
                 ]),
@@ -8032,7 +8032,7 @@ pub(crate) mod tests {
 
             let batch_fn = get_fn(&module, "enqueue_batch");
             let items = vec![Value::Map(HashMap::new()), Value::Map(HashMap::new())];
-            batch_fn(&[Value::String("BatchTest".to_string()), Value::Array(items)]).unwrap();
+            batch_fn(&[Value::String("BatchTest".to_string()), Value::array(items)]).unwrap();
 
             // Check test queue has 2 items
             let tq = JOB_RUNTIME.test_queue.lock().unwrap();
@@ -8069,7 +8069,7 @@ pub(crate) mod tests {
 
             let result = batch_fn(&[
                 Value::String("BatchDedupJob".to_string()),
-                Value::Array(vec![same_payload(), same_payload()]),
+                Value::array(vec![same_payload(), same_payload()]),
             ])
             .unwrap();
 
@@ -8867,7 +8867,7 @@ pub(crate) mod tests {
         let mut opts = HashMap::new();
         opts.insert(
             "bands".to_string(),
-            Value::Array(vec![Value::Map(band_map)]),
+            Value::array(vec![Value::Map(band_map)]),
         );
 
         let result = parse_bands_and_queues(&[Value::Map(opts)]);
@@ -9057,7 +9057,7 @@ pub(crate) mod tests {
         m.insert("name".to_string(), Value::String("payments".to_string()));
         m.insert(
             "range".to_string(),
-            Value::Array(vec![Value::Int(0), Value::Int(15)]),
+            Value::array(vec![Value::Int(0), Value::Int(15)]),
         );
         m.insert("poll".to_string(), Value::Int(500));
         m.insert("concurrency".to_string(), Value::Int(3));

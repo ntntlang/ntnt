@@ -638,7 +638,7 @@ mod tests {
         assert!(parse_literal(&format!("{}1", "-".repeat(1000))).is_err());
         let mut deep = Value::Int(1);
         for _ in 0..40 {
-            deep = Value::Array(vec![deep]);
+            deep = Value::array(vec![deep]);
         }
         assert!(NativeValue::from_runtime(&deep).is_err());
         assert!(NativeValue::from_runtime(&Value::String("x".repeat(1024 * 1024 + 1))).is_err());

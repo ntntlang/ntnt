@@ -916,7 +916,7 @@ true })
         let (owner, _peer) = fake(Duration::from_secs(60));
         let nested = Value::Map(HashMap::from([(
             "nested".into(),
-            Value::Array(vec![value(&owner)]),
+            Value::array(vec![value(&owner)]),
         )]));
         assert!(crate::stdlib::json::intent_value_to_json_reject(&nested).is_err());
         assert!(crate::stdlib::concurrent::SerializedValue::from_value(&nested).is_err());

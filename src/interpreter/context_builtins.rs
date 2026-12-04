@@ -4,7 +4,7 @@
 //! definitions with the same names shadow them like any other binding.
 use super::*;
 
-fn array_arg<'a>(name: &str, value: &'a Value) -> Result<&'a Vec<Value>> {
+fn array_arg<'a>(name: &str, value: &'a Value) -> Result<&'a Array> {
     match value {
         Value::Array(items) => Ok(items),
         _ => Err(IntentError::type_error(format!(
@@ -19,7 +19,7 @@ pub(crate) fn transform(interp: &mut Interpreter, args: &[Value]) -> Result<Valu
     for item in items {
         result.push(interp.call_function(args[1].clone(), vec![item.clone()])?);
     }
-    Ok(Value::Array(result))
+    Ok(Value::array(result))
 }
 
 pub(crate) fn reduce(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
@@ -40,7 +40,7 @@ pub(crate) fn flat_map(interp: &mut Interpreter, args: &[Value]) -> Result<Value
             other => result.push(other),
         }
     }
-    Ok(Value::Array(result))
+    Ok(Value::array(result))
 }
 
 pub(crate) fn sort_desc(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
@@ -235,7 +235,7 @@ pub(crate) fn filter(interp: &mut Interpreter, args: &[Value]) -> Result<Value> 
             result.push(item.clone());
         }
     }
-    Ok(Value::Array(result))
+    Ok(Value::array(result))
 }
 
 pub(crate) fn find(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {

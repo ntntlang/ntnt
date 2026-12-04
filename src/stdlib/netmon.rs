@@ -451,7 +451,7 @@ fn finish_walk(
         "stop_reason".to_string(),
         Value::String(stop_reason.to_string()),
     );
-    result.insert("values".to_string(), Value::Array(values));
+    result.insert("values".to_string(), Value::array(values));
     let final_output_size = conservative_map_size(&result);
     if final_output_size > MAX_WALK_OUTPUT_BYTES {
         return Err(format!(
@@ -483,7 +483,7 @@ fn conservative_walk_envelope_size(target: &str, address: SocketAddr, root_oid: 
             "stop_reason".to_string(),
             Value::String("no_such_instance".to_string()),
         ),
-        ("values".to_string(), Value::Array(Vec::new())),
+        ("values".to_string(), Value::array(Vec::new())),
     ]);
     conservative_map_size(&envelope)
 }
@@ -637,10 +637,10 @@ fn snmp_get_fn(args: &[Value]) -> Result<Value> {
     })
 }
 
-fn snmp_get(
+fn snmp_get<'a>(
     target: &str,
     auth: &HashMap<String, Value>,
-    oid_values: &[Value],
+    oid_values: impl IntoIterator<Item = &'a Value, IntoIter: ExactSizeIterator>,
     opts: Option<&HashMap<String, Value>>,
 ) -> std::result::Result<HashMap<String, Value>, String> {
     require_netmon_enabled()?;
@@ -734,7 +734,7 @@ fn snmp_get(
                 result.insert("version".to_string(), Value::String("2c".to_string()));
                 result.insert("duration_ms".to_string(), Value::Int(elapsed_ms(started)));
                 result.insert("attempts".to_string(), Value::Int(attempts_made as i64));
-                result.insert("values".to_string(), Value::Array(values));
+                result.insert("values".to_string(), Value::array(values));
                 return Ok(result);
             }
             Err(error) if error == "start_deadline_expired" => return Err(error),
@@ -1116,15 +1116,18 @@ fn reject_unknown_keys(
     }
 }
 
-fn parse_oids(values: &[Value]) -> std::result::Result<Vec<ParsedOid>, String> {
-    if values.is_empty() || values.len() > MAX_OIDS {
+fn parse_oids<'a>(
+    values: impl IntoIterator<Item = &'a Value, IntoIter: ExactSizeIterator>,
+) -> std::result::Result<Vec<ParsedOid>, String> {
+    let values = values.into_iter();
+    if values.len() == 0 || values.len() > MAX_OIDS {
         return Err(format!(
             "snmp_get() oids must contain 1 to {MAX_OIDS} items"
         ));
     }
     let mut parsed = Vec::with_capacity(values.len());
     let mut seen = HashSet::new();
-    for (index, value) in values.iter().enumerate() {
+    for (index, value) in values.enumerate() {
         let Value::String(raw) = value else {
             return Err(format!(
                 "snmp_get() OID at item {} must be String, got {}",
@@ -1281,7 +1284,7 @@ fn expect_map<'a>(value: &'a Value, label: &str) -> Result<&'a HashMap<String, V
     }
 }
 
-fn expect_array<'a>(value: &'a Value, label: &str) -> Result<&'a [Value]> {
+fn expect_array<'a>(value: &'a Value, label: &str) -> Result<&'a crate::interpreter::Array> {
     match value {
         Value::Array(value) => Ok(value),
         other => Err(IntentError::type_error(format!(

@@ -276,10 +276,7 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match &args[0] {
                 Value::String(path) => match fs::read(path) {
-                    Ok(bytes) => {
-                        let arr: Vec<Value> = bytes.iter().map(|b| Value::Int(*b as i64)).collect();
-                        Ok(Value::ok(Value::Array(arr)))
-                    }
+                    Ok(bytes) => Ok(Value::ok(Value::byte_array(bytes))),
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 },
                 _ => Err(IntentError::type_error(
@@ -556,7 +553,7 @@ pub fn init() -> HashMap<String, Value> {
                             .flatten()
                             .map(|e| Value::String(e.path().to_string_lossy().to_string()))
                             .collect();
-                        Ok(Value::ok(Value::Array(files)))
+                        Ok(Value::ok(Value::array(files)))
                     }
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 },
@@ -1095,26 +1092,15 @@ fn system_io(e: std::io::Error) -> String {
         }
     )
 }
-fn system_bytes(value: &Value, text: bool) -> std::result::Result<Vec<u8>, String> {
+fn system_bytes(
+    value: &Value,
+    text: bool,
+) -> std::result::Result<std::borrow::Cow<'_, [u8]>, String> {
     match value {
-        Value::String(s) if text && s.len() <= MAX_WRITE_BYTES => Ok(s.as_bytes().to_vec()),
-        Value::Array(a) if a.len() <= MAX_WRITE_BYTES => {
-            // Validate the whole input before allocating a conversion buffer or opening a file.
-            if a.iter()
-                .any(|v| !matches!(v, Value::Int(n) if (0..=255).contains(n)))
-            {
-                return Err("invalid_argument: bytes must be integers in 0..255".into());
-            }
-            Ok(a.iter()
-                .map(|v| {
-                    if let Value::Int(n) = v {
-                        *n as u8
-                    } else {
-                        unreachable!()
-                    }
-                })
-                .collect())
-        }
+        Value::String(s) if text && s.len() <= MAX_WRITE_BYTES => Ok(s.as_bytes().into()),
+        Value::Array(a) if a.len() <= MAX_WRITE_BYTES => a
+            .checked_bytes()
+            .ok_or_else(|| "invalid_argument: bytes must be integers in 0..255".into()),
         _ => Err("invalid_argument: expected bytes (maximum 16 MiB)".into()),
     }
 }

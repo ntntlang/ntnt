@@ -812,7 +812,7 @@ async fn pg_query_direct(
     match client.query(sql, param_refs).await {
         Ok(rows) => {
             let result: Vec<Value> = rows.iter().map(row_to_value).collect();
-            Ok(Value::ok(Value::Array(result)))
+            Ok(Value::ok(Value::array(result)))
         }
         Err(e) => Ok(Value::err(Value::String(format_pg_error(
             "Query failed",
@@ -838,7 +838,7 @@ async fn pg_query_cached(
     match client.query(&stmt, param_refs).await {
         Ok(rows) => {
             let result: Vec<Value> = rows.iter().map(row_to_value).collect();
-            Ok(Value::ok(Value::Array(result)))
+            Ok(Value::ok(Value::array(result)))
         }
         Err(e) if is_cached_plan_stale_error(&e) => {
             client.statement_cache.remove(sql, &[]);
@@ -936,9 +936,13 @@ async fn pg_execute_cached(
 }
 
 /// Execute a query using either the transaction client or a fresh pool connection
-fn pg_query(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
+fn pg_query<'a>(
+    conn: &Value,
+    sql: &str,
+    params: impl IntoIterator<Item = &'a Value>,
+) -> Result<Value> {
     let sql_params: Vec<SqlParam> = params
-        .iter()
+        .into_iter()
         .map(value_to_sql_param)
         .collect::<Result<_>>()?;
     let param_refs: Vec<&(dyn ToSql + Sync)> = sql_params
@@ -989,9 +993,13 @@ fn pg_query(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
 }
 
 /// Execute a query and return a single row (or null)
-fn pg_query_one(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
+fn pg_query_one<'a>(
+    conn: &Value,
+    sql: &str,
+    params: impl IntoIterator<Item = &'a Value>,
+) -> Result<Value> {
     let sql_params: Vec<SqlParam> = params
-        .iter()
+        .into_iter()
         .map(value_to_sql_param)
         .collect::<Result<_>>()?;
     let param_refs: Vec<&(dyn ToSql + Sync)> = sql_params
@@ -1036,9 +1044,13 @@ fn pg_query_one(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
 }
 
 /// Execute a statement (INSERT/UPDATE/DELETE) and return affected row count
-fn pg_execute(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
+fn pg_execute<'a>(
+    conn: &Value,
+    sql: &str,
+    params: impl IntoIterator<Item = &'a Value>,
+) -> Result<Value> {
     let sql_params: Vec<SqlParam> = params
-        .iter()
+        .into_iter()
         .map(value_to_sql_param)
         .collect::<Result<_>>()?;
     let param_refs: Vec<&(dyn ToSql + Sync)> = sql_params
@@ -1890,7 +1902,7 @@ mod tests {
     #[test]
     fn secret_values_are_rejected_from_postgres_parameters() {
         let canary = "postgres-secret-canary";
-        let value = Value::Array(vec![Value::Secret(
+        let value = Value::array(vec![Value::Secret(
             crate::interpreter::SecretValue::new("POSTGRES_SECRET", canary).expect("valid secret"),
         )]);
 

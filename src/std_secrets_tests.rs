@@ -40,11 +40,11 @@ fn contains_secret_finds_nested_secret_values() {
     let mut nested = HashMap::new();
     nested.insert(
         "payload".to_string(),
-        Value::Array(vec![Value::some(secret)]),
+        Value::array(vec![Value::some(secret)]),
     );
 
     assert!(Value::Map(nested).contains_secret());
-    assert!(!Value::Array(vec![Value::String("safe".to_string())]).contains_secret());
+    assert!(!Value::array(vec![Value::String("safe".to_string())]).contains_secret());
 }
 
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -150,7 +150,7 @@ fn defensive_json_conversion_recursively_redacts_secrets() {
 
 #[test]
 fn public_json_conversion_rejects_nested_secrets() {
-    let value = Value::Array(vec![Value::Map(HashMap::from([(
+    let value = Value::array(vec![Value::Map(HashMap::from([(
         "token".to_string(),
         Value::Secret(SecretValue::new("API_KEY", SECRET_CANARY).expect("valid secret")),
     )]))]);
@@ -431,8 +431,8 @@ fn generic_stringification_sinks_reject_secrets_without_leaking_them() {
     let cases = [
         (
             "csv.stringify",
-            native_fn(&crate::stdlib::csv::init(), "stringify")(&[Value::Array(vec![
-                Value::Array(vec![test_secret()]),
+            native_fn(&crate::stdlib::csv::init(), "stringify")(&[Value::array(vec![
+                Value::array(vec![test_secret()]),
             ])]),
         ),
         (
@@ -444,20 +444,20 @@ fn generic_stringification_sinks_reject_secrets_without_leaking_them() {
         (
             "string.join",
             native_fn(&crate::stdlib::string::init(), "join")(&[
-                Value::Array(vec![test_secret()]),
+                Value::array(vec![test_secret()]),
                 Value::String(",".to_string()),
             ]),
         ),
         (
             "string.concat",
             native_fn(&crate::stdlib::string::init(), "concat")(&[
-                Value::Array(vec![test_secret()]),
+                Value::array(vec![test_secret()]),
                 Value::String(String::new()),
             ]),
         ),
         (
             "collections.sort",
-            native_fn(&crate::stdlib::collections::init(), "sort")(&[Value::Array(vec![
+            native_fn(&crate::stdlib::collections::init(), "sort")(&[Value::array(vec![
                 test_secret(),
             ])]),
         ),

@@ -105,7 +105,7 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |_args| {
                 let args: Vec<Value> = std::env::args().map(Value::String).collect();
-                Ok(Value::Array(args))
+                Ok(Value::array(args))
             },
         },
     );

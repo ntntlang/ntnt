@@ -24,7 +24,7 @@ fn band(name: &str, min: i64, max: i64, count: i64) -> Value {
         ("name", Value::String(name.into())),
         (
             "range",
-            Value::Array(vec![Value::Int(min), Value::Int(max)]),
+            Value::array(vec![Value::Int(min), Value::Int(max)]),
         ),
         ("concurrency", Value::Int(count)),
         ("poll", Value::Int(100)),
@@ -32,8 +32,8 @@ fn band(name: &str, min: i64, max: i64, count: i64) -> Value {
 }
 fn options(bands: Vec<Value>, queue: &str, socket: &str) -> Value {
     let mut opts = match map(vec![
-        ("bands", Value::Array(bands)),
-        ("queues", Value::Array(vec![Value::String(queue.into())])),
+        ("bands", Value::array(bands)),
+        ("queues", Value::array(vec![Value::String(queue.into())])),
     ]) {
         Value::Map(m) => m,
         _ => unreachable!(),

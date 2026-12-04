@@ -32,7 +32,7 @@ pub fn init() -> HashMap<String, Value> {
     // @module std/crypto
     // @signature base64_decode_bytes(encoded: String) -> Result<Array<Int>, String>
     // Decode standard padded Base64 without interpreting UTF-8.
-    // Decoded payload is limited to 16 MiB; Value arrays use more heap memory.
+    // Decoded payload is limited to 16 MiB.
     // @param encoded Standard Base64 text.
     // @since v0.5.4
     // @example base64_decode_bytes("AP8=") => Ok([0, 255]) ~ "Decode binary bytes"
@@ -72,7 +72,7 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt base64url_decode_bytes
     // @module std/crypto
     // @signature base64url_decode_bytes(encoded: String) -> Result<Array<Int>, String>
-    // Decode unpadded URL-safe Base64; decoded payload cap 16 MiB (Value arrays use more heap).
+    // Decode unpadded URL-safe Base64; decoded payload cap 16 MiB.
     // @since v0.5.4
     // @example base64url_decode_bytes("_w") ~ "Convert exact bytes"
     // @param encoded URL-safe unpadded Base64 text.
@@ -124,7 +124,7 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| {
                 Ok(match checked_crypto_bytes(&args[0], false) {
-                    Ok(b) => match String::from_utf8(b) {
+                    Ok(b) => match String::from_utf8(b.into_owned()) {
                         Ok(s) => Value::ok(Value::String(s)),
                         Err(e) => Value::err(Value::String(e.to_string())),
                     },
@@ -263,12 +263,7 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| {
                 let data = checked_crypto_bytes(&args[0], true)?;
-                Ok(Value::Array(
-                    Sha384::digest(data)
-                        .iter()
-                        .map(|b| Value::Int(i64::from(*b)))
-                        .collect(),
-                ))
+                Ok(byte_values(&Sha384::digest(data)))
             },
         },
     );
@@ -410,8 +405,7 @@ pub fn init() -> HashMap<String, Value> {
                     }
                     let mut bytes = vec![0u8; *n as usize];
                     rand::rng().fill_bytes(&mut bytes);
-                    let values: Vec<Value> = bytes.iter().map(|b| Value::Int(*b as i64)).collect();
-                    Ok(Value::Array(values))
+                    Ok(Value::byte_array(bytes))
                 }
                 _ => Err(IntentError::type_error(
                     "random_bytes() requires an integer".to_string(),
@@ -471,6 +465,9 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match &args[0] {
                 Value::Array(bytes) => {
+                    if let Some(raw) = args[0].as_packed_bytes() {
+                        return Ok(Value::String(hex::encode(raw)));
+                    }
                     let byte_vec: std::result::Result<Vec<u8>, _> = bytes
                         .iter()
                         .map(|v| match v {
@@ -509,11 +506,7 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match &args[0] {
                 Value::String(hex_str) => match hex::decode(hex_str) {
-                    Ok(bytes) => {
-                        let values: Vec<Value> =
-                            bytes.iter().map(|b| Value::Int(*b as i64)).collect();
-                        Ok(Value::ok(Value::Array(values)))
-                    }
+                    Ok(bytes) => Ok(Value::ok(Value::byte_array(bytes))),
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 },
                 _ => Err(IntentError::type_error(
@@ -1176,20 +1169,17 @@ pub fn init() -> HashMap<String, Value> {
     module
 }
 
-fn checked_crypto_bytes(value: &Value, allow_text: bool) -> Result<Vec<u8>, IntentError> {
+fn checked_crypto_bytes(
+    value: &Value,
+    allow_text: bool,
+) -> Result<std::borrow::Cow<'_, [u8]>, IntentError> {
     match value {
-        Value::String(s) if allow_text => Ok(s.as_bytes().to_vec()),
+        Value::String(s) if allow_text => Ok(s.as_bytes().into()),
         Value::Array(values) => values
-            .iter()
-            .map(|v| match v {
-                Value::Int(n) if (0..=255).contains(n) => Ok(*n as u8),
-                _ => Err(IntentError::type_error(
-                    "expected integer bytes in 0..255".to_string(),
-                )),
-            })
-            .collect(),
+            .checked_bytes()
+            .ok_or_else(|| IntentError::type_error("expected integer bytes in 0..255")),
         _ => Err(IntentError::type_error(
-            "expected raw byte array or permitted UTF-8 string".to_string(),
+            "expected raw byte array or permitted UTF-8 string",
         )),
     }
 }
@@ -1211,13 +1201,13 @@ fn decode_bytes(
         )));
     }
     Ok(match engine.decode(encoded) {
-        Ok(bytes) => Value::ok(byte_values(&bytes)),
+        Ok(bytes) => Value::ok(Value::byte_array(bytes)),
         Err(e) => Value::err(Value::String(format!("Base64 decode error: {e}"))),
     })
 }
 
 fn byte_values(bytes: &[u8]) -> Value {
-    Value::Array(bytes.iter().map(|b| Value::Int(i64::from(*b))).collect())
+    Value::byte_array(bytes.to_vec())
 }
 
 fn checked_hmac(args: &[Value]) -> Result<Hmac<Sha256>, IntentError> {
@@ -1231,6 +1221,7 @@ fn checked_hmac(args: &[Value]) -> Result<Hmac<Sha256>, IntentError> {
 fn verify_hmac(args: &[Value]) -> Result<bool, String> {
     let expected = match &args[2] {
         Value::String(s) if s.len() == 64 => hex::decode(s)
+            .map(std::borrow::Cow::Owned)
             .map_err(|_| "invalid_argument: expected 64 hexadecimal digits".to_string())?,
         Value::Array(a) if a.len() == 32 => {
             checked_crypto_bytes(&args[2], false).map_err(|e| e.to_string())?

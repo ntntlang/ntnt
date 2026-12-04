@@ -75,9 +75,12 @@ pub(crate) fn reject_runtime_authority(value: &Value) -> crate::error::Result<()
         Value::WebSocket(_) => Err(IntentError::type_error(
             "WebSocket values cannot be serialized to JSON",
         )),
-        Value::Array(values) | Value::EnumValue { values, .. } => {
-            values.iter().try_for_each(reject_runtime_authority)
-        }
+        Value::Array(values) => values
+            .dense_values()
+            .unwrap_or_default()
+            .iter()
+            .try_for_each(reject_runtime_authority),
+        Value::EnumValue { values, .. } => values.iter().try_for_each(reject_runtime_authority),
         Value::Map(values) | Value::Struct { fields: values, .. } => {
             values.values().try_for_each(reject_runtime_authority)
         }

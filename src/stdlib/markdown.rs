@@ -348,7 +348,7 @@ fn record_inline_destination(meta: &mut HashMap<String, Value>, tag: &Tag<'_>) {
     ]));
     match meta.entry("links".to_string()) {
         std::collections::hash_map::Entry::Vacant(vacant) => {
-            vacant.insert(Value::Array(vec![entry]));
+            vacant.insert(Value::array(vec![entry]));
         }
         std::collections::hash_map::Entry::Occupied(mut occupied) => {
             if let Value::Array(links) = occupied.get_mut() {

@@ -927,20 +927,16 @@ pub fn ws_send_value(args: &[Value]) -> Result<Value> {
     let handle = conn_arg("ws_send", args)?;
     let data = match args.get(1) {
         Some(Value::String(text)) => WsData::Text(text.clone()),
-        Some(Value::Array(items)) => {
-            let mut bytes = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::Int(n) if (0..=255).contains(n) => bytes.push(*n as u8),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "ws_send() binary data must be an Array of Ints from 0 to 255",
-                        ))
-                    }
-                }
-            }
-            WsData::Binary(bytes)
-        }
+        Some(Value::Array(items)) => WsData::Binary(
+            items
+                .checked_bytes()
+                .ok_or_else(|| {
+                    IntentError::type_error(
+                        "ws_send() binary data must be an Array of Ints from 0 to 255",
+                    )
+                })?
+                .into_owned(),
+        ),
         Some(Value::Secret(_)) => {
             return Err(IntentError::type_error(
                 "ws_send() cannot send a Secret value",
@@ -1744,7 +1740,7 @@ mod tests {
         assert_eq!(encode_state(&Value::Map(map)).unwrap(), r#"{"n":1}"#);
         assert!(encode_state(&Value::String("x".repeat(MAX_STATE_BYTES))).is_err());
         let handle = Value::ScheduleHandle(1);
-        assert!(encode_state(&Value::Array(vec![handle])).is_err());
+        assert!(encode_state(&Value::array(vec![handle])).is_err());
         assert_eq!(
             decode_state(r#"{"n":1}"#).to_string(),
             Value::Map({

@@ -82,7 +82,7 @@ values
     };
     assert!(matches!(&values[0], Value::String(s) if s == "abc"));
     assert!(
-        matches!(&values[1], Value::Array(rows) if matches!(rows.as_slice(), [Value::Int(1), Value::Int(2), Value::Int(3)]))
+        matches!(&values[1], Value::Array(rows) if matches!(rows.to_vec().as_slice(), [Value::Int(1), Value::Int(2), Value::Int(3)]))
     );
 }
 
@@ -102,7 +102,7 @@ fn parent_length() { return len(rows) }
     .unwrap();
     assert_eq!(interpreter.fast_path_hits.len_binding, 4);
     assert!(
-        matches!(result, Value::Array(ref values) if matches!(values.as_slice(), [Value::Int(3), Value::Int(2), Value::Int(3), Value::Int(3)]))
+        matches!(result, Value::Array(ref values) if matches!(values.to_vec().as_slice(), [Value::Int(3), Value::Int(2), Value::Int(3), Value::Int(3)]))
     );
 }
 

@@ -82,7 +82,7 @@ fn race_returns_before_uncooperative_loser_exits_and_discards_late_result() {
     let release = Release;
     let (done_tx, done_rx) = crossbeam::unbounded();
     let runner = thread::spawn(move || {
-        let result = concurrent_race(&Value::Array(vec![
+        let result = concurrent_race(&Value::array(vec![
             native_handler(uncooperative_loser),
             native_handler(winner),
         ]))
@@ -153,7 +153,7 @@ fn returned_error(_: &[Value]) -> Result<Value> {
 
 #[test]
 fn structured_error_panic_and_partial_validation_exits_leave_no_recorded_children() {
-    let race = concurrent_race(&Value::Array(vec![
+    let race = concurrent_race(&Value::array(vec![
         native_handler(failure),
         native_handler(panic_branch),
         native_handler(returned_error),
@@ -165,7 +165,7 @@ fn structured_error_panic_and_partial_validation_exits_leave_no_recorded_childre
         panic_branch,
         returned_error,
     ] {
-        let result = concurrent_parallel(&Value::Array(vec![native_handler(operation)])).unwrap();
+        let result = concurrent_parallel(&Value::array(vec![native_handler(operation)])).unwrap();
         assert!(is_task_failure(&result));
     }
     for id in FAILED_IDS.lock().unwrap().drain(..) {
@@ -174,12 +174,12 @@ fn structured_error_panic_and_partial_validation_exits_leave_no_recorded_childre
     }
     // The local-runtime guard tests assert exact object/counter cleanup for the
     // partial-start path; this checks both real dispatchers propagate validation.
-    assert!(concurrent_parallel(&Value::Array(vec![
+    assert!(concurrent_parallel(&Value::array(vec![
         native_handler(|_| Ok(Value::Unit)),
         Value::Int(7)
     ]))
     .is_err());
-    assert!(concurrent_race(&Value::Array(vec![
+    assert!(concurrent_race(&Value::array(vec![
         native_handler(|_| Ok(Value::Unit)),
         Value::Int(7)
     ]))

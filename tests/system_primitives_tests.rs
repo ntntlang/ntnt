@@ -80,7 +80,7 @@ fn sha384_vectors_bytes_and_pinned_htmx() {
             Value::Bool(true),
             text("0"),
         ] {
-            assert!(func(&[Value::Array(vec![bad])]).is_err(), "{name}");
+            assert!(func(&[Value::array(vec![bad])]).is_err(), "{name}");
         }
     }
     assert_eq!(
@@ -117,7 +117,7 @@ fn byte_write_validation_preserves_existing_contents() {
         assert!(err(call(
             &m,
             "write_bytes",
-            vec![p.clone(), Value::Array(vec![bad])]
+            vec![p.clone(), Value::array(vec![bad])]
         ))
         .starts_with("invalid_argument:"));
         assert_eq!(std::fs::read(&path).unwrap(), [0, 255, 159]);
@@ -442,7 +442,7 @@ fn sync_written_file_preserves_bytes_and_missing_stays_missing() {
         "write_bytes",
         vec![
             p.clone(),
-            Value::Array(vec![Value::Int(0), Value::Int(255)]),
+            Value::array(vec![Value::Int(0), Value::Int(255)]),
         ],
     ));
     ok(call(&m, "sync_file", vec![p]));

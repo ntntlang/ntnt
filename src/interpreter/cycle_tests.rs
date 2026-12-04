@@ -68,7 +68,7 @@ fn resource_callback(
     env.borrow_mut().define("self".into(), value.clone());
     env.borrow_mut().define("slot".into(), Value::Unit);
     env.borrow_mut()
-        .define("array".into(), Value::Array(vec![]));
+        .define("array".into(), Value::array(vec![]));
     (value, Rc::downgrade(env), receiver)
 }
 
@@ -374,7 +374,7 @@ fn dead_scope_metadata_is_bounded_independently_of_live_value_work() {
     interpreter
         .environment
         .borrow_mut()
-        .define("large".into(), Value::Array(vec![Value::Int(42); 100_000]));
+        .define("large".into(), Value::array(vec![Value::Int(42); 100_000]));
     let env = Environment::shared(Environment::with_parent(Rc::clone(
         &interpreter.environment,
     )));
@@ -429,7 +429,7 @@ fn release_notifications_for_callback_array_aliases_are_coalesced() {
     interpreter
         .environment
         .borrow_mut()
-        .define("callbacks".into(), Value::Array(callbacks));
+        .define("callbacks".into(), Value::array(callbacks));
     cycles::collect(true);
     let before = cycles::stats().2;
     let copy = interpreter.environment.borrow().get("callbacks").unwrap();
@@ -564,7 +564,7 @@ fn indirect_parent_cycles_and_all_value_containers_are_traced() {
     let parent = Environment::shared(Environment::new());
     let middle = Environment::shared(Environment::with_parent(Rc::clone(&parent)));
     let child = Environment::shared(Environment::with_parent(Rc::clone(&middle)));
-    let value = Value::Return(Box::new(Value::Array(vec![Value::Map(HashMap::from([(
+    let value = Value::Return(Box::new(Value::array(vec![Value::Map(HashMap::from([(
         "struct".into(),
         Value::Struct {
             name: "Holder".into(),
@@ -660,12 +660,12 @@ let escaped = make()
     cycles::collect(true);
     let first = run(&mut interpreter, "escaped(4)").unwrap();
     assert!(
-        matches!(first, Value::Array(ref a) if matches!(a.as_slice(), [Value::Int(41), Value::Bool(true)]))
+        matches!(first, Value::Array(ref a) if matches!(a.to_vec().as_slice(), [Value::Int(41), Value::Bool(true)]))
     );
     cycles::collect(true);
     let second = run(&mut interpreter, "escaped(3)").unwrap();
     assert!(
-        matches!(second, Value::Array(ref a) if matches!(a.as_slice(), [Value::Int(42), Value::Bool(false)]))
+        matches!(second, Value::Array(ref a) if matches!(a.to_vec().as_slice(), [Value::Int(42), Value::Bool(false)]))
     );
 }
 

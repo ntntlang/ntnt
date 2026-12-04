@@ -515,6 +515,7 @@ pub(crate) enum SerializedValue {
     Bool(bool),
     String(String),
     Array(Vec<SerializedValue>),
+    PackedArray(Arc<Vec<u8>>),
     Map(HashMap<String, SerializedValue>),
     /// Struct with type name and serialized fields.
     Struct {
@@ -550,6 +551,7 @@ impl SerializedValue {
             Value::Bool(b) => Ok(SerializedValue::Bool(*b)),
             Value::String(s) => Ok(SerializedValue::String(s.clone())),
             Value::Array(arr) => {
+                if let Some(bytes) = arr.shared_bytes() { return Ok(Self::PackedArray(bytes.clone())); }
                 let serialized: Result<Vec<_>> = arr.iter().map(Self::from_value).collect();
                 Ok(SerializedValue::Array(serialized?))
             }
@@ -618,6 +620,9 @@ impl SerializedValue {
             SerializedValue::Float(f) => Value::Float(*f),
             SerializedValue::Bool(b) => Value::Bool(*b),
             SerializedValue::String(s) => Value::String(s.clone()),
+            Self::PackedArray(bytes) => {
+                Value::Array(crate::interpreter::Array::packed(bytes.clone()))
+            }
             SerializedValue::Array(arr) => Value::Array(arr.iter().map(|v| v.to_value()).collect()),
             SerializedValue::Map(map) => {
                 let mut result = HashMap::new();
@@ -2598,7 +2603,7 @@ fn run_task_body(
 
 fn concurrent_channel() -> Result<Value> {
     let (tx, rx) = RUNTIME.create_channel()?;
-    Ok(Value::Array(vec![tx, rx]))
+    Ok(Value::array(vec![tx, rx]))
 }
 
 fn concurrent_send(ch: &Value, value: &Value) -> Result<Value> {
@@ -2659,7 +2664,9 @@ fn concurrent_send(ch: &Value, value: &Value) -> Result<Value> {
 fn contains_broadcast(value: &Value) -> bool {
     match value {
         Value::Broadcast(_) => true,
-        Value::Array(items) => items.iter().any(contains_broadcast),
+        Value::Array(items) => items
+            .dense_values()
+            .is_some_and(|v| v.iter().any(contains_broadcast)),
         Value::Map(map) => map.values().any(contains_broadcast),
         Value::Struct { fields, .. } => fields.values().any(contains_broadcast),
         Value::EnumValue { values, .. } => values.iter().any(contains_broadcast),
@@ -2809,7 +2816,7 @@ fn concurrent_parallel(fns_val: &Value) -> Result<Value> {
     };
 
     if fns.is_empty() {
-        return Ok(Value::Array(vec![]));
+        return Ok(Value::array(vec![]));
     }
 
     // The guard owns every child from the first successful registration onward.
@@ -2843,7 +2850,7 @@ fn concurrent_parallel(fns_val: &Value) -> Result<Value> {
         }
     }
 
-    Ok(Value::Array(results))
+    Ok(Value::array(results))
 }
 
 fn concurrent_race(fns_val: &Value) -> Result<Value> {

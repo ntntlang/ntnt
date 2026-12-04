@@ -238,21 +238,15 @@ pub fn read(args: &[Value]) -> R<Value> {
     else {
         return Err("closed: stream".into());
     };
-    let amount = count
-        .checked_mul(1 + std::mem::size_of::<Value>())
-        .ok_or("capacity: buffer overflow")?;
-    let _buffer = Permit::reserve(&BUFFERS, amount, BUFFER_LIMIT)?;
+    let _buffer = Permit::reserve(&BUFFERS, count, BUFFER_LIMIT)?;
     let mut bytes = vec![0; count];
     loop {
         match stream.read(&mut bytes) {
             Ok(0) => return Ok(Value::none()),
             Ok(n) => {
-                return Ok(Value::some(Value::Array(
-                    bytes[..n]
-                        .iter()
-                        .map(|b| Value::Int(i64::from(*b)))
-                        .collect(),
-                )))
+                bytes.truncate(n);
+                bytes.shrink_to_fit();
+                return Ok(Value::some(Value::byte_array(bytes)));
             }
             Err(e)
                 if matches!(
@@ -271,10 +265,7 @@ pub fn write(args: &[Value]) -> R<Value> {
     let count = match &args[1] {
         Value::String(s) => s.len(),
         Value::Array(a) => {
-            if a.len() > 65536
-                || a.iter()
-                    .any(|v| !matches!(v, Value::Int(n) if (0..=255).contains(n)))
-            {
+            if a.len() > 65536 || !a.is_byte_list() {
                 return Err("invalid_argument: expected bytes in 0..255, at most 65536".into());
             }
             a.len()
@@ -297,22 +288,9 @@ pub fn write(args: &[Value]) -> R<Value> {
         return Err("closed: stream".into());
     };
     let _buffer = Permit::reserve(&BUFFERS, count, BUFFER_LIMIT)?;
-    let converted;
     let bytes = match &args[1] {
-        Value::String(s) => s.as_bytes(),
-        Value::Array(a) => {
-            converted = a
-                .iter()
-                .map(|v| {
-                    if let Value::Int(n) = v {
-                        *n as u8
-                    } else {
-                        unreachable!()
-                    }
-                })
-                .collect::<Vec<_>>();
-            &converted
-        }
+        Value::String(s) => s.as_bytes().into(),
+        Value::Array(a) => a.checked_bytes().expect("validated integer bytes"),
         _ => unreachable!(),
     };
     let mut written = 0;
@@ -488,17 +466,9 @@ fn reader_owner(value: &Value) -> R<&Arc<Owner>> {
     }
 }
 fn frame_output(frame: &mut Framing, count: usize) -> R<Value> {
-    let amount = count
-        .checked_mul(std::mem::size_of::<Value>())
-        .ok_or("capacity: output overflow")?;
-    let _output = Permit::reserve(&BUFFERS, amount, BUFFER_LIMIT)?;
+    let _output = Permit::reserve(&BUFFERS, count, BUFFER_LIMIT)?;
     // Reserve before allocation and consumption: a capacity error never loses a frame.
-    let result = Value::Array(
-        frame.bytes[..count]
-            .iter()
-            .map(|b| Value::Int(i64::from(*b)))
-            .collect(),
-    );
+    let result = Value::byte_array(frame.bytes[..count].to_vec());
     frame.bytes.copy_within(count..frame.len, 0);
     frame.len -= count;
     Ok(result)
@@ -520,9 +490,7 @@ pub fn read_until(args: &[Value]) -> R<Value> {
         return Err("invalid_argument: delimiter length must be in 1..max_bytes".into());
     }
     if let Value::Array(a) = &args[1] {
-        if a.iter()
-            .any(|v| !matches!(v, Value::Int(n) if (0..=255).contains(n)))
-        {
+        if !a.is_byte_list() {
             return Err("invalid_argument: delimiter requires integer bytes in 0..255".into());
         }
     }
@@ -530,18 +498,9 @@ pub fn read_until(args: &[Value]) -> R<Value> {
         .checked_mul(1 + std::mem::size_of::<usize>())
         .ok_or("capacity: matcher overflow")?;
     let _matcher = Permit::reserve(&BUFFERS, amount, BUFFER_LIMIT)?;
-    let delimiter: Vec<u8> = match &args[1] {
-        Value::String(s) => s.as_bytes().to_vec(),
-        Value::Array(a) => a
-            .iter()
-            .map(|v| {
-                if let Value::Int(n) = v {
-                    *n as u8
-                } else {
-                    unreachable!()
-                }
-            })
-            .collect(),
+    let delimiter = match &args[1] {
+        Value::String(s) => s.as_bytes().into(),
+        Value::Array(a) => a.checked_bytes().expect("validated integer bytes"),
         _ => unreachable!(),
     };
     let mut prefix = vec![0; length];
@@ -852,7 +811,7 @@ mod tests {
     fn transfers_reject_nested_native_socket_authority() {
         let _serial = TEST_LOCK.lock().unwrap();
         let listener = listen(&[Value::Int(0)]).unwrap();
-        let nested = Value::ok(Value::Array(vec![listener.clone()]));
+        let nested = Value::ok(Value::array(vec![listener.clone()]));
         assert!(crate::stdlib::concurrent::SerializedValue::from_value(&nested).is_err());
         assert!(crate::stdlib::json::intent_value_to_json_reject(&nested).is_err());
         close(&[listener]).unwrap();

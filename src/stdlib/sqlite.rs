@@ -56,7 +56,7 @@ fn sqlite_to_value(val: ValueRef) -> Value {
         ValueRef::Integer(i) => Value::Int(i),
         ValueRef::Real(f) => Value::Float(f),
         ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).to_string()),
-        ValueRef::Blob(b) => Value::Array(b.iter().map(|byte| Value::Int(*byte as i64)).collect()),
+        ValueRef::Blob(b) => Value::byte_array(b.to_vec()),
     }
 }
 
@@ -171,14 +171,20 @@ fn get_connection(conn: &Value) -> Result<Arc<Mutex<Connection>>> {
 }
 
 /// Execute a SELECT query and return all rows
-fn sqlite_query(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
+fn sqlite_query<'a>(
+    conn: &Value,
+    sql: &str,
+    params: impl IntoIterator<Item = &'a Value>,
+) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
     let conn_guard = conn_arc
         .lock()
         .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
 
-    let sqlite_params: Vec<rusqlite::types::Value> =
-        params.iter().map(value_to_sqlite).collect::<Result<_>>()?;
+    let sqlite_params: Vec<rusqlite::types::Value> = params
+        .into_iter()
+        .map(value_to_sqlite)
+        .collect::<Result<_>>()?;
 
     let mut stmt = conn_guard
         .prepare(sql)
@@ -205,21 +211,27 @@ fn sqlite_query(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
                     Err(e) => return Ok(Value::err(Value::String(format!("Row error: {}", e)))),
                 }
             }
-            Ok(Value::ok(Value::Array(result)))
+            Ok(Value::ok(Value::array(result)))
         }
         Err(e) => Ok(Value::err(Value::String(format!("Query failed: {}", e)))),
     }
 }
 
 /// Execute a SELECT query and return a single row (or Unit if no match)
-fn sqlite_query_one(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
+fn sqlite_query_one<'a>(
+    conn: &Value,
+    sql: &str,
+    params: impl IntoIterator<Item = &'a Value>,
+) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
     let conn_guard = conn_arc
         .lock()
         .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
 
-    let sqlite_params: Vec<rusqlite::types::Value> =
-        params.iter().map(value_to_sqlite).collect::<Result<_>>()?;
+    let sqlite_params: Vec<rusqlite::types::Value> = params
+        .into_iter()
+        .map(value_to_sqlite)
+        .collect::<Result<_>>()?;
 
     let mut stmt = conn_guard
         .prepare(sql)
@@ -243,14 +255,20 @@ fn sqlite_query_one(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> 
 }
 
 /// Execute a statement (INSERT/UPDATE/DELETE) and return affected row count
-fn sqlite_execute(conn: &Value, sql: &str, params: &[Value]) -> Result<Value> {
+fn sqlite_execute<'a>(
+    conn: &Value,
+    sql: &str,
+    params: impl IntoIterator<Item = &'a Value>,
+) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
     let conn_guard = conn_arc
         .lock()
         .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
 
-    let sqlite_params: Vec<rusqlite::types::Value> =
-        params.iter().map(value_to_sqlite).collect::<Result<_>>()?;
+    let sqlite_params: Vec<rusqlite::types::Value> = params
+        .into_iter()
+        .map(value_to_sqlite)
+        .collect::<Result<_>>()?;
 
     match conn_guard.execute(sql, rusqlite::params_from_iter(sqlite_params.iter())) {
         Ok(count) => Ok(Value::ok(Value::Int(count as i64))),
