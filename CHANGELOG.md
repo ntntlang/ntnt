@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.7.
+### Changed
+
+- `std/time` uses updated bundled IANA time-zone rules from `tzdb` instead of `chrono-tz` (#386). Local times for some zones may change; stored timestamps are unchanged.
 
 ## 0.6.7
 
