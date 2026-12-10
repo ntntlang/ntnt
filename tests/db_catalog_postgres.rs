@@ -934,71 +934,53 @@ fn replay_consumes_captured_files_even_if_paths_are_replaced_during_inspection()
 #[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
 fn review_target_snapshot_is_released_before_scratch_replay() {
     let mut f = Fixture::new();
-    f.sql("0001_initial.sql", "CREATE TABLE app.t(id INTEGER);");
-    let mut config = admin_config();
-    config.dbname(&f.scratch);
-    let mut locker = config.connect(NoTls).unwrap();
-    locker
-        .batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_namespace IN ACCESS EXCLUSIVE MODE")
-        .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ntnt"))
-        .args(["db", "plan", "--target", "test", "--json"])
-        .env("DB_TARGET", &f.target_url)
-        .env("DB_SCRATCH", &f.scratch_url)
-        .env("NTNT_SECRETS_PROVIDER", "env")
-        .env("NTNT_ENV", "development")
-        .current_dir(f.root.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let start = std::time::Instant::now();
-    loop {
-        let waiting: i64 = f
-            .admin
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE usename=$1 AND wait_event_type='Lock'",
-                &[&f.scratch],
-            )
-            .unwrap()
-            .get(0);
-        if waiting > 0 {
-            break;
-        }
-        // The child must reach the lock: fail fast (with its output) if it
-        // exits first. The deadline only bounds a hang; a loaded CI runner can
-        // take well over 10 s to start, inspect the target and connect.
-        if let Some(status) = child.try_wait().unwrap() {
-            let output = child.wait_with_output().unwrap();
-            panic!(
-                "replay did not reach the controlled scratch lock: exited with {status}\n{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        if start.elapsed() > LOCK_WAIT_DEADLINE {
-            let _ = child.kill();
-            let output = child.wait_with_output().unwrap();
-            panic!(
-                "replay did not reach the controlled scratch lock within {LOCK_WAIT_DEADLINE:?}\n{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let target_transactions: i64 = f.admin.query_one(
-        "SELECT count(*) FROM pg_stat_activity WHERE usename=$1 AND application_name='ntnt-db-inspect-v1' AND xact_start IS NOT NULL",
-        &[&f.target],
-    ).unwrap().get(0);
-    locker.batch_execute("ROLLBACK").unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let target_oid: u32 = f
+        .admin
+        .query_one(
+            "SELECT oid FROM pg_database WHERE datname = $1",
+            &[&f.target],
+        )
+        .unwrap()
+        .get(0);
+    // A running transaction holds its virtual XID lock. The scratch role can
+    // see that lock and the session's database without reading target rows.
+    f.sql(
+        "0001_initial.sql",
+        &format!(
+            "DO $$ BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_locks AS l
+                    JOIN pg_catalog.pg_stat_activity AS a USING (pid)
+                    WHERE a.datid = {target_oid}::oid
+                      AND l.locktype = 'virtualxid' AND l.granted
+                ) THEN RAISE division_by_zero; END IF;
+             END $$;
+             CREATE TABLE app.t(id INTEGER);"
+        ),
     );
-    assert_eq!(target_transactions, 0, "the read-only target transaction must end before scratch work; otherwise long replays hit its idle deadline");
+
+    // Positive control: the replay must detect a target snapshot held for the
+    // entire command, not merely succeed because its lock query saw nothing.
+    let mut target = f.target();
+    target
+        .batch_execute("BEGIN READ ONLY; SET LOCAL idle_in_transaction_session_timeout = 0; SELECT 1 FROM pg_catalog.pg_namespace LIMIT 1")
+        .unwrap();
+    let blocked = f.command("plan");
+    assert_ne!(blocked["outcome"], "pass", "{blocked}");
+    assert!(
+        blocked["diagnostics"].as_array().unwrap().iter().any(|d| {
+            d["source"] == "0001_initial.sql"
+                && d["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("SQLSTATE 22012")
+        }),
+        "scratch did not see the held target snapshot: {blocked}"
+    );
+    target.batch_execute("ROLLBACK").unwrap();
+
+    let report = f.command("plan");
+    assert_eq!(report["outcome"], "pass", "{report}");
 }
 
 #[test]
