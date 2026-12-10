@@ -2,7 +2,7 @@
 
 > **Auto-generated from [ial.toml](ial.toml)** - Do not edit directly.
 >
-> Last updated: v0.6.6
+> Last updated: v0.6.7
 
 IAL is a term rewriting engine that translates natural language assertions into executable tests
 
