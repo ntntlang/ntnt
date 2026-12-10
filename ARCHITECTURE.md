@@ -533,7 +533,11 @@ Available without import:
 | `jsonwebtoken` | JWT encode/decode for auth |
 | `pulldown-cmark` | Markdown → HTML |
 | `clap` | CLI argument parsing |
-| `chrono` + `chrono-tz` | Time and timezone support |
+| `chrono` + `tzdb` | Date/time handling and bundled IANA timezone rules |
+
+`std/time` uses the IANA rules bundled in `tzdb`, not the host's zoneinfo.
+Updating those rules can change historical or future local times for a zone
+without changing NTNT's timestamp or formatting API.
 
 ## Testing
 

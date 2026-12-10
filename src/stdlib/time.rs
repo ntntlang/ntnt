@@ -5,16 +5,16 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
+use chrono::format::{Fixed, Item, StrftimeItems};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, TimeZone, Timelike, Utc};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// Helper to create a datetime map from chrono DateTime
-fn datetime_to_map<T: TimeZone>(dt: &DateTime<T>, tz_name: &str) -> HashMap<String, Value>
-where
-    T::Offset: std::fmt::Display,
-{
+fn datetime_to_map<T: TimeZone>(
+    dt: &DateTime<T>,
+    tz_name: &str,
+    designation: &str,
+) -> HashMap<String, Value> {
     let mut map = HashMap::new();
     map.insert("year".to_string(), Value::Int(dt.year() as i64));
     map.insert("month".to_string(), Value::Int(dt.month() as i64));
@@ -30,18 +30,34 @@ where
     map.insert("day_of_year".to_string(), Value::Int(dt.ordinal() as i64));
     map.insert("timestamp".to_string(), Value::Int(dt.timestamp()));
     map.insert("timezone".to_string(), Value::String(tz_name.to_string()));
-    map.insert("offset".to_string(), Value::String(dt.offset().to_string()));
+    map.insert("offset".to_string(), Value::String(designation.to_string()));
     map
 }
 
-/// Parse timezone string to chrono_tz::Tz
-fn parse_timezone(tz: &str) -> Result<Tz, IntentError> {
-    tz.parse::<Tz>().map_err(|_| {
+fn in_timezone(ts: i64, tz: &str) -> Result<(DateTime<FixedOffset>, &'static str), IntentError> {
+    // Preserve case-sensitive IANA name lookup, even though tzdb accepts
+    // other spellings. Bundled rules do not depend on the OS having tzdata.
+    let zone = tzdb::TZ_NAMES
+        .contains(&tz)
+        .then(|| tzdb::tz_by_name(tz))
+        .flatten()
+        .ok_or_else(|| {
+            IntentError::runtime_error(format!(
+                "Invalid timezone: '{}'. Use IANA format like 'America/New_York'",
+                tz
+            ))
+        })?;
+    let utc = DateTime::from_timestamp(ts, 0)
+        .ok_or_else(|| IntentError::runtime_error("Invalid timestamp".to_string()))?;
+    let rule = zone.find_local_time_type(ts).map_err(|_| {
+        IntentError::runtime_error(format!("No timezone rule for '{tz}' at timestamp {ts}"))
+    })?;
+    let offset = FixedOffset::east_opt(rule.ut_offset()).ok_or_else(|| {
         IntentError::runtime_error(format!(
-            "Invalid timezone: '{}'. Use IANA format like 'America/New_York'",
-            tz
+            "Invalid timezone offset for '{tz}' at timestamp {ts}"
         ))
-    })
+    })?;
+    Ok((utc.with_timezone(&offset), rule.time_zone_designation()))
 }
 
 /// Initialize the std/time module
@@ -225,11 +241,8 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match (&args[0], &args[1]) {
                 (Value::Int(ts), Value::String(tz_str)) => {
-                    let tz = parse_timezone(tz_str)?;
-                    let dt = DateTime::from_timestamp(*ts, 0)
-                        .ok_or_else(|| IntentError::runtime_error("Invalid timestamp".to_string()))?
-                        .with_timezone(&tz);
-                    Ok(Value::Map(datetime_to_map(&dt, tz_str)))
+                    let (dt, designation) = in_timezone(*ts, tz_str)?;
+                    Ok(Value::Map(datetime_to_map(&dt, tz_str, designation)))
                 }
                 _ => Err(IntentError::type_error(
                     "to_timezone() requires (timestamp: Int, timezone: String)".to_string(),
@@ -265,7 +278,7 @@ pub fn init() -> HashMap<String, Value> {
                     let dt = DateTime::from_timestamp(*ts, 0).ok_or_else(|| {
                         IntentError::runtime_error("Invalid timestamp".to_string())
                     })?;
-                    Ok(Value::Map(datetime_to_map(&dt, "UTC")))
+                    Ok(Value::Map(datetime_to_map(&dt, "UTC", "UTC")))
                 }
                 _ => Err(IntentError::type_error(
                     "to_utc() requires a timestamp".to_string(),
@@ -340,11 +353,14 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match (&args[0], &args[1], &args[2]) {
                 (Value::Int(ts), Value::String(tz_str), Value::String(fmt)) => {
-                    let tz = parse_timezone(tz_str)?;
-                    let dt = DateTime::from_timestamp(*ts, 0)
-                        .ok_or_else(|| IntentError::runtime_error("Invalid timestamp".to_string()))?
-                        .with_timezone(&tz);
-                    Ok(Value::String(dt.format(fmt).to_string()))
+                    let (dt, designation) = in_timezone(*ts, tz_str)?;
+                    // FixedOffset would print a numeric offset for %Z. Keep
+                    // the IANA designation without changing %z or literal %%Z.
+                    let items = StrftimeItems::new(fmt).map(|item| match item {
+                        Item::Fixed(Fixed::TimezoneName) => Item::Literal(designation),
+                        other => other,
+                    });
+                    Ok(Value::String(dt.format_with_items(items).to_string()))
                 }
                 _ => Err(IntentError::type_error(
                     "format_in() requires (timestamp: Int, timezone: String, format: String)"
