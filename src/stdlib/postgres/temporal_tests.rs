@@ -12,54 +12,49 @@ fn encoded(ty: &Type, input: &str) -> BytesMut {
 
 #[test]
 fn temporal_timestamptz_binary_encoding() {
-    for input in [
-        "2026-07-29T12:54:21.000000Z",
-        "2026-07-29T06:54:21.123456-06:00",
-        "2026-07-29T18:39:21.123456+05:45",
-        "1999-12-31T23:59:59.999999Z",
-        "2000-01-01T00:00:00Z",
+    for (input, micros) in [
+        ("2026-07-29T12:54:21.000000Z", 838_644_861_000_000),
+        ("2026-07-29T06:54:21.123456-06:00", 838_644_861_123_456),
+        ("2026-07-29T18:39:21.123456+05:45", 838_644_861_123_456),
+        ("2026-07-29t06:54:21.123456−06:00", 838_644_861_123_456),
+        ("1999-12-31T23:59:59.999999Z", -1),
+        ("2000-01-01T00:00:00Z", 0),
+        ("2000-01-01T00:00:00-00:01", 60_000_000),
     ] {
-        let bytes = encoded(&Type::TIMESTAMPTZ, input);
-        assert_eq!(
-            bytes.len(),
-            8,
-            "TIMESTAMPTZ is binary microseconds, not UTF-8"
-        );
-        let actual = DateTime::<Utc>::from_sql(&Type::TIMESTAMPTZ, &bytes).unwrap();
-        assert_eq!(actual, DateTime::parse_from_rfc3339(input).unwrap());
+        assert_micros(&Type::TIMESTAMPTZ, input, micros);
     }
+}
+
+fn assert_micros(ty: &Type, input: &str, expected: i64) {
+    assert_eq!(&encoded(ty, input)[..], &expected.to_be_bytes(), "{input}");
 }
 
 #[test]
 fn temporal_date_time_timestamp_binary_encoding() {
-    for input in ["2024-02-29", "1999-12-31", "2000-01-01"] {
-        let bytes = encoded(&Type::DATE, input);
-        assert_eq!(bytes.len(), 4);
-        assert_eq!(
-            NaiveDate::from_sql(&Type::DATE, &bytes).unwrap(),
-            NaiveDate::parse_from_str(input, "%Y-%m-%d").unwrap()
-        );
-    }
-    for input in ["00:00:00", "12:54:21.123456", "23:59:59.999999"] {
-        let bytes = encoded(&Type::TIME, input);
-        assert_eq!(bytes.len(), 8);
-        assert_eq!(
-            NaiveTime::from_sql(&Type::TIME, &bytes).unwrap(),
-            NaiveTime::parse_from_str(input, "%H:%M:%S%.f").unwrap()
-        );
-    }
-    for input in [
-        "2024-02-29T12:54:21.123456",
-        "1999-12-31 23:59:59.999999",
-        "2000-01-01T00:00:00",
+    for (input, days) in [
+        ("2024-02-29", 8_825_i32),
+        ("1999-12-31", -1),
+        ("2000-01-01", 0),
     ] {
-        let bytes = encoded(&Type::TIMESTAMP, input);
-        assert_eq!(bytes.len(), 8);
         assert_eq!(
-            NaiveDateTime::from_sql(&Type::TIMESTAMP, &bytes).unwrap(),
-            NaiveDateTime::parse_from_str(&input.replace('T', " "), "%Y-%m-%d %H:%M:%S%.f")
-                .unwrap()
+            &encoded(&Type::DATE, input)[..],
+            &days.to_be_bytes(),
+            "{input}"
         );
+    }
+    for (input, micros) in [
+        ("00:00:00", 0),
+        ("12:54:21.123456", 46_461_123_456),
+        ("23:59:59.999999", 86_399_999_999),
+    ] {
+        assert_micros(&Type::TIME, input, micros);
+    }
+    for (input, micros) in [
+        ("2024-02-29T12:54:21.123456", 762_526_461_123_456),
+        ("1999-12-31 23:59:59.999999", -1),
+        ("2000-01-01T00:00:00", 0),
+    ] {
+        assert_micros(&Type::TIMESTAMP, input, micros);
     }
 }
 
@@ -68,6 +63,8 @@ fn invalid_inputs() -> Vec<(Type, &'static str)> {
         (Type::DATE, ""),
         (Type::DATE, "2023-02-29"),
         (Type::DATE, "2024-13-01"),
+        (Type::DATE, "+262143-01-01"),
+        (Type::DATE, "2024-01-02 "),
         (Type::DATE, "2024-02-29T00:00:00Z"),
         (Type::DATE, "infinity"),
         (Type::TIME, ""),
@@ -75,6 +72,7 @@ fn invalid_inputs() -> Vec<(Type, &'static str)> {
         (Type::TIME, "12:00:00Z"),
         (Type::TIME, "12:00:00-06:00"),
         (Type::TIME, "23:59:60"),
+        (Type::TIME, "01:02:03."),
         (Type::TIMESTAMP, ""),
         (Type::TIMESTAMP, "2023-02-29T00:00:00"),
         (Type::TIMESTAMP, "2026-07-29T12:00:00Z"),
@@ -82,6 +80,7 @@ fn invalid_inputs() -> Vec<(Type, &'static str)> {
         (Type::TIMESTAMPTZ, ""),
         (Type::TIMESTAMPTZ, "2026-07-29T12:00:00"),
         (Type::TIMESTAMPTZ, "2026-07-29T12:00:00+25:00"),
+        (Type::TIMESTAMPTZ, "2026-07-29/12:00:00Z"),
         (Type::TIMESTAMPTZ, "2026-07-29T12:00:00 America/Denver"),
         (Type::TIMESTAMPTZ, "2016-12-31T23:59:60Z"),
         (Type::TIMESTAMPTZ, "infinity"),
@@ -117,24 +116,14 @@ fn temporal_invalid_strings_rejected_before_writing_bytes() {
 
 #[test]
 fn temporal_submicrosecond_precision_is_truncated_even_before_epoch() {
-    for input in [
-        "2026-07-29T12:54:21.123456789",
-        "1999-12-31T23:59:59.999999999",
+    for (input, micros) in [
+        ("2026-07-29T12:54:21.123456789", 838_644_861_123_456),
+        ("1999-12-31T23:59:59.999999999", -1),
     ] {
-        let actual =
-            NaiveDateTime::from_sql(&Type::TIMESTAMP, &encoded(&Type::TIMESTAMP, input)).unwrap();
-        let expected = NaiveDateTime::parse_from_str(&input[..26], "%Y-%m-%dT%H:%M:%S%.f").unwrap();
-        assert_eq!(actual, expected);
-        let zoned = format!("{input}Z");
-        let actual =
-            DateTime::<Utc>::from_sql(&Type::TIMESTAMPTZ, &encoded(&Type::TIMESTAMPTZ, &zoned))
-                .unwrap();
-        assert_eq!(actual.naive_utc(), expected);
+        assert_micros(&Type::TIMESTAMP, input, micros);
+        assert_micros(&Type::TIMESTAMPTZ, &format!("{input}Z"), micros);
     }
-    assert_eq!(
-        NaiveTime::from_sql(&Type::TIME, &encoded(&Type::TIME, "12:54:21.123456789")).unwrap(),
-        NaiveTime::parse_from_str("12:54:21.123456", "%H:%M:%S%.f").unwrap()
-    );
+    assert_micros(&Type::TIME, "12:54:21.123456789", 46_461_123_456);
 }
 
 #[test]
@@ -219,6 +208,58 @@ fn assert_true_row(value: Value) {
         } if enum_name == "Option" && variant == "Some" => assert_true_map(values.remove(0)),
         other => panic!("expected Some row, got {other:?}"),
     }
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn temporal_postgres_preserves_literal_and_result_formats() {
+    let db = TestConnection::open(&test_url());
+    let rows = result_ok(
+        pg_query(
+            &db.0,
+            "SELECT $1::date AS date, $2::time AS time, $3::timestamp AS stamp,
+                    $4::timestamptz AS zoned, TIME '24:00:00' AS end_of_day,
+                    TIMESTAMPTZ '2000-01-01 00:00:00.100000+00' AS millis,
+                    TIMESTAMPTZ '0002-01-01 00:00:00+00 BC' AS bc,
+                    DATE '262143-01-01' AS too_wide, DATE 'infinity' AS infinity,
+                    NULL::date AS null_date",
+            &[
+                Value::String("\u{2002}+262142- 1-2".into()),
+                Value::String(" 1: 2:3.123456789012".into()),
+                Value::String("+10000-1-2\t 3:4:5".into()),
+                Value::String("1999-12-31 23:59:59.999999999z".into()),
+            ],
+        )
+        .unwrap(),
+    );
+    let Value::Array(rows) = rows else {
+        panic!("expected rows, got {rows:?}");
+    };
+    assert_eq!(rows.len(), 1);
+    let Value::Map(row) = &rows[0] else {
+        panic!("expected a row map");
+    };
+    for (col, expected) in [
+        ("date", "+262142-01-02"),
+        ("time", "01:02:03"),
+        ("stamp", "+10000-01-02T03:04:05"),
+        ("zoned", "1999-12-31T23:59:59.999999+00:00"),
+        ("end_of_day", "00:00:00"),
+        ("millis", "2000-01-01T00:00:00.100+00:00"),
+        ("bc", "-0001-01-01T00:00:00+00:00"),
+    ] {
+        assert!(
+            matches!(row.get(col), Some(Value::String(s)) if s == expected),
+            "{col}: {row:?}"
+        );
+    }
+    for col in ["too_wide", "infinity"] {
+        assert!(matches!(row.get(col), Some(Value::Unit)), "{col}: {row:?}");
+    }
+    assert!(matches!(
+        row.get("null_date"),
+        Some(Value::EnumValue { enum_name, variant, .. }) if enum_name == "Option" && variant == "None"
+    ));
 }
 
 #[test]

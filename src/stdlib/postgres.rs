@@ -12,18 +12,18 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{FromSqlOwned, ToSql};
 use tokio_postgres::NoTls;
 
 mod pool_registry;
 pub(crate) mod runtime_tls;
+mod temporal;
 use pool_registry::{PoolRegistry, SharedPool};
 
 type Result<T> = std::result::Result<T, IntentError>;
@@ -111,17 +111,6 @@ impl std::fmt::Display for TemporalCoercionError {
 
 impl std::error::Error for TemporalCoercionError {}
 
-/// PostgreSQL cannot represent leap seconds. Drop sub-microsecond digits before
-/// the driver computes the signed duration from 2000-01-01, so pre-epoch values
-/// truncate their fraction consistently instead of rounding toward the epoch.
-fn temporal_microseconds<T: chrono::Timelike>(value: T) -> Option<T> {
-    let nanos = value.nanosecond();
-    if nanos >= 1_000_000_000 {
-        return None;
-    }
-    value.with_nanosecond(nanos / 1_000 * 1_000)
-}
-
 impl ToSql for SqlParam {
     fn to_sql(
         &self,
@@ -183,31 +172,23 @@ impl ToSql for SqlParam {
                     uuid_val.to_sql(ty, out)
                 }
                 Type::DATE => {
-                    let parsed = NaiveDate::parse_from_str(v, "%Y-%m-%d")
-                        .map_err(|_| TemporalCoercionError("DATE; expected YYYY-MM-DD"))?;
+                    let parsed = temporal::parse_date(v)
+                        .ok_or(TemporalCoercionError("DATE; expected YYYY-MM-DD"))?;
                     parsed.to_sql(ty, out)
                 }
                 Type::TIME => {
-                    let parsed = NaiveTime::parse_from_str(v, "%H:%M:%S%.f")
-                        .ok()
-                        .and_then(temporal_microseconds)
-                        .ok_or(TemporalCoercionError(
-                            "TIME; expected HH:MM:SS[.fraction] without a timezone or leap second",
-                        ))?;
+                    let parsed = temporal::parse_time(v).ok_or(TemporalCoercionError(
+                        "TIME; expected HH:MM:SS[.fraction] without a timezone or leap second",
+                    ))?;
                     parsed.to_sql(ty, out)
                 }
                 Type::TIMESTAMP => {
-                    let parsed = NaiveDateTime::parse_from_str(v, "%Y-%m-%dT%H:%M:%S%.f")
-                        .or_else(|_| NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M:%S%.f"))
-                        .ok()
-                        .and_then(temporal_microseconds)
+                    let parsed = temporal::parse_timestamp(v)
                         .ok_or(TemporalCoercionError("TIMESTAMP; expected YYYY-MM-DD[T or space]HH:MM:SS[.fraction] without a timezone or leap second"))?;
                     parsed.to_sql(ty, out)
                 }
                 Type::TIMESTAMPTZ => {
-                    let parsed = DateTime::parse_from_rfc3339(v)
-                        .ok()
-                        .and_then(temporal_microseconds)
+                    let parsed = temporal::parse_timestamptz(v)
                         .ok_or(TemporalCoercionError("TIMESTAMPTZ; expected RFC 3339 with Z or a numeric offset, without a leap second"))?;
                     parsed.to_sql(ty, out)
                 }
@@ -306,6 +287,18 @@ fn sql_none() -> Value {
     Value::none()
 }
 
+fn temporal_value<T: FromSqlOwned>(
+    row: &tokio_postgres::Row,
+    idx: usize,
+    format: impl FnOnce(T) -> Option<String>,
+) -> Value {
+    match row.try_get::<_, Option<T>>(idx) {
+        Ok(Some(v)) => format(v).map_or(Value::Unit, Value::String),
+        Ok(None) => sql_none(),
+        Err(_) => Value::Unit,
+    }
+}
+
 /// Convert a PostgreSQL value to an Intent Value based on type
 fn postgres_value_to_intent(
     row: &tokio_postgres::Row,
@@ -383,33 +376,10 @@ fn postgres_value_to_intent(
             Err(_) => Value::Unit,
         },
 
-        // Date
-        Type::DATE => match row.try_get::<_, Option<NaiveDate>>(idx) {
-            Ok(Some(v)) => Value::String(v.format("%Y-%m-%d").to_string()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Time
-        Type::TIME => match row.try_get::<_, Option<NaiveTime>>(idx) {
-            Ok(Some(v)) => Value::String(v.format("%H:%M:%S").to_string()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Timestamp without timezone
-        Type::TIMESTAMP => match row.try_get::<_, Option<NaiveDateTime>>(idx) {
-            Ok(Some(v)) => Value::String(v.format("%Y-%m-%dT%H:%M:%S").to_string()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Timestamp with timezone
-        Type::TIMESTAMPTZ => match row.try_get::<_, Option<DateTime<Utc>>>(idx) {
-            Ok(Some(v)) => Value::String(v.to_rfc3339()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
+        Type::DATE => temporal_value(row, idx, temporal::format_date),
+        Type::TIME => temporal_value(row, idx, |v| Some(temporal::format_time(v))),
+        Type::TIMESTAMP => temporal_value(row, idx, temporal::format_timestamp),
+        Type::TIMESTAMPTZ => temporal_value(row, idx, temporal::format_timestamptz),
 
         // UUID
         Type::UUID => match row.try_get::<_, Option<uuid::Uuid>>(idx) {

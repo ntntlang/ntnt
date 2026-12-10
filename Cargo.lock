@@ -2104,6 +2104,7 @@ dependencies = [
  "sqlparser",
  "tempfile",
  "thiserror 1.0.69",
+ "time",
  "tiny_http",
  "tokio",
  "tokio-postgres",
@@ -2411,11 +2412,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
 dependencies = [
  "bytes",
- "chrono",
  "fallible-iterator 0.2.0",
  "postgres-protocol",
  "serde_core",
  "serde_json",
+ "time",
  "uuid",
 ]
 
