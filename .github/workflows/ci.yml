@@ -40,6 +40,7 @@ jobs:
               - 'Cargo.lock'
               - 'build.rs'
               - '.github/workflows/ci.yml'
+              - 'scripts/ci/macos-lane*.cjs'
               - '.config/nextest.toml'
               # The Rust toolchain for every job, and its release mirror.
               - 'rust-toolchain.toml'
@@ -85,6 +86,52 @@ jobs:
       - name: Run release-profile socket framing regression
         run: cargo test --release --locked --lib stdlib::secrets::socket::tests::socket_provider_rejects_malformed_or_ambiguous_frames -- --exact --nocapture --test-threads=1
 
+  macos-lane:
+    name: Select macOS Lane
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      statuses: read
+    outputs:
+      lane: ${{ steps.select.outputs.lane }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The PR merge commit's second parent is the head tested privately.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test routing policy
+        run: node --test scripts/ci/macos-lane.test.cjs
+      - name: Select runner
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NTNT_MACOS_HOSTED_ONLY: ${{ vars.NTNT_MACOS_HOSTED_ONLY }}
+        run: node scripts/ci/macos-lane.cjs
+
+  test-macos-hosted:
+    name: Test (macos-latest)
+    needs: macos-lane
+    if: needs.macos-lane.outputs.lane == 'hosted'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: rustup toolchain install && rustc --version
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      - name: Build
+        run: cargo build --locked
+      - name: Run tests
+        run: cargo nextest run --locked
+        env:
+          RUST_MIN_STACK: 8388608
+
   test:
     name: Test (${{ matrix.os }})
     needs: changes
@@ -93,7 +140,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -415,10 +462,15 @@ jobs:
   ci-status:
     name: CI Status
     if: always()
-    needs: [changes, test, auth-backends, db-catalog, dependency-audit, lint, docs-and-examples, macos-release-socket]
+    needs: [changes, test, macos-lane, test-macos-hosted, auth-backends, db-catalog, dependency-audit, lint, docs-and-examples, macos-release-socket]
     runs-on: ubuntu-latest
     steps:
       - name: Check CI results
+        env:
+          NEEDS_MACOS: ${{ needs.changes.outputs.rust == 'true' || github.event_name == 'push' }}
+          MACOS_ROUTER: ${{ needs.macos-lane.result }}
+          MACOS_LANE: ${{ needs.macos-lane.outputs.lane }}
+          MACOS_HOSTED: ${{ needs.test-macos-hosted.result }}
         run: |
           # Every other job but dependency-audit needs `changes` and is skipped
           # when it fails, so a skipped result proves nothing unless it succeeded.
@@ -426,6 +478,15 @@ jobs:
             echo "::error::Detect Changes did not succeed: ${{ needs.changes.result }}"
             exit 1
           fi
+          # A skipped hosted job is valid only if macOS was not needed or the
+          # router accepted BEASTMODE's result for this run and commit.
+          case "$NEEDS_MACOS:$MACOS_ROUTER:$MACOS_LANE:$MACOS_HOSTED" in
+            true:success:beastmode:skipped|true:success:hosted:success|false:skipped::skipped) ;;
+            *)
+              echo "::error::macOS CI incomplete (required=$NEEDS_MACOS, routing=$MACOS_ROUTER, lane=$MACOS_LANE, hosted=$MACOS_HOSTED)"
+              exit 1
+              ;;
+          esac
           results=("${{ needs.test.result }}" "${{ needs['auth-backends'].result }}" "${{ needs['db-catalog'].result }}" "${{ needs['dependency-audit'].result }}" "${{ needs.lint.result }}" "${{ needs['docs-and-examples'].result }}" "${{ needs['macos-release-socket'].result }}")
           # Fail closed: only success and skipped pass. A job no runner picked up
           # is reported as "abandoned", which is neither failure nor cancelled.
@@ -435,4 +496,4 @@ jobs:
               exit 1
             fi
           done
-          echo "✅ CI passed (skipped jobs are OK — no relevant file changes)"
+          echo "✅ CI passed (macOS lane: ${MACOS_LANE:-not needed})"

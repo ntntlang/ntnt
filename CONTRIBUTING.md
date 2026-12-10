@@ -93,6 +93,12 @@ ntnt/
 3. Request review from maintainers
 4. Address feedback promptly
 
+## macOS CI
+
+CI prefers the private BEASTMODE runner for trusted maintainer PRs and pushes to `main`. The public workflow waits up to six minutes for the controller’s result for that run and commit. If the worker is unavailable or cannot complete the run, CI uses `macos-latest`; a reported build or test failure during that wait fails CI. Forks, other contributors, and PRs whose merge tree differs from the tested head tree use `macos-latest` without waiting. The release-mode socket regression and tagged release builds still use GitHub-hosted macOS.
+
+To force hosted macOS for new CI runs, set the repository’s Actions variable `NTNT_MACOS_HOSTED_ONLY` to `true`. Remove it to restore the preference. This switch does not change the private controller’s admission policy or remove any test requirement.
+
 ## Questions?
 
 - Open a GitHub issue for questions about contributing
