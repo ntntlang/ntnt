@@ -2,7 +2,7 @@
 
 > **Auto-generated from [runtime.toml](runtime.toml)** - Do not edit directly.
 >
-> Last updated: v0.6.6
+> Last updated: v0.6.7
 
 Runtime configuration, environment variables, and CLI commands for NTNT
 

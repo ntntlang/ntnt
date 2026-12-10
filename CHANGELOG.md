@@ -2,7 +2,15 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.6.
+No changes recorded since 0.6.7.
+
+## 0.6.7
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.md).
+
+### Security
+
+- Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (#500–#502).
 
 ## 0.6.6
 

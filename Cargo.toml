@@ -1,6 +1,6 @@
 [package]
 name = "ntnt"
-version = "0.6.6"
+version = "0.6.7"
 edition = "2021"
 authors = ["NTNT Language Team"]
 description = "NTNT (Intent) - A programming language designed for AI-driven development"
@@ -21,7 +21,7 @@ toml = "0.8"
 
 # Serialization (for AST export)
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 # Pretty printing and colors
 colored = "2.0"
@@ -110,9 +110,9 @@ tzdb = { version = "0.7.3", default-features = false }
 # load of the OS CA store, which fails every rediss:// connect on one entry rustls
 # cannot parse. Its bundled roots are never used: src/stdlib/redis_tls.rs always
 # supplies the host CA store, and redis uses those roots instead of the bundle.
-# 0.28.2 is the minimum: from it the connect timeout also bounds the TLS handshake
-# and the setup commands (CLIENT SETINFO, AUTH, SELECT), not only the TCP connect.
-redis = { version = "0.28.2", features = ["tls-rustls-webpki-roots"] }
+# The 0.29.5 floor drops the unmaintained rustls-pemfile dependency while
+# retaining connect timeouts for TLS and setup commands as well as TCP.
+redis = { version = "0.29.5", features = ["tls-rustls-webpki-roots"] }
 
 # JWT for auth
 # jsonwebtoken 10 requires an explicit signing/verification provider.
@@ -139,7 +139,7 @@ libc = "0.2"
 [build-dependencies]
 # Doc comment scanner (build.rs extracts /// @ntnt blocks)
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 [dev-dependencies]
 # Observe native statement boundaries in the SQLite budget regressions.
@@ -148,7 +148,7 @@ rusqlite = { version = "0.41", features = ["trace"] }
 # because a test machine is slow.
 tokio = { version = "1.53.3", features = ["test-util"] }
 pretty_assertions = "1.4"
-serde_json = "1.0"
+serde_json = "1.0.157"
 reqwest = { version = "0.12", features = ["blocking"] }
 libc = "0.2"
 rcgen = "0.13"
