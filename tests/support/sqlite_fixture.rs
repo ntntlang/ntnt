@@ -47,14 +47,17 @@ disposable = true
     }
     pub fn process(&self, command: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_ntnt"));
-        c.args(["db", command, "--target", "test", "--json"])
-            .env("DB_TARGET", &self.target_path)
+        c.args(["db", command, "--target", "test", "--json"]);
+        self.configure(&mut c);
+        c
+    }
+    fn configure(&self, c: &mut Command) {
+        c.env("DB_TARGET", &self.target_path)
             .env("DB_SCRATCH", &self.scratch_path)
             .env_remove("DB_APPROVAL")
             .env("NTNT_ENV", "development")
             .env("NTNT_SECRETS_PROVIDER", "env")
             .current_dir(self.root.path());
-        c
     }
     pub fn command(&self, command: &str, args: &[&str]) -> Value {
         let out = self.process(command).args(args).output().unwrap();
@@ -90,10 +93,31 @@ disposable = true
 pub struct Running(Option<std::process::Child>);
 impl Running {
     pub fn spawn(f: &Fixture, path: &str, approval: &str) -> Self {
-        Self(Some(
+        Self::start(
             f.process("migrate")
                 .args(["--plan", path])
+                .env("DB_APPROVAL", approval),
+        )
+    }
+    pub fn spawn_before_insert_commit(
+        f: &Fixture,
+        test: &str,
+        approval: &str,
+        boundary: &std::path::Path,
+    ) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        f.configure(&mut child);
+        Self::start(
+            child
+                .args(["--exact", test, "--nocapture"])
                 .env("DB_APPROVAL", approval)
+                .env("NTNT_TEST_SQLITE_INSERT_COMMIT", boundary)
+                .stdin(std::process::Stdio::piped()),
+        )
+    }
+    fn start(command: &mut Command) -> Self {
+        Self(Some(
+            command
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()

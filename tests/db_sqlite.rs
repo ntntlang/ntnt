@@ -394,52 +394,47 @@ fn sqlite_competing_processes_do_not_execute_twice() {
     );
 }
 #[test]
-fn sqlite_crashes_before_commit_and_before_ack_resume_from_real_prefix() {
+fn sqlite_crash_preserves_committed_prefix_and_retries_uncommitted_step() {
     use sqlite_fixture::Running;
-    for after_commit in [false, true] {
+    if std::env::var_os("NTNT_TEST_SQLITE_INSERT_COMMIT").is_some() {
+        run_sqlite_crash_fixture();
+        return;
+    }
+    for with_committed_step in [false, true] {
         let f = Fixture::new();
-        f.sql("0001_initial.sql","CREATE TABLE a(id INTEGER); CREATE TABLE b(id INTEGER); CREATE TABLE logs(value INTEGER);");
+        f.sql(
+            "0001_initial.sql",
+            "CREATE TABLE a(id INTEGER); INSERT INTO a VALUES(1); CREATE TABLE logs(value INTEGER);",
+        );
         let initial = f.plan("initial.json");
         assert_eq!(
             f.apply("initial.json", initial["plan_digest"].as_str())["outcome"],
             "pass"
         );
-        f.target().execute_batch("WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000) INSERT INTO a SELECT x FROM n; INSERT INTO b SELECT id FROM a;").unwrap();
-        if after_commit {
+
+        if with_committed_step {
             f.sql(
                 "0002_add.sql",
                 "ALTER TABLE a ADD COLUMN label TEXT DEFAULT 'once';",
             );
         }
         f.sql(
-            if after_commit {
-                "0003_bulk.sql"
+            if with_committed_step {
+                "0003_insert.sql"
             } else {
-                "0002_bulk.sql"
+                "0002_insert.sql"
             },
-            "INSERT INTO logs SELECT a.id+b.id FROM a CROSS JOIN b;",
+            "INSERT INTO logs VALUES(17);",
         );
         let plan = f.plan("upgrade.json");
-        let mut journal = f.target_path.as_os_str().to_os_string();
-        journal.push("-journal");
-        let journal = std::path::PathBuf::from(journal);
-        assert!(!journal.exists());
-        let mut child = Running::spawn(&f, "upgrade.json", plan["plan_digest"].as_str().unwrap());
-        child.until(|| {
-            if !journal.exists() {
-                return false;
-            }
-            if !after_commit {
-                return true;
-            }
-            let c = f.target();
-            c.busy_timeout(std::time::Duration::from_millis(20))
-                .unwrap();
-            c.query_row("SELECT count(*) FROM _ntnt_schema_migrations_v2", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .is_ok_and(|n| n == 2)
-        });
+        let boundary = f.root.path().join("before-insert-commit");
+        let mut child = Running::spawn_before_insert_commit(
+            &f,
+            "sqlite_crash_preserves_committed_prefix_and_retries_uncommitted_step",
+            plan["plan_digest"].as_str().unwrap(),
+            &boundary,
+        );
+        child.until(|| boundary.is_file());
         child.kill();
         let c = f.target();
         assert_eq!(
@@ -451,12 +446,16 @@ fn sqlite_crashes_before_commit_and_before_ack_resume_from_real_prefix() {
             c.query_row("SELECT count(*) FROM _ntnt_schema_migrations_v2", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            if after_commit { 2 } else { 1 }
+            if with_committed_step { 2 } else { 1 }
         );
-        c.execute_batch("DELETE FROM b").unwrap();
         let recovered = f.apply("upgrade.json", plan["plan_digest"].as_str());
         assert_eq!(recovered["outcome"], "pass", "{recovered}");
-        if after_commit {
+        assert_eq!(
+            c.query_row("SELECT value FROM logs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            17
+        );
+        if with_committed_step {
             assert_eq!(recovered["progress"][1]["state"], "already_applied");
             assert_eq!(
                 c.query_row("SELECT label FROM a WHERE id=1", [], |r| r
@@ -467,6 +466,85 @@ fn sqlite_crashes_before_commit_and_before_ack_resume_from_real_prefix() {
         }
     }
 }
+fn run_sqlite_crash_fixture() {
+    use ntnt::migrations::{DbArgs, DbCommand, ExecuteArgs, Selection};
+    use rusqlite::{auto_extension, ffi, hooks::Action};
+    use std::io::Read;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    unsafe extern "C" fn install(
+        db: *mut ffi::sqlite3,
+        error: *mut *mut std::ffi::c_char,
+        _: *const ffi::sqlite3_api_routines,
+    ) -> std::ffi::c_int {
+        // SAFETY: SQLite owns this handle. The callback never closes it,
+        // opens another connection, or changes the extension registry.
+        unsafe {
+            auto_extension::init_auto_extension(db, error, |mut conn| {
+                let target = std::path::PathBuf::from(std::env::var_os("DB_TARGET").unwrap());
+                if conn
+                    .path()
+                    .and_then(|path| std::fs::canonicalize(path).ok())
+                    != Some(target)
+                {
+                    return Ok(());
+                }
+                let boundary = std::path::PathBuf::from(
+                    std::env::var_os("NTNT_TEST_SQLITE_INSERT_COMMIT").unwrap(),
+                );
+                let wrote_log = Arc::new(AtomicBool::new(false));
+                let inserted = Arc::clone(&wrote_log);
+                conn.update_hook(Some(
+                    move |action: Action, db: &str, table: &str, _: i64| {
+                        if action == Action::SQLITE_INSERT && db == "main" && table == "logs" {
+                            inserted.store(true, Ordering::Relaxed);
+                        }
+                    },
+                ))?;
+                conn.commit_hook(Some(move || {
+                    if !wrote_log.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    // Acknowledge inside native COMMIT, then stay there until
+                    // the parent kills the child. EOF aborts rather than commits.
+                    match std::fs::File::create(&boundary) {
+                        Ok(_) => {
+                            let _ = std::io::stdin().read(&mut [0]);
+                        }
+                        Err(error) => eprintln!("could not signal SQLite commit boundary: {error}"),
+                    }
+                    true
+                }))?;
+                Ok(())
+            })
+        }
+    }
+
+    // SAFETY: The extension is installed only in this dedicated fixture process.
+    unsafe { auto_extension::register_auto_extension(install).unwrap() };
+    let result = ntnt::migrations::run(DbArgs {
+        command: DbCommand::Migrate {
+            options: ExecuteArgs {
+                selection: Selection {
+                    manifest: "ntnt.toml".into(),
+                    database: None,
+                    target: "test".into(),
+                    json: true,
+                    out: None,
+                    object: None,
+                },
+                against: None,
+                adopt_through: None,
+            },
+            plan: "upgrade.json".into(),
+        },
+    });
+    panic!("migration returned instead of being interrupted at commit: {result:?}");
+}
+
 #[test]
 fn sqlite_wal_files_use_the_same_transactional_lifecycle() {
     let f = Fixture::new();
