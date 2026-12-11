@@ -25,6 +25,7 @@ See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.
 
 - Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (#500–#502).
 - Update `lettre` to 0.11.26 for RUSTSEC-2026-0665 through RUSTSEC-2026-0669.
+- Update the OpenSSL statically linked into Linux ARMv7 binaries to 3.5.10.
 - Refuse HTTP dispatch on the reloading development worker after an incomplete application setup (#394).
 
 ### Changed
@@ -34,6 +35,7 @@ See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.
 
 ### Fixed
 
+- `std/env.load_env()` warns with a line number and skips assignments with an empty key or a NUL byte in the key or value instead of panicking. It does not print the skipped contents (#406).
 - `ntnt lint` fails on an unreadable or malformed `ntnt.toml`; `std/secrets` distinguishes these errors from invalid secret declarations (#433).
 
 ## 0.6.6
