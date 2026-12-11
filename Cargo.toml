@@ -1,6 +1,6 @@
 [package]
 name = "ntnt"
-version = "0.6.6"
+version = "0.6.7"
 edition = "2021"
 authors = ["NTNT Language Team"]
 description = "NTNT (Intent) - A programming language designed for AI-driven development"
@@ -21,7 +21,7 @@ toml = "0.8"
 
 # Serialization (for AST export)
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 # Pretty printing and colors
 colored = "2.0"
@@ -62,7 +62,7 @@ rustls-native-certs = "0.8.5"
 # Security floor: retain compromised-intermediate-key distrust in new lockfiles.
 rustls-webpki = { version = "0.103.16", default-features = false }
 # Keep Rustls/ring, but do not enable lettre's bundled-root rustls-tls feature.
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "pool", "rustls", "ring", "rustls-native-certs"] }
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "pool", "rustls", "ring", "rustls-native-certs"] }
 x509-parser = "0.18"
 
 # HTTP Server (Axum + Tokio for high-concurrency in production)
@@ -139,7 +139,7 @@ libc = "0.2"
 [build-dependencies]
 # Doc comment scanner (build.rs extracts /// @ntnt blocks)
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 [dev-dependencies]
 # Observe native statement boundaries in the SQLite budget regressions.
@@ -148,7 +148,7 @@ rusqlite = { version = "0.41", features = ["trace"] }
 # because a test machine is slow.
 tokio = { version = "1.53.3", features = ["test-util"] }
 pretty_assertions = "1.4"
-serde_json = "1.0"
+serde_json = "1.0.157"
 reqwest = { version = "0.12", features = ["blocking"] }
 libc = "0.2"
 rcgen = "0.13"
