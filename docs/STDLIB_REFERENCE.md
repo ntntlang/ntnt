@@ -1540,7 +1540,7 @@ Serve static files from a directory under a URL prefix.
 
 Maps a URL path prefix to a local directory. For example, `serve_static("/assets", "./public")` serves `./public/style.css` at `/assets/style.css`. Relative paths are resolved from the `.tnt` file's location. Must be called before `listen()`.
 
-Sets the MIME type from the file extension and gzip-compresses text. Video and audio files are never compressed and answer single byte-range requests (`Range`, HTTP 206), which Safari and iOS need to play them.
+Sets the MIME type from the file extension and gzip-compresses text. Video (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`) and audio (`.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.oga`, `.opus`, `.wav`, `.weba`) are never compressed and answer single byte-range requests (`Range`, HTTP 206), which Safari and iOS need to play them. Other files, including formats such as `.mkv`, are sent whole.
 
 Pass `map { "extensions": [...] }` to serve only files whose extension (case-insensitive, no leading dot) is listed; everything else under the prefix, including extensionless files and dotfiles, answers 404. Use it on public asset trees so a stray `.exe`, `.sh` or `.tnt` is never served. Without the option every file in the directory is served, as before.
 
