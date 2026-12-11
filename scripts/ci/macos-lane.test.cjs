@@ -28,6 +28,7 @@ const headSha = 'a'.repeat(40);
 const env = {
   GITHUB_REPOSITORY: 'ntntlang/ntnt',
   GITHUB_REPOSITORY_ID: String(repoId),
+  GITHUB_RUN_ATTEMPT: '1',
   GITHUB_EVENT_NAME: 'pull_request',
   GITHUB_REF: 'refs/pull/1/merge',
   GITHUB_SHA: 'b'.repeat(40),
@@ -45,6 +46,10 @@ const event = {
 
 test('trusted PRs look up their head SHA, not the synthetic merge SHA', () => {
   assert.equal(beastmodeSource(env, event), headSha);
+});
+
+test('an explicit rerun does not consult a prior BEASTMODE attempt', () => {
+  assert.equal(beastmodeSource({ ...env, GITHUB_RUN_ATTEMPT: '2' }, event), null);
 });
 
 test('only trusted main pushes look up their commit SHA', () => {

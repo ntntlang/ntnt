@@ -7,10 +7,11 @@ const repoId = 1128621290;
 const maintainerIds = new Map([['larimonious', 259506539], ['joshcramer', 73656]]);
 const shaPattern = /^[0-9a-f]{40}$/;
 
-// This only chooses whether to wait. Authorization to start a Mac VM stays
-// with the private controller, which independently checks canonical metadata.
+// The private controller reserves one build per public run ID. Explicit
+// reruns keep that ID, so use hosted macOS for a fresh test instead of
+// consuming an older attempt's verdict. Admission remains private.
 function beastmodeSource(env, event) {
-  if (env.NTNT_MACOS_HOSTED_ONLY === 'true'
+  if (env.GITHUB_RUN_ATTEMPT !== '1' || env.NTNT_MACOS_HOSTED_ONLY === 'true'
     || env.GITHUB_REPOSITORY !== repo || env.GITHUB_REPOSITORY_ID !== String(repoId)
     || !maintainerIds.has(env.GITHUB_ACTOR)
     || String(maintainerIds.get(env.GITHUB_ACTOR)) !== env.GITHUB_ACTOR_ID
