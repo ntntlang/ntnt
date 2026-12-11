@@ -146,6 +146,9 @@ pub fn init() -> HashMap<String, Value> {
     // the current process environment. Loading `.env` files remains supported
     // in production and is not replaced or restricted by optional `std/secrets`.
     //
+    // Assignments with an empty key or a NUL byte in the key or value are
+    // skipped with a stderr warning that gives the line number, not the contents.
+    //
     // Host runtime-policy keys are reserved and skipped with one stderr warning
     // per key, while the rest of the file still loads: NTNT_PROCESS_ENABLE,
     // NTNT_PROCESS_ALLOW, NTNT_SSRF_PROTECTION, NTNT_ALLOW_LOCALHOST,
@@ -172,7 +175,7 @@ pub fn init() -> HashMap<String, Value> {
                     Value::String(path) => {
                         match std::fs::read_to_string(path) {
                             Ok(content) => {
-                                for line in content.lines() {
+                                for (index, line) in content.lines().enumerate() {
                                     let line = line.trim();
                                     // Skip comments and empty lines
                                     if line.is_empty() || line.starts_with('#') {
@@ -181,11 +184,19 @@ pub fn init() -> HashMap<String, Value> {
                                     // Parse KEY=VALUE
                                     if let Some((key, value)) = line.split_once('=') {
                                         let key = key.trim();
+                                        let value = value.trim();
+                                        if key.is_empty() || key.contains('\0') || value.contains('\0') {
+                                            eprintln!(
+                                                "[WARN] load_env: ignored invalid assignment at line {}",
+                                                index + 1
+                                            );
+                                            continue;
+                                        }
                                         if is_reserved_policy_key(key) {
                                             warn_skipped_policy_key(key);
                                             continue;
                                         }
-                                        std::env::set_var(key, value.trim());
+                                        std::env::set_var(key, value);
                                     }
                                 }
                                 Ok(Value::ok(Value::Unit))

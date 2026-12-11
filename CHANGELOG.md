@@ -20,6 +20,7 @@ See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.
 
 - Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (#500–#502).
 - Update `lettre` to 0.11.26 for RUSTSEC-2026-0665 through RUSTSEC-2026-0669.
+- Update the OpenSSL statically linked into Linux ARMv7 binaries to 3.5.10.
 - Refuse HTTP dispatch on the reloading development worker after an incomplete application setup (#394).
 
 ### Changed
@@ -29,6 +30,7 @@ See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.
 
 ### Fixed
 
+- `std/env.load_env()` warns with a line number and skips assignments with an empty key or a NUL byte in the key or value instead of panicking. It does not print the skipped contents (#406).
 - `ntnt lint` fails on an unreadable or malformed `ntnt.toml`; `std/secrets` distinguishes these errors from invalid secret declarations (#433).
 - `serve_static` answers single byte-range requests for video (`.mp4`, `.m4v`, `.webm`, `.ogv` and `.mov`) and audio (`.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.oga`, `.opus`, `.wav` and `.weba`) files: `206 Partial Content` for a satisfiable range, `416` for a range past the end, the whole file when `If-Range` no longer matches, and `Accept-Ranges: bytes`. Safari and iOS request video this way and showed only a still frame. Other files, including video formats outside that list such as `.mkv`, are still sent whole (#512).
 - The HTTP server sends those video and audio files and `.vtt` captions with their media types (`video/mp4`, `audio/mpeg`, `text/vtt` and so on) instead of `application/octet-stream`. It now uses the same type table as the test server, which also adds `.md`, `.csv`, `.yaml`, `.otf`, `.eot`, `.zip`, `.gz` and `.tar` types and a UTF-8 charset on `.xml` (#512).

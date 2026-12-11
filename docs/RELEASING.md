@@ -107,15 +107,15 @@ The separate `armv7` release job uses these pins from
 - Rust: **1.99.1** (from `rust-toolchain.toml`, mirrored in `scripts/release/armv7.env`); cross: **0.2.5**; Cargo uses `--release --locked`.
 - Base image:
   `ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf@sha256:4a08bebb60f08d52c1885b643a768f163c7318c05f91cf119f6c02855ea52699`.
-- OpenSSL **3.5.6**, official source archive SHA256
-  `deae7c80cba99c4b4f940ecadb3c3338b13cb77418409238e57d7f31f2a3b736`.
+- OpenSSL **3.5.10**, official source archive SHA256
+  `809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03`.
 
 The base image lacks target OpenSSL. `scripts/release/Dockerfile.armv7` builds the
 checksum-pinned official source with `linux-armv4`, the ARM hard-float cross
 compiler, and `no-shared no-tests`. `OPENSSL_DIR=/opt/openssl-armv7` and
 `OPENSSL_STATIC=1` select it without changing NTNT dependencies or `Cargo.lock`.
 OpenSSL is statically linked; its Apache-2.0 license, copied from the upstream
-`openssl-3.5.6` tag, is included as `LICENSE.openssl` in the release archive.
+`openssl-3.5.10` tag, is included as `LICENSE.openssl` in the release archive.
 **System OpenSSL updates do not update this embedded copy.** Security updates
 require updating the version/checksum/Dockerfile/license as applicable, rebuilding,
 and publishing a new NTNT release.

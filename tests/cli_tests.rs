@@ -4,6 +4,10 @@
 
 use std::process::{Command, Stdio};
 
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+use bounded_output::BoundedOutput;
+
 /// Helper to run ntnt command and capture output
 fn run_ntnt(args: &[&str]) -> (String, String, i32) {
     // Prefer debug binary (matches cargo test profile), fall back to release
@@ -51,6 +55,59 @@ fn project_cli(source: &std::path::Path, args: &[&str]) -> std::process::Output 
         .arg(source)
         .output()
         .unwrap()
+}
+
+#[test]
+fn load_env_skips_invalid_assignments_without_printing_their_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("main.tnt");
+    std::fs::write(
+        &source,
+        r#"
+import { get_env, load_env } from "std/env"
+unwrap(load_env(".env"))
+assert(unwrap(get_env("NTNT_DOTENV_TEST_BEFORE")) == "loaded-before")
+assert(unwrap(get_env("NTNT_DOTENV_TEST_AFTER")) == "loaded=after")
+assert(unwrap(get_env("NTNT_DOTENV_TEST_EMPTY")) == "")
+assert(unwrap(get_env("NTNT_DOTENV_TEST_NUL")) == "from-host")
+print("dotenv loaded")
+"#,
+    )
+    .unwrap();
+
+    for malformed in [
+        "  =fixture-private-value",
+        "fixture-private-key\0suffix=fixture-private-value",
+        "NTNT_DOTENV_TEST_NUL=fixture-private-value\0suffix",
+    ] {
+        std::fs::write(
+            root.path().join(".env"),
+            format!(
+                "# comment\r\n\r\nNTNT_DOTENV_TEST_BEFORE=loaded-before\r\n{malformed}\r\nNTNT_DOTENV_TEST_AFTER=loaded=after\r\nNTNT_DOTENV_TEST_EMPTY=\r\n"
+            ),
+        )
+        .unwrap();
+        let output = project_cli_command()
+            .current_dir(root.path())
+            .env("NTNT_DOTENV_TEST_BEFORE", "from-host")
+            .env("NTNT_DOTENV_TEST_NUL", "from-host")
+            .args(["run", "main.tnt"])
+            .bounded_output();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.lines().any(|line| line == "dotenv loaded"),
+            "{stdout}"
+        );
+        assert!(
+            stderr.contains("[WARN] load_env:") && stderr.contains("line 4"),
+            "{stderr}"
+        );
+        for marker in ["fixture-private-key", "fixture-private-value"] {
+            assert!(!stderr.contains(marker) && !stdout.contains(marker));
+        }
+    }
 }
 
 #[test]
