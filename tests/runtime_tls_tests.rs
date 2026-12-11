@@ -15,6 +15,7 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::NamedGroup;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -232,6 +233,10 @@ struct Pki {
 }
 
 fn pki(names: &[&str]) -> Pki {
+    pki_with_provider(names, rustls::crypto::ring::default_provider())
+}
+
+fn pki_with_provider(names: &[&str], provider: rustls::crypto::CryptoProvider) -> Pki {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -254,17 +259,15 @@ fn pki(names: &[&str]) -> Pki {
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf.der().clone()],
-        PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-    )
-    .unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        )
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ca.pem");
     std::fs::write(&path, ca.pem()).unwrap();
@@ -316,7 +319,7 @@ fn run_script_within(
 #[derive(Debug, PartialEq, Eq)]
 enum PgSeen {
     /// TLS was negotiated and this user's StartupMessage arrived over it.
-    TlsStartup(String),
+    TlsStartup(String, NamedGroup),
     /// The client asked for TLS but the handshake did not complete.
     HandshakeFailed,
     /// The client sent these 8 bytes instead of an SSLRequest.
@@ -364,7 +367,8 @@ fn tls_postgres_server(config: Arc<rustls::ServerConfig>) -> (u16, mpsc::Receive
                 .find(|pair| pair[0] == b"user")
                 .map(|pair| String::from_utf8_lossy(pair[1]).into_owned())
                 .unwrap_or_default();
-            let _ = report.send(PgSeen::TlsStartup(user));
+            let group = tls.conn.negotiated_key_exchange_group().unwrap().name();
+            let _ = report.send(PgSeen::TlsStartup(user, group));
         }
     });
     (port, seen)
@@ -385,7 +389,11 @@ match connect(unwrap(get_env("NTNT_TLS_TEST_PG"))) {
 
 #[test]
 fn pool_without_sslmode_verifies_a_named_host_against_the_host_ca_store() {
-    let trusted = pki(&["pg.ntnt-tls.test"]);
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .insert(0, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+    let trusted = pki_with_provider(&["pg.ntnt-tls.test"], provider);
     let (port, seen) = tls_postgres_server(trusted.server.clone());
     let url = format!(
         "host=pg.ntnt-tls.test hostaddr=127.0.0.1 port={port} user=ntnt_tls dbname=ntnt_tls"
@@ -396,7 +404,10 @@ fn pool_without_sslmode_verifies_a_named_host_against_the_host_ca_store() {
         output.contains("connect error: Connection failed: db error"),
         "{output}"
     );
-    assert_eq!(next(&seen), PgSeen::TlsStartup("ntnt_tls".into()));
+    assert_eq!(
+        next(&seen),
+        PgSeen::TlsStartup("ntnt_tls".into(), NamedGroup::X25519MLKEM768)
+    );
 
     // A host CA store without the issuing CA rejects the same server.
     let unrelated = pki(&["pg.ntnt-tls.test"]);
@@ -455,7 +466,11 @@ fn pool_names_an_address_only_target_by_its_address() {
         .unwrap_err();
         // The server's ErrorResponse can only arrive over the TLS session.
         assert!(error.contains("db error"), "{tls}: {error}");
-        assert_eq!(next(&seen), PgSeen::TlsStartup("ntnt_tls".into()), "{tls}");
+        assert_eq!(
+            next(&seen),
+            PgSeen::TlsStartup("ntnt_tls".into(), NamedGroup::X25519),
+            "{tls}"
+        );
     }
     // An explicit host still names the certificate, and this one does not match.
     let error = pg_connect(&format!(
@@ -484,7 +499,11 @@ fn auth_store_names_an_address_only_target_by_its_address() {
         ))
         .unwrap_err();
         assert!(error.contains("db error"), "{tls}: {error}");
-        assert_eq!(next(&seen), PgSeen::TlsStartup("ntnt_tls".into()), "{tls}");
+        assert_eq!(
+            next(&seen),
+            PgSeen::TlsStartup("ntnt_tls".into(), NamedGroup::X25519),
+            "{tls}"
+        );
     }
     let error = auth_store(format!(
         "postgres://ntnt_tls@pg.ntnt-tls.test:{port}/ntnt_tls?hostaddr=127.0.0.1&sslmode=verify-full&sslrootcert={ca}"

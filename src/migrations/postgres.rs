@@ -261,6 +261,7 @@ pub(crate) struct Postgres {
     /// boxed, like `replay` and `extensions`, so that `Adapter`'s variants
     /// stay alike in size.
     transport: Box<Value>,
+    tls_kx_group: Option<rustls::NamedGroup>,
     /// Set once `prepare_scratch` validated this session as scratch.
     scratch: std::sync::OnceLock<Box<ScratchScope>>,
     /// Reporting only: a verified job-owned instance may have committed its
@@ -339,6 +340,10 @@ pub(crate) struct Identity {
     /// PostgreSQL reports its own session leg as SSL (`server_ssl`). Part of the
     /// plan binding: a plan made over TLS cannot run over a weaker transport.
     pub transport: Value,
+    /// Observed for the report only. A change of key exchange group must not
+    /// change an approved plan or obstruct reconciliation of an old attempt.
+    #[serde(skip)]
+    pub tls_kx_group: Option<rustls::NamedGroup>,
 }
 use super::model::{Catalog, History, HistoryEntry};
 
@@ -628,6 +633,7 @@ impl Postgres {
         }
         let (connector, mut transport) = transport.connector().await?;
         let cancel_tls = connector.clone();
+        let mut tls_kx_group = None;
         let (client, task, utf8_positions) = match connector {
             None => {
                 let (client, connection) = bounded(config.connect(NoTls)).await?;
@@ -656,7 +662,9 @@ impl Postgres {
                 });
                 // What this client negotiated is the transport it controls; a
                 // TLS-terminating proxy does not change it.
-                transport["tls_version"] = json!(negotiated.negotiated_version());
+                let negotiated = negotiated.negotiated();
+                transport["tls_version"] = json!(negotiated.version);
+                tls_kx_group = negotiated.kx_group;
                 (client, task, utf8_positions)
             }
         };
@@ -667,6 +675,7 @@ impl Postgres {
             client,
             task,
             transport: Box::new(transport),
+            tls_kx_group,
             scratch: std::sync::OnceLock::new(),
             external_cleanup_required: false.into(),
             extensions: Box::default(),
@@ -766,6 +775,7 @@ SELECT jsonb_build_object('database_owner',(SELECT pg_get_userbyid(datdba) FROM 
             settings: r.get(5),
             authority,
             transport,
+            tls_kx_group: self.tls_kx_group,
         };
         if identity.database != endpoint.database || identity.role != endpoint.role {
             return Err(Diagnostic::new(

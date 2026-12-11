@@ -8,6 +8,10 @@ No changes recorded since 0.6.7.
 
 See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.md).
 
+### PostgreSQL
+
+- Prefer hybrid `X25519MLKEM768` key exchange with compatible TLS 1.3 peers, without changing certificate validation or compatibility with classical-only TLS peers. `ntnt db` reports the negotiated group separately from the plan binding (#491).
+
 ### Security
 
 - Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (#500–#502).

@@ -950,15 +950,18 @@ fn fill_new_file<F: std::io::Write>(
 
 /// One-line human summary of a PostgreSQL session's transport.
 fn describe_transport(transport: &serde_json::Value) -> String {
-    let version = transport["tls_version"]
-        .as_str()
-        .map(|v| format!(", {v}"))
-        .unwrap_or_default();
+    let mut details = String::new();
+    for field in ["tls_version", "tls_kx_group"] {
+        if let Some(value) = transport[field].as_str() {
+            details.push_str(", ");
+            details.push_str(value);
+        }
+    }
     match transport["sslmode"].as_str().unwrap_or("unknown") {
         "disable" => "plaintext (sslmode=disable; trusted local transport only)".into(),
-        "require" => format!("TLS without server verification (sslmode=require){version}"),
+        "require" => format!("TLS without server verification (sslmode=require){details}"),
         mode => format!(
-            "TLS {mode}, {} roots{version}",
+            "TLS {mode}, {} roots{details}",
             transport["roots"].as_str().unwrap_or("unknown")
         ),
     }

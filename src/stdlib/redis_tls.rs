@@ -75,14 +75,17 @@ fn client_with_roots(
         // Supplied roots replace redis's default store, so verification uses
         // exactly the host CA store. The webpki-roots feature only keeps redis
         // from loading the OS store again on every connect (see Cargo.toml).
-        redis::ConnectionAddr::TcpTls { .. } => redis::Client::build_with_tls(
-            info,
-            redis::TlsCertificates {
-                client_tls: None,
-                root_cert: Some(roots()?),
-            },
-        )
-        .map_err(|error| format!("Invalid Redis TLS configuration: {error}")),
+        redis::ConnectionAddr::TcpTls { .. } => {
+            crate::stdlib::tls_trust::ensure_default_rustls_provider();
+            redis::Client::build_with_tls(
+                info,
+                redis::TlsCertificates {
+                    client_tls: None,
+                    root_cert: Some(roots()?),
+                },
+            )
+            .map_err(|error| format!("Invalid Redis TLS configuration: {error}"))
+        }
         _ => redis::Client::open(info).map_err(|error| format!("Invalid Redis URL: {error}")),
     }
 }

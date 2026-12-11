@@ -25,6 +25,15 @@ pub(super) enum Identity {
     Sqlite(sqlite::Identity),
 }
 impl Identity {
+    pub fn report_value(&self) -> Value {
+        let mut value = serde_json::json!(self);
+        if let Self::Postgres(identity) = self {
+            value["transport"]["tls_kx_group"] =
+                serde_json::json!(identity.tls_kx_group.map(|group| format!("{group:?}")));
+        }
+        value
+    }
+
     pub fn capabilities(&self) -> Value {
         match self {
             Self::Postgres(i) => Postgres::capabilities(i.version),
