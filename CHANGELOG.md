@@ -13,6 +13,11 @@ See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.
 - Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (#500–#502).
 - Update `lettre` to 0.11.26 for RUSTSEC-2026-0665 through RUSTSEC-2026-0669.
 
+### Changed
+
+- Update the Redis/Valkey client to `redis` 0.29.5, removing the unmaintained `rustls-pemfile` dependency (#438).
+- `std/time` uses updated bundled IANA time-zone rules from `tzdb` instead of `chrono-tz` (#386). Local times for some zones may change; stored timestamps are unchanged.
+
 ## 0.6.6
 
 See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.6.md).

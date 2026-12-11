@@ -102,7 +102,7 @@ postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1
 rusqlite = { version = "0.41", features = ["bundled", "hooks", "limits"] }
 rust_decimal = { version = "1.43", features = ["db-postgres", "db-tokio-postgres"] }
 chrono = "0.4"
-chrono-tz = "0.10.4"
+tzdb = { version = "0.7.3", default-features = false }
 
 # Redis/Valkey KV store. `tls-rustls` (rustls without default features, so the
 # ring provider only; no async runtime integration) serves rediss:// and valkeys://.
