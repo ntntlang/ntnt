@@ -1000,9 +1000,12 @@ pub fn init() -> HashMap<String, Value> {
     // Trust uses the host CA store (or SSL_CERT_FILE / SSL_CERT_DIR), with no bundled
     // fallback. Missing usable host roots return Err before target contact. Roots are
     // cached at first TLS use; restart NTNT after updating the store or overrides.
+    // By default, prefers X25519MLKEM768 with compatible TLS 1.3 peers and still connects to
+    // classical-only peers. key_exchange_group is the group negotiated by this
+    // probe, or None when unavailable. It does not describe other connections.
     // @param host Hostname or IP address to connect to
     // @param opts Optional map with port, timeout_ms, server_name, and allow_private
-    // @returns Result containing certificate subject, issuer, validity window, SANs, serial, protocol, and validation status
+    // @returns Result containing certificate metadata, protocol, cipher, key_exchange_group, and validation status
     // @since v0.4.10
     // @tags #network
     // @example tls_info("example.com") ~ "Inspect the HTTPS certificate for example.com"
@@ -1588,9 +1591,11 @@ fn tls_info_for_addr(
     timeout: Duration,
 ) -> Result<HashMap<String, Value>, String> {
     // Missing local trust is a setup failure, not a certificate failure at the target.
-    let _ = tls_root_store()?;
-    crate::stdlib::tls_trust::ensure_default_rustls_provider();
-    let metadata_config = ClientConfig::builder()
+    let roots = crate::stdlib::tls_trust::host_trust()?.roots.clone();
+    let provider = crate::stdlib::tls_trust::inspection_tls_provider();
+    let metadata_config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS inspection configuration failed: {error}"))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(MetadataVerifier))
         .with_no_client_auth();
@@ -1619,11 +1624,18 @@ fn tls_info_for_addr(
     result.insert("protocol".to_string(), Value::String(metadata.protocol));
     result.insert("cipher".to_string(), Value::String(metadata.cipher));
     result.insert(
+        "key_exchange_group".to_string(),
+        metadata
+            .key_exchange_group
+            .map_or_else(Value::none, |group| Value::String(format!("{group:?}"))),
+    );
+    result.insert(
         "chain_len".to_string(),
         Value::Int(metadata.certificates.len() as i64),
     );
 
-    let validation_error = verify_certificate_chain(server_name, &metadata.certificates)?;
+    let validation_error =
+        verify_certificate_chain(server_name, &metadata.certificates, roots, provider)?;
     let valid = validation_error.is_none();
     result.insert("valid".to_string(), Value::Bool(valid));
     result.insert(
@@ -1638,16 +1650,15 @@ struct TlsConnectionMetadata {
     local_addr: String,
     protocol: String,
     cipher: String,
+    key_exchange_group: Option<rustls::NamedGroup>,
     certificates: Vec<CertificateDer<'static>>,
-}
-
-fn tls_root_store() -> Result<Arc<RootCertStore>, String> {
-    Ok(crate::stdlib::tls_trust::host_trust()?.roots.clone())
 }
 
 fn verify_certificate_chain(
     server_name: &str,
     certificates: &[CertificateDer<'static>],
+    roots: Arc<RootCertStore>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<Option<String>, String> {
     let Some((end_entity, intermediates)) = certificates.split_first() else {
         return Ok(Some(
@@ -1660,7 +1671,7 @@ fn verify_certificate_chain(
             server_name
         )
     })?;
-    let verifier = WebPkiServerVerifier::builder(tls_root_store()?)
+    let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider)
         .build()
         .map_err(|e| format!("certificate validation unavailable: {}", e))?;
     Ok(verifier
@@ -1704,7 +1715,9 @@ fn connect_tls(
         .unwrap_or_default();
     let mut conn = ClientConnection::new(config, name)
         .map_err(|e| format!("failed to create TLS client: {}", e))?;
-    while conn.is_handshaking() {
+    // The client can transition out of handshaking before the final write
+    // succeeds on a nonblocking socket.
+    while conn.is_handshaking() || conn.wants_write() {
         let now = Instant::now();
         if now >= deadline {
             return Err(format!("TLS handshake timed out for {}:{}", host, port));
@@ -1729,6 +1742,9 @@ fn connect_tls(
             .negotiated_cipher_suite()
             .map(|suite| format!("{:?}", suite.suite()))
             .unwrap_or_else(|| "unknown".to_string()),
+        key_exchange_group: conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
         certificates: conn.peer_certificates().unwrap_or(&[]).to_vec(),
     })
 }

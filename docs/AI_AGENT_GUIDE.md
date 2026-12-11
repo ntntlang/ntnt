@@ -1215,7 +1215,7 @@ let ptr_names = dns_reverse("8.8.8.8", map { "timeout_ms": 1000 })
 
 When passing `dns_lookup` options, include the record type explicitly: `dns_lookup(name, "A", opts)`. The shorter `dns_lookup(name)` form defaults to `A`; `dns_lookup(name, opts)` is intentionally rejected so the call shape stays unambiguous.
 
-`tls_info(host, opts?)` opens a bounded TLS connection, returns the peer certificate metadata, and separately reports validation status. The result includes `subject`, `issuer`, common names, RFC3339 `not_before`/`not_after`, `days_left`, `san`, `serial`, `signature_algorithm`, `protocol`, `cipher`, `chain_len`, `valid`, and `validation_error`. Use `server_name` to override SNI/hostname verification when connecting by IP, and `port` for non-443 services:
+`tls_info(host, opts?)` opens a bounded TLS connection, returns the peer certificate metadata, and separately reports validation status. The result includes `subject`, `issuer`, common names, RFC3339 `not_before`/`not_after`, `days_left`, `san`, `serial`, `signature_algorithm`, `protocol`, `cipher`, `key_exchange_group`, `chain_len`, `valid`, and `validation_error`. The probe prefers `X25519MLKEM768` with compatible TLS 1.3 peers and also connects to classical-only peers. `key_exchange_group` is the name negotiated on this connection, or `None` when unavailable; it doesn't attest to what `fetch()`, PostgreSQL, or another client negotiated. Use `server_name` to override SNI/hostname verification when connecting by IP, and `port` for non-443 services:
 
 ```ntnt
 let cert = tls_info("example.com", map { "timeout_ms": 1000 })
