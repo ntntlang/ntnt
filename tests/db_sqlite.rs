@@ -450,10 +450,15 @@ fn sqlite_crash_preserves_committed_prefix_and_retries_uncommitted_step() {
         );
         let recovered = f.apply("upgrade.json", plan["plan_digest"].as_str());
         assert_eq!(recovered["outcome"], "pass", "{recovered}");
+        let (count, sum) = c
+            .query_row("SELECT count(*), sum(value) FROM logs", [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .unwrap();
         assert_eq!(
-            c.query_row("SELECT value FROM logs", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            17
+            (count, sum),
+            (1, Some(17)),
+            "retry must commit the interrupted insert exactly once"
         );
         if with_committed_step {
             assert_eq!(recovered["progress"][1]["state"], "already_applied");

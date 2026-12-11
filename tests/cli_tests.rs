@@ -4,6 +4,10 @@
 
 use std::process::{Command, Stdio};
 
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+use bounded_output::BoundedOutput;
+
 /// Helper to run ntnt command and capture output
 fn run_ntnt(args: &[&str]) -> (String, String, i32) {
     // Prefer debug binary (matches cargo test profile), fall back to release
@@ -88,8 +92,7 @@ print("dotenv loaded")
             .env("NTNT_DOTENV_TEST_BEFORE", "from-host")
             .env("NTNT_DOTENV_TEST_NUL", "from-host")
             .args(["run", "main.tnt"])
-            .output()
-            .unwrap();
+            .bounded_output();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{output:?}");
