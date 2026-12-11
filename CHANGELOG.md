@@ -23,6 +23,10 @@ See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.7.
 - Update the Redis/Valkey client to `redis` 0.29.5, removing the unmaintained `rustls-pemfile` dependency (#438).
 - `std/time` uses updated bundled IANA time-zone rules from `tzdb` instead of `chrono-tz` (#386). Local times for some zones may change; stored timestamps are unchanged.
 
+### Fixed
+
+- `ntnt lint` fails on an unreadable or malformed `ntnt.toml`; `std/secrets` distinguishes these errors from invalid secret declarations (#433).
+
 ## 0.6.6
 
 See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.6.md).

@@ -6,6 +6,66 @@
 //! re-read on every call in test builds so that tests can manipulate env vars
 //! with isolation.
 
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectManifestError {
+    #[error("could not read project manifest {path}: {source}")]
+    Read { path: PathBuf, source: io::Error },
+    // TOML's error display quotes the input line, which could contain private data.
+    #[error("project manifest {path} is not valid TOML")]
+    InvalidToml { path: PathBuf },
+}
+
+/// Read the nearest `ntnt.toml`, treating only an absent entry as a reason to
+/// look higher. A dangling link, non-file, or unreadable entry fails closed.
+pub fn read_project_manifest_from(
+    start: &Path,
+) -> Result<Option<toml::Value>, ProjectManifestError> {
+    // A bare filename has an empty parent, and relative ancestors stop at
+    // the working directory instead of continuing up the filesystem.
+    let directory = if start.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        start
+    };
+    let start = std::path::absolute(directory).map_err(|source| ProjectManifestError::Read {
+        path: directory.join("ntnt.toml"),
+        source,
+    })?;
+    for directory in start.ancestors() {
+        let path = directory.join("ntnt.toml");
+        let read_error = |source| ProjectManifestError::Read {
+            path: path.clone(),
+            source,
+        };
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(read_error(error)),
+        };
+        let is_file = if metadata.is_symlink() {
+            fs::metadata(&path).map_err(read_error)?.is_file()
+        } else {
+            metadata.is_file()
+        };
+        if !is_file {
+            return Err(read_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            )));
+        }
+        let content = fs::read_to_string(&path).map_err(read_error)?;
+        return content
+            .parse()
+            .map(Some)
+            .map_err(|_| ProjectManifestError::InvalidToml { path });
+    }
+    Ok(None)
+}
+
 /// Runtime type safety mode, controlled by the `NTNT_TYPE_MODE` env var.
 ///
 /// Controls how runtime type mismatches are handled in:
