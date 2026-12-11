@@ -1310,6 +1310,8 @@ pub struct Interpreter {
     main_source_file: Option<String>,
     /// Main source file last modification time
     main_source_mtime: Option<std::time::SystemTime>,
+    /// The previous setup was discarded, but its replacement did not finish.
+    main_source_reload_incomplete: bool,
     /// Tracked imported files for hot-reload (path -> mtime)
     imported_files: HashMap<String, std::time::SystemTime>,
     /// Request timeout in seconds for HTTP server
@@ -1616,6 +1618,7 @@ impl Interpreter {
             test_server_listening: None,
             main_source_file: None,
             main_source_mtime: None,
+            main_source_reload_incomplete: false,
             imported_files: HashMap::new(),
             request_timeout_secs: 30,
             execution_mode: ExecutionMode::Normal,
@@ -2807,7 +2810,9 @@ impl Interpreter {
             Err(_) => return false,
         };
 
-        if current_mtime > cached_mtime {
+        // An import can trigger a rebuild without a new main-file mtime. A
+        // failed evaluation can lose the tracked import that triggered it.
+        if current_mtime > cached_mtime || self.main_source_reload_incomplete {
             changed_file = Some(file_path.clone());
         }
 
@@ -2866,7 +2871,7 @@ impl Interpreter {
                 };
                 eprintln!("  type error: {}{}", diag.message, location);
             }
-            eprintln!("[hot-reload] Fix type errors to reload. Keeping previous version.");
+            eprintln!("[hot-reload] Fix type errors to reload.");
             return false;
         }
 
@@ -2875,10 +2880,11 @@ impl Interpreter {
         // Other workers and partial lib-module reloads keep their own scopes.
         self.probe_scope = crate::stdlib::net::persistent::Scope::new();
 
-        // Clear current state (routes, middleware, etc.) but keep server running
+        // From this point on, a failed setup cannot safely handle requests.
+        // Only a complete evaluation can publish routes and their middleware.
+        self.main_source_reload_incomplete = true;
         self.server_state.clear();
-        // Kept until the new code evaluates: a failed reload keeps serving the
-        // old callbacks, like the old routes.
+        // Keep the previous callbacks for already-open connections if the reload fails.
         let previous_ws_endpoints = std::mem::take(&mut self.ws_endpoints);
 
         // Clear loaded modules and imported file tracking to force reimport
@@ -2902,6 +2908,7 @@ impl Interpreter {
         // Re-evaluate the AST
         let result = match self.eval_file_source(&parsed_source) {
             Ok(_) => {
+                self.main_source_reload_incomplete = false;
                 // Update main file mtime
                 self.main_source_mtime = Some(
                     std::fs::metadata(&file_path)
@@ -2926,6 +2933,14 @@ impl Interpreter {
         // Reset to normal mode
         self.execution_mode = ExecutionMode::Normal;
         result
+    }
+
+    fn incomplete_reload_response() -> Value {
+        // Do not use response hooks or policy from the incomplete setup.
+        crate::stdlib::http_server::create_error_response(
+            503,
+            "Application setup failed during hot reload. Check the server log and fix the source.",
+        )
     }
 
     /// Check if any lib module file has changed, and reload if so.
@@ -10436,6 +10451,14 @@ impl Interpreter {
             // Hot-reload check: if main source file changed, reload it
             // This runs on each request to pick up changes without restart
             self.check_and_reload_main_source();
+            if self.main_source_reload_incomplete {
+                let _ = http_server::send_response_with_options(
+                    request,
+                    &Self::incomplete_reload_response(),
+                    options.headers,
+                );
+                continue;
+            }
 
             // Hot-reload check: if any lib module changed, reload them
             let lib_modules_changed = self.check_and_reload_lib_modules();
@@ -11056,6 +11079,13 @@ impl Interpreter {
                         // Routes changed - sync to async state
                         sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
                         reloaded = true;
+                    }
+                    if self.main_source_reload_incomplete {
+                        let response = crate::stdlib::http_bridge::BridgeResponse::from_value(
+                            &Self::incomplete_reload_response(),
+                        );
+                        let _ = reply_tx.send(response);
+                        continue;
                     }
 
                     // Hot-reload check: if any lib module changed, reload them
