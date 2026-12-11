@@ -44,7 +44,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tower_http::{
     compression::{
-        predicate::{DefaultPredicate, Predicate},
+        predicate::{DefaultPredicate, NotForContentType, Predicate},
         CompressionLayer,
     },
     cors::CorsLayer,
@@ -52,7 +52,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use super::http_server::{get_default_security_headers, CorsConfig, CspConfig};
+use super::http_server::{get_default_security_headers, get_mime_type, CorsConfig, CspConfig};
 
 /// Apply security headers to a built Response<Body>.
 /// Only adds headers not already set by the application (app can override).
@@ -929,17 +929,92 @@ fn sse_to_axum_response(
     resp
 }
 
-/// Serve a static file with proper headers
+/// A static file request's `Range` header resolved against the file size
+/// (RFC 9110 §14). Only a single range is served; anything else gets the
+/// whole file, which is always a valid answer.
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+    /// No usable range: none sent, another unit, several ranges, or malformed.
+    Whole,
+    /// Bytes `start..=end`, both inside the file.
+    Part { start: u64, end: u64 },
+    /// The range starts at or past the end of the file (416).
+    Unsatisfiable,
+}
+
+fn resolve_byte_range(range: Option<&str>, size: u64) -> ByteRange {
+    let Some((unit, spec)) = range.and_then(|value| value.split_once('=')) else {
+        return ByteRange::Whole;
+    };
+    // Several ranges would need a multipart/byteranges body.
+    if !unit.trim().eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return ByteRange::Whole;
+    }
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return ByteRange::Whole;
+    };
+    // Digits only: `str::parse` would also accept a leading `+`.
+    let number = |digits: &str| {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u64>().ok()
+    };
+    if first.is_empty() {
+        // `-N`: the last N bytes, or the whole file when it is shorter.
+        return match number(last) {
+            None => ByteRange::Whole,
+            Some(0) => ByteRange::Unsatisfiable,
+            Some(_) if size == 0 => ByteRange::Whole,
+            Some(n) => ByteRange::Part {
+                start: size - n.min(size),
+                end: size - 1,
+            },
+        };
+    }
+    let Some(start) = number(first) else {
+        return ByteRange::Whole;
+    };
+    let end = if last.is_empty() {
+        u64::MAX
+    } else {
+        match number(last) {
+            Some(end) if end >= start => end,
+            // Malformed, or ends before it starts: ignore the header.
+            _ => return ByteRange::Whole,
+        }
+    };
+    if start >= size {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Part {
+        start,
+        end: end.min(size - 1),
+    }
+}
+
+/// Serve a static file with proper headers. `range` and `if_range` are the
+/// request's `Range` and `If-Range` headers; pass them for GET only.
 async fn serve_static_file(
     file_path: &str,
     if_none_match: Option<&str>,
+    range: Option<&str>,
+    if_range: Option<&str>,
     csp_header: Option<(&str, &str)>,
 ) -> Response<Body> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
     use tokio_util::io::ReaderStream;
 
-    let path = std::path::Path::new(file_path);
-    let metadata = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
+    // Open once and take size and mtime from that handle, so the ETag, the
+    // lengths and the bytes describe one file even if a deploy renames
+    // another file over the path mid-request.
+    let opened = async {
+        let file = tokio::fs::File::open(file_path).await?;
+        let metadata = file.metadata().await?;
+        Ok::<_, std::io::Error>((file, metadata))
+    };
+    let (mut file, metadata) = match opened.await {
+        Ok(opened) => opened,
         Err(_) => {
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -979,35 +1054,65 @@ async fn serve_static_file(
         }
     }
 
-    // Stream file contents instead of loading entirely into memory.
-    // A 5MB image now uses ~8KB buffer instead of 5MB heap allocation.
-    let mut resp = match tokio::fs::File::open(file_path).await {
-        Ok(file) => {
-            let mime_type = guess_mime_type(file_path);
-            let file_size = metadata.len();
-            let stream = ReaderStream::new(file);
-            let body = Body::from_stream(stream);
-
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", mime_type)
-                .header("content-length", file_size)
-                .header("etag", &etag)
-                .header("cache-control", cache_control_for(file_path))
+    let mime_type = get_mime_type(file_path);
+    // Ranges are served for video and audio only. The compression layer never
+    // encodes them, so a range always counts bytes of the file its ETag names;
+    // a gzip-encoded text response carries the same ETag as the plain file.
+    let ranges = mime_type.starts_with("video/") || mime_type.starts_with("audio/");
+    // If-Range keeps the range only while the file still has the ETag the
+    // client saw; a date or another tag gets the whole file (RFC 9110 §13.1.5).
+    let range = match if_range {
+        _ if !ranges => None,
+        Some(validator) if validator.trim() != etag => None,
+        _ => range,
+    };
+    let file_size = metadata.len();
+    let (status, start, len) = match resolve_byte_range(range, file_size) {
+        ByteRange::Whole => (StatusCode::OK, 0, file_size),
+        ByteRange::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+        ByteRange::Unsatisfiable => {
+            let mut resp = Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header("content-range", format!("bytes */{file_size}"))
+                .header("content-type", "text/plain; charset=utf-8")
                 .header("server", "ntnt-async")
-                .body(body)
-                .unwrap_or_else(|_| {
-                    Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(Body::from("Failed to read file"))
-                        .unwrap()
-                })
+                .body(Body::from("Range Not Satisfiable"))
+                .unwrap();
+            apply_async_security_headers(&mut resp, csp_header);
+            return resp;
         }
-        Err(_) => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header("content-type", "text/plain")
-            .body(Body::from("File not found"))
-            .unwrap(),
+    };
+
+    let failed = || {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("Failed to read file"))
+            .unwrap()
+    };
+    let mut resp = if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        failed()
+    } else {
+        let mut builder = Response::builder()
+            .status(status)
+            .header("content-type", mime_type)
+            .header("content-length", len)
+            .header("etag", &etag)
+            .header("cache-control", cache_control_for(file_path))
+            .header("server", "ntnt-async");
+        if ranges {
+            builder = builder.header("accept-ranges", "bytes");
+        }
+        if status == StatusCode::PARTIAL_CONTENT {
+            builder = builder.header(
+                "content-range",
+                format!("bytes {start}-{}/{file_size}", start + len - 1),
+            );
+        }
+        // Stream instead of loading the file into memory (~8KB buffer); `take`
+        // holds the body to the Content-Length sent even if the file grows.
+        builder
+            .body(Body::from_stream(ReaderStream::new(file.take(len))))
+            .unwrap_or_else(|_| failed())
     };
     apply_async_security_headers(&mut resp, csp_header);
     resp
@@ -1023,32 +1128,6 @@ fn cache_control_for(file_path: &str) -> &'static str {
         "css" | "js" => "public, max-age=86400",
         "html" | "htm" => "no-cache",
         _ => "public, max-age=3600",
-    }
-}
-
-/// Guess MIME type from file extension
-fn guess_mime_type(path: &str) -> &'static str {
-    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain; charset=utf-8",
-        "xml" => "application/xml",
-        "wasm" => "application/wasm",
-        _ => "application/octet-stream",
     }
 }
 
@@ -1315,8 +1394,27 @@ async fn handle_request(
             // No dynamic route - check static files (GET and HEAD)
             if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
                 if let Some((file_path, _prefix)) = state.routes.find_static_file(&path).await {
-                    let mut response =
-                        serve_static_file(&file_path, if_none_match.as_deref(), csp_ref).await;
+                    // Ranges are defined for GET only (RFC 9110 §14.2); HEAD
+                    // describes the whole file.
+                    let (range, if_range) = if method == axum::http::Method::GET {
+                        let header = |name: &str| {
+                            req.headers()
+                                .get(name)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned)
+                        };
+                        (header("range"), header("if-range"))
+                    } else {
+                        (None, None)
+                    };
+                    let mut response = serve_static_file(
+                        &file_path,
+                        if_none_match.as_deref(),
+                        range.as_deref(),
+                        if_range.as_deref(),
+                        csp_ref,
+                    )
+                    .await;
 
                     // HEAD responses: preserve status + headers, strip body (RFC 9110 §9.3.2)
                     if method == axum::http::Method::HEAD {
@@ -1712,11 +1810,18 @@ fn build_app(
     // 2. Compression
     if config.enable_compression {
         app = app.layer(
-            CompressionLayer::new().compress_when(DefaultPredicate::new().and(
-                |_, _, _: &axum::http::HeaderMap, extensions: &axum::http::Extensions| {
-                    extensions.get::<FixedWsRefusal>().is_none()
-                },
-            )),
+            CompressionLayer::new().compress_when(
+                DefaultPredicate::new()
+                    // Video and audio are already compressed: gzip would spend CPU
+                    // and drop the Content-Length and Accept-Ranges players use.
+                    .and(NotForContentType::const_new("video/"))
+                    .and(NotForContentType::const_new("audio/"))
+                    .and(
+                        |_, _, _: &axum::http::HeaderMap, extensions: &axum::http::Extensions| {
+                            extensions.get::<FixedWsRefusal>().is_none()
+                        },
+                    ),
+            ),
         );
     }
 
@@ -1984,18 +2089,49 @@ mod tests {
     }
 
     #[test]
-    fn test_guess_mime_type() {
-        assert_eq!(guess_mime_type("style.css"), "text/css; charset=utf-8");
-        assert_eq!(
-            guess_mime_type("app.js"),
-            "application/javascript; charset=utf-8"
-        );
-        assert_eq!(guess_mime_type("image.png"), "image/png");
-        assert_eq!(
-            guess_mime_type("data.json"),
-            "application/json; charset=utf-8"
-        );
-        assert_eq!(guess_mime_type("unknown"), "application/octet-stream");
+    fn test_resolve_byte_range() {
+        use ByteRange::{Part, Unsatisfiable, Whole};
+        for (header, size, expected) in [
+            (None, 10, Whole),
+            (Some("bytes=0-1"), 10, Part { start: 0, end: 1 }),
+            (Some("bytes=0-"), 10, Part { start: 0, end: 9 }),
+            (Some("bytes=4-4"), 10, Part { start: 4, end: 4 }),
+            (Some("bytes=5-500"), 10, Part { start: 5, end: 9 }),
+            (Some("bytes=-3"), 10, Part { start: 7, end: 9 }),
+            (Some("bytes=-30"), 10, Part { start: 0, end: 9 }),
+            (Some("Bytes=9-"), 10, Part { start: 9, end: 9 }),
+            (Some(" bytes = 2-3 "), 10, Part { start: 2, end: 3 }),
+            (
+                Some("bytes=0-18446744073709551615"),
+                10,
+                Part { start: 0, end: 9 },
+            ),
+            (Some("bytes=10-"), 10, Unsatisfiable),
+            (Some("bytes=10-20"), 10, Unsatisfiable),
+            (Some("bytes=-0"), 10, Unsatisfiable),
+            (Some("bytes=0-"), 0, Unsatisfiable),
+            (Some("bytes=0-0"), 0, Unsatisfiable),
+            // The whole of an empty file is no bytes; a 206 cannot say that.
+            (Some("bytes=-5"), 0, Whole),
+            (Some("bytes=3-2"), 10, Whole),
+            (Some("bytes=0-1,4-5"), 10, Whole),
+            (Some("items=0-1"), 10, Whole),
+            (Some("bytes"), 10, Whole),
+            (Some("bytes="), 10, Whole),
+            (Some("bytes=-"), 10, Whole),
+            (Some("bytes=1"), 10, Whole),
+            (Some("bytes=a-b"), 10, Whole),
+            (Some("bytes=+1-2"), 10, Whole),
+            (Some("bytes=1-+2"), 10, Whole),
+            (Some("bytes=--1"), 10, Whole),
+            (Some("bytes=99999999999999999999999-"), 10, Whole),
+        ] {
+            assert_eq!(
+                resolve_byte_range(header, size),
+                expected,
+                "{header:?} of {size}"
+            );
+        }
     }
 
     #[test]
