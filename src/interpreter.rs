@@ -4872,7 +4872,10 @@ impl Interpreter {
         // at `/assets/style.css`. Relative paths are resolved from the
         // `.tnt` file's location. Must be called before `listen()`.
         //
-        // Supports gzip compression and common MIME types automatically.
+        // Sets the MIME type from the file extension and gzip-compresses text.
+        // Video and audio files are never compressed and answer single
+        // byte-range requests (`Range`, HTTP 206), which Safari and iOS need
+        // to play them.
         //
         // Pass `map { "extensions": [...] }` to serve only files whose extension
         // (case-insensitive, no leading dot) is listed; everything else under the

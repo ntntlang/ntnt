@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.7.
+### Fixed
+
+- Video and audio files from `serve_static` answer single byte-range requests: `206 Partial Content`, `416` for a range past the end, `If-Range`, and `Accept-Ranges: bytes`. Safari and iOS request video this way and showed only a still frame. Other files are still sent whole.
+- The HTTP server sends video, audio and WebVTT files with their media types (`video/mp4`, `video/webm`, `audio/mpeg`, `text/vtt` and others) instead of `application/octet-stream`. It now uses the same type table as the test server, which also adds `.md`, `.csv`, `.yaml`, `.otf`, `.eot`, `.zip`, `.gz` and `.tar` types and a UTF-8 charset on `.xml`.
+- Video and audio responses are no longer gzip-compressed.
 
 ## 0.6.7
 

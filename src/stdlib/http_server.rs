@@ -3927,6 +3927,7 @@ pub fn get_mime_type(path: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
         "webp" => "image/webp",
+        "avif" => "image/avif",
 
         // Fonts
         "woff" => "font/woff",
@@ -3950,11 +3951,21 @@ pub fn get_mime_type(path: &str) -> &'static str {
         "tar" => "application/x-tar",
 
         // Media
-        "mp3" => "audio/mpeg",
-        "mp4" => "video/mp4",
+        "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
-        "ogg" => "audio/ogg",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
         "wav" => "audio/wav",
+        "weba" => "audio/webm",
+        "vtt" => "text/vtt; charset=utf-8",
+
+        // WebAssembly
+        "wasm" => "application/wasm",
 
         // Catch-all
         _ => "application/octet-stream",
@@ -4979,6 +4990,31 @@ mod tests {
         assert_eq!(get_mime_type("icon.svg"), "image/svg+xml");
         assert_eq!(get_mime_type("favicon.ico"), "image/x-icon");
         assert_eq!(get_mime_type("image.webp"), "image/webp");
+        assert_eq!(get_mime_type("image.avif"), "image/avif");
+    }
+
+    #[test]
+    fn test_mime_type_media() {
+        for (file, mime) in [
+            ("clip.mp4", "video/mp4"),
+            ("clip.m4v", "video/mp4"),
+            ("clip.webm", "video/webm"),
+            ("clip.ogv", "video/ogg"),
+            ("clip.mov", "video/quicktime"),
+            ("song.mp3", "audio/mpeg"),
+            ("song.m4a", "audio/mp4"),
+            ("song.aac", "audio/aac"),
+            ("song.flac", "audio/flac"),
+            ("song.ogg", "audio/ogg"),
+            ("song.oga", "audio/ogg"),
+            ("song.opus", "audio/ogg"),
+            ("song.wav", "audio/wav"),
+            ("song.weba", "audio/webm"),
+            ("captions.vtt", "text/vtt; charset=utf-8"),
+            ("module.wasm", "application/wasm"),
+        ] {
+            assert_eq!(get_mime_type(file), mime, "{file}");
+        }
     }
 
     #[test]
