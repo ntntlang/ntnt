@@ -3,7 +3,7 @@
 use crate::error::IntentError;
 use crate::interpreter::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// Host runtime-policy keys that application code may not set. The runtime
 /// reads them from the environment that starts ntnt (process execution and
@@ -45,6 +45,29 @@ fn warn_skipped_policy_key(key: &str) {
         eprintln!(
             "[WARN] load_env: ignored {key}; runtime security policy is read from the environment that starts ntnt and cannot be changed by application code"
         );
+    }
+}
+
+/// The host's `NTNT_ENV` as read before application code can load dotenv files.
+///
+/// `crate::stdlib::capture_host_policy` initializes this before any source is
+/// evaluated. Direct Rust callers that skip that hook capture the value at
+/// their first `load_env` call, still before that call applies an assignment.
+static HOST_ENV_MODE: LazyLock<Option<std::ffi::OsString>> =
+    LazyLock::new(|| std::env::var_os("NTNT_ENV"));
+
+/// Snapshots the host `NTNT_ENV` for `load_env` change warnings.
+pub(crate) fn capture_host_env_mode() {
+    LazyLock::force(&HOST_ENV_MODE);
+}
+
+/// Warns once per process when `load_env` moves `NTNT_ENV` away from the value
+/// the host started with. Both values are formatted with `Debug` so control
+/// characters from a dotenv file cannot forge or split log lines.
+fn warn_env_mode_changed(host: &std::ffi::OsStr, applied: &str) {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    if WARNED.set(()).is_ok() {
+        eprintln!("[WARN] load_env: NTNT_ENV changed from {host:?} to {applied:?}");
     }
 }
 
@@ -156,6 +179,11 @@ pub fn init() -> HashMap<String, Value> {
     // NTNT_NETMON_ENABLE, and every NTNT_SECRETS_* key (matched
     // case-insensitively). Set them in the environment that starts ntnt.
     // NTNT_ENV is not reserved.
+    //
+    // When the file sets NTNT_ENV to a value that differs from the value in the
+    // environment that starts ntnt, load_env warns once per process on stderr
+    // and names both values. If the host leaves NTNT_ENV unset, or the file sets
+    // the same value, load_env stays quiet even when several files are loaded.
     // @param path Path to the .env file
     // @returns Result indicating success or file read error
     // @see_also get_env
@@ -163,6 +191,7 @@ pub fn init() -> HashMap<String, Value> {
     // @example load_env(".env") ~ "Load default .env file"
     // @example load_env(".env.local") ~ "Load environment-specific file"
     // @gotcha Reserved runtime-policy keys in the file are ignored with a warning; process execution and fetch() SSRF policy come from the environment that starts ntnt
+    // @gotcha Changing NTNT_ENV from the host's startup value is reported with one warning per process
     module.insert(
         "load_env".to_string(),
         Value::NativeFunction {
@@ -173,6 +202,7 @@ pub fn init() -> HashMap<String, Value> {
             func: |args| {
                 match &args[0] {
                     Value::String(path) => {
+                        let host_mode = HOST_ENV_MODE.as_deref();
                         match std::fs::read_to_string(path) {
                             Ok(content) => {
                                 for (index, line) in content.lines().enumerate() {
@@ -197,6 +227,13 @@ pub fn init() -> HashMap<String, Value> {
                                             continue;
                                         }
                                         std::env::set_var(key, value);
+                                        let sets_mode = key == "NTNT_ENV"
+                                            || (cfg!(windows) && key.eq_ignore_ascii_case("NTNT_ENV"));
+                                        if sets_mode {
+                                            if let Some(host) = host_mode.filter(|host| *host != value) {
+                                                warn_env_mode_changed(host, value);
+                                            }
+                                        }
                                     }
                                 }
                                 Ok(Value::ok(Value::Unit))

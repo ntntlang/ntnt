@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.7.
+- `load_env` warns once when a `.env` file overrides the host's `NTNT_ENV`. The file's value still wins (#409).
 
 ## 0.6.7
 
