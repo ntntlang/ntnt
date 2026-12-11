@@ -1005,9 +1005,16 @@ async fn serve_static_file(
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     use tokio_util::io::ReaderStream;
 
-    let path = std::path::Path::new(file_path);
-    let metadata = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
+    // Open once and take size and mtime from that handle, so the ETag, the
+    // lengths and the bytes describe one file even if a deploy renames
+    // another file over the path mid-request.
+    let opened = async {
+        let file = tokio::fs::File::open(file_path).await?;
+        let metadata = file.metadata().await?;
+        Ok::<_, std::io::Error>((file, metadata))
+    };
+    let (mut file, metadata) = match opened.await {
+        Ok(opened) => opened,
         Err(_) => {
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -1076,47 +1083,36 @@ async fn serve_static_file(
         }
     };
 
-    // Stream the bytes instead of loading the file into memory (~8KB buffer).
-    // `take` holds the body to the Content-Length sent even if the file grows.
-    let opened = async {
-        let mut file = tokio::fs::File::open(file_path).await?;
-        if start > 0 {
-            file.seek(std::io::SeekFrom::Start(start)).await?;
-        }
-        Ok::<_, std::io::Error>(file)
+    let failed = || {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("Failed to read file"))
+            .unwrap()
     };
-    let mut resp = match opened.await {
-        Ok(file) => {
-            let mut builder = Response::builder()
-                .status(status)
-                .header("content-type", mime_type)
-                .header("content-length", len)
-                .header("etag", &etag)
-                .header("cache-control", cache_control_for(file_path))
-                .header("server", "ntnt-async");
-            if ranges {
-                builder = builder.header("accept-ranges", "bytes");
-            }
-            if status == StatusCode::PARTIAL_CONTENT {
-                builder = builder.header(
-                    "content-range",
-                    format!("bytes {start}-{}/{file_size}", start + len - 1),
-                );
-            }
-            builder
-                .body(Body::from_stream(ReaderStream::new(file.take(len))))
-                .unwrap_or_else(|_| {
-                    Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(Body::from("Failed to read file"))
-                        .unwrap()
-                })
+    let mut resp = if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        failed()
+    } else {
+        let mut builder = Response::builder()
+            .status(status)
+            .header("content-type", mime_type)
+            .header("content-length", len)
+            .header("etag", &etag)
+            .header("cache-control", cache_control_for(file_path))
+            .header("server", "ntnt-async");
+        if ranges {
+            builder = builder.header("accept-ranges", "bytes");
         }
-        Err(_) => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header("content-type", "text/plain")
-            .body(Body::from("File not found"))
-            .unwrap(),
+        if status == StatusCode::PARTIAL_CONTENT {
+            builder = builder.header(
+                "content-range",
+                format!("bytes {start}-{}/{file_size}", start + len - 1),
+            );
+        }
+        // Stream instead of loading the file into memory (~8KB buffer); `take`
+        // holds the body to the Content-Length sent even if the file grows.
+        builder
+            .body(Body::from_stream(ReaderStream::new(file.take(len))))
+            .unwrap_or_else(|_| failed())
     };
     apply_async_security_headers(&mut resp, csp_header);
     resp
