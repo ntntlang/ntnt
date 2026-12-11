@@ -3807,6 +3807,7 @@ fn lint_project(
 ) -> anyhow::Result<()> {
     use serde_json::{json, Value as JsonValue};
 
+    let manifest_strict = read_project_config_strict(path)?;
     // Resolve lint mode: CLI flag > NTNT_LINT_MODE env > NTNT_STRICT env > project config > default
     let lint_mode = if strict_flag {
         ntnt::config::LintMode::Strict
@@ -3817,7 +3818,7 @@ fn lint_project(
         ntnt::config::get_lint_mode()
     } else {
         // No NTNT_LINT_MODE set — fall back to legacy NTNT_STRICT and project config
-        if ntnt::typechecker::is_strict_mode() || read_project_config_strict(path) {
+        if ntnt::typechecker::is_strict_mode() || manifest_strict {
             ntnt::config::LintMode::Strict
         } else {
             ntnt::config::LintMode::Default
@@ -5358,36 +5359,19 @@ fn run_intent_studio_command(
 
     server_result
 }
-/// Collect all .tnt files from a path (file or directory)
 /// Read project config from ntnt.toml (searches path's directory and ancestors)
-fn read_project_config_strict(path: &Path) -> bool {
-    // Start from the path (or its parent if it's a file) and walk up
-    let start_dir = if path.is_file() {
-        path.parent().unwrap_or(path).to_path_buf()
+fn read_project_config_strict(path: &Path) -> Result<bool, ntnt::config::ProjectManifestError> {
+    let start = if path.is_file() {
+        path.parent().unwrap_or(path)
     } else {
-        path.to_path_buf()
+        path
     };
-
-    let mut dir = Some(start_dir.as_path());
-    while let Some(d) = dir {
-        let config_path = d.join("ntnt.toml");
-        if config_path.exists() {
-            if let Ok(content) = fs::read_to_string(&config_path) {
-                if let Ok(config) = content.parse::<toml::Value>() {
-                    return config
-                        .get("lint")
-                        .and_then(|l| l.get("strict"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                }
-            }
-            return false;
-        }
-        dir = d.parent();
-    }
-    false
+    Ok(ntnt::config::read_project_manifest_from(start)?
+        .and_then(|config| config.get("lint")?.get("strict")?.as_bool())
+        .unwrap_or(false))
 }
 
+/// Collect all .tnt files from a path (file or directory)
 fn collect_tnt_files(path: &PathBuf) -> anyhow::Result<Vec<PathBuf>> {
     use std::ffi::OsStr;
 

@@ -35,6 +35,7 @@ enum SecretDeclarations {
     NoManifest,
     Loaded(HashSet<String>),
     Invalid,
+    ManifestError(crate::config::ProjectManifestError),
     ConflictingApplication,
 }
 
@@ -102,21 +103,12 @@ fn load_declarations(source_path: &Path) -> (PathBuf, SecretDeclarations) {
     };
 
     let source_identity = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
-    let manifest = start
-        .ancestors()
-        .map(|directory| directory.join("ntnt.toml"))
-        .find(|candidate| candidate.is_file());
-    let Some(manifest) = manifest else {
-        return (source_identity, SecretDeclarations::NoManifest);
+    let declarations = match crate::config::read_project_manifest_from(start) {
+        Ok(Some(document)) => declarations_from_document(&document),
+        Ok(None) => SecretDeclarations::NoManifest,
+        Err(error) => SecretDeclarations::ManifestError(error),
     };
-
-    let Ok(content) = std::fs::read_to_string(manifest) else {
-        return (source_identity, SecretDeclarations::Invalid);
-    };
-    let Ok(document) = content.parse::<toml::Value>() else {
-        return (source_identity, SecretDeclarations::Invalid);
-    };
-    (source_identity, declarations_from_document(&document))
+    (source_identity, declarations)
 }
 
 fn declarations_from_document(document: &toml::Value) -> SecretDeclarations {
@@ -172,6 +164,9 @@ fn enforce_declared(name: &str) -> Result<()> {
         SecretDeclarations::Invalid => Err(IntentError::runtime_error(
             "Secret declarations in ntnt.toml are invalid".to_string(),
         )),
+        SecretDeclarations::ManifestError(error) => {
+            Err(IntentError::runtime_error(error.to_string()))
+        }
         SecretDeclarations::ConflictingApplication => Err(IntentError::runtime_error(
             "Secret declarations cannot be shared across multiple applications in one process"
                 .to_string(),

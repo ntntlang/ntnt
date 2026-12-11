@@ -34,6 +34,100 @@ fn run_ntnt(args: &[&str]) -> (String, String, i32) {
     (stdout, stderr, code)
 }
 
+fn project_cli(source: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(args)
+        .arg(source)
+        .env_remove("NTNT_LINT_MODE")
+        .env_remove("NTNT_STRICT")
+        .env("NTNT_ENV", "development")
+        .env("APP_ENV", "development")
+        .env("NTNT_SECRETS_PROVIDER", "env")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn lint_reports_project_manifest_errors_without_printing_manifest_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("nested");
+    std::fs::create_dir(&sub).unwrap();
+    let source = sub.join("main.tnt");
+    std::fs::write(&source, "print(\"hello\")\n").unwrap();
+    let manifest = root.path().join("ntnt.toml");
+
+    let output = project_cli(&source, &["lint"]);
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["summary"]["total_files"], 1);
+
+    // A valid ancestor still supplies the default lint policy.
+    std::fs::write(&source, "fn untyped(value) { return value }\n").unwrap();
+    std::fs::write(&manifest, "[lint]\nstrict = true\n").unwrap();
+    let output = project_cli(&source, &["lint"]);
+    assert!(!output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["summary"]["errors"].as_u64().unwrap() > 0);
+    std::fs::write(&source, "print(\"hello\")\n").unwrap();
+
+    std::fs::write(&manifest, "[lint]\nstrict = [fixture-private-marker").unwrap();
+    for args in [&["lint"][..], &["lint", "--strict"][..]] {
+        let output = project_cli(&source, args);
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("not valid TOML") && stderr.contains("ntnt.toml"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("fixture-private-marker"), "{stderr}");
+    }
+
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+    let output = project_cli(&source, &["lint"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not read") && stderr.contains("ntnt.toml"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn secret_lookup_distinguishes_manifest_syntax_read_and_declaration_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("main.tnt");
+    std::fs::write(
+        &source,
+        "import { get_secret } from \"std/secrets\"\nget_secret(\"NTNT_MANIFEST_TEST_ONLY\")\n",
+    )
+    .unwrap();
+    let manifest = root.path().join("ntnt.toml");
+    for (content, message) in [
+        ("secrets = [fixture-private-marker", "not valid TOML"),
+        (
+            "secrets = false",
+            "Secret declarations in ntnt.toml are invalid",
+        ),
+    ] {
+        std::fs::write(&manifest, content).unwrap();
+        let output = project_cli(&source, &["run"]);
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!stderr.contains("fixture-private-marker"), "{stderr}");
+    }
+    // Opening the entry succeeds, but reading it as text does not.
+    std::fs::write(&manifest, [0xff]).unwrap();
+    let output = project_cli(&source, &["run"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not read") && stderr.contains("ntnt.toml"),
+        "{stderr}"
+    );
+}
+
 // ============================================================================
 // ntnt check tests
 // ============================================================================
