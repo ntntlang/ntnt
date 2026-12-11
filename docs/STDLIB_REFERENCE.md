@@ -11331,7 +11331,7 @@ import { ping_open, ping_probe, ping_close } from "std/net"
 | [`tcp_reader`](#tcp_reader) | Attach exclusive read ownership to the existing socket. max_buffer_bytes: 1..65536 (default65536). Raw reads and second readers then fail. Last reader alias Drop closes the shared socket; there is no detach operation. Synchronous TcpServer capability; same-owner concurrent operations return busy. Available only in Normal mode; native Intent observers are denied before side effects. Invalid options or capacity failure leave the stream unattached. Aggregate 16 MiB covers reserved reader buffers and active matcher/output construction, not caller-retained arrays. Explicit close, last-reader Drop, fatal write failure and runtime shutdown release shared socket and framing state. JSON/task/channel transfer is rejected; use explicit close to release resources retained by closure cycles. |
 | [`tcp_shutdown`](#tcp_shutdown) | Shut down a stream direction without releasing its descriptor; Normal mode only. |
 | [`tcp_write`](#tcp_write) | Write all input bytes or invalidate the stream; Normal mode only. |
-| [`tls_info`](#tls_info) | Opens a bounded TLS connection and returns certificate metadata. Validation failures still return Ok(map { "valid": false, ... }) when a certificate is available. Trust uses the host CA store (or SSL_CERT_FILE / SSL_CERT_DIR), with no bundled fallback. Missing usable host roots return Err before target contact. Roots are cached at first TLS use; restart NTNT after updating the store or overrides. |
+| [`tls_info`](#tls_info) | Opens a bounded TLS connection and returns certificate metadata. Validation failures still return Ok(map { "valid": false, ... }) when a certificate is available. Trust uses the host CA store (or SSL_CERT_FILE / SSL_CERT_DIR), with no bundled fallback. Missing usable host roots return Err before target contact. Roots are cached at first TLS use; restart NTNT after updating the store or overrides. By default, prefers X25519MLKEM768 with compatible TLS 1.3 peers and still connects to classical-only peers. key_exchange_group is the group negotiated by this probe, or None when unavailable. It does not describe other connections. |
 | [`traceroute`](#traceroute) | Traces the network path to a host using TTL-stepped native probes. The method option selects the probe protocol: "icmp" (default) sends echo requests, "udp" sends datagrams to an unused port (destination reached on ICMP Port Unreachable), and "tcp" sends SYNs to a real port (reached on SYN-ACK/RST — the variant most likely to traverse firewalls). All methods need a raw ICMP socket for intermediate hops (usually CAP_NET_RAW; Docker: cap_add: [NET_RAW]). "icmp" is cross-platform; "udp" and "tcp" are Linux-only ("tcp" additionally needs a raw TCP socket). When the required capability is missing it returns Err(String) rather than degrading — check net_capabilities() (traceroute / traceroute_udp / traceroute_tcp) before probing. Each hop reports the responding router, latency, or a timeout; the trace stops at the destination, on a terminal ICMP error, or at max_hops. |
 
 #### `dns_lookup`
@@ -11956,14 +11956,14 @@ tcp_write(stream, [0, 255], 10)  // Check Result and close owned sockets
 tls_info(host: String, opts?: Map) -> Result<Map, String>
 ```
 
-Opens a bounded TLS connection and returns certificate metadata. Validation failures still return Ok(map { "valid": false, ... }) when a certificate is available. Trust uses the host CA store (or SSL_CERT_FILE / SSL_CERT_DIR), with no bundled fallback. Missing usable host roots return Err before target contact. Roots are cached at first TLS use; restart NTNT after updating the store or overrides.
+Opens a bounded TLS connection and returns certificate metadata. Validation failures still return Ok(map { "valid": false, ... }) when a certificate is available. Trust uses the host CA store (or SSL_CERT_FILE / SSL_CERT_DIR), with no bundled fallback. Missing usable host roots return Err before target contact. Roots are cached at first TLS use; restart NTNT after updating the store or overrides. By default, prefers X25519MLKEM768 with compatible TLS 1.3 peers and still connects to classical-only peers. key_exchange_group is the group negotiated by this probe, or None when unavailable. It does not describe other connections.
 
 **Parameters:**
 
 - `host` — Hostname or IP address to connect to
 - `opts` — Optional map with port, timeout_ms, server_name, and allow_private
 
-**Returns:** Result containing certificate subject, issuer, validity window, SANs, serial, protocol, and validation status
+**Returns:** Result containing certificate metadata, protocol, cipher, key_exchange_group, and validation status
 
 **Examples:**
 

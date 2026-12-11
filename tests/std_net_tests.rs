@@ -83,25 +83,28 @@ fn configure_tls_fixture_stream(stream: &std::net::TcpStream) {
         .expect("TLS fixture write timeout");
 }
 
-fn local_tls_server_config() -> (Arc<ServerConfig>, CertificateDer<'static>) {
+fn local_tls_server_config(
+    provider: rustls::crypto::CryptoProvider,
+) -> (Arc<ServerConfig>, CertificateDer<'static>) {
     let certified = generate_simple_self_signed(vec!["localhost".to_string()])
         .expect("generate local TLS certificate");
     let cert = CertificateDer::from(certified.cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-    let config = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key)
-            .expect("build local TLS server config"),
-    );
-    (config, cert)
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .expect("build local TLS server config");
+    // A probe can close as soon as the handshake completes. The fixture
+    // must not depend on it staying around for post-handshake writes.
+    config.send_tls13_tickets = 0;
+    (Arc::new(config), cert)
 }
 
 #[test]
 fn tls_fixture_recovers_from_would_block_before_client_hello() {
-    let (config, cert) = local_tls_server_config();
+    let (config, cert) = local_tls_server_config(rustls::crypto::ring::default_provider());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client_stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut server_stream, _) = listener.accept().unwrap();
@@ -155,8 +158,9 @@ fn tls_fixture_recovers_from_would_block_before_client_hello() {
     client.join().unwrap();
 }
 
-fn start_local_tls_server(expected_connections: usize) -> (u16, std::thread::JoinHandle<usize>) {
-    let (config, _) = local_tls_server_config();
+fn start_local_tls_server(
+    config: Arc<ServerConfig>,
+) -> (u16, std::thread::JoinHandle<rustls::NamedGroup>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local TLS listener");
     listener
         .set_nonblocking(true)
@@ -164,35 +168,25 @@ fn start_local_tls_server(expected_connections: usize) -> (u16, std::thread::Joi
     let port = listener.local_addr().unwrap().port();
 
     let handle = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut accepted = 0;
-        while accepted < expected_connections && Instant::now() < deadline {
+        let guard = Duration::from_secs(60);
+        let deadline = Instant::now() + guard;
+        loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    accepted += 1;
-                    configure_tls_fixture_stream(&stream);
-                    let Ok(mut conn) = ServerConnection::new(config.clone()) else {
-                        continue;
-                    };
-                    while conn.is_handshaking() && Instant::now() < deadline {
-                        match conn.complete_io(&mut stream) {
-                            Ok(_) => {}
-                            Err(_) => break,
-                        }
-                    }
-                    if !conn.is_handshaking() {
-                        let _ = conn.writer().write_all(b"ok");
-                        let _ = conn.complete_io(&mut stream);
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(guard)).unwrap();
+                    stream.set_write_timeout(Some(guard)).unwrap();
+                    let mut conn = ServerConnection::new(config).unwrap();
+                    conn.complete_io(&mut stream).expect("finish TLS handshake");
+                    return conn.negotiated_key_exchange_group().unwrap().name();
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "probe never connected");
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => break,
+                Err(error) => panic!("accept TLS probe: {error}"),
             }
         }
-        accepted
     });
 
     (port, handle)
@@ -875,14 +869,64 @@ match port_scan("127.0.0.1", [9], map { "allow_private": true, "timeout_ms": 100
 }
 
 #[test]
-fn tls_info_returns_certificate_metadata_when_validation_fails() {
-    let (port, handle) = start_local_tls_server(1);
-    let code = format!(
-        r#"
+fn tls_info_reports_actual_key_exchange_with_independent_certificate_validation() {
+    use base64::Engine as _;
+    for (hybrid, server_name, trust_peer, expected, valid) in [
+        (
+            true,
+            "localhost",
+            true,
+            rustls::NamedGroup::X25519MLKEM768,
+            true,
+        ),
+        (false, "localhost", true, rustls::NamedGroup::X25519, true),
+        (
+            true,
+            "wrong.invalid",
+            true,
+            rustls::NamedGroup::X25519MLKEM768,
+            false,
+        ),
+        (
+            true,
+            "localhost",
+            false,
+            rustls::NamedGroup::X25519MLKEM768,
+            false,
+        ),
+    ] {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+        if hybrid {
+            provider
+                .kx_groups
+                .insert(0, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+        }
+        let (config, cert) = local_tls_server_config(provider);
+        let ca = if trust_peer {
+            cert
+        } else {
+            generate_simple_self_signed(vec!["unrelated.invalid".to_string()])
+                .unwrap()
+                .cert
+                .der()
+                .clone()
+        };
+        let trust = tempfile::tempdir().unwrap();
+        let ca_file = trust.path().join("fixture.pem");
+        let base64 = base64::engine::general_purpose::STANDARD.encode(ca.as_ref());
+        fs::write(
+            &ca_file,
+            format!("-----BEGIN CERTIFICATE-----\n{base64}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        let (port, handle) = start_local_tls_server(config);
+        let code = format!(
+            r#"
 import {{ join }} from "std/string"
 import {{ tls_info }} from "std/net"
 
-match tls_info("127.0.0.1", map {{ "port": {port}, "server_name": "localhost", "allow_private": true, "timeout_ms": 2000 }}) {{
+match tls_info("127.0.0.1", map {{ "port": {port}, "server_name": "{server_name}", "allow_private": true, "timeout_ms": 30000 }}) {{
     Ok(info) => {{
         print(info["subject"])
         print(info["issuer"])
@@ -890,35 +934,46 @@ match tls_info("127.0.0.1", map {{ "port": {port}, "server_name": "localhost", "
         print(info["not_before"])
         print(info["not_after"])
         print(join(info["san"], ","))
-        print(info["valid"])
+        print("valid=" + stringify(info["valid"]))
         print(info["validation_error"])
         print(info["protocol"])
         print(info["cipher"])
+        print(info["key_exchange_group"])
     }},
     Err(e) => print("ERR:" + e)
 }}
 "#
-    );
+        );
 
-    let (stdout, stderr, exit_code) =
-        run_ntnt_code_with_env(&code, &[("NTNT_NET_ALLOW_PRIVATE", "1")]);
-    let accepted = handle.join().expect("TLS helper should not panic");
-
-    assert_eq!(exit_code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    assert_eq!(
-        accepted, 1,
-        "TLS helper did not accept the metadata connection; stdout: {stdout}"
-    );
-    assert!(!stdout.contains("ERR:"), "stdout: {stdout}");
-    assert!(stdout.contains("localhost"), "stdout: {stdout}");
-    assert!(stdout.contains("T"), "stdout: {stdout}");
-    assert!(stdout.contains("Z"), "stdout: {stdout}");
-    assert!(stdout.contains("false"), "stdout: {stdout}");
-    assert!(
-        stdout.contains("certificate validation failed"),
-        "stdout: {stdout}"
-    );
-    assert!(stdout.contains("TLS"), "stdout: {stdout}");
+        let (stdout, stderr, exit_code) = run_ntnt_code_with_env(
+            &code,
+            &[
+                ("NTNT_NET_ALLOW_PRIVATE", "1"),
+                ("SSL_CERT_FILE", ca_file.to_str().unwrap()),
+                ("SSL_CERT_DIR", trust.path().to_str().unwrap()),
+            ],
+        );
+        assert_eq!(exit_code, 0, "stderr: {stderr}\nstdout: {stdout}");
+        assert!(!stdout.contains("ERR:"), "{stdout}");
+        assert!(
+            stdout.contains("localhost") && stdout.contains("TLS"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.lines().any(|line| line == format!("valid={valid}")),
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.contains("certificate validation failed"),
+            !valid,
+            "{stdout}"
+        );
+        assert_eq!(handle.join().unwrap(), expected, "{stdout}");
+        assert!(
+            stdout.lines().any(|line| line == format!("{expected:?}")),
+            "{stdout}"
+        );
+    }
 }
 
 #[test]

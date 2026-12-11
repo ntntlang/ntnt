@@ -457,13 +457,7 @@ impl Transport {
             }
             store
         });
-        // Keep ring's signature verification and cipher suites; only the key
-        // exchange preference changes, with the classical groups still offered.
-        let mut provider = rustls::crypto::ring::default_provider();
-        provider
-            .kx_groups
-            .insert(0, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
-        let provider = Arc::new(provider);
+        let provider = crate::stdlib::tls_trust::hybrid_tls_provider();
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|_| Diagnostic::new("DB_TLS", "TLS configuration failed."))?;
