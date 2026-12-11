@@ -24,6 +24,17 @@ pub enum ProjectManifestError {
 pub fn read_project_manifest_from(
     start: &Path,
 ) -> Result<Option<toml::Value>, ProjectManifestError> {
+    // A bare filename has an empty parent, and relative ancestors stop at
+    // the working directory instead of continuing up the filesystem.
+    let directory = if start.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        start
+    };
+    let start = std::path::absolute(directory).map_err(|source| ProjectManifestError::Read {
+        path: directory.join("ntnt.toml"),
+        source,
+    })?;
     for directory in start.ancestors() {
         let path = directory.join("ntnt.toml");
         let read_error = |source| ProjectManifestError::Read {

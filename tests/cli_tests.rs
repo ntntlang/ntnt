@@ -34,15 +34,21 @@ fn run_ntnt(args: &[&str]) -> (String, String, i32) {
     (stdout, stderr, code)
 }
 
-fn project_cli(source: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_ntnt"))
-        .args(args)
-        .arg(source)
+fn project_cli_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ntnt"));
+    command
         .env_remove("NTNT_LINT_MODE")
         .env_remove("NTNT_STRICT")
         .env("NTNT_ENV", "development")
         .env("APP_ENV", "development")
-        .env("NTNT_SECRETS_PROVIDER", "env")
+        .env("NTNT_SECRETS_PROVIDER", "env");
+    command
+}
+
+fn project_cli(source: &std::path::Path, args: &[&str]) -> std::process::Output {
+    project_cli_command()
+        .args(args)
+        .arg(source)
         .output()
         .unwrap()
 }
@@ -91,6 +97,33 @@ fn lint_reports_project_manifest_errors_without_printing_manifest_contents() {
         stderr.contains("could not read") && stderr.contains("ntnt.toml"),
         "{stderr}"
     );
+}
+
+#[test]
+fn relative_project_paths_find_parent_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("src");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(
+        sub.join("main.tnt"),
+        "import { get_secret } from \"std/secrets\"\nget_secret(\"NTNT_MANIFEST_TEST_ONLY\")\n",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("ntnt.toml"), "[lint\n").unwrap();
+
+    for args in [["lint", "."], ["lint", "main.tnt"], ["run", "main.tnt"]] {
+        let output = project_cli_command()
+            .current_dir(&sub)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(
+            stderr.contains("not valid TOML") && stderr.contains("ntnt.toml"),
+            "{args:?}: {stderr}"
+        );
+    }
 }
 
 #[test]
