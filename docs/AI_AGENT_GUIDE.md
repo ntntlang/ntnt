@@ -988,6 +988,10 @@ adds std/auth path rules (`require_auth(path)`, `protected_paths`) but never
 removes one; restart to remove a rule.
 
 **Hot-reload** watches your `.tnt` files and imported modules for changes, automatically reloading on the next request. Disable in production for zero filesystem overhead per request.
+If an edit fails validation before setup starts, the last complete setup can
+still serve requests. If setup starts and fails, requests reaching the
+reloading worker return HTTP 503 until setup succeeds again. Check the server
+log and fix the source; you do not need to restart a single-worker server.
 
 ### SSRF Protection (`fetch()` Private IP Blocking)
 

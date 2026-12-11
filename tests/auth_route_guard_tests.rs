@@ -615,6 +615,107 @@ fn development_reload_adds_path_rules_and_keeps_removed_ones_until_restart() {
     assert_sent_to_login(&reply, "GET /admin/panel after the reload", "admin-panel");
 }
 
+const PUBLIC_RELOAD_APP: &str = r#"
+get("/public", fn(req) { return text("app-ready") })
+listen(0, map { "fixture": true, "readiness": "json" })
+"#;
+
+// A public route makes partial setup observable without relying on any auth
+// policy or credentials in the edited source.
+const PARTIAL_PUBLIC_RELOAD: &str = r#"
+get("/public", fn(req) { return text("incomplete-app") })
+assert(false)
+"#;
+
+#[test]
+fn development_server_refuses_incomplete_reload_until_setup_succeeds() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let app = server.dir.path().join("fixture.tnt");
+    let broken_syntax = "let unfinished = {";
+
+    // A parse error doesn't touch the running setup.
+    edit_app(&app, broken_syntax);
+    let reply = send(addr, "GET", "/public", &[]);
+    assert_eq!(reply.status, 200, "{reply}");
+    assert!(reply.body.contains("app-ready"), "{reply}");
+
+    edit_app(&app, PARTIAL_PUBLIC_RELOAD);
+    let reply = send(addr, "GET", "/public", &[]);
+    assert_eq!(reply.status, 503, "{reply}\n{}", server.stderr());
+    assert!(!reply.body.contains("incomplete-app"), "{reply}");
+
+    // A later rejected edit must not make the incomplete setup serveable.
+    edit_app(&app, broken_syntax);
+    let reply = send(addr, "GET", "/public", &[]);
+    assert_eq!(reply.status, 503, "{reply}");
+    assert!(!reply.body.contains("incomplete-app"), "{reply}");
+
+    edit_app(
+        &app,
+        &PUBLIC_RELOAD_APP.replace("app-ready", "app-recovered"),
+    );
+    let reply = send(addr, "GET", "/public", &[]);
+    assert_eq!(reply.status, 200, "{reply}");
+    assert!(reply.body.contains("app-recovered"), "{reply}");
+}
+
+#[test]
+fn development_server_recovers_after_fixing_only_an_import() {
+    let source = r#"
+import { page_label } from "./labels.tnt"
+get("/public", fn(req) { return text(page_label) })
+listen(0, map { "fixture": true, "readiness": "json" })
+"#;
+    let mut server =
+        fixture::Fixture::start_with_command(source, &[("NTNT_WORKERS", "1")], |app| {
+            std::fs::write(
+                app.with_file_name("labels.tnt"),
+                "export let page_label = \"old\"",
+            )
+            .unwrap();
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"));
+            command.arg("run").arg(app);
+            command
+        });
+    let addr = server.ready();
+    let labels = server.dir.path().join("labels.tnt");
+    edit_app(&labels, "let unfinished = {");
+    let reply = send(addr, "GET", "/public", &[]);
+    assert_eq!(reply.status, 503, "{reply}\n{}", server.stderr());
+
+    // The failed import may no longer be in the reload watch list.
+    edit_app(&labels, "export let page_label = \"import-repaired\"");
+    let reply = send(addr, "GET", "/public", &[]);
+    assert_eq!(reply.status, 200, "{reply}\n{}", server.stderr());
+    assert!(reply.body.contains("import-repaired"), "{reply}");
+}
+
+#[test]
+fn ntnt_test_server_refuses_incomplete_reload() {
+    let gate = tempfile::tempdir().unwrap();
+    let mut run = ntnt_test(
+        &held_reload_app(gate.path()),
+        &["--get", "/public", "--get", "/hold", "--get", "/public"],
+    );
+    wait_for_file(&mut run, &gate.path().join("ready"));
+    edit_app(&run.dir.path().join("fixture.tnt"), PARTIAL_PUBLIC_RELOAD);
+    std::fs::write(gate.path().join("go"), "go").unwrap();
+
+    let reported = reported_requests(&mut run);
+    let output = format!("{}\n{}", run.stdout(), run.stderr());
+    assert_eq!(
+        statuses(&reported),
+        [
+            ("GET /public", 200),
+            ("GET /hold", 200),
+            ("GET /public", 503)
+        ],
+        "{output}"
+    );
+    assert!(!reported[2].body.contains("incomplete-app"), "{output}");
+}
+
 #[test]
 fn ntnt_test_server_exempts_only_std_auth_handlers_under_the_auth_prefix() {
     let mut run = ntnt_test(
