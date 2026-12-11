@@ -4873,9 +4873,11 @@ impl Interpreter {
         // `.tnt` file's location. Must be called before `listen()`.
         //
         // Sets the MIME type from the file extension and gzip-compresses text.
-        // Video and audio files are never compressed and answer single
-        // byte-range requests (`Range`, HTTP 206), which Safari and iOS need
-        // to play them.
+        // Video (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`) and audio (`.mp3`,
+        // `.m4a`, `.aac`, `.flac`, `.ogg`, `.oga`, `.opus`, `.wav`, `.weba`)
+        // are never compressed and answer single byte-range requests (`Range`,
+        // HTTP 206), which Safari and iOS need to play them. Other files,
+        // including formats such as `.mkv`, are sent whole.
         //
         // Pass `map { "extensions": [...] }` to serve only files whose extension
         // (case-insensitive, no leading dot) is listed; everything else under the
