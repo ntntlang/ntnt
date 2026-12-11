@@ -457,7 +457,13 @@ impl Transport {
             }
             store
         });
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // Keep ring's signature verification and cipher suites; only the key
+        // exchange preference changes, with the classical groups still offered.
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider
+            .kx_groups
+            .insert(0, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+        let provider = Arc::new(provider);
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|_| Diagnostic::new("DB_TLS", "TLS configuration failed."))?;
@@ -659,19 +665,23 @@ impl ServerCertVerifier for Unverified {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NegotiatedTls {
+    pub(crate) version: Option<&'static str>,
+    pub(crate) kx_group: Option<rustls::NamedGroup>,
+}
+
 /// tokio-postgres connector backed by rustls.
 #[derive(Clone)]
 pub(crate) struct MakeRustls {
     config: Arc<rustls::ClientConfig>,
-    /// Protocol version of the last completed handshake, as this client saw it.
-    negotiated: Arc<Mutex<Option<&'static str>>>,
+    /// Protocol and group of the last completed handshake, as this client saw it.
+    negotiated: Arc<Mutex<NegotiatedTls>>,
     /// Bound on each handshake (each host or address tried gets its own).
     handshake_timeout: Duration,
 }
 impl MakeRustls {
-    /// The TLS version this client negotiated, e.g. "TLSv1.3". A TLS-terminating
-    /// proxy in front of PostgreSQL does not change it.
-    pub(crate) fn negotiated_version(&self) -> Option<&'static str> {
+    pub(crate) fn negotiated(&self) -> NegotiatedTls {
         *self
             .negotiated
             .lock()
@@ -701,7 +711,7 @@ impl MakeTlsConnect<Socket> for MakeRustls {
 pub(crate) struct RustlsConnect {
     config: Arc<rustls::ClientConfig>,
     name: ServerName<'static>,
-    negotiated: Arc<Mutex<Option<&'static str>>>,
+    negotiated: Arc<Mutex<NegotiatedTls>>,
     handshake_timeout: Duration,
 }
 impl TlsConnect<Socket> for RustlsConnect {
@@ -719,7 +729,8 @@ impl TlsConnect<Socket> for RustlsConnect {
             let stream = tokio::time::timeout(limit, handshake)
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, HandshakeTimedOut(limit)))??;
-            let version = match stream.get_ref().1.protocol_version() {
+            let connection = stream.get_ref().1;
+            let version = match connection.protocol_version() {
                 Some(rustls::ProtocolVersion::TLSv1_3) => Some("TLSv1.3"),
                 Some(rustls::ProtocolVersion::TLSv1_2) => Some("TLSv1.2"),
                 _ => None,
@@ -727,7 +738,10 @@ impl TlsConnect<Socket> for RustlsConnect {
             *self
                 .negotiated
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = version;
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = NegotiatedTls {
+                version,
+                kx_group: connection.negotiated_key_exchange_group().map(|g| g.name()),
+            };
             Ok(RustlsStream(Box::new(stream)))
         })
     }

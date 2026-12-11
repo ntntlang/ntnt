@@ -193,14 +193,16 @@ fn start_tls_terminator(server_port: u16, material: &Path) -> u16 {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_file(material.join("server.key")).unwrap();
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(certificates, key)
-    .unwrap();
+    // The proxy requires hybrid; the fixture's plain backend cannot influence
+    // what the CLI records for its own TLS session.
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -296,6 +298,12 @@ fn verify_full_runs_the_whole_workflow_and_plans_bind_the_transport() {
         plan["plan"]["binding"]["target"]["transport"]["sslmode"],
         "verify-full"
     );
+    assert!(
+        plan["plan"]["binding"]["target"]["transport"]
+            .get("tls_kx_group")
+            .is_none(),
+        "{plan}"
+    );
     let digest = plan["plan_digest"].as_str().unwrap().to_string();
 
     // The reviewed plan cannot run over a weaker transport.
@@ -339,7 +347,20 @@ fn verify_full_works_through_a_tls_terminating_proxy() {
     // The client verified the proxy's certificate and negotiated TLS; the
     // server sees the proxy's plaintext leg.
     assert_tls(transport, "verify-full");
+    assert_eq!(transport["tls_kx_group"], "X25519MLKEM768", "{transport}");
     assert_eq!(transport["server_ssl"], false, "{transport}");
+    let output = f
+        .process_at("status", "127.0.0.1", &proxy, &tls)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.starts_with("Transport: ") && line.ends_with("X25519MLKEM768")));
 }
 
 #[test]

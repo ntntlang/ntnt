@@ -11,6 +11,15 @@ pub(crate) struct HostTrust {
     pub(crate) certificates: Vec<CertificateDer<'static>>,
 }
 
+/// Preserve ring for consumers of Rustls's implicit builder. With the AWS-LC
+/// feature also enabled, Rustls no longer infers a default. An embedder's
+/// installed provider still wins, including one installed concurrently.
+pub(crate) fn ensure_default_rustls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 pub(crate) fn host_trust() -> Result<&'static HostTrust, String> {
     static TRUST: OnceLock<Result<HostTrust, String>> = OnceLock::new();
     TRUST

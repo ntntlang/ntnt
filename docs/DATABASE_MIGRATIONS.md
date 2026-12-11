@@ -363,6 +363,10 @@ CA is not in the host store (Amazon RDS, for example), download the provider's C
 bundle and point `sslrootcert` at it; publicly trusted certificates work with the
 default.
 
+NTNT's PostgreSQL clients prefer the TLS 1.3 hybrid key exchange
+`X25519MLKEM768` when the peer supports it. Classical-only TLS peers remain
+compatible, and the selected `sslmode` and certificate checks do not change.
+
 The transport is part of each session's identity: `sslmode`, the trust source
 (`system`, or `file` with the file's SHA-256), the TLS version this client negotiated
 (`tls_version`), and whether PostgreSQL reports its own end of the session as SSL
@@ -370,7 +374,9 @@ The transport is part of each session's identity: `sslmode`, the trust source
 `server_ssl` is `false` even though the client's connection is verified TLS. Plans bind
 the target's identity, so a plan reviewed over `verify-full` fails as stale if
 `migrate` connects with `require` or `disable`, and a changed `sslrootcert` file needs
-a new plan. Human output prints a `Transport:` line. Plans saved by ntnt 0.6.1 bind no
+a new plan. The report also shows the client's negotiated key exchange group
+as `tls_kx_group` (`null` when unavailable); the human `Transport:` line includes
+it when known. This observation is not part of the plan binding. Plans saved by ntnt 0.6.1 bind no
 transport: `migrate` reports them as stale, but `reconcile` accepts one over
 `sslmode=disable`, the only transport 0.6.1 used, so an attempt 0.6.1 left
 unresolved can still be resolved after upgrading.

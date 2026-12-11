@@ -1040,8 +1040,7 @@ async fn scratch_replay(
                 }
                 d
             })?;
-        report["scratch"] =
-            json!({"identity":scratch_identity,"disposable":true,"cleanup":"unknown"});
+        report["scratch"] = json!({"identity":scratch_identity.report_value(),"disposable":true,"cleanup":"unknown"});
         if let Some(recovered) = scratch.scratch_recovered() {
             report["scratch"]["recovered"] = recovered;
         }
@@ -1369,7 +1368,7 @@ async fn inspect_observed(
         })
         .collect();
     let mut report = json!({"format_version":1,"command":command,"observed_at":chrono::Utc::now().to_rfc3339(),
-        "outcome":"unknown","database":inputs.database_name,"target":{"name":inputs.target_name,"schema":inputs.config.schema,"identity":identity},
+        "outcome":"unknown","database":inputs.database_name,"target":{"name":inputs.target_name,"schema":inputs.config.schema,"identity":identity.report_value()},
         "source":{"input_digest":inputs.input_digest,"policy_digest":inputs.policy_digest,"migrations":inventory},
         "capabilities":identity.capabilities(),"catalog":catalog,
         "history":{"outcome":"unknown"},"drift":{"outcome":"unknown","differences":[]},
@@ -1924,6 +1923,7 @@ mod tests {
             settings: json!({}),
             authority: json!({}),
             transport: json!({}),
+            tls_kx_group: None,
         });
         current_thread().block_on(async {
             let until = tokio::time::Instant::now() + inputs.limits().work_deadline();
@@ -2848,6 +2848,7 @@ mod tests {
             settings: json!({"encoding": "UTF8"}),
             authority: json!({"database_owner": "app"}),
             transport: json!({"sslmode": "disable", "tls_version": null, "server_ssl": false}),
+            tls_kx_group: None,
         });
         let history = History {
             present: true,

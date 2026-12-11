@@ -1589,6 +1589,7 @@ fn tls_info_for_addr(
 ) -> Result<HashMap<String, Value>, String> {
     // Missing local trust is a setup failure, not a certificate failure at the target.
     let _ = tls_root_store()?;
+    crate::stdlib::tls_trust::ensure_default_rustls_provider();
     let metadata_config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(MetadataVerifier))

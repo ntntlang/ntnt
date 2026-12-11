@@ -3355,13 +3355,17 @@ mod tests {
                 .unwrap()
                 .signed_by(&leaf_key, &ca, &key)
                 .unwrap();
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![leaf.der().clone(), ca.der().clone()],
-                    rustls_pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-                )
-                .unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone(), ca.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+            )
+            .unwrap();
             let previous = HTTP_TEST_ROOTS.with(|roots| {
                 let previous = roots.borrow().clone();
                 roots

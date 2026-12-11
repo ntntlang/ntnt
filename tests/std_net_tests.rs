@@ -89,7 +89,9 @@ fn local_tls_server_config() -> (Arc<ServerConfig>, CertificateDer<'static>) {
     let cert = CertificateDer::from(certified.cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
     let config = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .expect("build local TLS server config"),
@@ -117,9 +119,13 @@ fn tls_fixture_recovers_from_would_block_before_client_hello() {
     configure_tls_fixture_stream(&client_stream);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let client = std::thread::spawn(move || {
         let mut client =
             rustls::ClientConnection::new(Arc::new(client_config), "localhost".try_into().unwrap())

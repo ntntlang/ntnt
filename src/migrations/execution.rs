@@ -427,7 +427,7 @@ async fn reconcile(
     let (count, history, identity, adopted) =
         locked_prefix(&db, inputs, saved, base, &mut CatalogDigests::default()).await?;
     db.rollback().await?;
-    report["target"]["identity"] = json!(identity);
+    report["target"]["identity"] = identity.report_value();
     if Adoption::from_plan(inputs, saved)?.is_some() {
         mark_counts(report, &history);
         if attempted.is_some() || adopted {
@@ -759,7 +759,7 @@ async fn apply_transactions(
                 other => other?,
             };
         report["capabilities"] = identity.capabilities();
-        report["target"]["identity"] = json!(identity);
+        report["target"]["identity"] = identity.report_value();
         if action.is_some() {
             mark_counts(report, &history);
             if adopted {
@@ -1300,7 +1300,7 @@ async fn reconcile_owned(
     let schema = &inputs.config.schema;
     let fingerprints = &saved["plan"]["execution"]["prefix_fingerprints"];
     let (mut db, identity, history) = own_attempt(inputs, saved).await?;
-    report["target"]["identity"] = json!(&identity);
+    report["target"]["identity"] = identity.report_value();
     let (applied, attempt) = super::report::prefix_with_attempt(&history, inputs)?;
     if attempt.is_none() {
         db.rollback().await?;
