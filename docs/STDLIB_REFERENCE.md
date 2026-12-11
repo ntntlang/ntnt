@@ -6500,6 +6500,8 @@ Assignments with an empty key or a NUL byte in the key or value are skipped with
 
 Host runtime-policy keys are reserved and skipped with one stderr warning per key, while the rest of the file still loads: NTNT_PROCESS_ENABLE, NTNT_PROCESS_ALLOW, NTNT_SSRF_PROTECTION, NTNT_ALLOW_LOCALHOST, NTNT_ALLOW_PRIVATE_IPS, NTNT_BLOCKED_HOSTS, NTNT_NET_ALLOW_PRIVATE, NTNT_NETMON_ENABLE, and every NTNT_SECRETS_* key (matched case-insensitively). Set them in the environment that starts ntnt. NTNT_ENV is not reserved.
 
+When the file sets NTNT_ENV to a value that differs from the value in the environment that starts ntnt, load_env warns once per process on stderr and names both values. If the host leaves NTNT_ENV unset, or the file sets the same value, load_env stays quiet even when several files are loaded.
+
 **Parameters:**
 
 - `path` — Path to the .env file
@@ -6516,6 +6518,7 @@ load_env(".env.local")  // Load environment-specific file
 **Gotchas:**
 
 - Reserved runtime-policy keys in the file are ignored with a warning; process execution and fetch() SSRF policy come from the environment that starts ntnt
+- Changing NTNT_ENV from the host's startup value is reported with one warning per process
 
 **See also:** `get_env`
 

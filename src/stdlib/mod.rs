@@ -53,15 +53,18 @@ use std::collections::HashMap;
 pub type StdlibModule = HashMap<String, Value>;
 
 /// Capture host-owned runtime security policy (`std/process` execution and the
-/// `fetch()` SSRF policy) from the real process environment.
+/// `fetch()` SSRF policy) and the host `NTNT_ENV` used by `load_env`'s change
+/// warning from the real process environment.
 ///
 /// The first call in a process wins and later calls are no-ops, so environment
 /// changes made by application code (for example `load_env`) cannot grant
-/// capabilities. `main()` and `Interpreter::new()` both call this before any
-/// source is evaluated: every CLI command, server/job/task worker interpreter
-/// and embedding of the public `Interpreter` API constructs an interpreter
-/// first. Policy consumers also capture lazily for direct Rust callers.
+/// capabilities or rewrite the startup mode the warning compares against.
+/// `main()` and `Interpreter::new()` both call this before any source is
+/// evaluated: every CLI command, server/job/task worker interpreter and
+/// embedding of the public `Interpreter` API constructs an interpreter first.
+/// Policy consumers also capture lazily for direct Rust callers.
 pub fn capture_host_policy() {
+    env::capture_host_env_mode();
     process::capture_host_policy();
     http::capture_host_policy();
 }

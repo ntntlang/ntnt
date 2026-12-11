@@ -3679,7 +3679,7 @@ let database_url = get_env("DATABASE_URL") ?? "sqlite:./app.db"
 
 `std/env` is unchanged in v0.5.1. `get_env`, `load_env`, and `.env` files continue to work when `NTNT_ENV=production`. The optional `std/secrets` subsystem does not intercept, migrate, disable, or reinterpret those values.
 
-`load_env` does not change host security policy. It skips `NTNT_PROCESS_ENABLE`, `NTNT_PROCESS_ALLOW`, `NTNT_SSRF_PROTECTION`, `NTNT_ALLOW_LOCALHOST`, `NTNT_ALLOW_PRIVATE_IPS`, `NTNT_BLOCKED_HOSTS`, `NTNT_NET_ALLOW_PRIVATE`, `NTNT_NETMON_ENABLE` and every `NTNT_SECRETS_*` key (one stderr warning per key) and loads the rest of the file. `NTNT_ENV` still loads; selecting production that way can tighten `fetch()` loopback blocking but never relaxes the policy the host started with.
+`load_env` does not change host security policy. It skips `NTNT_PROCESS_ENABLE`, `NTNT_PROCESS_ALLOW`, `NTNT_SSRF_PROTECTION`, `NTNT_ALLOW_LOCALHOST`, `NTNT_ALLOW_PRIVATE_IPS`, `NTNT_BLOCKED_HOSTS`, `NTNT_NET_ALLOW_PRIVATE`, `NTNT_NETMON_ENABLE` and every `NTNT_SECRETS_*` key (one stderr warning per key) and loads the rest of the file. `NTNT_ENV` still loads; selecting production that way can tighten `fetch()` loopback blocking but never relaxes the policy the host started with. When a `.env` file changes `NTNT_ENV` away from the value in the environment that starts `ntnt`, `load_env` warns once per process on stderr and names both values. If the host leaves `NTNT_ENV` unset, or the file sets the same value, it stays quiet across repeated loads.
 
 Use `std/secrets` only when the application deliberately wants opaque values with restricted sinks:
 

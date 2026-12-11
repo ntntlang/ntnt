@@ -75,7 +75,15 @@ fn run_cli(mut command: Command, directory: &Path) -> CliOutput {
 fn skip_warnings<'a>(stderr: &'a str, key: &str) -> Vec<&'a str> {
     stderr
         .lines()
-        .filter(|line| line.contains("load_env") && line.contains(key))
+        .filter(|line| line.contains("load_env") && line.contains("ignored") && line.contains(key))
+        .collect()
+}
+
+/// Lines in which load_env reports that it changed NTNT_ENV.
+fn env_mode_warnings(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.contains("load_env") && line.contains("NTNT_ENV changed"))
         .collect()
 }
 
@@ -323,7 +331,23 @@ fn load_env_cannot_leave_production_fetch_policy() {
         "stdout={}",
         output.stdout
     );
-    assert!(skip_warnings(&output.stderr, "NTNT_ENV").is_empty());
+    assert!(
+        skip_warnings(&output.stderr, "NTNT_ENV").is_empty(),
+        "NTNT_ENV is not a reserved policy key: stderr={}",
+        output.stderr
+    );
+    let mode_warnings = env_mode_warnings(&output.stderr);
+    assert_eq!(
+        mode_warnings.len(),
+        1,
+        "expected one NTNT_ENV change warning: stderr={}",
+        output.stderr
+    );
+    assert!(
+        mode_warnings[0].contains("production") && mode_warnings[0].contains("development"),
+        "the warning must name both values: {}",
+        mode_warnings[0]
+    );
     assert!(
         output
             .stdout
@@ -373,4 +397,85 @@ fn load_env_production_mode_still_tightens_fetch_policy() {
         output.stderr
     );
     assert_eq!(contacts, 0, "the loopback fixture was contacted");
+    assert!(
+        env_mode_warnings(&output.stderr).is_empty(),
+        "an unset host NTNT_ENV must stay quiet: stderr={}",
+        output.stderr
+    );
+}
+
+/// Each row starts a fresh CLI process: the baseline and warning are process-wide.
+#[test]
+fn load_env_warns_only_for_the_first_override_of_a_host_mode() {
+    let changed = r#"[WARN] load_env: NTNT_ENV changed from "production" to "development""#;
+    let escaped = r#"[WARN] load_env: NTNT_ENV changed from "production" to "dev\u{1b}""#;
+    for (host, key, first, second, mode, warning) in [
+        (
+            Some("production"),
+            "NTNT_ENV",
+            "development",
+            "staging",
+            "staging",
+            Some(changed),
+        ),
+        (None, "NTNT_ENV", "development", "staging", "staging", None),
+        (
+            Some("production"),
+            "NTNT_ENV",
+            "production",
+            "production",
+            "production",
+            None,
+        ),
+        (
+            Some("production"),
+            "NTNT_ENV",
+            "dev\x1b",
+            "development",
+            "development",
+            Some(escaped),
+        ),
+        (
+            Some("production"),
+            "ntnt_env",
+            "development",
+            "development",
+            if cfg!(windows) {
+                "development"
+            } else {
+                "production"
+            },
+            cfg!(windows).then_some(changed),
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let dotenv = directory.path().join("app.env");
+        std::fs::write(&dotenv, format!("{key}={first}\n{key}={second}\n")).unwrap();
+        let script = directory.path().join("mode.tnt");
+        let path = literal(&dotenv.to_string_lossy());
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import {{ load_env, get_env }} from "std/env"
+unwrap(load_env({path}))
+unwrap(load_env({path}))
+print(get_env("NTNT_ENV") ?? "unset")
+"#
+            ),
+        )
+        .unwrap();
+        let mut command = ntnt_run(&script);
+        if let Some(host) = host {
+            command.env("NTNT_ENV", host);
+        }
+        let out = run_cli(command, directory.path());
+        assert!(out.status.success(), "{}", out.stderr);
+        assert_eq!(out.stdout.trim(), mode);
+        assert_eq!(
+            out.stderr.trim(),
+            warning.unwrap_or(""),
+            "host={host:?} key={key}"
+        );
+    }
 }
