@@ -620,6 +620,20 @@ get("/public", fn(req) { return text("app-ready") })
 listen(0, map { "fixture": true, "readiness": "json" })
 "#;
 
+/// A declarative `server { }` block: the block is the server start, so the
+/// same route must be found by `ntnt test` and by a development reload.
+const SERVER_BLOCK_APP: &str = r#"
+import { text } from "std/http/server"
+
+fn health(req: Request) -> Response { return text("ready-v1") }
+
+server 0 {
+    GET /health -> health
+    GET /items/{id: Int} -> health
+}
+server 0 { GET /unreachable -> assert(false) }
+"#;
+
 // A public route makes partial setup observable without relying on any auth
 // policy or credentials in the edited source.
 const PARTIAL_PUBLIC_RELOAD: &str = r#"
@@ -818,4 +832,61 @@ fn ntnt_test_reload_adds_path_rules_and_keeps_removed_ones_until_restart() {
             denied.request
         );
     }
+}
+
+#[test]
+fn ntnt_test_serves_server_block_routes_and_404s_unknown_paths() {
+    let mut run = ntnt_test(
+        SERVER_BLOCK_APP,
+        &[
+            "--get",
+            "/health",
+            "--get",
+            "/items/7",
+            "--get",
+            "/items/nope",
+            "--get",
+            "/missing",
+        ],
+    );
+    let reported = reported_requests(&mut run);
+    let output = format!("{}\n{}", run.stdout(), run.stderr());
+    assert_eq!(
+        statuses(&reported),
+        [
+            ("GET /health", 200),
+            ("GET /items/7", 200),
+            ("GET /items/nope", 400),
+            ("GET /missing", 404)
+        ],
+        "{output}"
+    );
+    assert!(reported[0].body.contains("ready-v1"), "{output}");
+}
+
+#[test]
+fn development_reload_replaces_server_block_handler_body() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    // Bootstrap with JSON readiness, then switch the running app to block routing.
+    edit_app(&server.dir.path().join("fixture.tnt"), SERVER_BLOCK_APP);
+    let reply = send(addr, "GET", "/health", &[]);
+    assert_eq!(reply.status, 200, "{reply}");
+    assert!(reply.body.contains("ready-v1"), "{reply}");
+
+    edit_app(
+        &server.dir.path().join("fixture.tnt"),
+        &SERVER_BLOCK_APP.replace("ready-v1", "ready-v2"),
+    );
+    let reply = send(addr, "GET", "/health", &[]);
+    assert_eq!(
+        reply.status,
+        200,
+        "the reload must keep the route findable: {reply}\n{}",
+        server.stderr()
+    );
+    assert!(
+        reply.body.contains("ready-v2"),
+        "the reload must run the new handler body: {reply}"
+    );
 }

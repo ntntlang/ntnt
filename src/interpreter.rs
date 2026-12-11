@@ -2905,7 +2905,9 @@ impl Interpreter {
         // Set hot-reload mode so listen() knows to skip re-binding
         self.execution_mode = ExecutionMode::HotReload;
 
-        // Re-evaluate the AST
+        // Replay up to the first server start without replacing the fingerprint
+        // recorded for the live HTTP workers.
+        let startup_listen_source = self.listen_source.take();
         let result = match self.eval_file_source(&parsed_source) {
             Ok(_) => {
                 self.main_source_reload_incomplete = false;
@@ -2930,7 +2932,7 @@ impl Interpreter {
             }
         };
 
-        // Reset to normal mode
+        self.listen_source = startup_listen_source;
         self.execution_mode = ExecutionMode::Normal;
         result
     }
@@ -12483,11 +12485,21 @@ impl Interpreter {
     ) -> Result<Value> {
         use crate::ast::ServerDirective;
 
-        // A server block is a server start like listen: fingerprint it in
-        // every mode so realtime workers compare the same setup point.
+        // A replay continues past the first listener; the primary does not.
+        // Job commands also use Worker mode but never serve HTTP routes.
+        let register = match self.execution_mode {
+            ExecutionMode::Normal => true,
+            ExecutionMode::Worker => {
+                self.http_worker_phase == Some(HttpWorkerPhase::Setup)
+                    && self.listen_source.is_none()
+            }
+            ExecutionMode::HotReload => {
+                self.main_source_reload_incomplete && self.listen_source.is_none()
+            }
+            ExecutionMode::Job | ExecutionMode::UnitTest => false,
+        };
         self.record_listen_source();
-        // Skip server block evaluation when not in Normal mode (listen() would also skip)
-        if self.execution_mode != ExecutionMode::Normal {
+        if !register {
             return Ok(Value::Unit);
         }
 
@@ -12548,7 +12560,12 @@ impl Interpreter {
             self.eval_server_group(group, "")?;
         }
 
-        // 4. Start server
+        // 4. Start server. Only Normal mode owns the listener: HotReload
+        // reuses the running one and Worker is a secondary interpreter.
+        if self.execution_mode != ExecutionMode::Normal {
+            return Ok(Value::Unit);
+        }
+
         let port_val = self.eval_expression(port)?;
         let port_num = match port_val {
             Value::Int(p) => p as u16,
@@ -12596,25 +12613,16 @@ impl Interpreter {
             )));
         }
 
-        let compiled_route = crate::stdlib::http_server::Route {
-            method: route.method.clone(),
-            pattern: full_pattern,
+        // Register through the indexed path so the route is findable at
+        // request time and keeps its typed segments and source attribution.
+        self.server_state.add_route_with_source_and_segments(
+            &route.method,
+            &full_pattern,
             segments,
-        };
-
-        // Register the route
-        let source = crate::stdlib::http_server::RouteSource {
-            file_path: self.current_file.clone(),
-            mtime: self
-                .current_file
-                .as_ref()
-                .and_then(|f| std::fs::metadata(f).ok().and_then(|m| m.modified().ok())),
-            imported_files: std::collections::HashMap::new(),
-        };
-
-        self.server_state
-            .routes
-            .push((compiled_route, handler, source));
+            handler,
+            self.current_file.clone(),
+            HashMap::new(),
+        );
         Ok(())
     }
 
@@ -17108,6 +17116,52 @@ c")
     fn test_worker_mode_skips_listen() {
         let result = eval_in_mode("listen(9999)", ExecutionMode::Worker).unwrap();
         assert!(matches!(result, Value::Unit));
+    }
+
+    #[test]
+    fn secondary_http_worker_serves_server_block_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.tnt");
+        std::fs::write(
+            &path,
+            r#"
+            import { text } from "std/http/server"
+            fn health(req) { text("worker-ready") }
+            server 0 {
+                group "/api" { GET /health -> health }
+            }
+            server 0 { GET /unreachable -> assert(false) }
+        "#,
+        )
+        .unwrap();
+        let (tx, rx) = flume::unbounded();
+        let reply = enqueue_worker_get(&tx, "/api/health");
+        drop(tx);
+        assert_eq!(
+            Interpreter::run_worker(
+                1,
+                rx,
+                None,
+                path.to_str().unwrap(),
+                &mut None,
+                &Default::default()
+            ),
+            WorkerExit::Shutdown
+        );
+        let response = reply.blocking_recv().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "worker-ready");
+    }
+
+    #[test]
+    fn server_block_skips_setup_outside_http_workers() {
+        for mode in [
+            ExecutionMode::Worker,
+            ExecutionMode::Job,
+            ExecutionMode::UnitTest,
+        ] {
+            eval_in_mode("server 0 { GET /unused -> assert(false) }", mode).unwrap();
+        }
     }
 
     #[test]

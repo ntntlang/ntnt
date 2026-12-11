@@ -851,6 +851,27 @@ impl ServerState {
         imported_files: HashMap<String, SystemTime>,
     ) {
         let segments = parse_route_pattern(pattern);
+        self.add_route_with_source_and_segments(
+            method,
+            pattern,
+            segments,
+            handler,
+            file_path,
+            imported_files,
+        );
+    }
+
+    /// Add a route whose segments are already parsed (for typed server-block
+    /// routes), keeping the route index in sync with the flat route list.
+    pub(crate) fn add_route_with_source_and_segments(
+        &mut self,
+        method: &str,
+        pattern: &str,
+        segments: Vec<RouteSegment>,
+        handler: Value,
+        file_path: Option<String>,
+        imported_files: HashMap<String, SystemTime>,
+    ) {
         let segment_count = segments.len();
         let route = Route {
             method: method.to_string(),
