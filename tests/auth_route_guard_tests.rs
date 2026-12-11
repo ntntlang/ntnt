@@ -629,7 +629,7 @@ fn health(req: Request) -> Response { return text("ready-v1") }
 
 server 0 {
     GET /health -> health
-    GET /items/{id: Int} -> health
+    GET /items/{id: Int}/details -> health
 }
 server 0 { GET /unreachable -> assert(false) }
 "#;
@@ -842,9 +842,11 @@ fn ntnt_test_serves_server_block_routes_and_404s_unknown_paths() {
             "--get",
             "/health",
             "--get",
-            "/items/7",
+            "/items/7/details",
             "--get",
-            "/items/nope",
+            "/items/nope/details",
+            "--get",
+            "/items/nope/other",
             "--get",
             "/missing",
         ],
@@ -855,13 +857,57 @@ fn ntnt_test_serves_server_block_routes_and_404s_unknown_paths() {
         statuses(&reported),
         [
             ("GET /health", 200),
-            ("GET /items/7", 200),
-            ("GET /items/nope", 400),
+            ("GET /items/7/details", 200),
+            ("GET /items/nope/details", 400),
+            ("GET /items/nope/other", 404),
             ("GET /missing", 404)
         ],
         "{output}"
     );
     assert!(reported[0].body.contains("ready-v1"), "{output}");
+}
+
+#[test]
+fn library_edit_does_not_replay_the_server_block_as_a_file_route() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    std::fs::create_dir(dir.join("lib")).unwrap();
+    std::fs::create_dir(dir.join("routes")).unwrap();
+    let file_route = dir.join("routes/about.tnt");
+    let handler = r#"export fn get(req) { return text("file-v1") }"#;
+    std::fs::write(&file_route, handler).unwrap();
+    let library = dir.join("lib/labels.tnt");
+    std::fs::write(&library, "export fn label() { return \"one\" }").unwrap();
+    edit_app(
+        &dir.join("fixture.tnt"),
+        r#"
+import { text } from "std/http/server"
+import { exists, write_file } from "std/fs"
+libs("lib/")
+routes("routes/")
+fn health(req) { return text("ready") }
+// Make an unexpected second evaluation observable without starting another server.
+if exists("setup-marker") { unwrap(write_file("replayed", "yes")) } else {
+    unwrap(write_file("setup-marker", "yes"))
+    server 0 { GET /health -> health }
+}
+"#,
+    );
+    assert_eq!(send(addr, "GET", "/health", &[]).status, 200);
+    assert!(dir.join("setup-marker").is_file());
+    assert!(send(addr, "GET", "/about", &[]).body.contains("file-v1"));
+    edit_app(&library, "export fn label() { return \"two\" }");
+    let reply = send(addr, "GET", "/health", &[]);
+    assert_eq!(reply.status, 200, "{reply}");
+    assert!(
+        !dir.join("replayed").exists(),
+        "a library-only edit replayed the main source"
+    );
+    edit_app(&file_route, &handler.replace("file-v1", "file-v2"));
+    let reply = send(addr, "GET", "/about", &[]);
+    assert_eq!(reply.status, 200, "{reply}");
+    assert!(reply.body.contains("file-v2"), "{reply}");
 }
 
 #[test]

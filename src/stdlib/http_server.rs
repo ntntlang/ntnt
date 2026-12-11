@@ -24,7 +24,7 @@ use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::json_to_intent_value;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -561,6 +561,9 @@ pub struct ServerState {
     pub routes: Vec<(Route, Value, RouteSource)>, // Routes with handlers and source info
     /// Route index for O(1) lookup by (method, segment_count) -> route indices
     route_index: HashMap<(String, usize), Vec<usize>>,
+    // Only discovered handler files export a function per HTTP method. A
+    // server-block route also has a source path, for diagnostics, not replay.
+    file_handler_indices: HashSet<usize>,
     pub static_dirs: Vec<StaticMount>,
     pub middleware: Vec<Value>, // Middleware functions to run before handlers
     pub hot_reload: bool,       // Whether hot-reload is enabled
@@ -663,6 +666,7 @@ impl ServerState {
         ServerState {
             routes: Vec::new(),
             route_index: HashMap::new(),
+            file_handler_indices: HashSet::new(),
             static_dirs: Vec::new(),
             middleware: Vec::new(),
             hot_reload: true, // Enable hot-reload by default in dev
@@ -678,6 +682,7 @@ impl ServerState {
         self.routes.clear();
         self.route_rates.clear();
         self.route_index.clear();
+        self.file_handler_indices.clear();
         self.static_dirs.clear();
         self.middleware.clear();
         self.shutdown_handlers.clear();
@@ -691,6 +696,7 @@ impl ServerState {
         self.routes.clear();
         self.route_rates.clear();
         self.route_index.clear();
+        self.file_handler_indices.clear();
         self.middleware.clear();
     }
 
@@ -851,6 +857,9 @@ impl ServerState {
         imported_files: HashMap<String, SystemTime>,
     ) {
         let segments = parse_route_pattern(pattern);
+        if file_path.is_some() {
+            self.file_handler_indices.insert(self.routes.len());
+        }
         self.add_route_with_source_and_segments(
             method,
             pattern,
@@ -980,6 +989,17 @@ impl ServerState {
         }
 
         RouteMatchResult::NotFound
+    }
+
+    pub(crate) fn file_handler_to_reload(&self, index: usize, libs_changed: bool) -> Option<&str> {
+        if self.hot_reload
+            && self.file_handler_indices.contains(&index)
+            && (libs_changed || self.needs_reload(index))
+        {
+            self.get_route_source(index)?.file_path.as_deref()
+        } else {
+            None
+        }
     }
 
     /// Check if a route needs reloading based on file mtime or imported files
@@ -1259,41 +1279,39 @@ pub fn match_route_typed(path: &str, route: &Route) -> MatchResult {
         return MatchResult::NoMatch;
     }
 
-    let mut params = HashMap::new();
+    if route.segments.iter().zip(&path_segments).any(
+        |(segment, actual)| matches!(segment, RouteSegment::Static(expected) if expected != actual),
+    ) {
+        return MatchResult::NoMatch;
+    }
 
-    for (path_seg, route_seg) in path_segments.iter().zip(route.segments.iter()) {
-        match route_seg {
-            RouteSegment::Static(expected) => {
-                if path_seg != expected {
-                    return MatchResult::NoMatch;
-                }
-            }
-            RouteSegment::Param { name, param_type } => {
-                // Validate type if specified
-                if let Some(type_name) = param_type {
-                    match type_name.as_str() {
-                        "Int" => {
-                            if path_seg.parse::<i64>().is_err() {
-                                return MatchResult::TypeMismatch {
-                                    param_name: name.clone(),
-                                    expected: "Int".to_string(),
-                                    got: path_seg.to_string(),
-                                };
-                            }
-                        }
-                        "Float" if path_seg.parse::<f64>().is_err() => {
+    let mut params = HashMap::new();
+    for (path_seg, route_seg) in path_segments.iter().zip(&route.segments) {
+        if let RouteSegment::Param { name, param_type } = route_seg {
+            // Validate type if specified
+            if let Some(type_name) = param_type {
+                match type_name.as_str() {
+                    "Int" => {
+                        if path_seg.parse::<i64>().is_err() {
                             return MatchResult::TypeMismatch {
                                 param_name: name.clone(),
-                                expected: "Float".to_string(),
+                                expected: "Int".to_string(),
                                 got: path_seg.to_string(),
                             };
                         }
-                        // String type (or unknown) - always matches
-                        _ => {}
                     }
+                    "Float" if path_seg.parse::<f64>().is_err() => {
+                        return MatchResult::TypeMismatch {
+                            param_name: name.clone(),
+                            expected: "Float".to_string(),
+                            got: path_seg.to_string(),
+                        };
+                    }
+                    // String type (or unknown) - always matches
+                    _ => {}
                 }
-                params.insert(name.clone(), path_seg.to_string());
             }
+            params.insert(name.clone(), path_seg.to_string());
         }
     }
 

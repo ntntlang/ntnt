@@ -10560,24 +10560,24 @@ impl Interpreter {
             } = route_result
             {
                 // Hot-reload check: if file, its imports, or lib modules changed, reload the handler
-                if lib_modules_changed || self.server_state.needs_reload(route_index) {
-                    if let Some(source) = self.server_state.get_route_source(route_index).cloned() {
-                        if let Some(file_path) = &source.file_path {
-                            // Re-parse and reload the handler
-                            match self.reload_route_handler(file_path, &method) {
-                                Ok((new_handler, new_imports)) => {
-                                    self.server_state.update_route_handler(
-                                        route_index,
-                                        new_handler.clone(),
-                                        new_imports,
-                                    );
-                                    handler = new_handler;
-                                    println!("[hot-reload] Reloaded: {}", file_path);
-                                }
-                                Err(e) => {
-                                    eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
-                                }
-                            }
+                if let Some(file_path) = self
+                    .server_state
+                    .file_handler_to_reload(route_index, lib_modules_changed)
+                    .map(str::to_owned)
+                {
+                    // Re-parse and reload the handler
+                    match self.reload_route_handler(&file_path, &method) {
+                        Ok((new_handler, new_imports)) => {
+                            self.server_state.update_route_handler(
+                                route_index,
+                                new_handler.clone(),
+                                new_imports,
+                            );
+                            handler = new_handler;
+                            println!("[hot-reload] Reloaded: {}", file_path);
+                        }
+                        Err(e) => {
+                            eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
                         }
                     }
                 }
@@ -11270,26 +11270,26 @@ impl Interpreter {
         } = route_result
         {
             // Hot-reload check: if route file, its imports, or lib modules changed, reload the handler
-            if lib_modules_changed || self.server_state.needs_reload(route_index) {
-                if let Some(source) = self.server_state.get_route_source(route_index).cloned() {
-                    if let Some(file_path) = &source.file_path {
-                        match self.reload_route_handler(file_path, &method) {
-                            Ok((new_handler, new_imports)) => {
-                                self.server_state.update_route_handler(
-                                    route_index,
-                                    new_handler.clone(),
-                                    new_imports,
-                                );
-                                handler = new_handler;
-                                println!("[hot-reload] Reloaded: {}", file_path);
-                                // Editing a route file in place does not change
-                                // its directory, so the serve loop did not see it.
-                                self.code_generation = crate::stdlib::websocket::code_reloaded();
-                            }
-                            Err(e) => {
-                                eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
-                            }
-                        }
+            if let Some(file_path) = self
+                .server_state
+                .file_handler_to_reload(route_index, lib_modules_changed)
+                .map(str::to_owned)
+            {
+                match self.reload_route_handler(&file_path, &method) {
+                    Ok((new_handler, new_imports)) => {
+                        self.server_state.update_route_handler(
+                            route_index,
+                            new_handler.clone(),
+                            new_imports,
+                        );
+                        handler = new_handler;
+                        println!("[hot-reload] Reloaded: {}", file_path);
+                        // Editing a route file in place does not change
+                        // its directory, so the serve loop did not see it.
+                        self.code_generation = crate::stdlib::websocket::code_reloaded();
+                    }
+                    Err(e) => {
+                        eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
                     }
                 }
             }
