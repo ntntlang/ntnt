@@ -100,6 +100,80 @@ fn diagnoses_overloads_and_missing_provider_fields() {
 }
 
 #[test]
+fn pipe_supplies_the_provider_argument() {
+    assert!(lint(
+        r#"import { enable_auth } from "std/auth"
+[] |> enable_auth("admin")"#,
+        true
+    )
+    .is_empty());
+}
+
+#[test]
+fn negative_keys_do_not_mask_invalid_ttls() {
+    let issues = lint(
+        r#"enable_auth([], map { "session_ttl": 0, -1: true })"#,
+        false,
+    );
+    assert_eq!(issues.len(), 2, "{issues:?}");
+}
+
+#[test]
+fn interpolation_reports_the_outer_source_line() {
+    let issues = lint(
+        r##"import { enable_auth } from "std/auth"
+
+let label = "test #{enable_auth([], map { "session_ttl": 0 })}"
+"##,
+        false,
+    );
+    assert_eq!(issues[0]["line"], 3, "{issues:?}");
+    assert!(issues[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("session_ttl"));
+}
+
+#[test]
+fn ordinary_calls_outside_the_server_action_arity_are_not_auth() {
+    assert!(lint(
+        r#"import { enable_auth } from "std/auth"
+fn user(enable_auth) { return enable_auth() }
+print(user(fn() { return 123 }))"#,
+        true
+    )
+    .is_empty());
+    lint(
+        "import { enable_auth } from \"std/auth\"\nenable_auth()",
+        false,
+    );
+    assert!(lint(
+        "fn enable_auth(a,b,c,d) { return 10 }\nenable_auth(1,2,3,4)",
+        true
+    )
+    .is_empty());
+    assert!(lint("fn enable_auth() { return 42 }\nenable_auth()", true).is_empty());
+}
+
+#[test]
+fn computed_provider_fields_do_not_hide_known_errors() {
+    for (fields, key) in [
+        (r#""name": 42, "client_id": dynamic"#, "name"),
+        (r#""name": dynamic, "client_id": dynamic"#, "authorize_url"),
+    ] {
+        let source = format!("fn configure(dynamic) {{ enable_auth([map {{ {fields} }}]) }}");
+        let issues = lint(&source, false);
+        assert!(
+            issues[0]["message"].as_str().unwrap().contains(key),
+            "{issues:?}"
+        );
+    }
+    assert!(lint(r#"fn configure(dynamic) {
+        enable_auth([map { "name": dynamic, "client_id": dynamic, "authorize_url": dynamic, "token_url": dynamic }])
+    }"#, true).is_empty());
+}
+
+#[test]
 fn provider_positions_survive_computed_entries() {
     let issues = lint(
         r#"import { enable_auth } from "std/auth"

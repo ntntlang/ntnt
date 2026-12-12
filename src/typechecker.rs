@@ -3872,6 +3872,14 @@ impl TypeContext {
                 _ => {}
             }
 
+            // Outside the server action's arity, a local callable can shadow
+            // the imported std/auth function. Its signature is not the import's.
+            if name == "enable_auth"
+                && !(1..=3).contains(&arg_types.len())
+                && self.lookup(name).is_some()
+            {
+                return Type::Any;
+            }
             // Look up in user-defined functions, then builtins
             let sig = self
                 .functions
@@ -5355,6 +5363,7 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("stringify_with_headers", ["data" => Type::Array(Box::new(Type::Any)), "headers" => Type::Array(Box::new(Type::String))], Type::String);
         }
         "std/auth" => {
+            sig!("enable_auth", ["providers" => Type::Any, "preset_or_options" => Type::Any, "overrides" => Type::Any], Type::Unit, required(1));
             let claims_map = Type::Map {
                 key_type: Box::new(Type::String),
                 value_type: Box::new(Type::Any),

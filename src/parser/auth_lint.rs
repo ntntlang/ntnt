@@ -14,6 +14,27 @@ pub struct CallDiagnostic {
     pub hint: String,
 }
 
+impl CallDiagnostic {
+    pub(super) fn in_interpolation(&mut self, outer: &Token, expression: &str) {
+        // The lexer retains the outer token, not individual interpolation spans.
+        // Anchor ambiguous or transformed expressions to the enclosing string.
+        let mut offsets = outer.lexeme.match_indices(expression);
+        let (Some((offset, _)), None) = (offsets.next(), offsets.next()) else {
+            self.line = outer.line;
+            self.column = outer.column;
+            return;
+        };
+        let prefix = &outer.lexeme[..offset];
+        if self.line == 1 {
+            self.column += prefix.rsplit_once('\n').map_or_else(
+                || outer.column - 1 + prefix.chars().count(),
+                |(_, tail)| tail.chars().count(),
+            );
+        }
+        self.line += outer.line - 1 + prefix.matches('\n').count();
+    }
+}
+
 fn error(at: &Token, message: String, hint: String) -> CallDiagnostic {
     CallDiagnostic {
         line: at.line,
@@ -65,7 +86,12 @@ fn literal(expr: &Expression) -> Option<Value> {
                 let Expression::String(key) = k else {
                     return None;
                 };
-                fields.insert(key.clone(), literal(v)?);
+                // Required provider fields are strings. Give an unknown field
+                // a valid string so it cannot hide a missing or invalid sibling.
+                fields.insert(
+                    key.clone(),
+                    literal(v).unwrap_or_else(|| Value::String("dynamic".into())),
+                );
             }
             Some(Value::Map(fields))
         }
@@ -120,7 +146,7 @@ fn options(
     for (i, (key, _)) in pairs.iter().enumerate() {
         if let Expression::String(key) = key {
             last.insert(key.as_str(), i);
-        } else {
+        } else if !matches!(literal(key), Some(Value::Int(_))) {
             computed = Some(i);
         }
     }
@@ -136,7 +162,7 @@ fn options(
     }
     for (i, ((key, value), entry)) in pairs.iter().zip(parts(&source[open + 1..])).enumerate() {
         let Some(at) = entry.first() else { continue };
-        if let Expression::Integer(n) = key {
+        if let Some(Value::Int(n)) = literal(key) {
             issues.push(error(
                 at,
                 format!("enable_auth() unknown option {n}"),
@@ -197,14 +223,24 @@ fn options(
     }
 }
 
-pub(super) fn check(args: &[Expression], tokens: &[Token], issues: &mut Vec<CallDiagnostic>) {
-    if !(1..=3).contains(&args.len()) {
-        issues.push(error(
-            &tokens[0],
-            "enable_auth() requires 1 to 3 arguments".into(),
-            "Use enable_auth(providers, options) or enable_auth(providers, preset, overrides)."
-                .into(),
-        ));
+pub(super) fn check(
+    args: &[Expression],
+    tokens: &[Token],
+    before: &[Token],
+    issues: &mut Vec<CallDiagnostic>,
+) {
+    // finish_call precedes pipe desugaring. A leading pipe supplies the
+    // provider, even if the callee or entire call is parenthesized.
+    let piped = before
+        .iter()
+        .rev()
+        .skip_while(|t| t.kind == TokenKind::RightParen)
+        .skip(1)
+        .find(|t| t.kind != TokenKind::LeftParen)
+        .is_some_and(|t| t.kind == TokenKind::PipeArrow);
+    let arity = args.len() + usize::from(piped);
+    // Other arities fall through to ordinary lookup, not the server action.
+    if !(1..=3).contains(&arity) {
         return;
     }
     for (i, (arg, source)) in args
@@ -213,8 +249,8 @@ pub(super) fn check(args: &[Expression], tokens: &[Token], issues: &mut Vec<Call
         .enumerate()
     {
         let Some(at) = source.first() else { continue };
-        match (i, arg) {
-            (0, Expression::MapLiteral(pairs)) if args.len() == 1 => {
+        match (i + usize::from(piped), arg) {
+            (0, Expression::MapLiteral(pairs)) if arity == 1 => {
                 let has = |name: &str| {
                     pairs
                         .iter()
@@ -238,7 +274,7 @@ pub(super) fn check(args: &[Expression], tokens: &[Token], issues: &mut Vec<Call
                     ));
                 }
             }
-            (1, Expression::MapLiteral(_)) if args.len() == 3 => issues.push(error(
+            (1, Expression::MapLiteral(_)) if arity == 3 => issues.push(error(
                 at,
                 "enable_auth() cannot combine an options map and overrides".into(),
                 "Merge the maps or pass a preset as the second argument.".into(),
