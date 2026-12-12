@@ -282,6 +282,7 @@ listen(0)"#;
         "## Check logout",
         "## Glossary checks",
         "## Glossary [Technical Bindings]",
+        "## Glossary [Technical Bindings]\n### Check logout:",
     ] {
         let suite = format!("{ONE}{heading}\n GET /missing\n → status 200\n");
         let data = report(fixture(app, &suite, &["--json"]), false);
@@ -371,6 +372,7 @@ fn wait_here() {{
     assert_eq!(results.features[0].scenarios[0].status, "pass");
     assert_eq!(results.native_failures[0].observation.kind, "interrupted");
 }
+
 #[test]
 fn journey_files_never_launch_the_ordinary_http_app() {
     let dir = tempfile::tempdir().unwrap();
@@ -429,6 +431,7 @@ listen(0)"#,
     assert_eq!(data["passed_assertions"], 1);
     assert!(marker.exists());
 }
+
 #[test]
 fn trailing_glossary_resolves_a_native_case_after_a_journey() {
     let dir = tempfile::tempdir().unwrap();
@@ -470,4 +473,23 @@ listen(0)"#,
     let diagnostics: Value = serde_json::from_slice(&lint.stdout).unwrap();
     assert_eq!(diagnostics["terms_checked"], 1);
     assert_eq!(diagnostics["scenarios_checked"], 2);
+}
+
+#[test]
+fn glossary_cannot_silently_discard_the_rest_of_a_journey() {
+    let table = "## Glossary\n| Term | Means |\n|------|-------|\n| ready | status: 200 |\n";
+    for leftover in [
+        "GET /missing\n → status 200",
+        "POST /write",
+        "→ status 401",
+        "-> status 403",
+        "field password = \"PRIVATE_value\"",
+        "capture token from json /token",
+    ] {
+        let suite = format!("{ONE}{table}{leftover}\n");
+        let parsed = ntnt::intent::IntentFile::parse_content(&suite, "mixed.intent".into());
+        let error = parsed.expect_err("request or assertion lost after a glossary");
+        assert!(error.to_string().contains("Journey:"));
+        assert!(!error.to_string().contains("PRIVATE_value"));
+    }
 }

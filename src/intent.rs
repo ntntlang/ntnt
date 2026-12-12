@@ -3058,6 +3058,21 @@ impl IntentFile {
                 continue;
             }
 
+            // A glossary can end a journey but cannot split its steps. The
+            // outer parser otherwise ignores requests outside a declaration.
+            if current_scenario.is_none()
+                && current_feature
+                    .as_ref()
+                    .and_then(|f| f.scenarios.last())
+                    .is_some_and(|s| s.journey.is_some())
+                && journey::is_directive(trimmed)
+            {
+                return Err(journey::invalid(
+                    index + 1,
+                    "step outside a journey; move it before the section or start a new Journey:",
+                ));
+            }
+
             // Skip empty lines
             if trimmed.is_empty() {
                 continue;

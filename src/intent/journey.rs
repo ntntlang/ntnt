@@ -192,6 +192,14 @@ fn valid_path(path: &str, bound: &HashSet<String>) -> bool {
             .all(|part| segment(part) || path_ref(part).is_some_and(|name| bound.contains(name)))
 }
 
+pub(super) fn is_directive(text: &str) -> bool {
+    matches!(
+        text.split_whitespace().next(),
+        Some("GET" | "POST" | "field" | "capture")
+    ) || text.starts_with('→')
+        || text.starts_with("->")
+}
+
 pub(super) fn invalid(line: usize, message: &str) -> IntentError {
     IntentError::ParserError {
         line,
@@ -221,10 +229,13 @@ impl Plan {
                     .clone()
                     .skip(1)
                     .map(|(_, line)| line.trim())
-                    .find(|line| !line.is_empty() && !line.starts_with("# "));
+                    .find(|line| {
+                        !line.is_empty()
+                            && (!line.starts_with('#') || line.starts_with("## Glossary"))
+                    });
                 if next.is_some_and(|line| {
                     if text.contains("[Technical Bindings]") {
-                        line.ends_with(':')
+                        !line.starts_with('#') && line.ends_with(':')
                     } else {
                         line.starts_with('|')
                     }
