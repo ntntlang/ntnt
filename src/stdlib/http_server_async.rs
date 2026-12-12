@@ -1862,6 +1862,9 @@ fn build_app(
     }
 
     let policy = config.fixture_headers;
+    if defaults.is_empty() && !policy.suppress_server && !policy.suppress_cache_control {
+        return app;
+    }
     let defaults = (!defaults.is_empty()).then(|| Arc::new(defaults));
     app = app.layer(axum::middleware::map_response(
         move |mut response: Response<Body>| {

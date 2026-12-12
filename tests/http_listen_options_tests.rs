@@ -77,7 +77,7 @@ fn response_headers_cover_both_servers_and_respect_response_values() {
     std::fs::write(dir.path().join("asset.txt"), "asset").unwrap();
     let source = r#"
 response_headers(map { "X-Robots-Tag": "old", "Permissions-Policy": "camera=()" })
-response_headers(map { "x-robots-tag": "noindex" })
+response_headers(map { "x-robots-tag": "noindex", "Content-Type": "application/json" })
 serve_static("/assets", ASSET_DIR)
 use_middleware(fn(req) { if req.path == "/deny" { return status(403, "denied") } return req })
 get("/", fn(req) { text("ok") })
@@ -86,6 +86,7 @@ get("/redirect", fn(req) { redirect("/") })
 get("/method", fn(req) { status(405, "method") })
 get("/error", fn(req) { unwrap(None) })
 get("/invalid", fn(req) { 7 })
+get("/raw", fn(req) { map { "body": "{}", "status": 200 } })
 get("/late", fn(req) { response_headers(map { "X-Late": "oops" }); text("unexpected") })
 get("/own", fn(req) { map { "status": 200, "body": "own", "headers": map { "X-ROBOTS-tag": "index" } } })
 listen(0, map { "fixture": true, "readiness": "json" })
@@ -100,6 +101,7 @@ listen(0, map { "fixture": true, "readiness": "json" })
             ("/method", 405),
             ("/error", 500),
             ("/invalid", 500),
+            ("/raw", 200),
             ("/late", 500),
             ("/own", 200),
         ] {
@@ -114,6 +116,11 @@ listen(0, map { "fixture": true, "readiness": "json" })
             );
             assert!(h.contains("permissions-policy: camera=()"), "{path}: {h}");
             assert!(!h.contains("x-late:"));
+            if path == "/raw" {
+                assert!(h.contains("content-type: application/json"), "{h}");
+            } else if path == "/" || path == "/assets/asset.txt" {
+                assert!(h.contains("content-type: text/plain"), "{h}");
+            }
         }
     };
     let mut app = fixture::Fixture::start(

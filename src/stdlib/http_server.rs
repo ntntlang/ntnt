@@ -3852,8 +3852,14 @@ pub(crate) fn send_response_with_defaults(
         }
     }
 
-    // Build tiny_http response
-    let mut response_builder = tiny_http::Response::from_string(body).with_status_code(status);
+    // from_string synthesizes text/plain before listener defaults can run.
+    // Keep that fallback only when the listener has no Content-Type default.
+    let mut response_builder = if defaults.iter().any(|h| h.field.equiv("Content-Type")) {
+        tiny_http::Response::from_data(body.into_bytes())
+    } else {
+        tiny_http::Response::from_string(body)
+    }
+    .with_status_code(status);
 
     // Add headers (arrays emit multiple headers with same name, e.g., Set-Cookie)
     for (key, value) in headers {
