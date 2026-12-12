@@ -10,6 +10,7 @@
 - Keep short job-store contention quiet and warn when claims or recovery stay blocked for two seconds (#415).
 - Correct `ntnt db` advice for long target names, oversized metadata sidecars and the `intent_ids` byte limit (#449).
 - Give each database a distinct suggested plan filename and avoid impossible migration advice and irrelevant `--against` errors (#449).
+- Limit PostgreSQL protected-target diagnostics to the same first 100 entries in both the message and object list (#449).
 
 ## 0.6.7
 

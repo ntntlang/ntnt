@@ -1933,6 +1933,7 @@ forced: r.get(2),
         if !protected.is_empty() {
             let statements = protected
                 .iter()
+                .take(LISTED_OBJECTS)
                 .map(|(number, name)| format!("statement {number} names {name}"))
                 .collect::<Vec<_>>()
                 .join("; ");
