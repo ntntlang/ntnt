@@ -50,7 +50,7 @@ fn register<T>(registry: &Registry<T>, id: u64, store: T, close_key: Option<u128
     };
     registry
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .expect("KV registry poisoned while opening store")
         .insert(id, entry);
 }
 
@@ -60,7 +60,9 @@ fn detach<T>(
     key: Option<u128>,
 ) -> std::result::Result<bool, &'static str> {
     let removed = {
-        let mut stores = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stores = registry
+            .lock()
+            .expect("KV registry poisoned while closing store");
         let Some(entry) = stores.get(&id) else {
             return Ok(false);
         };
@@ -1433,6 +1435,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // may finish before the connection is released. No operation is retried.
     // @param kv The complete, unmodified handle from open().
     // @returns Ok(true) on removal, Ok(false) if already absent, Err for an invalid handle.
+    // @error Err ~ "Invalid KV close handle" fix: "Pass the unmodified store returned by open()"
+    // @see_also open, with_store
     // @example close(cache) ~ "Release a store"
     // @example close(cache) ~ "Returns Ok(false) when already closed"
     module.insert(
@@ -1461,6 +1465,9 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // @param url A SQLite path, :memory:, or Redis/Valkey URL as for open().
     // @param callback Function accepting one KV store handle.
     // @returns The callback result, without an extra Result wrapper.
+    // @error RuntimeError ~ "Store open or callback failure" fix: "Check the store URL and the callback error; cleanup does not retry the call"
+    // @error TypeError ~ "with_store() requires a callable second argument" fix: "Pass a function that accepts the store"
+    // @see_also open, close
     // @example with_store(":memory:", fn(kv) { get_int(kv, "count", 0) }) ~ "Temporary store"
     // @example with_store("cache.db", fn(kv) { has(kv, "status") }) ~ "Scoped lookup"
     module.insert(
@@ -2995,9 +3002,20 @@ mod tests {
         let server = redis_test_server::start(vec![Plan::Serve, Plan::Serve], None);
         let url = format!("valkey://127.0.0.1:{}/0", server.port);
         let store = open_public_kv(&url).unwrap();
-        let old = get_redis_kv(&store).unwrap();
+        let bounded_connection = |handle: &Value| {
+            let shared = get_redis_kv(handle).unwrap();
+            let timeout = Some(Duration::from_secs(30));
+            {
+                let store = shared.lock().unwrap();
+                store.conn.set_read_timeout(timeout).unwrap();
+                store.conn.set_write_timeout(timeout).unwrap();
+            }
+            shared
+        };
+        let old = bounded_connection(&store);
         assert_eq!(close_public_kv(&store), Ok(true));
         let replacement = open_public_kv(&url).unwrap();
+        drop(bounded_connection(&replacement));
         assert_eq!(close_public_kv(&store), Ok(false));
         assert!(kv_get(&store, "stale").is_err());
         // A call already holding the connection can finish even after replacement.

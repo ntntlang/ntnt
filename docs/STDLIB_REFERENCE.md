@@ -9646,6 +9646,12 @@ close(cache)  // Release a store
 close(cache)  // Returns Ok(false) when already closed
 ```
 
+**Errors:**
+
+- **Err**: Invalid KV close handle — *Fix: Pass the unmodified store returned by open()*
+
+**See also:** `open`, `with_store`
+
 ---
 
 #### `decr`
@@ -10167,6 +10173,13 @@ Run a callback with a temporary store. Return its value or propagate its error u
 with_store(":memory:", fn(kv) { get_int(kv, "count", 0) })  // Temporary store
 with_store("cache.db", fn(kv) { has(kv, "status") })  // Scoped lookup
 ```
+
+**Errors:**
+
+- **RuntimeError**: Store open or callback failure — *Fix: Check the store URL and the callback error; cleanup does not retry the call*
+- **TypeError**: with_store() requires a callable second argument — *Fix: Pass a function that accepts the store*
+
+**See also:** `open`, `close`
 
 ---
 
