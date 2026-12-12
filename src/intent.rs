@@ -3902,13 +3902,27 @@ impl IntentFile {
     }
 }
 
-/// Run intent checks against an NTNT file
+/// Run intent checks against an NTNT file. A server error is an error even
+/// when every HTTP assertion passed before the application failed.
 pub fn run_intent_check(
     ntnt_path: &Path,
     intent_path: &Path,
     port: u16,
     _verbose: bool,
 ) -> Result<IntentCheckResult, IntentError> {
+    let (report, teardown) = run_intent_check_with_teardown(ntnt_path, intent_path, port)?;
+    teardown?;
+    Ok(report)
+}
+
+/// As [`run_intent_check`], but retain completed responses if the app fails
+/// after listening. Callers must also check the separate teardown result.
+/// Parse and startup failures return an outer `Err` without a report.
+pub fn run_intent_check_with_teardown(
+    ntnt_path: &Path,
+    intent_path: &Path,
+    port: u16,
+) -> Result<(IntentCheckResult, Result<(), IntentError>), IntentError> {
     // Parse intent file
     let intent = IntentFile::parse(intent_path)?;
 
@@ -3938,18 +3952,13 @@ pub fn run_intent_check(
             .map(|(fi, test)| (*fi, run_single_test(test, port)))
             .collect::<Vec<_>>()
     };
-    let test_results = if tests
+    let (test_results, teardown) = if tests
         .iter()
         .any(|(_, test)| !matches!(test.method.as_str(), "FUNCTION_CALL" | "CODE_QUALITY"))
     {
-        let (completed, server_error) =
-            Interpreter::run_http_test(&parsed, port, |addr| run(addr.port()))?;
-        if let Some(error) = server_error {
-            eprintln!("HTTP test server after requests: {error}");
-        }
-        completed
+        Interpreter::run_http_test(&parsed, port, |addr| run(addr.port()))?
     } else {
-        run(port)
+        (run(port), Ok(()))
     };
 
     // Parse annotations from source to check for implementations
@@ -4009,14 +4018,17 @@ pub fn run_intent_check(
         }
     }
 
-    Ok(IntentCheckResult {
-        intent_file: intent.source_path,
-        features_passed,
-        features_failed,
-        assertions_passed,
-        assertions_failed,
-        feature_results,
-    })
+    Ok((
+        IntentCheckResult {
+            intent_file: intent.source_path,
+            features_passed,
+            features_failed,
+            assertions_passed,
+            assertions_failed,
+            feature_results,
+        },
+        teardown,
+    ))
 }
 
 /// Run a code quality test (lint/validate) without HTTP

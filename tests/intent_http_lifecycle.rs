@@ -85,6 +85,17 @@ fn intent_uses_its_bound_address_and_the_async_limiter() {
         assert_eq!(response.response_headers["ratelimit-remaining"], "16");
         assert_eq!(response.response_body, "ready");
     }
+    let source = std::fs::read_to_string(&app).unwrap();
+    std::fs::write(&app, format!("{source}\nunwrap(Err(\"after-listen\"))")).unwrap();
+    let error = ntnt::intent::run_intent_check(&app, &suite, 0, false).unwrap_err();
+    assert!(error.to_string().contains("after-listen"), "{error}");
+    let (report, teardown) = ntnt::intent::run_intent_check_with_teardown(&app, &suite, 0).unwrap();
+    assert!(teardown.unwrap_err().to_string().contains("after-listen"));
+    assert_eq!(report.assertions_passed, 2);
+    assert_eq!(
+        report.feature_results[0].test_results[0].response_status,
+        200
+    );
     assert!(
         ntnt::stdlib::rate_limit::limiter().is_none(),
         "embedded test initialized the live budget"

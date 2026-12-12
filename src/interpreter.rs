@@ -1709,7 +1709,7 @@ impl Interpreter {
         source: &crate::source::ParsedSource<'_>,
         port: u16,
         client: impl FnOnce(std::net::SocketAddr) -> T + Send,
-    ) -> Result<(T, Option<IntentError>)> {
+    ) -> Result<(T, Result<()>)> {
         use crate::stdlib::http_server_async::TestShutdown;
         std::thread::scope(|scope| {
             let (bound, ready) = std::sync::mpsc::channel();
@@ -1729,7 +1729,7 @@ impl Interpreter {
                 .join()
                 .map_err(|_| IntentError::runtime_error("HTTP test client panicked"))?;
             match responses {
-                Some(completed) => Ok((completed, result.err())),
+                Some(completed) => Ok((completed, result.map(|_| ()))),
                 None => {
                     result?;
                     Err(IntentError::runtime_error(
