@@ -2,8 +2,7 @@
 
 ## Unreleased
 
-- Fix `server { }` routes returning 404 in `ntnt test` and missing from secondary HTTP workers and development reloads (#397).
-
+- Fix `server { }` routes returning 404 in `ntnt test`, on secondary HTTP workers and after development reloads. Keep block middleware during file rediscovery and prefer literal paths over typed parameters (#397).
 - `load_env` warns once when a `.env` file overrides the host's `NTNT_ENV`. The file's value still wins (#409).
 
 ## 0.6.7

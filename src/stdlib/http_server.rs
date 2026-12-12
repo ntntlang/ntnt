@@ -24,7 +24,8 @@ use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::json_to_intent_value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -555,15 +556,21 @@ pub enum RouteMatchResult {
     NotFound,
 }
 
+/// A routes() call owns contiguous registrations, even when discovery
+/// yielded nothing. Keep its insertion point relative to application setup.
+#[derive(Debug, Clone)]
+struct FileRegistration {
+    routes: Range<usize>,
+    middleware: Range<usize>,
+}
+
 /// Server state stored in the interpreter
 #[derive(Debug, Clone)]
 pub struct ServerState {
     pub routes: Vec<(Route, Value, RouteSource)>, // Routes with handlers and source info
     /// Route index for O(1) lookup by (method, segment_count) -> route indices
     route_index: HashMap<(String, usize), Vec<usize>>,
-    // Only discovered handler files export a function per HTTP method. A
-    // server-block route also has a source path, for diagnostics, not replay.
-    file_handler_indices: HashSet<usize>,
+    file_registrations: Vec<FileRegistration>,
     pub static_dirs: Vec<StaticMount>,
     pub middleware: Vec<Value>, // Middleware functions to run before handlers
     pub hot_reload: bool,       // Whether hot-reload is enabled
@@ -573,6 +580,9 @@ pub struct ServerState {
     pub error_handler: Option<Value>, // Global error handler callback
     /// Per-route rate overrides keyed by (method, pattern) (#294).
     pub route_rates: HashMap<(String, String), crate::stdlib::rate_limit::RouteRate>,
+    // A discovered file can temporarily hide a later inline registration.
+    // Its removal must restore the inline handler's rate, not the file's.
+    inline_rates: HashMap<(String, String), crate::stdlib::rate_limit::RouteRate>,
 }
 
 /// A directory mounted by `serve_static`, with its optional served-extension allowlist.
@@ -666,7 +676,7 @@ impl ServerState {
         ServerState {
             routes: Vec::new(),
             route_index: HashMap::new(),
-            file_handler_indices: HashSet::new(),
+            file_registrations: Vec::new(),
             static_dirs: Vec::new(),
             middleware: Vec::new(),
             hot_reload: true, // Enable hot-reload by default in dev
@@ -675,14 +685,16 @@ impl ServerState {
             csp_config: None,
             error_handler: None,
             route_rates: HashMap::new(),
+            inline_rates: HashMap::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.routes.clear();
         self.route_rates.clear();
+        self.inline_rates.clear();
         self.route_index.clear();
-        self.file_handler_indices.clear();
+        self.file_registrations.clear();
         self.static_dirs.clear();
         self.middleware.clear();
         self.shutdown_handlers.clear();
@@ -695,8 +707,9 @@ impl ServerState {
     pub fn clear_routes_and_middleware(&mut self) {
         self.routes.clear();
         self.route_rates.clear();
+        self.inline_rates.clear();
         self.route_index.clear();
-        self.file_handler_indices.clear();
+        self.file_registrations.clear();
         self.middleware.clear();
     }
 
@@ -843,8 +856,9 @@ impl ServerState {
             );
             return;
         }
-        self.route_rates
-            .insert((method.to_string(), pattern.to_string()), rate);
+        let key = (method.to_string(), pattern.to_string());
+        self.inline_rates.insert(key.clone(), rate);
+        self.route_rates.insert(key, rate);
     }
 
     /// Add a route with source file info for hot-reload
@@ -857,9 +871,6 @@ impl ServerState {
         imported_files: HashMap<String, SystemTime>,
     ) {
         let segments = parse_route_pattern(pattern);
-        if file_path.is_some() {
-            self.file_handler_indices.insert(self.routes.len());
-        }
         self.add_route_with_source_and_segments(
             method,
             pattern,
@@ -881,7 +892,6 @@ impl ServerState {
         file_path: Option<String>,
         imported_files: HashMap<String, SystemTime>,
     ) {
-        let segment_count = segments.len();
         let route = Route {
             method: method.to_string(),
             pattern: pattern.to_string(),
@@ -899,13 +909,63 @@ impl ServerState {
             imported_files,
         };
 
-        // Add to flat routes list (index is the position)
-        let route_idx = self.routes.len();
-        self.routes.push((route, handler, source));
+        self.push_route(route, handler, source);
+    }
 
-        // Add to route index for fast lookup by (method, segment_count)
-        let key = (method.to_string(), segment_count);
-        self.route_index.entry(key).or_default().push(route_idx);
+    fn push_route(&mut self, route: Route, handler: Value, source: RouteSource) {
+        let key = (route.method.clone(), route.segments.len());
+        self.route_index
+            .entry(key)
+            .or_default()
+            .push(self.routes.len());
+        self.routes.push((route, handler, source));
+    }
+
+    pub(crate) fn record_file_registration(
+        &mut self,
+        routes: Range<usize>,
+        middleware: Range<usize>,
+    ) {
+        self.file_registrations
+            .push(FileRegistration { routes, middleware });
+    }
+
+    // The interpreter watches the last routes() directory. Rebuild its slice
+    // in place so earlier and later handlers keep their registration priority.
+    pub(crate) fn before_rediscovery(&mut self) -> bool {
+        let Some(batch) = self.file_registrations.pop() else {
+            return false;
+        };
+        self.middleware.truncate(batch.middleware.start);
+        self.routes.truncate(batch.routes.start);
+        self.route_index.retain(|_, indices| {
+            indices.retain(|&i| i < batch.routes.start);
+            !indices.is_empty()
+        });
+        self.route_rates.retain(|(method, pattern), _| {
+            self.routes
+                .iter()
+                .any(|(r, _, _)| &r.method == method && &r.pattern == pattern)
+        });
+        true
+    }
+
+    pub(crate) fn after_rediscovery(&mut self, previous: Self) {
+        let batch = previous
+            .file_registrations
+            .last()
+            .expect("rediscovery requires a routes() registration");
+        self.middleware
+            .extend(previous.middleware.into_iter().skip(batch.middleware.end));
+        for (route, handler, source) in previous.routes.into_iter().skip(batch.routes.end) {
+            let key = (route.method.clone(), route.pattern.clone());
+            if let Some(&rate) = self.inline_rates.get(&key) {
+                if !self.has_route(&route.method, &route.pattern) {
+                    self.route_rates.insert(key, rate);
+                }
+            }
+            self.push_route(route, handler, source);
+        }
     }
 
     pub fn route_count(&self) -> usize {
@@ -945,35 +1005,28 @@ impl ServerState {
                 None => return RouteMatchResult::NotFound,
             };
 
-            // Search only the candidates (typically 1-5 routes vs all routes)
-            for &index in candidate_indices {
-                let (route, handler, _source) = &self.routes[index];
-                match match_route_typed(path, route) {
-                    MatchResult::Matched(params) => {
-                        return RouteMatchResult::Matched {
-                            handler: handler.clone(),
-                            params,
-                            route_index: index,
-                        };
-                    }
+            let matches = candidate_indices.iter().filter_map(|&index| {
+                let (route, handler, _) = &self.routes[index];
+                let result = match match_route_typed(path, route) {
+                    MatchResult::Matched(params) => RouteMatchResult::Matched {
+                        handler: handler.clone(),
+                        params,
+                        route_index: index,
+                    },
                     MatchResult::TypeMismatch {
                         param_name,
                         expected,
                         got,
-                    } => {
-                        return RouteMatchResult::TypeMismatch {
-                            param_name,
-                            expected,
-                            got,
-                        };
-                    }
-                    MatchResult::NoMatch => {
-                        // Continue looking for a match
-                    }
-                }
-            }
-
-            RouteMatchResult::NotFound
+                    } => RouteMatchResult::TypeMismatch {
+                        param_name,
+                        expected,
+                        got,
+                    },
+                    MatchResult::NoMatch => return None,
+                };
+                Some((route.pattern.as_str(), result))
+            });
+            prefer_literal_match(matches).unwrap_or(RouteMatchResult::NotFound)
         };
 
         // Prefer explicit HEAD routes, but fall back to GET per RFC 9110 §9.3.2 only
@@ -993,7 +1046,10 @@ impl ServerState {
 
     pub(crate) fn file_handler_to_reload(&self, index: usize, libs_changed: bool) -> Option<&str> {
         if self.hot_reload
-            && self.file_handler_indices.contains(&index)
+            && self
+                .file_registrations
+                .iter()
+                .any(|batch| batch.routes.contains(&index))
             && (libs_changed || self.needs_reload(index))
         {
             self.get_route_source(index)?.file_path.as_deref()
@@ -1269,6 +1325,32 @@ pub fn canonical_route_path(path: &str) -> String {
         canonical.push('/');
     }
     canonical
+}
+
+/// Both the async rate lookup and the interpreter must choose the same route.
+/// Keep registration order for ordinary matches and ties. A typed candidate
+/// must not reject a path owned by a more specific literal route.
+pub(crate) fn prefer_literal_match<'a, T>(
+    mut matches: impl Iterator<Item = (&'a str, T)>,
+) -> Option<T> {
+    let (first, mut best) = matches.next()?;
+    let is_param = |s: &str| s.starts_with('{') && s.ends_with('}');
+    if !first.contains(':') || !route_path_segments(first).any(|s| is_param(s) && s.contains(':')) {
+        return Some(best);
+    }
+    let count_params = |pattern: &str| route_path_segments(pattern).filter(|s| is_param(s)).count();
+    let mut fewest = count_params(first);
+    for (pattern, candidate) in matches {
+        let params = count_params(pattern);
+        if params < fewest {
+            best = candidate;
+            fewest = params;
+            if fewest == 0 {
+                break;
+            }
+        }
+    }
+    Some(best)
 }
 
 /// Match a URL path with type validation, returning detailed result
@@ -4600,6 +4682,28 @@ mod tests {
 
         state.clear();
         assert_eq!(state.route_count(), 0);
+    }
+
+    #[test]
+    fn rediscovery_restores_inline_rate_after_temporary_file_override() {
+        let mut state = ServerState::new();
+        state.record_file_registration(0..0, 0..0);
+        state.set_route_rate("GET", "/page", "3/minute").unwrap();
+        state.add_route("GET", "/page", Value::String("app".into()));
+        let rates = state.route_rates.clone();
+        let previous = state.clone();
+        assert!(state.before_rediscovery());
+        state.add_route("GET", "/page", Value::String("file".into()));
+        state.record_file_registration(0..1, 0..0);
+        state.after_rediscovery(previous);
+        assert_value_string(&state.find_route("GET", "/page").unwrap().0, "file");
+        assert!(state.route_rates.is_empty());
+        let previous = state.clone();
+        assert!(state.before_rediscovery());
+        state.record_file_registration(0..0, 0..0);
+        state.after_rediscovery(previous);
+        assert_value_string(&state.find_route("GET", "/page").unwrap().0, "app");
+        assert_eq!(state.route_rates, rates);
     }
 
     #[test]

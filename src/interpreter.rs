@@ -2884,6 +2884,9 @@ impl Interpreter {
         // Only a complete evaluation can publish routes and their middleware.
         self.main_source_reload_incomplete = true;
         self.server_state.clear();
+        self.routes_dir = None;
+        self.routes_dir_mtimes.clear();
+        self.middleware_files.clear();
         // Keep the previous callbacks for already-open connections if the reload fails.
         let previous_ws_endpoints = std::mem::take(&mut self.ws_endpoints);
 
@@ -3167,31 +3170,33 @@ impl Interpreter {
             changed_file
         );
 
-        // Middleware change requires full route re-discovery
-        // (middleware is re-loaded during load_file_based_routes)
-        if let Some(dir_path) = self.routes_dir.clone() {
-            let previous_server_state = self.server_state.clone();
-            let previous_middleware_files = self.middleware_files.clone();
-            let previous_lib_modules = self.lib_modules.clone();
-            self.server_state.clear_routes_and_middleware();
-            self.middleware_files.clear();
+        self.rediscover_file_routes()
+    }
 
-            match self.load_file_based_routes(&dir_path) {
-                Ok(_) => {
-                    println!("[hot-reload] Middleware and routes reloaded.");
-                    return true;
-                }
-                Err(e) => {
-                    // Keep serving the previous routes rather than none, and
-                    // keep the old timestamps so the edit is retried.
-                    self.server_state = previous_server_state;
-                    self.middleware_files = previous_middleware_files;
-                    self.lib_modules = previous_lib_modules;
-                    eprintln!("[hot-reload] Error reloading: {}", e);
-                }
+    fn rediscover_file_routes(&mut self) -> bool {
+        let Some(dir) = self.routes_dir.clone() else {
+            return false;
+        };
+        let previous = self.server_state.clone();
+        if !self.server_state.before_rediscovery() {
+            return false;
+        }
+        let middleware = std::mem::take(&mut self.middleware_files);
+        let libs = self.lib_modules.clone();
+        match self.load_file_based_routes(&dir) {
+            Ok(_) => {
+                self.server_state.after_rediscovery(previous);
+                println!("[hot-reload] Middleware and routes reloaded.");
+                true
+            }
+            Err(error) => {
+                eprintln!("[hot-reload] Error re-discovering routes: {error}");
+                self.server_state = previous;
+                self.middleware_files = middleware;
+                self.lib_modules = libs;
+                false
             }
         }
-        false
     }
 
     /// Recursively collect mtimes for a directory and all its subdirectories.
@@ -3281,41 +3286,7 @@ impl Interpreter {
             return false;
         }
 
-        let dir_path = self.routes_dir.clone().unwrap();
-        println!("\n[hot-reload] Routes directory changed, re-discovering routes...");
-
-        // Clear routes, route_index, and middleware (all re-discovered by load_file_based_routes).
-        // Preserve static dirs and shutdown handlers.
-        // IMPORTANT: route_index MUST be cleared alongside routes — if load_file_based_routes
-        // fails, routes is empty but route_index would still have stale indices, causing an
-        // index-out-of-bounds panic on the next request (ntnt-findings #64).
-        let previous_server_state = self.server_state.clone();
-        let previous_middleware_files = self.middleware_files.clone();
-        let previous_lib_modules = self.lib_modules.clone();
-        self.server_state.clear_routes_and_middleware();
-
-        // Re-discover routes from the directory
-        match self.load_file_based_routes(&dir_path) {
-            Ok(count) => {
-                println!(
-                    "[hot-reload] Re-discovered {} routes.",
-                    match count {
-                        Value::Int(n) => n.to_string(),
-                        _ => "?".to_string(),
-                    }
-                );
-                true
-            }
-            Err(e) => {
-                eprintln!("[hot-reload] Error re-discovering routes: {}", e);
-                // Restore the complete previous state (routes, route_index and
-                // rates together), so the index stays consistent with routes.
-                self.server_state = previous_server_state;
-                self.middleware_files = previous_middleware_files;
-                self.lib_modules = previous_lib_modules;
-                false
-            }
-        }
+        self.rediscover_file_routes()
     }
 
     /// Check if the jobs directory has changed (new/deleted/modified files).
@@ -5725,49 +5696,47 @@ impl Interpreter {
         // Store lib_modules for hot-reload
         self.lib_modules = lib_modules.clone();
 
+        let middleware_start = self.server_state.middleware.len();
         // Check for middleware/ directory and load middleware in order
         let middleware_dir = base_dir
             .parent()
             .map(|p| p.join("middleware"))
             .unwrap_or_else(|| std::path::PathBuf::from("middleware"));
 
-        if middleware_dir.exists() && middleware_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&middleware_dir) {
-                let mut middleware_files: Vec<_> = entries
-                    .flatten()
-                    .filter(|e| {
-                        e.path()
-                            .extension()
-                            .map(|ext| ext == "tnt")
-                            .unwrap_or(false)
-                    })
-                    .collect();
-
-                // Sort alphabetically for predictable order (01_logger.tnt, 02_auth.tnt, etc.)
-                middleware_files.sort_by_key(|e| e.path());
-
-                for entry in middleware_files {
-                    let path = entry.path();
-                    if let Ok(exports) = self.load_module_exports(&path) {
-                        // Look for a handler function (middleware or handler)
-                        if let Some(handler) =
-                            exports.get("middleware").or_else(|| exports.get("handler"))
-                        {
-                            self.server_state.add_middleware(handler.clone());
-                            // Track file mtime for hot-reload
-                            if let Ok(metadata) = std::fs::metadata(&path) {
-                                if let Ok(mtime) = metadata.modified() {
-                                    self.middleware_files
-                                        .insert(path.to_string_lossy().to_string(), mtime);
-                                }
-                            }
-                            let name = path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "unknown".to_string());
-                            println!("  Loaded middleware: {}", name);
-                        }
-                    }
+        if middleware_dir.is_dir() {
+            let mut files = fs::read_dir(&middleware_dir)
+                .and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|e| e.path()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                })
+                .map_err(|e| {
+                    IntentError::runtime_error(format!(
+                        "Cannot read middleware directory {}: {e}",
+                        middleware_dir.display()
+                    ))
+                })?;
+            files.sort();
+            for path in files
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|ext| ext == "tnt"))
+            {
+                // Never publish a partial chain when a middleware edit fails to load.
+                let exports = self.load_module_exports(&path)?;
+                if let Some(handler) = exports.get("middleware").or_else(|| exports.get("handler"))
+                {
+                    let mtime = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .map_err(|e| {
+                            IntentError::runtime_error(format!(
+                                "Cannot inspect middleware {}: {e}",
+                                path.display()
+                            ))
+                        })?;
+                    self.server_state.add_middleware(handler.clone());
+                    self.middleware_files
+                        .insert(path.to_string_lossy().into_owned(), mtime);
+                    println!("  Loaded middleware: {}", path.display());
                 }
             }
         }
@@ -5775,6 +5744,7 @@ impl Interpreter {
         // Scan routes directory recursively
         let routes = self.discover_routes(&base_dir, &base_dir, &lib_modules)?;
 
+        let route_start = self.server_state.route_count();
         // Register all discovered routes with source info for hot-reload
         for (method, pattern, handler, file, imports, rate) in &routes {
             // The first registration of a (method, pattern) serves requests,
@@ -5814,6 +5784,10 @@ impl Interpreter {
             }
         }
 
+        self.server_state.record_file_registration(
+            route_start..self.server_state.route_count(),
+            middleware_start..self.server_state.middleware.len(),
+        );
         // Track routes directory for hot-reload (detect new/deleted files)
         self.routes_dir = Some(base_dir.to_string_lossy().to_string());
         self.routes_dir_mtimes = Self::collect_dir_mtimes(&base_dir);

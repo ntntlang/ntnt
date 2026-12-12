@@ -227,34 +227,29 @@ impl AsyncServerState {
     /// Find a matching route with its identity and per-route rate.
     pub async fn find_route_with_rate(&self, method: &str, path: &str) -> Option<RouteMatch> {
         let routes = self.routes.read().await;
-        let found = |info: &RouteInfo| {
-            match_route(path, &info.route).map(|params| RouteMatch {
-                handler_name: info.handler_name.clone(),
-                params,
-                route_id: Arc::clone(&info.route_id),
-                rate: info.rate,
-            })
+        let lookup = |method: &str| {
+            let matches = routes
+                .iter()
+                .filter(|info| info.route.method == method)
+                .filter_map(|info| {
+                    let params = match_route(path, &info.route)?;
+                    Some((info.route.pattern.as_str(), (info, params)))
+                });
+            super::http_server::prefer_literal_match(matches)
         };
-        for info in routes.iter() {
-            if info.route.method == method {
-                if let Some(m) = found(info) {
-                    return Some(m);
-                }
+        let (info, params) = lookup(method).or_else(|| {
+            if method == "HEAD" {
+                lookup("GET")
+            } else {
+                None
             }
-        }
-
-        // HEAD falls back to GET (RFC 9110 §9.3.2)
-        if method == "HEAD" {
-            for info in routes.iter() {
-                if info.route.method == "GET" {
-                    if let Some(m) = found(info) {
-                        return Some(m);
-                    }
-                }
-            }
-        }
-
-        None
+        })?;
+        Some(RouteMatch {
+            handler_name: info.handler_name.clone(),
+            params,
+            route_id: Arc::clone(&info.route_id),
+            rate: info.rate,
+        })
     }
 
     /// Check if path matches a static directory
@@ -2196,6 +2191,25 @@ mod tests {
         let (handler_name, params) = found.unwrap();
         assert_eq!(handler_name, "get_user");
         assert_eq!(params.get("id"), Some(&"42".to_string()));
+    }
+
+    #[tokio::test]
+    async fn literal_route_uses_its_own_rate_before_typed_parameter() {
+        let state = AsyncServerState::new();
+        state
+            .register_route("GET", "/items/{id: Int}", "item")
+            .await;
+        let rate = crate::stdlib::rate_limit::RouteRate::parse("3/minute").unwrap();
+        state
+            .register_route_with_rate("GET", "/items/latest", "latest", Some(rate))
+            .await;
+        let matched = state
+            .find_route_with_rate("HEAD", "/items/latest")
+            .await
+            .unwrap();
+        assert_eq!(matched.handler_name, "latest");
+        assert_eq!(matched.rate, Some(rate));
+        assert!(matched.params.is_empty());
     }
 
     #[tokio::test]
