@@ -8,4 +8,6 @@ Routes declared in a `server { }` block now reach their handlers under `ntnt tes
 
 Workers no longer report a brief job-store lock conflict as a failure. After two seconds of contention, a throttled warning shows which operation is retrying, the band, the storage label and retry count. Storage failures still log immediately under the existing throttle. Retry timing is unchanged (#415).
 
+`ntnt db` now describes `intent_ids` limits in UTF-8 bytes, distinguishes oversized sidecars from SQL files, and no longer suggests truncated target names. The validation rules are unchanged (#449).
+
 See [NTNT v0.6.7](v0.6.7.md) for the release announcement and upgrade guidance.
