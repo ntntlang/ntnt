@@ -4406,13 +4406,19 @@ fn expand_char_ranges(pattern: &str) -> String {
     result
 }
 
+#[derive(Clone, Copy)]
+struct NativeRunner<'a> {
+    executable: &'a Path,
+    interrupted: &'a dyn Fn() -> bool,
+}
+
 /// Run a function call test (unit test)
 /// path format: "source_file::function_name"
 /// body format: JSON array of arguments
 fn run_function_call_test(
     test: &TestCase,
     base_dir: Option<&Path>,
-    native_exe: Option<&Path>,
+    runner: Option<NativeRunner<'_>>,
 ) -> TestResult {
     use crate::native_test::{self, NativeRequest, NativeValue};
 
@@ -4479,9 +4485,10 @@ fn run_function_call_test(
         args: interpreter_args,
     };
     let call = |request: &NativeRequest| {
-        let response = match native_exe {
-            Some(exe) => {
-                native_test::execute_for_report(exe, request).map_err(Observation::child)?
+        let response = match runner {
+            Some(runner) => {
+                native_test::execute_for_report(runner.executable, request, runner.interrupted)
+                    .map_err(Observation::child)?
             }
             None => native_test::execute(request),
         };
@@ -4796,7 +4803,7 @@ fn run_single_test_with_base_dir(
     test: &TestCase,
     port: u16,
     base_dir: Option<&Path>,
-    native_exe: Option<&Path>,
+    runner: Option<NativeRunner<'_>>,
 ) -> TestResult {
     // Handle CODE_QUALITY tests separately (no HTTP needed)
     if test.method == "CODE_QUALITY" {
@@ -4805,7 +4812,7 @@ fn run_single_test_with_base_dir(
 
     // Handle FUNCTION_CALL tests (unit tests)
     if test.method == "FUNCTION_CALL" {
-        return run_function_call_test(test, base_dir, native_exe);
+        return run_function_call_test(test, base_dir, runner);
     }
 
     let reason = match fixture_request(
@@ -5407,6 +5414,10 @@ pub fn run_selected_tests(
     fixture: Option<&journey::Fixture>,
 ) -> LiveTestResults {
     let interrupted = || fixture.is_some_and(|f| (f.interrupted)());
+    let runner = native_exe.map(|executable| NativeRunner {
+        executable,
+        interrupted: &interrupted,
+    });
     let mut native_failures = Vec::new();
     let mut feature_results = Vec::new();
     let mut total_assertions = 0;
@@ -5509,7 +5520,7 @@ pub fn run_selected_tests(
                                 &precondition_test,
                                 port,
                                 base_path,
-                                native_exe,
+                                runner,
                             );
 
                             for ar in &precond_result.assertion_results {
@@ -5556,12 +5567,8 @@ pub fn run_selected_tests(
                         }
 
                         // Execute the resolved test
-                        let result = run_single_test_with_base_dir(
-                            &resolved_test,
-                            port,
-                            base_path,
-                            native_exe,
-                        );
+                        let result =
+                            run_single_test_with_base_dir(&resolved_test, port, base_path, runner);
                         if let Some(failure) = result.native_failure {
                             native_failures.push(NativeFailure::new(
                                 intent,
@@ -5669,7 +5676,7 @@ pub fn run_selected_tests(
             if interrupted() {
                 break;
             }
-            let result = run_single_test_with_base_dir(test, port, base_path, native_exe);
+            let result = run_single_test_with_base_dir(test, port, base_path, runner);
             let mut assertion_results = Vec::new();
             let mut test_passed = result.passed;
 
@@ -5813,7 +5820,7 @@ pub fn run_selected_tests(
                                 &precondition_test,
                                 port,
                                 base_path,
-                                native_exe,
+                                runner,
                             );
                             for ar in &precond_result.assertion_results {
                                 let assertion_text = format_assertion(&ar.assertion);
@@ -5831,12 +5838,8 @@ pub fn run_selected_tests(
                         }
 
                         // Execute component scenario test
-                        let result = run_single_test_with_base_dir(
-                            &resolved_test,
-                            port,
-                            base_path,
-                            native_exe,
-                        );
+                        let result =
+                            run_single_test_with_base_dir(&resolved_test, port, base_path, runner);
                         if let Some(failure) = result.native_failure {
                             native_failures.push(NativeFailure::new(
                                 intent,

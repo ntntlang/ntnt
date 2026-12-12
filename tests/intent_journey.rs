@@ -315,3 +315,53 @@ fn studio_refuses_to_start_an_unisolated_fixture() {
     );
     assert!(!marker.exists());
 }
+#[test]
+fn both_table_spellings_end_the_plan() {
+    for name in ["Test Cases", "Test Data"] {
+        let text = format!("{ONE}{name}: Inputs\nid: rows\n| name |\n|------|\n| test |\n");
+        let parsed = ntnt::intent::IntentFile::parse_content(&text, "table.intent".into()).unwrap();
+        assert!(parsed.has_journeys());
+        assert_eq!(parsed.test_data.len(), 1);
+        assert_eq!(parsed.test_data[0].rows.len(), 1);
+    }
+}
+#[test]
+fn mixed_suite_cancels_a_running_native_case() {
+    use ntnt::intent::{self, journey::Fixture, IntentFile};
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("case.intent");
+    let app = dir.path().join("case.tnt");
+    let gate = dir.path().join("entered");
+    std::fs::write(
+        &app,
+        r#"import {text} from "std/http/server"
+get("/",fn(req){return text("ok")})
+listen(0)"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("helper.tnt"),
+        format!(
+            r#"import {{ write_file }} from "std/fs"
+import {{ sleep_ms }} from "std/concurrent"
+fn wait_here() {{
+    write_file({}, "entered")
+    while true {{ sleep_ms(1000) }}
+}}"#,
+            serde_json::to_string(&gate).unwrap()
+        ),
+    )
+    .unwrap();
+    let text=format!("## Glossary\n\n| Term | Means |\n|------|-------|\n| checking cancel | call: wait_here(), source: helper.tnt |\n\n{ONE} Scenario: Waiting\n  When checking cancel\n  → native assertions pass\n");
+    let parsed = IntentFile::parse_content(&text, suite.to_str().unwrap().into()).unwrap();
+    let fixture = Fixture {
+        executable: env!("CARGO_BIN_EXE_ntnt").into(),
+        app: Some(app),
+        interrupted: Box::new(move || gate.exists()),
+    };
+    let results =
+        intent::run_selected_tests(&parsed, 0, &[], Some(&fixture.executable), Some(&fixture));
+    assert!(results.interrupted && !results.passed());
+    assert_eq!(results.features[0].scenarios[0].status, "pass");
+    assert_eq!(results.native_failures[0].observation.kind, "interrupted");
+}

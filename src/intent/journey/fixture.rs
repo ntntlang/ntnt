@@ -1,6 +1,6 @@
 use super::{http, Failure, Plan, Report};
 use crate::native_test::{read_transport, write_transport};
-use crate::stdlib::process::{run_fixture_child, JourneyControl, NativeChildError};
+use crate::stdlib::process::{run_fixture_child, NativeChildError};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -57,16 +57,13 @@ fn execute(plan: &Plan, fixture: &Fixture, app: &Path, dir: &Path) -> Result<Rep
         startup_timeout.set(elapsed >= Duration::from_secs(10) && !ready.is_file());
         startup_timeout.get() || (fixture.interrupted)()
     };
-    let control = JourneyControl {
-        database: database.to_str().ok_or(Failure::Startup)?,
-        stop: &stop,
-    };
     let outcome = run_fixture_child(
         &fixture.executable,
         &cwd,
         &request,
         &response,
-        Some(control),
+        Some(database.to_str().ok_or(Failure::Startup)?),
+        &stop,
     );
     match outcome {
         Err(NativeChildError::Cleanup(_)) => Err(Failure::Cleanup),

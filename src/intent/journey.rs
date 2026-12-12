@@ -222,6 +222,7 @@ impl Plan {
                     "Component:",
                     "test:",
                     "Test Cases:",
+                    "Test Data:",
                     "Invariant:",
                 ]
                 .iter()

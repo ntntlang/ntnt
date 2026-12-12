@@ -1418,6 +1418,7 @@ fn supervise_process(process: Arc<ProcessEntry>) {
 }
 
 pub(crate) enum NativeChildError {
+    Interrupted,
     Execution(String),
     Timeout,
     Cleanup(String),
@@ -1429,32 +1430,22 @@ impl From<String> for NativeChildError {
     }
 }
 
-/// Launch only the native test child protocol using the existing supervisor.
+/// Launch only the native or journey fixture protocol using the existing supervisor.
 /// This Rust-only entry does not authorize any std/process operation in .tnt.
-pub(crate) fn run_native_test_child(
-    executable: &Path,
-    cwd: &Path,
-    request_path: &Path,
-    response_path: &Path,
-) -> std::result::Result<(), NativeChildError> {
-    run_fixture_child(executable, cwd, request_path, response_path, None)
-}
-
-pub(crate) struct JourneyControl<'a> {
-    pub database: &'a str,
-    pub stop: &'a dyn Fn(Duration) -> bool,
-}
-
 pub(crate) fn run_fixture_child(
     executable: &Path,
     cwd: &Path,
     request_path: &Path,
     response_path: &Path,
-    journey: Option<JourneyControl<'_>>,
+    journey_database: Option<&str>,
+    stop: &dyn Fn(Duration) -> bool,
 ) -> std::result::Result<(), NativeChildError> {
+    if stop(Duration::ZERO) {
+        return Err(NativeChildError::Interrupted);
+    }
     let mut env = native_test_launch_env();
-    if let Some(control) = &journey {
-        env.insert("NTNT_JOURNEY_DB".into(), control.database.into());
+    if let Some(database) = journey_database {
+        env.insert("NTNT_JOURNEY_DB".into(), database.into());
     }
     let options = ProcessOptions {
         cwd: Some(cwd.to_path_buf()),
@@ -1465,7 +1456,7 @@ pub(crate) fn run_fixture_child(
         ..ProcessOptions::run_defaults()
     };
     let arguments = vec![
-        if journey.is_some() {
+        if journey_database.is_some() {
             "__intent-journey"
         } else {
             "__native-test"
@@ -1482,18 +1473,16 @@ pub(crate) fn run_fixture_child(
     ];
     let process = spawn_process(executable, &arguments, options)?;
     let id = register_process(&process)?;
-    let result = if let Some(control) = journey {
-        loop {
-            match monitor_process(&process, false) {
-                Ok(None) if (control.stop)(process.started_at.elapsed()) => {
-                    break Err("Fixture cancelled".to_string());
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                result => break result,
+    let mut interrupted = false;
+    let result = loop {
+        match monitor_process(&process, false) {
+            Ok(None) if stop(process.started_at.elapsed()) => {
+                interrupted = true;
+                break Err("Fixture cancelled".to_string());
             }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            result => break result,
         }
-    } else {
-        monitor_process(&process, true)
     };
     // The normal monitor already kills/reaps on timeout and output failure.
     // If OS observation itself failed, make a final cleanup attempt before
@@ -1502,6 +1491,7 @@ pub(crate) fn run_fixture_child(
         Err(error) => match stop_and_reap(&process)
             .and_then(|status| finalize_process(&process, status, false).map(|_| ()))
         {
+            Ok(()) if interrupted => Err(NativeChildError::Interrupted),
             Ok(()) => Err(error.into()),
             Err(cleanup) => Err(NativeChildError::Cleanup(format!(
                 "{error}; cleanup failed: {cleanup}"
