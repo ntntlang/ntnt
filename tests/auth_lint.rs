@@ -110,6 +110,30 @@ fn pipe_supplies_the_provider_argument() {
 }
 
 #[test]
+fn piped_providers_and_config_maps_keep_their_locations() {
+    for (source, key) in [
+        ("[42]\n    |> enable_auth(\"admin\")", "index 0"),
+        ("[42] |> enable_auth", "index 0"),
+        (
+            r#"map { "providers": [], "session_ttl": 0 } |> enable_auth()"#,
+            "session_ttl",
+        ),
+        (
+            r#"[] |> enable_auth("admin", map { "cookie_http_only": 1 })"#,
+            "cookie_http_only",
+        ),
+    ] {
+        let issues = lint(source, false);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0]["line"], 1, "{issues:?}");
+        assert!(
+            issues[0]["message"].as_str().unwrap().contains(key),
+            "{issues:?}"
+        );
+    }
+}
+
+#[test]
 fn negative_keys_do_not_mask_invalid_ttls() {
     let issues = lint(
         r#"enable_auth([], map { "session_ttl": 0, -1: true })"#,

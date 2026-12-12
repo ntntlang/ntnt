@@ -1684,9 +1684,11 @@ impl Parser {
     ///   x |> f        => f(x)
     ///   x |> f(a, b)  => f(x, a, b)
     fn pipe(&mut self) -> Result<Expression> {
+        let start = self.current;
         let mut expr = self.null_coalesce()?;
 
         while self.match_token(&[TokenKind::PipeArrow]) {
+            let arrow = self.current - 1;
             let right = self.null_coalesce()?;
 
             expr = match right {
@@ -1714,6 +1716,19 @@ impl Parser {
                     });
                 }
             };
+            if let (
+                Some(issues),
+                Expression::Call {
+                    function,
+                    arguments,
+                },
+            ) = (&mut self.call_lints, &expr)
+            {
+                if matches!(function.as_ref(), Expression::Identifier(name) if name == "enable_auth")
+                {
+                    auth_lint::check_first(arguments, &self.tokens[start..arrow], issues);
+                }
+            }
         }
 
         Ok(expr)

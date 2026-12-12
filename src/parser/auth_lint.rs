@@ -223,6 +223,26 @@ fn options(
     }
 }
 
+// The parser supplies the first argument's original tokens from the left
+// of a pipe or from the argument list, including for the one-map shorthand.
+pub(super) fn check_first(args: &[Expression], source: &[Token], issues: &mut Vec<CallDiagnostic>) {
+    if !(1..=3).contains(&args.len()) {
+        return;
+    }
+    if let [Expression::MapLiteral(pairs)] = args {
+        let has = |name: &str| {
+            pairs
+                .iter()
+                .any(|(k, _)| matches!(k, Expression::String(s) if s == name))
+        };
+        if has("providers") || !has("_provider") {
+            options(pairs, source, true, issues);
+            return;
+        }
+    }
+    providers(&args[0], source, issues);
+}
+
 pub(super) fn check(
     args: &[Expression],
     tokens: &[Token],
@@ -250,19 +270,7 @@ pub(super) fn check(
     {
         let Some(at) = source.first() else { continue };
         match (i + usize::from(piped), arg) {
-            (0, Expression::MapLiteral(pairs)) if arity == 1 => {
-                let has = |name: &str| {
-                    pairs
-                        .iter()
-                        .any(|(k, _)| matches!(k, Expression::String(s) if s == name))
-                };
-                if has("providers") || !has("_provider") {
-                    options(pairs, source, true, issues);
-                } else {
-                    providers(arg, source, issues);
-                }
-            }
-            (0, _) => providers(arg, source, issues),
+            (0, _) => check_first(args, source, issues),
             (1, Expression::String(name)) => {
                 if let Err(err) =
                     parse_enable_auth_args(&[Value::array(vec![]), Value::String(name.clone())])
