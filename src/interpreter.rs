@@ -15,6 +15,7 @@ use crate::config::{get_type_mode, type_warn_dedup, TypeMode};
 use crate::contracts::{ContractChecker, OldValues, StoredValue};
 use crate::error::{IntentError, Result, TypeContext};
 pub use crate::secret::SecretValue;
+use crate::stdlib::http_bridge::{PreparedRoute, WorkerRequest};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -837,7 +838,7 @@ fn ws_next_state(value: Value) -> std::result::Result<Value, String> {
 
 /// Work a serving interpreter picks up: an HTTP request or a WebSocket callback.
 enum ServeWork {
-    Http(Box<crate::stdlib::http_bridge::HandlerRequest>),
+    Http(WorkerRequest),
     Callback(
         crate::stdlib::websocket::CallbackJob,
         crate::stdlib::websocket::CallbackSlot,
@@ -923,14 +924,14 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 /// Next unit of work. HTTP is preferred, but a waiting callback runs at
 /// least once every `HTTP_PER_CALLBACK` requests so neither starves.
 fn next_serve_work(
-    http: &flume::Receiver<crate::stdlib::http_bridge::HandlerRequest>,
+    http: &flume::Receiver<WorkerRequest>,
     callbacks: Option<&crate::stdlib::websocket::CallbackReceiver>,
     http_in_row: &mut usize,
 ) -> ServeWork {
     use crate::stdlib::websocket::{claimed_slot, slot_tokens, try_callback_slot};
     let Some(callbacks) = callbacks else {
         return match http.recv() {
-            Ok(request) => ServeWork::Http(Box::new(request)),
+            Ok(request) => ServeWork::Http(request),
             Err(_) => ServeWork::Closed,
         };
     };
@@ -943,7 +944,7 @@ fn next_serve_work(
             None => match recv_either(http, slot_tokens()) {
                 Either::Left(Ok(request)) => {
                     *http_in_row += 1;
-                    return ServeWork::Http(Box::new(request));
+                    return ServeWork::Http(request);
                 }
                 Either::Left(Err(_)) => return ServeWork::Closed,
                 Either::Right(_) => claimed_slot(),
@@ -960,7 +961,7 @@ fn next_serve_work(
                 match http.try_recv() {
                     Ok(request) => {
                         *http_in_row += 1;
-                        return ServeWork::Http(Box::new(request));
+                        return ServeWork::Http(request);
                     }
                     Err(flume::TryRecvError::Disconnected) => return ServeWork::Closed,
                     Err(flume::TryRecvError::Empty) => {}
@@ -969,7 +970,7 @@ fn next_serve_work(
                     // Taking HTTP returns the slot (dropped here), waking a waiting worker.
                     Either::Left(Ok(request)) => {
                         *http_in_row += 1;
-                        return ServeWork::Http(Box::new(request));
+                        return ServeWork::Http(request);
                     }
                     Either::Right(Ok(job)) => job,
                     Either::Left(Err(_)) => return ServeWork::Closed,
@@ -977,7 +978,7 @@ fn next_serve_work(
                     Either::Right(Err(_)) => {
                         drop(slot);
                         return match http.recv() {
-                            Ok(request) => ServeWork::Http(Box::new(request)),
+                            Ok(request) => ServeWork::Http(request),
                             Err(_) => ServeWork::Closed,
                         };
                     }
@@ -1055,7 +1056,9 @@ mod serve_wait_tests {
             // the slot first; then a request arrives.
             drop(held);
             let taken = try_callback_slot();
-            http_tx.send(request()).unwrap();
+            http_tx
+                .send(super::WorkerRequest::Handle(Box::new(request()), None))
+                .unwrap();
             let got_http = done_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("the waiting worker missed the request");
@@ -6142,12 +6145,15 @@ impl Interpreter {
     }
 
     /// Reload a single route handler from a file (for hot-reload)
-    /// Returns: (handler, imported_files)
     fn reload_route_handler(
         &mut self,
         file_path: &str,
         method: &str,
-    ) -> Result<(Value, HashMap<String, std::time::SystemTime>)> {
+    ) -> Result<(
+        Value,
+        HashMap<String, std::time::SystemTime>,
+        crate::stdlib::http_server::RouteBody,
+    )> {
         let path = std::path::Path::new(file_path);
 
         // Read and parse the file
@@ -6201,7 +6207,6 @@ impl Interpreter {
         let method_name = method.to_lowercase();
         let env = self.environment.borrow();
         let handler = env.values.get(&method_name).cloned();
-        // Request options are applied before the interpreter can reload a handler.
         let options = route_option_exports(ast, &env.values, file_path);
         drop(env);
 
@@ -6227,12 +6232,6 @@ impl Interpreter {
                     upper, route.pattern
                 );
             }
-            if route.body != reloaded.body {
-                eprintln!(
-                    "[hot-reload] {} {}: body option changes take effect after restart",
-                    upper, route.pattern
-                );
-            }
         }
 
         let handler = handler.ok_or_else(|| {
@@ -6242,7 +6241,7 @@ impl Interpreter {
             ))
         })?;
 
-        Ok((handler, route_imports))
+        Ok((handler, route_imports, reloaded.body))
     }
 
     /// Convert a file path to a URL pattern
@@ -10460,9 +10459,7 @@ impl Interpreter {
         port: u16,
         options: crate::stdlib::http_server::ListenOptions,
     ) -> Result<Value> {
-        use crate::stdlib::http_bridge::{
-            create_channel, BridgeConfig, HandlerRequest, InterpreterHandle,
-        };
+        use crate::stdlib::http_bridge::{BridgeConfig, InterpreterHandle};
         use crate::stdlib::http_server_async::{
             start_server_with_headers, AsyncServerConfig, AsyncServerState,
         };
@@ -10499,7 +10496,7 @@ impl Interpreter {
 
         // Create the channel for interpreter communication (MPMC via flume)
         let config = BridgeConfig::default();
-        let (tx, rx) = create_channel(&config);
+        let (tx, rx) = flume::bounded(config.channel_buffer);
 
         // Create async server state with registered routes
         let async_routes = Arc::new(AsyncServerState::new());
@@ -10529,12 +10526,10 @@ impl Interpreter {
         // Create server config
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
         crate::stdlib::client_ip::init_from_env()?;
-        let interpreter_handle = Arc::new(if test.is_some() {
-            InterpreterHandle::for_test(tx)?
-        } else {
+        if test.is_none() {
             crate::stdlib::rate_limit::init_from_env()?;
-            InterpreterHandle::new(tx)
-        });
+        }
+        let interpreter_handle = Arc::new(InterpreterHandle::for_workers(tx, test.is_some())?);
         if let Some(limiter) = interpreter_handle.limiter() {
             eprintln!("[INFO] rate_limit: on ({})", limiter.config.summary());
             if std::env::var("NTNT_TRUSTED_PROXIES")
@@ -10685,49 +10680,7 @@ impl Interpreter {
             match next_serve_work(&rx, callback_rx.as_ref(), &mut http_in_row) {
                 ServeWork::Callback(job, _slot) => self.run_ws_callback(job),
                 ServeWork::Http(handler_request) => {
-                    let HandlerRequest { request, reply_tx } = *handler_request;
-
-                    // Hot-reload check: if main source file changed, reload it
-                    let mut reloaded = false;
-                    if self.check_and_reload_main_source() {
-                        // Routes changed - sync to async state
-                        async_routes.replace_from(&self.server_state);
-                        reloaded = true;
-                    }
-                    if self.main_source_reload_incomplete {
-                        let response = crate::stdlib::http_bridge::BridgeResponse::from_value(
-                            &Self::incomplete_reload_response(),
-                        );
-                        let _ = reply_tx.send(response);
-                        continue;
-                    }
-
-                    // Hot-reload check: if any lib module changed, reload them
-                    let lib_modules_changed = self.check_and_reload_lib_modules();
-
-                    // Hot-reload check: if routes directory changed (new/deleted files)
-                    if self.check_and_reload_routes_dir() {
-                        async_routes.replace_from(&self.server_state);
-                        reloaded = true;
-                    }
-
-                    // Hot-reload check: if jobs directory changed (new/deleted/modified job files)
-                    self.check_and_reload_jobs_dir();
-
-                    // Hot-reload check: if middleware file content changed
-                    if self.check_and_reload_middleware() {
-                        async_routes.replace_from(&self.server_state);
-                        reloaded = true;
-                    }
-                    // Open WebSockets must not keep running callbacks against
-                    // code that has changed underneath them.
-                    if (reloaded || lib_modules_changed) && self.test_mode.is_none() {
-                        self.code_generation = crate::stdlib::websocket::code_reloaded();
-                    }
-
-                    // Process the request and send response
-                    let bridge_response = self.process_request(request, lib_modules_changed);
-                    let _ = reply_tx.send(bridge_response);
+                    self.handle_http_work(handler_request, Some(&async_routes));
                 }
                 ServeWork::Closed => {
                     // Channel closed, server shutting down
@@ -10801,6 +10754,88 @@ impl Interpreter {
         message
     }
 
+    fn handle_http_work(
+        &mut self,
+        work: WorkerRequest,
+        routes: Option<&crate::stdlib::http_server_async::AsyncServerState>,
+    ) {
+        match work {
+            WorkerRequest::Refresh {
+                method,
+                path,
+                ready,
+            } => {
+                if let Some(routes) = routes {
+                    self.refresh_http_routes(&method, &path, routes);
+                }
+                let _ = ready.send(());
+            }
+            WorkerRequest::Handle(request, prepared) => {
+                if let Some(routes) = routes {
+                    if prepared.as_ref().is_some_and(|p| p.reload_at_dispatch) {
+                        self.refresh_http_routes(
+                            &request.request.method,
+                            &request.request.path,
+                            routes,
+                        );
+                    }
+                }
+                let response = if self.main_source_reload_incomplete {
+                    crate::stdlib::http_bridge::BridgeResponse::from_value(
+                        &Self::incomplete_reload_response(),
+                    )
+                } else {
+                    self.process_request(request.request, prepared)
+                };
+                let _ = request.reply_tx.send(response);
+            }
+        }
+    }
+
+    /// Refresh before reading an upload, or at dispatch for empty reads.
+    fn refresh_http_routes(
+        &mut self,
+        method: &str,
+        path: &str,
+        routes: &crate::stdlib::http_server_async::AsyncServerState,
+    ) {
+        let mut reloaded = self.check_and_reload_main_source();
+        if self.main_source_reload_incomplete {
+            return;
+        }
+        let libs_changed = self.check_and_reload_lib_modules();
+        reloaded |= self.check_and_reload_routes_dir();
+        self.check_and_reload_jobs_dir();
+        reloaded |= self.check_and_reload_middleware();
+
+        if let Some((_, _, index)) = self.server_state.find_route(method, path) {
+            if libs_changed || self.server_state.needs_reload(index) {
+                let (route, _, source) = &self.server_state.routes[index];
+                if let Some(file) = source.file_path.clone() {
+                    // HEAD can have matched a GET handler.
+                    let method = route.method.clone();
+                    match self.reload_route_handler(&file, &method) {
+                        Ok((handler, imports, body)) => {
+                            self.server_state
+                                .update_route_handler(index, handler, imports);
+                            self.server_state.routes[index].0.body = body;
+                            reloaded = true;
+                            println!("[hot-reload] Reloaded: {file}");
+                        }
+                        Err(e) => eprintln!("[hot-reload] Error reloading {file}: {e}"),
+                    }
+                }
+            }
+        }
+        if reloaded {
+            routes.replace_from(&self.server_state);
+        }
+        // Open WebSockets must not run callbacks against changed code.
+        if (reloaded || libs_changed) && self.test_mode.is_none() {
+            self.code_generation = crate::stdlib::websocket::code_reloaded();
+        }
+    }
+
     /// Process a single HTTP request (see [`Self::serve_request`]). A WebSocket
     /// it accepts records this interpreter's code generation, so a worker that
     /// missed a development reload hands out state that its connection owner
@@ -10808,9 +10843,9 @@ impl Interpreter {
     fn process_request(
         &mut self,
         request: crate::stdlib::http_bridge::BridgeRequest,
-        lib_modules_changed: bool,
+        prepared: Option<PreparedRoute>,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
-        let mut response = self.serve_request(request, lib_modules_changed);
+        let mut response = self.serve_request(request, prepared);
         // Both in-process clients buffer a complete response. A live stream or
         // upgrade would never finish, so retain their explicit 501 contract.
         if self.test_mode.is_some() {
@@ -10831,7 +10866,7 @@ impl Interpreter {
     fn serve_request(
         &mut self,
         request: crate::stdlib::http_bridge::BridgeRequest,
-        lib_modules_changed: bool,
+        prepared: Option<PreparedRoute>,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
         use crate::stdlib::http_bridge::BridgeResponse;
 
@@ -10881,36 +10916,26 @@ impl Interpreter {
         }
 
         if let crate::stdlib::http_server::RouteMatchResult::Matched {
-            mut handler,
+            handler,
             params: route_params,
             route_index,
         } = route_result
         {
-            // Hot-reload check: if route file, its imports, or lib modules changed, reload the handler
-            if lib_modules_changed || self.server_state.needs_reload(route_index) {
-                if let Some(source) = self.server_state.get_route_source(route_index).cloned() {
-                    if let Some(file_path) = &source.file_path {
-                        match self.reload_route_handler(file_path, &method) {
-                            Ok((new_handler, new_imports)) => {
-                                self.server_state.update_route_handler(
-                                    route_index,
-                                    new_handler.clone(),
-                                    new_imports,
-                                );
-                                handler = new_handler;
-                                println!("[hot-reload] Reloaded: {}", file_path);
-                                // Editing a route file in place does not change
-                                // its directory, so the serve loop did not see it.
-                                if self.test_mode.is_none() {
-                                    self.code_generation =
-                                        crate::stdlib::websocket::code_reloaded();
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
-                            }
-                        }
-                    }
+            if let Some(prepared) = prepared {
+                let route = &self.server_state.routes[route_index].0;
+                // An empty read may discover a new text route at dispatch.
+                // A changed file mode still requires a new conversion.
+                let empty_read =
+                    prepared.reload_at_dispatch && !prepared.body.file && !route.body.file;
+                if !empty_read
+                    && (prepared.body != route.body
+                        || prepared.id.as_deref().and_then(|id| id.split_once(' '))
+                            != Some((&route.method, &route.pattern)))
+                {
+                    return BridgeResponse::error(
+                        503,
+                        "Route changed during upload. Retry the request.",
+                    );
                 }
             }
 
@@ -11089,7 +11114,7 @@ impl Interpreter {
     /// setup is fail-fast; established workers retain the existing restart policy.
     fn spawn_http_workers(
         num_workers: usize,
-        rx: &flume::Receiver<crate::stdlib::http_bridge::HandlerRequest>,
+        rx: &flume::Receiver<WorkerRequest>,
         callbacks: Option<&crate::stdlib::websocket::CallbackReceiver>,
         source_file: &str,
         startup: Option<HttpWorkerStartup>,
@@ -11148,14 +11173,12 @@ impl Interpreter {
     /// processes requests independently without hot-reload.
     fn run_worker(
         worker_id: usize,
-        rx: flume::Receiver<crate::stdlib::http_bridge::HandlerRequest>,
+        rx: flume::Receiver<WorkerRequest>,
         callbacks: Option<crate::stdlib::websocket::CallbackReceiver>,
         source_file: &str,
         startup: &mut Option<HttpWorkerStartup>,
         generation: &std::sync::OnceLock<[u8; 32]>,
     ) -> WorkerExit {
-        use crate::stdlib::http_bridge::HandlerRequest;
-
         // Read and parse the source file
         let source = match crate::source::SourceFile::read(source_file) {
             Ok(s) => s,
@@ -11243,9 +11266,7 @@ impl Interpreter {
                 &mut http_in_row,
             ) {
                 ServeWork::Http(handler_request) => {
-                    let HandlerRequest { request, reply_tx } = *handler_request;
-                    let bridge_response = interpreter.process_request(request, false);
-                    let _ = reply_tx.send(bridge_response);
+                    interpreter.handle_http_work(handler_request, None);
                 }
                 ServeWork::Callback(job, _slot) => interpreter.run_ws_callback(job),
                 ServeWork::Closed => return WorkerExit::Shutdown, // Channel closed
@@ -16911,12 +16932,12 @@ if true { outer(); new_server() }
     }
 
     fn enqueue_worker_get(
-        tx: &flume::Sender<crate::stdlib::http_bridge::HandlerRequest>,
+        tx: &flume::Sender<WorkerRequest>,
         path: &str,
     ) -> tokio::sync::oneshot::Receiver<crate::stdlib::http_bridge::BridgeResponse> {
         use crate::stdlib::http_bridge::{BridgeRequest, HandlerRequest};
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        tx.send(HandlerRequest {
+        let request = HandlerRequest {
             request: BridgeRequest {
                 method: "GET".into(),
                 path: path.into(),
@@ -16935,13 +16956,14 @@ if true { outer(); new_server() }
                 protocol: "http".into(),
             },
             reply_tx,
-        })
-        .unwrap();
+        };
+        tx.send(WorkerRequest::Handle(Box::new(request), None))
+            .unwrap();
         reply_rx
     }
 
     fn worker_get(
-        tx: &flume::Sender<crate::stdlib::http_bridge::HandlerRequest>,
+        tx: &flume::Sender<WorkerRequest>,
         path: &str,
         timeout: std::time::Duration,
     ) -> Option<crate::stdlib::http_bridge::BridgeResponse> {
@@ -17191,7 +17213,7 @@ listen(0)
             "/bootstrap",
         ] {
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            tx.send(HandlerRequest {
+            let request = HandlerRequest {
                 request: BridgeRequest {
                     method: "GET".into(),
                     path: path.into(),
@@ -17210,8 +17232,9 @@ listen(0)
                     protocol: "http".into(),
                 },
                 reply_tx,
-            })
-            .unwrap();
+            };
+            tx.send(WorkerRequest::Handle(Box::new(request), None))
+                .unwrap();
             replies.push((path, reply_rx));
         }
         drop(tx);

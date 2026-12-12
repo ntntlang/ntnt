@@ -108,7 +108,7 @@ fn route_reload_records_changed_input_despite_temporary_import_tracking() {
     execute(&mut interpreter, &main);
     interpreter.source_snapshot().unwrap();
     edit(&route, "fn get(req) { 2 }");
-    let (handler, _) = interpreter
+    let (handler, _, _) = interpreter
         .reload_route_handler(route.to_str().unwrap(), "GET")
         .unwrap();
     let value = interpreter
@@ -116,4 +116,80 @@ fn route_reload_records_changed_input_despite_temporary_import_tracking() {
         .unwrap();
     assert!(matches!(value, Value::Int(2)));
     assert_mixed(&interpreter, "index.tnt");
+}
+
+#[tokio::test]
+async fn upload_cannot_cross_a_body_policy_reload() {
+    use crate::stdlib::http_bridge::InterpreterHandle;
+    use crate::stdlib::http_server_async::{dispatch_request, AppState, AsyncServerState};
+    use axum::{
+        body::Body,
+        extract::{ConnectInfo, State},
+        http::Request,
+    };
+    use std::{fs, sync::Arc};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("routes");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("upload.tnt");
+    fs::write(
+        &file,
+        r#"
+export let body_post = "file"
+export let max_body_post = 8
+export fn post(req) { return text("old handler") }
+"#,
+    )
+    .unwrap();
+    let mut interpreter = Interpreter::new();
+    interpreter.set_test_mode(0, 0, Default::default());
+    interpreter
+        .load_file_based_routes(dir.to_str().unwrap())
+        .unwrap();
+    let routes = Arc::new(AsyncServerState::new());
+    routes.replace_from(&interpreter.server_state);
+    let (tx, rx) = flume::bounded(4);
+    let state = AppState {
+        interpreter: Arc::new(InterpreterHandle::for_workers(tx, true).unwrap()),
+        routes: routes.clone(),
+        is_production: false,
+        csp_header: None,
+    };
+    let worker = async {
+        while let Ok(work) = rx.recv_async().await {
+            interpreter.handle_http_work(work, Some(&routes));
+        }
+    };
+    let requests = async move {
+        let post = |body| {
+            dispatch_request(
+                ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                State(state.clone()),
+                Request::post("/upload").body(body).unwrap(),
+            )
+        };
+        // Pause after routing, before any bytes arrive.
+        let (send, wait) = tokio::sync::oneshot::channel::<&'static str>();
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let upload = post(Body::from_stream(futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            wait.await
+        })));
+        let change = async {
+            reading.await.unwrap();
+            edit(
+                &file,
+                r#"
+export let max_body_post = 2
+export fn post(req) { return text(req.body) }
+"#,
+            );
+            assert_eq!(post(Body::from("abc")).await.status(), 413);
+            send.send("abcdefgh").unwrap();
+        };
+        let (response, ()) = tokio::join!(upload, change);
+        assert_eq!(response.status(), 503);
+    };
+    tokio::join!(worker, requests);
 }
