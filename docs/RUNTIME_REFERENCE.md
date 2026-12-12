@@ -425,7 +425,7 @@ ntnt inspect server.tnt --pretty
 ntnt test <FILE>
 ```
 
-Run HTTP tests against a server file. listen(port, options?) retains test-port precedence and forced loopback; explicitly exposed hosts are rejected. Optional readiness=json emits one flushed NTNT_READY JSON line after actual bind. Fixture options require loopback and may suppress Server/Cache-Control without changing security headers.
+Run buffered HTTP tests on the normal async server with one interpreter worker. Use --port 0 for an OS-assigned loopback port. listen(port, options?) retains test-port precedence and forced loopback; explicitly exposed hosts are rejected. Optional readiness=json emits one flushed NTNT_READY JSON line after actual bind. Fixture options require loopback and may suppress Server/Cache-Control without changing security headers.
 
 **Options:**
 

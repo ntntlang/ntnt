@@ -2853,7 +2853,7 @@ fn parse_duration_secs(s: &str) -> anyhow::Result<u64> {
 // One parameter per `ntnt test` CLI flag.
 #[allow(clippy::too_many_arguments)]
 fn test_http_server(
-    path: &PathBuf,
+    path: &Path,
     get_requests: Vec<String>,
     post_requests: Vec<String>,
     put_requests: Vec<String>,
@@ -2862,13 +2862,6 @@ fn test_http_server(
     port: u16,
     verbose: bool,
 ) -> anyhow::Result<()> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Duration;
-
     // Build list of requests to make
     let mut requests: Vec<(String, String, Option<String>)> = Vec::new();
 
@@ -2894,151 +2887,34 @@ fn test_http_server(
     println!("{}", "=== NTNT HTTP Test Mode ===".green().bold());
     println!();
 
-    // Counters for tracking
-    let requests_to_make = requests.len();
-    let requests_completed = Arc::new(AtomicUsize::new(0));
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-
-    // Prepare results storage
-    // (method, path, status, body) per completed test request.
-    type RequestResults = Arc<std::sync::Mutex<Vec<(String, String, u16, String)>>>;
-    let results: RequestResults = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-    // Clone for request thread
-    let requests_completed_clone = requests_completed.clone();
-    let shutdown_flag_clone = shutdown_flag.clone();
-    let results_clone = results.clone();
-
-    // The server reports the address it listens on (a free one for
-    // `--port 0`); `None` once it has stopped without listening.
-    let (listening_tx, listening_rx) = std::sync::mpsc::channel::<Option<std::net::SocketAddr>>();
-
-    // Spawn thread to make HTTP requests once the server listens
-    let request_handle = thread::spawn(move || {
-        let Some(addr) = listening_rx.recv().ok().flatten() else {
-            // No server: no request can connect.
-            let mut results = results_clone.lock().unwrap();
-            for (method, req_path, _) in requests {
-                results.push((method, req_path, 0, "Connection failed".to_string()));
-            }
-            return;
-        };
-
-        for (method, req_path, req_body) in requests {
-            let path_with_slash = if req_path.starts_with('/') {
-                req_path.clone()
-            } else {
-                format!("/{}", req_path)
-            };
-
-            let body_content = req_body.unwrap_or_default();
-            let request = if body_content.is_empty() {
-                format!(
-                    "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                    method, path_with_slash, addr
-                )
-            } else {
-                format!(
-                    "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    method, path_with_slash, addr, body_content.len(), body_content
-                )
-            };
-
-            // Try to connect with retries
-            let mut attempts = 0;
-            let max_attempts = 10;
-            let mut response_data = None;
-
-            while attempts < max_attempts {
-                if let Ok(mut stream) = TcpStream::connect(addr) {
-                    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-                    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-                    if stream.write_all(request.as_bytes()).is_ok() {
-                        let mut response = Vec::new();
-                        let _ = stream.read_to_end(&mut response);
-
-                        if !response.is_empty() {
-                            let response_str = String::from_utf8_lossy(&response).to_string();
-                            let parts: Vec<&str> = response_str.splitn(2, "\r\n\r\n").collect();
-                            let headers = parts.first().unwrap_or(&"");
-                            let body = parts.get(1).unwrap_or(&"").to_string();
-
-                            let status_code = headers
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or("0")
-                                .parse::<u16>()
-                                .unwrap_or(0);
-
-                            response_data =
-                                Some((method.clone(), req_path.clone(), status_code, body));
-                            break;
-                        }
-                    }
+    let file = ntnt::source::SourceFile::read(path)?;
+    let parsed = file.parse()?;
+    let responses = Interpreter::run_http_test(&parsed, port, |addr| {
+        requests
+            .iter()
+            .map(|(method, path, body)| {
+                match ntnt::intent::fixture_request(
+                    addr.port(),
+                    method,
+                    path,
+                    body.as_deref().unwrap_or_default(),
+                ) {
+                    Ok(response) => (response.status().as_u16(), response.into_body()),
+                    Err(reason) => (0, reason.to_owned()),
                 }
-                attempts += 1;
-                thread::sleep(Duration::from_millis(100));
-            }
-
-            if let Some(data) = response_data {
-                results_clone.lock().unwrap().push(data);
-            } else {
-                results_clone.lock().unwrap().push((
-                    method.clone(),
-                    req_path.clone(),
-                    0,
-                    "Connection failed".to_string(),
-                ));
-            }
-
-            requests_completed_clone.fetch_add(1, Ordering::SeqCst);
-        }
-
-        // Signal shutdown after all requests complete
-        shutdown_flag_clone.store(true, Ordering::SeqCst);
+            })
+            .collect::<Vec<_>>()
     });
-
-    // Parse and run the server in main thread
-    let source = fs::read_to_string(path)?;
-    let mut interpreter = Interpreter::new();
-
-    // Set the current file path for routes() and serve_static() path resolution
-    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
-    let path_str = canonical_path.to_string_lossy();
-    interpreter.set_current_file(&path_str);
-    interpreter.set_main_source_file(&path_str);
-
-    interpreter.set_test_mode(port, requests_to_make, shutdown_flag.clone());
-    interpreter.report_test_server_address(listening_tx.clone());
-
-    let lexer = Lexer::new(&source);
-    let tokens: Vec<_> = lexer.collect();
-
-    let mut parser = IntentParser::new(tokens).with_source_file(path);
-    let ast = parser.parse()?;
-
-    // Run the server (will exit when shutdown_flag is set)
-    let _ = interpreter.eval(&ast);
-    // Release the request thread if the server never listened.
-    let _ = listening_tx.send(None);
-
-    // Shutdown concurrency runtime to prevent leaked tasks/schedules
     ntnt::stdlib::shutdown_runtimes();
-
-    // Wait for request thread to finish
-    request_handle.join().ok();
-
-    // Print results
+    let responses = responses.unwrap_or_else(|err| {
+        eprintln!("HTTP test server: {err}");
+        vec![(0, "Connection failed".into()); requests.len()]
+    });
     println!();
-    let results_vec = results.lock().unwrap();
     let mut passed = 0;
     let mut failed = 0;
 
-    for (i, (method, path, status, body)) in results_vec.iter().enumerate() {
+    for (i, ((method, path, _), (status, body))) in requests.iter().zip(&responses).enumerate() {
         let req_num = i + 1;
         println!(
             "{}",
@@ -3082,7 +2958,7 @@ fn test_http_server(
     }
 
     // Summary
-    let total = results_vec.len();
+    let total = requests.len();
     let summary = format!(
         "=== {} requests, {} passed, {} failed ===",
         total, passed, failed

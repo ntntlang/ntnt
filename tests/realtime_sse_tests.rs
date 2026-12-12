@@ -344,7 +344,7 @@ fn sigterm_ends_open_and_stalled_streams_promptly() {
 }
 
 #[test]
-fn sync_test_server_rejects_sse_explicitly() {
+fn buffered_test_client_rejects_sse_explicitly() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("app.tnt");
     std::fs::write(&file, APP).unwrap();

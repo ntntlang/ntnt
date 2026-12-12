@@ -267,7 +267,7 @@ pub fn config() -> &'static ClientIpConfig {
     CONFIG.get_or_init(ClientIpConfig::default)
 }
 
-/// Convenience used by both servers.
+/// Resolve the socket peer and forwarded headers for the request map.
 pub fn resolve_string<'a>(peer: IpAddr, header: impl Fn(&str) -> Vec<&'a str>) -> String {
     config().resolve(peer, header).to_string()
 }

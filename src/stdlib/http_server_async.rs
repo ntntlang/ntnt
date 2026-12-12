@@ -1121,7 +1121,7 @@ async fn serve_static_file(
 
 /// Returns appropriate Cache-Control header based on file type.
 /// Images/fonts get long cache (1 year, immutable). CSS/JS get 1 day. HTML gets no-cache.
-fn cache_control_for(file_path: &str) -> &'static str {
+pub(super) fn cache_control_for(file_path: &str) -> &'static str {
     let ext = file_path.rsplit('.').next().unwrap_or("").to_lowercase();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" | "avif" | "woff" | "woff2"
@@ -1636,6 +1636,18 @@ fn html_escape_str(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[derive(Clone)]
+pub(crate) enum TestShutdown {
+    Client(tokio::sync::watch::Receiver<()>),
+    Flag(Arc<std::sync::atomic::AtomicBool>),
+}
+
+pub(crate) struct TestListener {
+    pub shutdown: TestShutdown,
+    pub listening: Option<std::sync::mpsc::Sender<Option<SocketAddr>>>,
+    pub middleware: usize,
+}
+
 /// Configuration for the async server
 #[derive(Clone)]
 pub struct AsyncServerConfig {
@@ -1732,7 +1744,7 @@ pub async fn start_server_with_bridge(
     interpreter_handle: SharedHandle,
     routes: Arc<AsyncServerState>,
 ) -> Result<()> {
-    start_server_with_headers(config, interpreter_handle, routes, Default::default()).await
+    start_server_with_headers(config, interpreter_handle, routes, Default::default(), None).await
 }
 
 pub(crate) async fn start_server_with_headers(
@@ -1740,6 +1752,7 @@ pub(crate) async fn start_server_with_headers(
     interpreter_handle: SharedHandle,
     routes: Arc<AsyncServerState>,
     defaults: axum::http::HeaderMap,
+    test: Option<TestListener>,
 ) -> Result<()> {
     let addr = SocketAddr::new(
         config
@@ -1771,6 +1784,30 @@ pub(crate) async fn start_server_with_headers(
             .send(())
             .map_err(|_| IntentError::runtime_error("HTTP startup receiver closed"))?;
     }
+    if let Some(test) = test {
+        if let Some(listening) = test.listening {
+            listening
+                .send(Some(addr))
+                .map_err(|_| IntentError::runtime_error("HTTP test client disconnected"))?;
+        }
+        println!("Starting test server on http://{addr}");
+        if route_count > 0 {
+            println!("Routes registered: {route_count}");
+        }
+        if static_count > 0 {
+            println!("Static directories: {static_count}");
+        }
+        if test.middleware > 0 {
+            println!("Middleware: {}", test.middleware);
+        }
+        return serve_connections(
+            listener,
+            app,
+            config.request_timeout_secs,
+            Some(test.shutdown),
+        )
+        .await;
+    }
     // Show user-friendly URL (0.0.0.0 means all interfaces, so use localhost for display)
     let display_url = if addr.ip().is_unspecified() {
         format!("http://localhost:{}", addr.port())
@@ -1795,7 +1832,7 @@ pub(crate) async fn start_server_with_headers(
     // connections, bounded by the request timeout; connections still open at
     // the deadline are spawned tasks that the caller cancels by shutting the
     // runtime down (see `run_async_http_server`).
-    serve_connections(listener, app, config.request_timeout_secs).await
+    serve_connections(listener, app, config.request_timeout_secs, None).await
 }
 
 /// The router with every middleware layer, shared by the real server and tests.
@@ -1907,7 +1944,7 @@ pub async fn serve_on_listener(
         is_production,
         Default::default(),
     );
-    serve_connections(listener, app, config.request_timeout_secs).await
+    serve_connections(listener, app, config.request_timeout_secs, None).await
 }
 
 /// HTTP/2 concurrent streams allowed per connection.
@@ -1919,6 +1956,7 @@ async fn serve_connections(
     listener: tokio::net::TcpListener,
     app: Router,
     request_timeout_secs: u64,
+    test: Option<TestShutdown>,
 ) -> Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
@@ -1929,7 +1967,7 @@ async fn serve_connections(
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .max_send_buf_size(H2_MAX_SEND_BUF);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let signal = shutdown_signal();
+    let signal = shutdown_signal(test);
     tokio::pin!(signal);
     loop {
         let (stream, remote) = tokio::select! {
@@ -1986,7 +2024,23 @@ fn shutdown_drain_limit(request_timeout_secs: u64) -> Duration {
 }
 
 /// Signal handler for graceful shutdown
-async fn shutdown_signal() {
+async fn shutdown_signal(test: Option<TestShutdown>) {
+    // Test listeners must not install process-wide signal handlers or tear
+    // down runtimes owned by the embedding process.
+    match test {
+        Some(TestShutdown::Client(mut done)) => {
+            let _ = done.changed().await;
+            return;
+        }
+        Some(TestShutdown::Flag(flag)) => {
+            // Existing Rust embedders signal with an AtomicBool, not a waker.
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return;
+        }
+        None => {}
+    }
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -2465,6 +2519,10 @@ mod tests {
         let (undeclared, _) = read_with_limit_8(None, vec![Ok("123"), Ok("45"), Ok("678")]).await;
         assert_eq!(&undeclared.unwrap()[..], b"12345678");
 
+        let largest = read_limited_body(Body::from("ok"), usize::MAX, false)
+            .await
+            .unwrap();
+        assert_eq!(&largest[..], b"ok");
         let empty = read_limited_body(Body::empty(), 0, false).await.unwrap();
         assert!(empty.is_empty());
     }

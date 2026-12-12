@@ -1311,8 +1311,7 @@ pub struct Interpreter {
     current_file: Option<String>,
     /// HTTP server state for routing
     server_state: crate::stdlib::http_server::ServerState,
-    /// Test mode: if Some, contains (port, max_requests, shutdown_flag)
-    test_mode: Option<(u16, usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    test_mode: Option<(u16, crate::stdlib::http_server_async::TestShutdown)>,
     /// Told the test server's address once it listens (`ntnt test`).
     test_server_listening: Option<std::sync::mpsc::Sender<Option<std::net::SocketAddr>>>,
     /// Main source file path for hot-reload (single-file apps)
@@ -1677,14 +1676,18 @@ impl Interpreter {
         self.max_recursion_depth = depth;
     }
 
-    /// Enable test mode - server will handle limited requests then exit
+    /// Serve on loopback with one interpreter until the caller signals shutdown.
+    /// The request count is retained for compatibility; the client owns completion.
     pub fn set_test_mode(
         &mut self,
         port: u16,
-        max_requests: usize,
+        _max_requests: usize,
         shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        self.test_mode = Some((port, max_requests, shutdown_flag));
+        self.test_mode = Some((
+            port,
+            crate::stdlib::http_server_async::TestShutdown::Flag(shutdown_flag),
+        ));
     }
 
     /// Send `Some(address)` on `listening` once the test server listens, so
@@ -1694,6 +1697,38 @@ impl Interpreter {
         listening: std::sync::mpsc::Sender<Option<std::net::SocketAddr>>,
     ) {
         self.test_server_listening = Some(listening);
+    }
+
+    /// Run one in-process HTTP fixture. The client receives only the address
+    /// bound by this listener. Its return or panic stops the server, including
+    /// when the last response never reached an interpreter (e.g. a static file).
+    #[doc(hidden)]
+    pub fn run_http_test<T: Send>(
+        source: &crate::source::ParsedSource<'_>,
+        port: u16,
+        client: impl FnOnce(std::net::SocketAddr) -> T + Send,
+    ) -> Result<T> {
+        use crate::stdlib::http_server_async::TestShutdown;
+        std::thread::scope(|scope| {
+            let (bound, ready) = std::sync::mpsc::channel();
+            let (done, stop) = tokio::sync::watch::channel(());
+            let handle = scope.spawn(move || {
+                let _done = done;
+                ready.recv().ok().flatten().map(client)
+            });
+            let mut server = Self::new();
+            server.set_main_source_file(&source.file().path().to_string_lossy());
+            server.test_mode = Some((port, TestShutdown::Client(stop)));
+            server.report_test_server_address(bound);
+            let result = server.eval_source(source);
+            // Release a client waiting for a listener when setup never reached it.
+            drop(server);
+            let responses = handle
+                .join()
+                .map_err(|_| IntentError::runtime_error("HTTP test client panicked"))?;
+            result?;
+            responses.ok_or_else(|| IntentError::runtime_error("HTTP test server did not listen"))
+        })
     }
 
     /// Set the request timeout for the HTTP server (in seconds)
@@ -2102,11 +2137,7 @@ impl Interpreter {
             .map_err(|_| IntentError::type_error("listen port must be in 0..65535"))?;
         let value = args.get(1).map(|v| interp.eval_expression(v)).transpose()?;
         let options = crate::stdlib::http_server::ListenOptions::parse(value.as_ref())?;
-        if interp.test_mode.is_some() {
-            interp.run_http_server(port, options)
-        } else {
-            interp.run_async_http_server(port, options)
-        }
+        interp.run_async_http_server(port, options)
     }
 
     fn sa_new_server(interp: &mut Interpreter, _args: &[Expression]) -> Result<Value> {
@@ -10410,517 +10441,6 @@ impl Interpreter {
         self.run_deferred_expressions(pending);
     }
 
-    /// Run the HTTP server on the specified port
-    fn run_http_server(
-        &mut self,
-        port: u16,
-        options: crate::stdlib::http_server::ListenOptions,
-    ) -> Result<Value> {
-        use crate::stdlib::http_server;
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
-
-        let addr = options.address(port, self.test_mode.as_ref().map(|m| m.0))?;
-        crate::stdlib::realtime::configure(options.realtime)?;
-        let is_test_mode = self.test_mode.is_some();
-        let shutdown_flag = self.test_mode.as_ref().map(|m| m.2.clone());
-
-        if let Some(auth_config) = crate::stdlib::auth::get_auth_config() {
-            self.setup_auth_routes(&auth_config)?;
-        }
-
-        // Check if any routes or static dirs are registered
-        let has_routes = self.server_state.route_count() > 0;
-        let has_static = !self.server_state.static_dirs.is_empty();
-
-        if !has_routes && !has_static {
-            return Err(IntentError::runtime_error(
-                "No routes or static directories registered. Use get(), post(), serve_static(), etc. before calling listen()".to_string()
-            ));
-        }
-
-        crate::stdlib::client_ip::init_from_env()?;
-        let server = tiny_http::Server::http(addr)
-            .map_err(|e| IntentError::runtime_error(format!("Failed to bind: {e}")))?;
-        let bound = server
-            .server_addr()
-            .to_ip()
-            .ok_or_else(|| IntentError::runtime_error("expected TCP HTTP listener"))?;
-        if options.readiness {
-            http_server::emit_readiness(bound)?;
-        }
-        if let Some(listening) = self.test_server_listening.take() {
-            // Whoever asked may have stopped waiting; nothing to report then.
-            let _ = listening.send(Some(bound));
-        }
-        // Print startup message
-        if is_test_mode {
-            println!("Starting test server on http://{}", bound);
-        } else {
-            println!("Starting server on http://{}", bound);
-        }
-
-        if has_routes {
-            println!("Routes registered: {}", self.server_state.route_count());
-        }
-        if has_static {
-            println!(
-                "Static directories: {}",
-                self.server_state.static_dirs.len()
-            );
-            if !is_test_mode {
-                for mount in &self.server_state.static_dirs {
-                    match &mount.extensions {
-                        Some(exts) => println!(
-                            "  {} -> {} ({})",
-                            mount.prefix,
-                            mount.directory,
-                            exts.join(",")
-                        ),
-                        None => println!("  {} -> {}", mount.prefix, mount.directory),
-                    }
-                }
-            }
-        }
-        let middleware_count = self.server_state.middleware.len();
-        if middleware_count > 0 {
-            println!("Middleware: {}", middleware_count);
-        }
-
-        // Show hot-reload status
-        if self.server_state.hot_reload && self.main_source_file.is_some() {
-            println!(
-                "\n🔥 Hot-reload enabled: edit your .tnt file and changes apply on next request"
-            );
-        }
-
-        if !is_test_mode {
-            println!("Press Ctrl+C to stop");
-        }
-        println!();
-
-        let response_headers = self.server_state.response_headers.sync_headers();
-        // Serving starts: setup-only calls (ws_endpoint) now fail, and a
-        // reload only adds std/auth protection rules, as in the async server.
-        self.setup_frozen = true;
-        let _serving = crate::stdlib::auth::ServingScope::start();
-        // Handle requests in a loop
-        // In test mode, use recv_timeout and check shutdown flag
-        loop {
-            // Check shutdown flag in test mode
-            if let Some(ref flag) = shutdown_flag {
-                if flag.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
-
-            // Get next request (with timeout in test mode)
-            let request = if is_test_mode {
-                match server.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Some(req)) => req,
-                    Ok(None) => continue, // Timeout, check shutdown flag
-                    Err(_) => break,      // Server error
-                }
-            } else {
-                match server.recv() {
-                    Ok(req) => req,
-                    Err(_) => break,
-                }
-            };
-
-            // Hot-reload check: if main source file changed, reload it
-            // This runs on each request to pick up changes without restart
-            self.check_and_reload_main_source();
-            if self.main_source_reload_incomplete {
-                let _ = http_server::send_response_with_defaults(
-                    request,
-                    &Self::incomplete_reload_response(),
-                    options.headers,
-                    &response_headers,
-                );
-                continue;
-            }
-
-            // Hot-reload check: if any lib module changed, reload them
-            let lib_modules_changed = self.check_and_reload_lib_modules();
-
-            // Hot-reload check: if routes directory changed (new/deleted files)
-            self.check_and_reload_routes_dir();
-
-            // Hot-reload check: if jobs directory changed (new/deleted/modified job files)
-            self.check_and_reload_jobs_dir();
-
-            // Hot-reload check: if middleware file content changed
-            self.check_and_reload_middleware();
-
-            let method = request.method().to_string();
-            let url = request.url().to_string();
-            let path = url.split('?').next().unwrap_or(&url).to_string();
-
-            // Get request Origin header for CORS
-            let request_origin = request
-                .headers()
-                .iter()
-                .find(|h| h.field.as_str().to_ascii_lowercase() == "origin")
-                .map(|h| h.value.as_str().to_string());
-
-            // Handle CORS preflight (OPTIONS) requests
-            if method == "OPTIONS" {
-                if let Some(cors_config) = self.server_state.get_cors_config() {
-                    let preflight_response =
-                        cors_config.create_preflight_response(request_origin.as_deref());
-                    // Process the request to get the http_request handle
-                    if let Ok((_, http_request)) = http_server::process_request_with_defaults(
-                        request,
-                        HashMap::new(),
-                        options.headers,
-                        &response_headers,
-                    ) {
-                        let _ = http_server::send_response_with_defaults(
-                            http_request,
-                            &preflight_response,
-                            options.headers,
-                            &response_headers,
-                        );
-                    }
-                    continue;
-                }
-            }
-
-            // First, try to find a matching route (with typed parameter validation)
-            let route_result = self.server_state.find_route_typed(&method, &path);
-
-            // Handle typed parameter validation failure with 400 Bad Request
-            if let crate::stdlib::http_server::RouteMatchResult::TypeMismatch {
-                param_name,
-                expected,
-                got,
-            } = &route_result
-            {
-                // Clone values for use in response
-                let error_msg = format!(
-                    "Bad Request: Parameter '{}' must be type {}, got '{}'",
-                    param_name, expected, got
-                );
-                #[allow(clippy::single_match)]
-                match http_server::process_request_with_defaults(
-                    request,
-                    HashMap::new(),
-                    options.headers,
-                    &response_headers,
-                ) {
-                    Ok((_, http_request)) => {
-                        let bad_request = http_server::create_error_response(400, &error_msg);
-                        // Apply CORS headers if enabled
-                        let bad_request = if let Some(cors_config) =
-                            self.server_state.get_cors_config()
-                        {
-                            if let Value::Map(mut resp_map) = bad_request {
-                                cors_config
-                                    .apply_to_response(&mut resp_map, request_origin.as_deref());
-                                Value::Map(resp_map)
-                            } else {
-                                bad_request
-                            }
-                        } else {
-                            bad_request
-                        };
-                        let _ = http_server::send_response_with_defaults(
-                            http_request,
-                            &bad_request,
-                            options.headers,
-                            &response_headers,
-                        );
-                    }
-                    Err(_) => {}
-                }
-                continue;
-            }
-
-            if let crate::stdlib::http_server::RouteMatchResult::Matched {
-                mut handler,
-                params: route_params,
-                route_index,
-            } = route_result
-            {
-                // Hot-reload check: if file, its imports, or lib modules changed, reload the handler
-                if lib_modules_changed || self.server_state.needs_reload(route_index) {
-                    if let Some(source) = self.server_state.get_route_source(route_index).cloned() {
-                        if let Some(file_path) = &source.file_path {
-                            // Re-parse and reload the handler
-                            match self.reload_route_handler(file_path, &method) {
-                                Ok((new_handler, new_imports)) => {
-                                    self.server_state.update_route_handler(
-                                        route_index,
-                                        new_handler.clone(),
-                                        new_imports,
-                                    );
-                                    handler = new_handler;
-                                    println!("[hot-reload] Reloaded: {}", file_path);
-                                }
-                                Err(e) => {
-                                    eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // The auth guard exempts std/auth's public routes by the
-                // handler selected here; it applies to middleware and the handler.
-                let _auth_dispatch = crate::stdlib::auth::RouteDispatch::enter(&handler);
-
-                // Process request to get request Value
-                match http_server::process_request_with_defaults(
-                    request,
-                    route_params,
-                    options.headers,
-                    &response_headers,
-                ) {
-                    Ok((mut req_value, http_request)) => {
-                        // Run middleware chain and determine final response
-                        let middleware_handlers: Vec<Value> =
-                            self.server_state.get_middleware().to_vec();
-                        let mut early_response: Option<Value> = None;
-
-                        for mw in middleware_handlers {
-                            match self.call_function(mw.clone(), vec![req_value.clone()]) {
-                                Ok(result) => {
-                                    // Check if middleware returned a response (early exit) or modified request
-                                    match &result {
-                                        Value::Map(map) if map.contains_key("status") => {
-                                            // Middleware returned a response - use it and stop
-                                            early_response = Some(result);
-                                            break;
-                                        }
-                                        Value::Map(_) => {
-                                            // Middleware returned modified request - continue with it
-                                            req_value = result;
-                                        }
-                                        Value::Unit => {
-                                            // Middleware returned unit - continue with original request
-                                        }
-                                        _ => {
-                                            // Other return - continue with original request
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("Middleware error: {}", e);
-                                    early_response = Some(http_server::create_error_response(
-                                        500,
-                                        &e.to_string(),
-                                    ));
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Determine final response
-                        let final_response = if let Some(resp) = early_response {
-                            resp
-                        } else {
-                            // Clone req_value for potential on_error handler use
-                            let req_for_error = req_value.clone();
-                            // Call the route handler
-                            match self.call_function(handler, vec![req_value]) {
-                                Ok(response) => response,
-                                Err(e) => {
-                                    let handler_file = self
-                                        .server_state
-                                        .get_route_source(route_index)
-                                        .and_then(|s| s.file_path.clone())
-                                        .unwrap_or_default();
-                                    let loc = if handler_file.is_empty() {
-                                        String::new()
-                                    } else {
-                                        e.line()
-                                            .map(|line| {
-                                                format!(":{} (approximate statement start)", line)
-                                            })
-                                            .unwrap_or_default()
-                                    };
-                                    let error_context =
-                                        self.format_route_error_context(&e, &handler_file);
-                                    eprintln!(
-                                        "[ERROR] {} {} | handler: {}{} | {}",
-                                        method, path, handler_file, loc, e
-                                    );
-                                    // Try on_error handler if registered
-                                    if let Some(error_handler) =
-                                        self.server_state.get_error_handler().cloned()
-                                    {
-                                        let error_msg = Value::String(e.to_string());
-                                        match self.call_function(
-                                            error_handler,
-                                            vec![req_for_error, error_msg],
-                                        ) {
-                                            Ok(response) => response,
-                                            Err(handler_err) => {
-                                                eprintln!(
-                                                    "[ERROR] on_error handler failed: {}",
-                                                    handler_err
-                                                );
-                                                let method_path = format!("{} {}", method, path);
-                                                http_server::create_error_response_with_context(
-                                                    500,
-                                                    &error_context,
-                                                    &method_path,
-                                                    &handler_file,
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        let method_path = format!("{} {}", method, path);
-                                        // Check for contract violations and return appropriate HTTP status
-                                        if let IntentError::ContractViolation {
-                                            message: msg, ..
-                                        } = &e
-                                        {
-                                            if msg.contains("Precondition failed") {
-                                                http_server::create_error_response_with_context(
-                                                    400,
-                                                    &format!("Bad Request: {}", msg),
-                                                    &method_path,
-                                                    &handler_file,
-                                                )
-                                            } else if msg.contains("Postcondition failed") {
-                                                http_server::create_error_response_with_context(
-                                                    500,
-                                                    &format!("Internal Error: {}", msg),
-                                                    &method_path,
-                                                    &handler_file,
-                                                )
-                                            } else {
-                                                http_server::create_error_response_with_context(
-                                                    500,
-                                                    &error_context,
-                                                    &method_path,
-                                                    &handler_file,
-                                                )
-                                            }
-                                        } else {
-                                            http_server::create_error_response_with_context(
-                                                500,
-                                                &error_context,
-                                                &method_path,
-                                                &handler_file,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        };
-
-                        // Apply CORS headers if enabled
-                        let final_response = if let Some(cors_config) =
-                            self.server_state.get_cors_config()
-                        {
-                            if let Value::Map(mut resp_map) = final_response {
-                                cors_config
-                                    .apply_to_response(&mut resp_map, request_origin.as_deref());
-                                Value::Map(resp_map)
-                            } else {
-                                final_response
-                            }
-                        } else {
-                            final_response
-                        };
-
-                        // Send the response (only once)
-                        if let Err(e) = http_server::send_response_with_defaults(
-                            http_request,
-                            &final_response,
-                            options.headers,
-                            &response_headers,
-                        ) {
-                            eprintln!("Error sending response: {}", e);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Error processing request: {}", e);
-                    }
-                }
-                continue;
-            }
-
-            // No matching route - check static files (only for GET requests)
-            if method == "GET" {
-                if let Some((file_path, _relative)) = self.server_state.find_static_file(&path) {
-                    // Serve static file
-                    if let Err(e) = http_server::send_static_response_with_defaults(
-                        request,
-                        &file_path,
-                        options.headers,
-                        &response_headers,
-                    ) {
-                        eprintln!("Error serving static file: {}", e);
-                    }
-                    continue;
-                }
-            }
-
-            // No matching route or static file - send 404
-            let path_clone = path.clone();
-            #[allow(clippy::single_match)]
-            match http_server::process_request_with_defaults(
-                request,
-                HashMap::new(),
-                options.headers,
-                &response_headers,
-            ) {
-                Ok((_, http_request)) => {
-                    let not_found = http_server::create_error_response(
-                        404,
-                        &format!("Not Found: {} {}", method, path_clone),
-                    );
-                    // Apply CORS headers if enabled
-                    let not_found = if let Some(cors_config) = self.server_state.get_cors_config() {
-                        if let Value::Map(mut resp_map) = not_found {
-                            cors_config.apply_to_response(&mut resp_map, request_origin.as_deref());
-                            Value::Map(resp_map)
-                        } else {
-                            not_found
-                        }
-                    } else {
-                        not_found
-                    };
-                    // Apply CSP headers if enabled
-                    let not_found = if let Some(csp_config) = self.server_state.get_csp_config() {
-                        if let Value::Map(mut resp_map) = not_found {
-                            csp_config.apply_to_response(&mut resp_map);
-                            Value::Map(resp_map)
-                        } else {
-                            not_found
-                        }
-                    } else {
-                        not_found
-                    };
-                    let _ = http_server::send_response_with_defaults(
-                        http_request,
-                        &not_found,
-                        options.headers,
-                        &response_headers,
-                    );
-                }
-                Err(_) => {}
-            }
-        }
-
-        // Server is shutting down - call shutdown handlers
-        let shutdown_handlers: Vec<Value> = self.server_state.get_shutdown_handlers().to_vec();
-        if !shutdown_handlers.is_empty() {
-            println!("\nRunning shutdown handlers...");
-            for handler in shutdown_handlers {
-                if let Err(e) = self.call_function(handler, vec![]) {
-                    eprintln!("Shutdown handler error: {}", e);
-                }
-            }
-        }
-
-        Ok(Value::Unit)
-    }
-
     /// Run the HTTP server using Axum + Tokio
     /// This provides high-concurrency handling for production workloads
     fn run_async_http_server(
@@ -10948,7 +10468,14 @@ impl Interpreter {
             ));
         }
 
-        let addr = options.address(port, None)?;
+        let addr = options.address(port, self.test_mode.as_ref().map(|(port, _)| *port))?;
+        let test = self.test_mode.as_ref().map(|(_, stop)| {
+            crate::stdlib::http_server_async::TestListener {
+                shutdown: stop.clone(),
+                listening: self.test_server_listening.take(),
+                middleware: self.server_state.middleware.len(),
+            }
+        });
         crate::stdlib::realtime::configure(options.realtime)?;
         // Enable hot-reload unless in production mode
         let is_production = is_production_mode();
@@ -11013,20 +10540,24 @@ impl Interpreter {
         let interpreter_handle = Arc::new(InterpreterHandle::new(tx));
 
         // Determine worker count: --workers flag > NTNT_WORKERS env > mode default
-        let num_workers = self.worker_count_override.unwrap_or_else(|| {
-            if is_production {
-                std::env::var("NTNT_WORKERS")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or_else(|| num_cpus::get().clamp(1, 8))
-            } else {
-                // Dev mode: default to 1 worker for simpler hot-reload behavior
-                std::env::var("NTNT_WORKERS")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1)
-            }
-        });
+        let num_workers = if test.is_some() {
+            1
+        } else {
+            self.worker_count_override.unwrap_or_else(|| {
+                if is_production {
+                    std::env::var("NTNT_WORKERS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or_else(|| num_cpus::get().clamp(1, 8))
+                } else {
+                    // Dev mode: default to 1 worker for simpler hot-reload behavior
+                    std::env::var("NTNT_WORKERS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                }
+            })
+        };
 
         // Create server config
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
@@ -11139,6 +10670,7 @@ impl Interpreter {
                 interpreter_handle,
                 routes_clone,
                 defaults,
+                test,
             ))
             .map_err(|e| e.to_string())
         });
@@ -11239,7 +10771,7 @@ impl Interpreter {
             .join()
             .map_err(|_| IntentError::runtime_error("HTTP server thread panicked"))?;
 
-        // Run shutdown handlers (mirrors sync server path)
+        // Run shutdown handlers after the listener and its workers exit.
         let shutdown_handlers: Vec<Value> = self.server_state.get_shutdown_handlers().to_vec();
         if !shutdown_handlers.is_empty() {
             println!("\nRunning shutdown handlers...");
@@ -11303,6 +10835,16 @@ impl Interpreter {
         lib_modules_changed: bool,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
         let mut response = self.serve_request(request, lib_modules_changed);
+        // Both in-process clients buffer a complete response. A live stream or
+        // upgrade would never finish, so retain their explicit 501 contract.
+        if self.test_mode.is_some() {
+            if response.sse.is_some() {
+                return crate::stdlib::http_bridge::BridgeResponse::error(501, "sse() requires the async HTTP server (ntnt run); it is unavailable in ntnt test");
+            }
+            if response.ws.is_some() {
+                return crate::stdlib::http_bridge::BridgeResponse::error(501, "websocket() requires the async HTTP server (ntnt run); it is unavailable in ntnt test");
+            }
+        }
         if let Some(ws) = response.ws.as_mut() {
             ws.set_generation(self.code_generation);
         }
@@ -12755,12 +12297,7 @@ impl Interpreter {
 
     /// Start the HTTP server (delegates to existing mechanism)
     fn start_http_server(&mut self, port: u16) -> Result<Value> {
-        // Use sync server for test mode (intent check), async for production
-        if self.test_mode.is_some() {
-            self.run_http_server(port, crate::stdlib::http_server::ListenOptions::default())
-        } else {
-            self.run_async_http_server(port, crate::stdlib::http_server::ListenOptions::default())
-        }
+        self.run_async_http_server(port, crate::stdlib::http_server::ListenOptions::default())
     }
 }
 

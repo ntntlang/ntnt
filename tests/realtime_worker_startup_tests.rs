@@ -1,4 +1,4 @@
-//! Realtime startup uses the real async server, not the synchronous test server.
+//! Realtime startup uses live workers, not the single-worker test harness.
 #[path = "support/system_fixture.rs"]
 mod fixture;
 

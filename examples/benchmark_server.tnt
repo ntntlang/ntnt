@@ -1,7 +1,5 @@
 // Simple benchmark server for performance testing
-// Usage:
-//   Sync mode:  ntnt run examples/benchmark_server.tnt
-//   Async mode: ntnt run examples/benchmark_server.tnt --async
+// Usage: ntnt run examples/benchmark_server.tnt
 
 import { json, text } from "std/http/server"
 

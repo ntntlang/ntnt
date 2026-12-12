@@ -1,5 +1,4 @@
-//! Auth route protection over the real async `ntnt run` server and the
-//! synchronous server that `ntnt test` and `ntnt intent check` run.
+//! Auth route protection in live and buffered test modes of the async server.
 //!
 //! - The public exemption under the auth `route_prefix` covers std/auth's own
 //!   handlers only. A custom handler sharing that prefix gets the protection
@@ -122,8 +121,8 @@ get("/public", public_page)
 listen(0, map { "fixture": true, "readiness": "json" })
 "#;
 
-/// RELOADED_RULE_APP plus `/hold`, for `ntnt test`, whose single-threaded
-/// server serves one request at a time: `/hold` writes `ready` in `gate`,
+/// RELOADED_RULE_APP plus `/hold`, for `ntnt test`, whose client
+/// sends one request at a time: `/hold` writes `ready` in `gate`,
 /// then holds the server until `go` exists there.
 fn held_reload_app(gate: &Path) -> String {
     let literal = |name: &str| serde_json::to_string(gate.join(name).to_str().unwrap()).unwrap();

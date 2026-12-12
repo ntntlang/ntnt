@@ -1,5 +1,7 @@
 # Unreleased
 
+`ntnt test` now exercises the same HTTP stack as `ntnt run`, with one interpreter worker and a loopback listener. Oversized requests return 413 instead of a generic 500. Rate limiting applies when enabled. Buffered requests decode HTTP framing and fail on truncated responses. Live streams and upgrades still require `ntnt run`. Rust embedders using the removed `tiny_http` adapters should use the async bridge or the test harness (#304).
+
 `ntnt lint` now flags invalid literal `enable_auth` options, presets and provider configurations at their source. Local-only `[]` remains valid. Computed values still go through the runtime checks (#225).
 
 A failing native `ntnt intent check` now reports the scenario line, what failed and a focused rerun command when one name selects the case. JSON exposes `native_failures` and argument arrays. Native CLI reports omit raw call bindings, row values, and arbitrary expected/actual payloads. Rerunning selects a case in your checkout, not a saved environment (#436).
