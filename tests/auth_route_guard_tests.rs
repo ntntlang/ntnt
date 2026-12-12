@@ -692,6 +692,84 @@ listen(0, map { "fixture": true, "readiness": "json" })
 }
 
 #[test]
+fn server_block_routes_use_the_cli_router() {
+    let mut run = ntnt_test(
+        r#"
+fn health(req) { text("ready") }
+server 0 {
+    GET /health -> health
+    group "/api" { GET /items/{id: Int} -> health }
+}
+"#,
+        &[
+            "--get",
+            "/health",
+            "--get",
+            "/api/items/7",
+            "--get",
+            "/api/items/bad",
+            "--get",
+            "/missing",
+        ],
+    );
+    let replies = reported_requests(&mut run);
+    assert_eq!(
+        statuses(&replies),
+        [
+            ("GET /health", 200),
+            ("GET /api/items/7", 200),
+            ("GET /api/items/bad", 400),
+            ("GET /missing", 404),
+        ],
+        "{}",
+        run.stderr()
+    );
+    assert_eq!(replies[0].body.trim(), "ready");
+}
+
+#[test]
+fn server_block_reload_stops_after_setup_not_inside_a_handler_import() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    let handlers = dir.join("handlers.tnt");
+    let source = r#"
+import { text } from "std/http/server"
+export fn health(req) { text("first") }
+"#;
+    std::fs::write(&handlers, source).unwrap();
+    std::fs::write(
+        dir.join("service.tnt"),
+        r#"
+fn make_handler() {
+    import { health } from "./handlers.tnt"
+    return health
+}
+fn boot() { server 0 { GET /health -> make_handler() } }
+mod service {
+    if true { boot(); new_server() }
+    new_server()
+}
+export fn after_shutdown() { true }
+"#,
+    )
+    .unwrap();
+    // Bootstrap with fixture readiness, then exercise a server started by an import.
+    edit_app(
+        &dir.join("fixture.tnt"),
+        "import { after_shutdown } from \"./service.tnt\"\nnew_server()",
+    );
+    for version in ["first", "second"] {
+        if version == "second" {
+            edit_app(&handlers, &source.replace("first", "second"));
+        }
+        let reply = send(addr, "GET", "/health", &[]);
+        assert_eq!(reply.status, 200, "{}", server.stderr());
+        assert!(reply.body.contains(version), "{reply}");
+    }
+}
+
+#[test]
 fn ntnt_test_server_refuses_incomplete_reload() {
     let gate = tempfile::tempdir().unwrap();
     let mut run = ntnt_test(

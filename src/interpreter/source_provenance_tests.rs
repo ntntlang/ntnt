@@ -26,6 +26,33 @@ fn assert_mixed(interpreter: &Interpreter, name: &str) {
 }
 
 #[test]
+fn server_block_generation_includes_imports_from_handler_factories() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.tnt");
+    let helper = dir.path().join("helper.tnt");
+    std::fs::write(
+        &app,
+        r#"
+fn factory() {
+    import { health } from "./helper.tnt"
+    return health
+}
+server 0 { GET /health -> factory() }
+"#,
+    )
+    .unwrap();
+    let generation = |version: &str| {
+        std::fs::write(&helper, format!("fn health(req) {{ text(\"{version}\") }}")).unwrap();
+        let mut worker = Interpreter::new();
+        worker.set_execution_mode(ExecutionMode::Worker);
+        let source = SourceFile::read(&app).unwrap();
+        worker.replay_http_setup(&source.parse().unwrap()).unwrap();
+        worker.listen_source.unwrap().unwrap()
+    };
+    assert_ne!(generation("v1"), generation("v2"));
+}
+
+#[test]
 fn main_reload_keeps_working_but_cannot_erase_old_source_provenance() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main.tnt");
