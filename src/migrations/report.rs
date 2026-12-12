@@ -435,7 +435,14 @@ fn divergent_checkpoint(
                 " {name} is now at position {}: {dir}/ holds {more} more migration(s) numbered below {id} than the checkpoint covers.",
                 index + 1,
             ));
-            let advice = format!("Compare {dir}/ with the release that was adopted. Keep the {count} migrations the checkpoint covers, through {name}, under the names and with the exact bytes they were adopted with. Rename each migration numbered below {id} that was added after the adoption to an unused ID above {last}, and its .toml sidecar, where it has one, to the same new stem, if no target has applied or adopted it yet; never rename or renumber a migration that has been adopted or applied anywhere.");
+            let occupied = inputs.migrations.iter().filter(|m| m.id > last).count() as u64;
+            let free = (u64::MAX - last).saturating_sub(occupied);
+            let action = if free < more as u64 {
+                format!("There are not enough unused IDs above {last}. Move only the confirmed additions and their matching .toml sidecars out of {dir}/, and only if no target has applied or adopted them. Never move an applied or adopted migration. `ntnt db` never moves migration files.")
+            } else {
+                format!("Rename each migration numbered below {id} that was added after the adoption to an unused ID above {last}, and its .toml sidecar, where it has one, to the same new stem, if no target has applied or adopted it yet; never rename or renumber a migration that has been adopted or applied anywhere.")
+            };
+            let advice = format!("Compare {dir}/ with the release that was adopted. Keep the {count} migrations the checkpoint covers, through {name}, under the names and with the exact bytes they were adopted with. {action}");
             history_refusal("DB_HISTORY_DIVERGENT", name, message, advice)
         }
         (None, _) => {
@@ -2559,6 +2566,36 @@ mod tests {
         let (_fixed, fixed) =
             named_inputs(&[A, C, ("0031_b.sql", "CREATE TABLE b(id INTEGER);\n"), D]);
         assert_eq!(prefix_with_attempt(&history, &fixed).unwrap(), (2, None));
+    }
+
+    #[test]
+    fn several_additions_need_enough_free_ids_above_the_checkpoint() {
+        for (end, occupied) in [
+            (u64::MAX, false),
+            (u64::MAX - 1, false),
+            (u64::MAX - 2, true),
+        ] {
+            let name = format!("{end}_end.sql");
+            let last = (name.as_str(), C.1);
+            let (_before, adopted) = named_inputs(&[A, last]);
+            let history = ledger(&adopted, 2, 2);
+            let mut files = vec![A, B, ("0020_b.toml", ""), ("0025_x.sql", D.1), last];
+            if occupied {
+                files.push(("18446744073709551615_pending.sql", "SELECT 1;"));
+            }
+            let (_after, now) = named_inputs(&files);
+            let d = refusal(&history, &now);
+            assert_eq!(d.code, "DB_HISTORY_DIVERGENT");
+            assert!(!d.next_action.contains("Rename each"), "{}", d.next_action);
+            for part in [
+                "Compare migrations/",
+                "not enough unused IDs",
+                ".toml",
+                "no target has applied or adopted",
+            ] {
+                assert!(d.next_action.contains(part), "{}", d.next_action);
+            }
+        }
     }
 
     /// CodeRabbit (report.rs:234): the loader pairs a sidecar with its

@@ -760,11 +760,9 @@ fn next_id(dir: &Path) -> Result<(u64, usize)> {
     Ok((next, if width == 0 { 4 } else { width }))
 }
 
-/// The plan file for migration `id`, written `width` digits wide as its file
-/// name is: a new file for each migration, since `--out` never replaces one
-/// (#425). With several declared databases the name carries the database, so
-/// each database's first migration does not suggest the same file (#449); a
-/// declared database name is one portable file-name component.
+/// Suggest a distinct plan file per migration because `--out` never replaces one.
+/// A single database keeps the migration filename's padding. With several
+/// databases, include the database name and cap padding at 20 digits.
 fn review_file(database: &str, id: u64, width: usize, several: bool) -> String {
     if several {
         // Handwritten manifests also allow uppercase. Mark those letters so
