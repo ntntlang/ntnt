@@ -650,11 +650,12 @@ fn initialize_with(
         .get("databases")
         .and_then(toml::Value::as_table)
         .map_or(0, |databases| databases.len());
-    let flags = selection_flags(manifest, (declared > 1).then_some(name));
-    // The plan file the first migration's plan command names (#425).
+    let several = declared > 1;
+    let flags = selection_flags(manifest, several.then_some(name));
+    // The plan file the first migration's plan command names (#425, #449).
     let review = next_id(&migrations).map_or_else(
-        |_| "review-0001.json".to_owned(),
-        |(id, width)| review_file(id, width),
+        |_| review_file(name, 1, 4, several),
+        |(id, width)| review_file(name, id, width, several),
     );
     let steps = next_steps(args.engine, name, &secrets, &flags, &review);
     let mut lines = vec![
@@ -761,9 +762,27 @@ fn next_id(dir: &Path) -> Result<(u64, usize)> {
 
 /// The plan file for migration `id`, written `width` digits wide as its file
 /// name is: a new file for each migration, since `--out` never replaces one
-/// (#425).
-fn review_file(id: u64, width: usize) -> String {
-    format!("review-{id:0width$}.json")
+/// (#425). With several declared databases the name carries the database, so
+/// each database's first migration does not suggest the same file (#449); a
+/// declared database name is one portable file-name component.
+fn review_file(database: &str, id: u64, width: usize, several: bool) -> String {
+    if several {
+        // Handwritten manifests also allow uppercase. Mark those letters so
+        // App and app stay distinct on case-insensitive filesystems. A tilde
+        // is not a legal database-name character.
+        let mut label = String::new();
+        for c in database.chars() {
+            if c.is_ascii_uppercase() {
+                label.push('~');
+            }
+            label.push(c);
+        }
+        // An existing migration can carry arbitrarily wide zero padding.
+        let width = width.min(20);
+        format!("review-{label}-{id:0width$}.json")
+    } else {
+        format!("review-{id:0width$}.json")
+    }
 }
 
 fn create_migration(args: &NewArgs) -> Result<(Value, Vec<String>)> {
@@ -806,6 +825,12 @@ fn create_migration_with(
     })?;
     let document = CapturedInputs::parse(&bytes)?;
     let (database, config) = CapturedInputs::select(&document, args.database.as_deref())?;
+    // With several databases, each numbers its own migrations from 0001, so
+    // the review file is named for the database too (#449).
+    let several = document
+        .get("databases")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|databases| databases.len() > 1);
     let dir = CapturedInputs::migrations_dir(&args.manifest, &config)?;
     pause(NewStep::List);
     let (id, width) = next_id(&dir)?;
@@ -849,7 +874,7 @@ fn create_migration_with(
         ),
         format!(
             "Write its SQL, then review it with `ntnt db plan --target <target>{flags} --out {}`.",
-            review_file(id, width)
+            review_file(&database, id, width, several)
         ),
     ];
     let report = json!({
@@ -867,6 +892,14 @@ fn create_migration_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_names_are_distinct_on_case_insensitive_filesystems() {
+        assert!(
+            !review_file("App", 1, 4, true).eq_ignore_ascii_case(&review_file("app", 1, 4, true))
+        );
+        assert!(review_file(&"A".repeat(63), 1, 240, true).len() <= 255);
+    }
 
     /// A lock that fails for a reason other than contention names the manifest and
     /// the OS error (REVIEW.md: errors carry paths).

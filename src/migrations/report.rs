@@ -236,7 +236,9 @@ fn sidecar_path(dir: &str, name: &str) -> String {
 /// Advice for an unapplied `migration` numbered below `last`, the ID the
 /// ledger records last, as `DB_DUPLICATE_ID` advises (#423). The loader
 /// pairs a sidecar with its migration by stem, so a sidecar is renamed with
-/// it (CodeRabbit, report.rs:234).
+/// it (CodeRabbit, report.rs:234). With no unused ID above `last` (at worst
+/// the ledger's last ID is `u64::MAX`), renaming is impossible, so the file
+/// leaves the inventory instead; `ntnt db` never moves it (#449).
 fn renumber_advice(inputs: &CapturedInputs, migration: &Migration, last: u64) -> String {
     let dir = &inputs.config.migrations_dir;
     let name = &migration.name;
@@ -248,13 +250,15 @@ fn renumber_advice(inputs: &CapturedInputs, migration: &Migration, last: u64) ->
         ),
         None => (format!("{dir}/{name}"), ""),
     };
-    let example = renumbered(inputs, name, last)
-        .map(|new| match migration.metadata {
-            Some(_) => format!(", such as {dir}/{new} and {}", sidecar(&new)),
-            None => format!(", such as {dir}/{new}"),
-        })
-        .unwrap_or_default();
-    format!("This target has not applied {name}, but it is numbered below {last}, the last ID in the target's ledger, and migrations run in ID order. Rename {what} to an unused ID above {last}{keep}{example}, as for DB_DUPLICATE_ID, only if no target has applied or adopted it yet; never renumber a migration once any target has applied or adopted it.")
+    let preamble = format!("This target has not applied {name}, but it is numbered below {last}, the last ID in the target's ledger, and migrations run in ID order.");
+    let Some(new) = renumbered(inputs, name, last) else {
+        return format!("{preamble} No unused ID above {last} is available. Move {what} out of {dir}/ only if no target has applied or adopted it yet; never move a migration once any target has applied or adopted it. `ntnt db` never moves migration files.");
+    };
+    let example = match migration.metadata {
+        Some(_) => format!(", such as {dir}/{new} and {}", sidecar(&new)),
+        None => format!(", such as {dir}/{new}"),
+    };
+    format!("{preamble} Rename {what} to an unused ID above {last}{keep}{example}, as for DB_DUPLICATE_ID, only if no target has applied or adopted it yet; never renumber a migration once any target has applied or adopted it.")
 }
 /// A changed ID can move a file away from the first divergent position.
 /// Look only in the unverified suffix, never among files already recorded
