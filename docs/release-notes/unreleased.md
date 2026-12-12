@@ -1,7 +1,5 @@
 # Unreleased
 
-Assemble large files with `copy(from, to, map { "append": true })`, inspect a byte range with `read_bytes`, and hash files with `sha256_file`. `download` returns the SHA-256 of the saved bytes. `fetch` streams `body_file` with its length and refuses redirects that would resend it (#526).
-
 `ntnt test` now exercises the same HTTP stack as `ntnt run`, with one interpreter worker and a loopback listener. In `ntnt test`, oversized requests now return 413 instead of a generic 500, and an unhandled `requires` failure returns 500 rather than 400. Both match the existing live server. Tests now use explicit static paths such as `/assets/index.html` instead of assuming a directory index, and `req.id` is server-generated; read the inbound `x-request-id` from `req.headers`. Rate limiting applies when enabled. Buffered requests decode HTTP framing and fail on truncated responses. Live streams and upgrades still require `ntnt run`. Rust embedders using the removed `tiny_http` adapters should use the async bridge or the test harness (#304).
 
 `ntnt lint` now flags invalid literal `enable_auth` options, presets and provider configurations at their source. Local-only `[]` remains valid. Computed values still go through the runtime checks (#225).
@@ -9,6 +7,8 @@ Assemble large files with `copy(from, to, map { "append": true })`, inspect a by
 A failing native `ntnt intent check` now reports the scenario line, what failed and a focused rerun command when one name selects the case. JSON exposes `native_failures` and argument arrays. Native CLI reports omit raw call bindings, row values, and arbitrary expected/actual payloads. Rerunning selects a case in your checkout, not a saved environment (#436).
 
 Set response defaults once before starting the server, for example `response_headers(map { "X-Robots-Tag": "noindex" })` on staging. Explicit response headers win. Restart the listener to apply changes (#499).
+
+Assemble large files with `copy(from, to, map { "append": true })`, inspect a byte range with `read_bytes`, and hash files with `sha256_file`. `download` returns the SHA-256 of the saved bytes. `fetch` streams `body_file` with its length and refuses redirects that would resend it (#526).
 
 Use `close(store)` before replacing a cached `std/kv` connection, or `with_store(url, callback)` for temporary work. Existing handles stay open until explicitly closed. Closing one copy invalidates all copies without retrying an operation (#320).
 
