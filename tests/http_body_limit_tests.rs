@@ -328,8 +328,7 @@ fn refusal_is_413_json_in_development_and_production_and_skips_the_app() {
     }
 }
 
-/// In development an unknown route's request is read and passed to the
-/// interpreter too, so that hot reload can find a new route file.
+/// A route still missing after development reload uses the server limit.
 #[test]
 fn unknown_route_in_development_gets_the_same_refusal() {
     let (_server, addr) = start(Some("1KB"), &[]);
@@ -414,6 +413,80 @@ export let body_post = "file"
 export fn post(req: Request) { return json(req.body_file) }
 export fn put(req: Request) { return text(req.body) }
 "#;
+
+#[test]
+fn development_reload_applies_body_policy_to_the_first_request() {
+    use std::fs;
+    use std::time::Duration;
+
+    let mut server = Fixture::start_with_command(
+        r#"
+routes("routes")
+listen(0, map { "fixture": true, "readiness": "json" })
+"#,
+        &[("NTNT_MAX_BODY_SIZE", "4B"), ("NTNT_WORKERS", "1")],
+        |file| {
+            let root = file.parent().unwrap();
+            fs::create_dir(root.join("routes")).unwrap();
+            fs::write(
+                root.join("routes/index.tnt"),
+                r#"export fn get(req) { text("ready") }"#,
+            )
+            .unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ntnt"));
+            command.arg("run").arg(file).current_dir(root);
+            command
+        },
+    );
+    let addr = server.ready();
+    // Each new subdirectory changes the directory count, even on filesystems
+    // where creation doesn't advance the parent mtime.
+    for (name, body) in [("small", &b"abc"[..]), ("large", &b"abcdefgh"[..])] {
+        let dir = server.dir.path().join("routes").join(name);
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("[id].tnt");
+        fs::write(
+            &file,
+            r#"
+import { json } from "std/http/server"
+export let body_post = "file"
+export let max_body_post = "8B"
+export fn post(req: Request) {
+    let size = req.body_file["size"]
+    print("handled #{size}")
+    return json([req.params.id, size, req.body])
+}
+"#,
+        )
+        .unwrap();
+        let path = format!("/{name}/42");
+        let first = post(addr, &path, body);
+        assert_eq!(first.status, 200, "{} {}", first.head, server.stderr());
+        let data: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+        assert_eq!(data, serde_json::json!(["42", body.len(), ""]));
+
+        // An in-place edit does not change the directory. Advance the file
+        // timestamp explicitly so the first request must see the tighter cap.
+        let previous = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(
+            &file,
+            r#"
+export let max_body_post = 2
+export fn post(req) { return text(req.body) }
+"#,
+        )
+        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(previous + Duration::from_secs(2)))
+            .unwrap();
+        assert_refused(&post(addr, &path, b"abc"), 2, Some(3));
+        assert_echoed(&post(addr, &path, b"ok"), b"ok");
+    }
+    assert_eq!(handled(&server), [3, 8]);
+}
 
 fn put(addr: SocketAddr, path: &str, body: &[u8]) -> Reply {
     let mut stream = begin_request(
@@ -501,9 +574,20 @@ fn exercise_uploads(addr: SocketAddr, root: &std::path::Path) {
     let mut partial = begin_post(addr, "/reject", "Content-Length: 1048576");
     partial.write_all(&binary[..256 * 1024]).unwrap();
     wait_until(|| {
-        fs::read_dir(&incoming)
-            .unwrap()
-            .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+        // Windows directory entries can report a stale length while the
+        // writer is open. Observe the upload itself before disconnecting.
+        fs::read_dir(&incoming).unwrap().any(|entry| {
+            let mut file = fs::File::open(entry.unwrap().path()).unwrap();
+            let mut prefix = [0u8; 8];
+            match file.read_exact(&mut prefix) {
+                Ok(()) => {
+                    assert_eq!(prefix, binary[..prefix.len()]);
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                Err(e) => panic!("reading partial upload: {e}"),
+            }
+        })
     });
     assert!(!entered.exists());
     drop(partial);

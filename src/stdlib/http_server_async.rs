@@ -29,7 +29,9 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
-use crate::stdlib::http_bridge::{BodyFile, BridgeRequest, BridgeResponse, SharedHandle};
+use crate::stdlib::http_bridge::{
+    BodyFile, BridgeRequest, BridgeResponse, PreparedRoute, SharedHandle,
+};
 use axum::{
     body::Body,
     extract::{ConnectInfo, State},
@@ -1394,11 +1396,22 @@ pub(super) fn cache_control_for(file_path: &str) -> &'static str {
     }
 }
 
-/// Dynamic-route dispatch: bridge conversion, interpreter call, HEAD stripping.
+// Keep ordinary reads and WebSocket upgrades on one queue turn. With a
+// shared worker pool, separate refresh and dispatch turns can repeatedly
+// reach different workers, or stall behind occupied callback slots.
+fn reload_at_dispatch(req: &Request<Body>) -> bool {
+    use axum::body::HttpBody as _;
+    matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && req.body().is_end_stream()
+}
+
+/// Dispatch a dynamic route or a development miss.
 async fn dispatch_dynamic(
     state: &AppState,
     req: Request<Body>,
-    matched: RouteMatch,
+    matched: Option<RouteMatch>,
     peer_addr: SocketAddr,
     method: &axum::http::Method,
     path: &str,
@@ -1407,10 +1420,18 @@ async fn dispatch_dynamic(
     // Hold any WebSocket upgrade before conversion consumes the request.
     let (req, upgrade) = take_ws_upgrade(req).await;
     let file_request = FileRequest::from_request(&req);
-    let handler_name = &matched.handler_name;
-    let request = axum_to_bridge_request(req, matched.params, peer_addr, matched.body);
+    let (handler_name, params, id, body) = match matched {
+        Some(m) => (m.handler_name, m.params, Some(m.route_id), m.body),
+        None => Default::default(),
+    };
+    let prepared = (!state.is_production).then(|| PreparedRoute {
+        id,
+        body,
+        reload_at_dispatch: reload_at_dispatch(&req),
+    });
+    let request = axum_to_bridge_request(req, params, peer_addr, body);
     let mut response = match request.await {
-        Ok(bridge_req) => match state.interpreter.call(bridge_req).await {
+        Ok(bridge_req) => match state.interpreter.call_prepared(bridge_req, prepared).await {
             Ok(response) => {
                 bridge_to_axum_response(response, csp_ref, &file_request, upgrade).await
             }
@@ -1426,7 +1447,7 @@ async fn dispatch_dynamic(
                     &error_msg,
                     method.as_ref(),
                     path,
-                    handler_name,
+                    &handler_name,
                     state.is_production,
                     csp_ref,
                 )
@@ -1434,7 +1455,7 @@ async fn dispatch_dynamic(
         },
         Err(error) => body_error_response(
             error,
-            matched.body,
+            body,
             method.as_ref(),
             path,
             state.is_production,
@@ -1570,7 +1591,7 @@ async fn handle_request(
     response
 }
 
-async fn dispatch_request(
+pub(crate) async fn dispatch_request(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     req: Request<Body>,
@@ -1584,6 +1605,26 @@ async fn dispatch_request(
         .as_ref()
         .map(|(n, v)| (n.as_str(), v.as_str()));
 
+    // Development reloads can add a route or change an existing upload's
+    // policy. Wait for the interpreter to publish both before reading any body.
+    if !state.is_production && !reload_at_dispatch(&req) {
+        if let Err(e) = state
+            .interpreter
+            .refresh_routes(method.as_str(), &path)
+            .await
+        {
+            return error_response(
+                500,
+                &e.to_string(),
+                method.as_str(),
+                &path,
+                "",
+                false,
+                csp_ref,
+            );
+        }
+    }
+
     // First, check for dynamic route match
     let route_match = state
         .routes
@@ -1593,7 +1634,7 @@ async fn dispatch_request(
     match route_match {
         Some(matched) => {
             // Built-in rate limit (#294): off unless NTNT_RATE_LIMIT=on. Runs
-            // before the body is read or the interpreter is involved.
+            // before the body is read or middleware and handlers run.
             if let Some(limiter) = state.interpreter.limiter() {
                 if crate::stdlib::client_ip::no_trusted_proxies()
                     && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
@@ -1631,7 +1672,13 @@ async fn dispatch_request(
                     }
                     if limiter.config.headers_on_allowed {
                         let mut response = dispatch_dynamic(
-                            &state, req, matched, peer_addr, &method, &path, csp_ref,
+                            &state,
+                            req,
+                            Some(matched),
+                            peer_addr,
+                            &method,
+                            &path,
+                            csp_ref,
                         )
                         .await;
                         add_rate_headers(&mut response, &decision);
@@ -1639,7 +1686,16 @@ async fn dispatch_request(
                     }
                 }
             }
-            dispatch_dynamic(&state, req, matched, peer_addr, &method, &path, csp_ref).await
+            dispatch_dynamic(
+                &state,
+                req,
+                Some(matched),
+                peer_addr,
+                &method,
+                &path,
+                csp_ref,
+            )
+            .await
         }
         None => {
             // No dynamic route - check static files (GET and HEAD)
@@ -1671,49 +1727,9 @@ async fn dispatch_request(
                 );
             }
 
-            // In development, the interpreter owns hot-reload checks. A request for a newly
-            // added file-based route may miss this async route index until the interpreter
-            // gets a chance to rescan routes/. Forward the would-be 404 once so hot-reload
-            // can run before deciding the route is really missing.
-            let options = RouteBody::default();
-            let request = axum_to_bridge_request(req, HashMap::new(), peer_addr, options);
-            let mut response = match request.await {
-                Ok(bridge_req) => match state.interpreter.call(bridge_req).await {
-                    Ok(response) => {
-                        bridge_to_axum_response(response, csp_ref, &file_request, None).await
-                    }
-                    Err(e) => {
-                        let error_msg = format!("{}", e);
-                        eprintln!(
-                            "[ERROR] {} {} | fallback route refresh | {}",
-                            method, path, error_msg
-                        );
-                        error_response(
-                            500,
-                            &error_msg,
-                            method.as_ref(),
-                            &path,
-                            "",
-                            state.is_production,
-                            csp_ref,
-                        )
-                    }
-                },
-                Err(error) => body_error_response(
-                    error,
-                    options,
-                    method.as_ref(),
-                    &path,
-                    state.is_production,
-                    csp_ref,
-                ),
-            };
-
-            if method == axum::http::Method::HEAD {
-                *response.body_mut() = Body::empty();
-            }
-
-            response
+            // A genuine development miss still enforces the server limit and
+            // goes through the interpreter for CORS and the normal 404.
+            dispatch_dynamic(&state, req, None, peer_addr, &method, &path, csp_ref).await
         }
     }
 }

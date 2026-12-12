@@ -280,10 +280,33 @@ pub struct HandlerRequest {
     pub reply_tx: oneshot::Sender<BridgeResponse>,
 }
 
+/// The route whose policy was used to read a development request. Another
+/// request may have reloaded the server while this one's body was streaming.
+pub(crate) struct PreparedRoute {
+    pub reload_at_dispatch: bool,
+    pub id: Option<Arc<str>>,
+    pub body: super::http_server::RouteBody,
+}
+
+pub(crate) enum WorkerRequest {
+    Refresh {
+        method: String,
+        path: String,
+        ready: oneshot::Sender<()>,
+    },
+    Handle(Box<HandlerRequest>, Option<PreparedRoute>),
+}
+
+#[derive(Clone)]
+enum Channel {
+    Direct(flume::Sender<HandlerRequest>),
+    Workers(flume::Sender<WorkerRequest>),
+}
+
 /// Handle to send requests to the interpreter worker pool
 #[derive(Clone)]
 pub struct InterpreterHandle {
-    tx: flume::Sender<HandlerRequest>,
+    tx: Channel,
     budget: Budget,
 }
 
@@ -297,14 +320,38 @@ impl InterpreterHandle {
     /// Create a new handle with the given sender
     pub fn new(tx: flume::Sender<HandlerRequest>) -> Self {
         InterpreterHandle {
-            tx,
+            tx: Channel::Direct(tx),
             budget: Budget::Process,
         }
     }
 
-    pub(crate) fn for_test(tx: flume::Sender<HandlerRequest>) -> Result<Self> {
-        let budget = Budget::Fixture(super::rate_limit::from_env()?.map(Arc::new));
-        Ok(Self { tx, budget })
+    pub(crate) fn for_workers(tx: flume::Sender<WorkerRequest>, test: bool) -> Result<Self> {
+        let budget = if test {
+            Budget::Fixture(super::rate_limit::from_env()?.map(Arc::new))
+        } else {
+            Budget::Process
+        };
+        Ok(Self {
+            tx: Channel::Workers(tx),
+            budget,
+        })
+    }
+
+    /// No HTTP request is sent until routing and body conversion are complete.
+    pub(crate) async fn refresh_routes(&self, method: &str, path: &str) -> Result<()> {
+        let Channel::Workers(tx) = &self.tx else {
+            return Ok(());
+        };
+        let (ready, wait) = oneshot::channel();
+        tx.send_async(WorkerRequest::Refresh {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            ready,
+        })
+        .await
+        .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
+        wait.await
+            .map_err(|_| IntentError::runtime_error("Interpreter did not respond"))
     }
 
     pub(crate) fn limiter(&self) -> Option<&super::rate_limit::Limiter> {
@@ -316,16 +363,28 @@ impl InterpreterHandle {
 
     /// Send a request to the interpreter and wait for response
     pub async fn call(&self, request: BridgeRequest) -> Result<BridgeResponse> {
+        self.call_prepared(request, None).await
+    }
+
+    pub(crate) async fn call_prepared(
+        &self,
+        request: BridgeRequest,
+        route: Option<PreparedRoute>,
+    ) -> Result<BridgeResponse> {
         let (reply_tx, reply_rx) = oneshot::channel();
         #[cfg(test)]
         let path = request.path.clone();
 
         let handler_request = HandlerRequest { request, reply_tx };
 
-        self.tx
-            .send_async(handler_request)
-            .await
-            .map_err(|_| IntentError::runtime_error("Interpreter channel closed".to_string()))?;
+        match &self.tx {
+            Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),
+            Channel::Workers(tx) => tx
+                .send_async(WorkerRequest::Handle(Box::new(handler_request), route))
+                .await
+                .map_err(|_| ()),
+        }
+        .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
         #[cfg(test)]
         trace_queued(&path);
 
