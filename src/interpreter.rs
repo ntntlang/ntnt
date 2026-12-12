@@ -10745,17 +10745,24 @@ impl Interpreter {
             .map_err(|_| IntentError::runtime_error("HTTP server thread panicked"))?;
 
         // Run shutdown handlers after the listener and its workers exit.
+        let mut shutdown_error = None;
         let shutdown_handlers: Vec<Value> = self.server_state.get_shutdown_handlers().to_vec();
         if !shutdown_handlers.is_empty() {
             println!("\nRunning shutdown handlers...");
             for handler in shutdown_handlers {
                 if let Err(e) = self.call_function(handler, vec![]) {
                     eprintln!("Shutdown handler error: {}", e);
+                    if self.test_mode.is_some() {
+                        shutdown_error.get_or_insert(e);
+                    }
                 }
             }
         }
 
         server_result.map_err(IntentError::runtime_error)?;
+        if let Some(error) = shutdown_error {
+            return Err(error);
+        }
         Ok(Value::Unit)
     }
 

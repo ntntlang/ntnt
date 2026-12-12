@@ -4,6 +4,7 @@
 
 - Run `ntnt test` and Rust Intent HTTP checks on the production Axum server, including rate limiting and request body limits. Remove the `tiny_http` server and its Rust adapters (#304).
 - Check literal `enable_auth` configuration in `ntnt lint` and point to invalid options before startup (#225).
+- Check ordered login, form submission, readback and logout with isolated `Journey:` cases in `ntnt intent check` (#226).
 - Show focused rerun commands and safe failure details for native Intent scenarios in text and JSON (#436).
 - Add `response_headers(map)` for static listener-wide response defaults, including static assets and errors (#499).
 - Add `std/kv.close` and `with_store` for explicit and scoped release of SQLite and Redis/Valkey connections (#320).

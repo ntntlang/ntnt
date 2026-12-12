@@ -442,7 +442,36 @@ See examples/native_testing/library.intent and its import-safe domain/case modul
 # =============================================================================
 
 [intent_file]
-description = "Structure of .intent files"
+description = """
+Structure of .intent files
+
+### Session journeys
+
+Run `ntnt intent check examples/session_journey/server.intent --case 'Send a message'` from the repository root. Omit `--case` to also check a fresh session. The [paired fixture](../examples/session_journey/server.tnt) bootstraps a synthetic user in SQLite. The [full journey](../examples/session_journey/server.intent) checks login, an independent visitor, a protected form, readback by ID, logout and a final redirect. A POST success alone does not prove a write.
+
+```intent
+Feature: Access
+  Journey: Log in
+    GET /login
+      → status 200
+      capture token from form login _csrf
+    POST /login
+      field email = \"reader@example.test\"
+      field password = \"only-for-this-fixture\"
+      field _csrf = $token
+      → status 302
+      → header \"Location\" equals \"/inbox\"
+    GET /inbox as visitor
+      → status 302
+      → header \"Location\" equals \"/login\"
+```
+
+- Each `Journey:` is a named CLI case, not a glossary expansion. `GET` and `POST` run in order, once each, without environment proxies or redirect following. Each client keeps its own cookie jar, including repeated Set-Cookie fields. Omit `as` for the default client. Captures are shared only within that journey.
+- Require one exact status per request. Use `header` with `exists`, `equals` or `contains`, or `body contains` / `body not contains` on UTF-8 text. For repeated headers, any matching field satisfies the check once. A failed step blocks the rest. `--json` exposes `features[].scenarios[].journey.steps` with source lines, outcomes, HTTP status and assertion counts. Check overall `passed` as well: startup, interruption and teardown can fail independently. Case names are public; reports omit journey inputs, captures, response bodies and child output.
+- POST fields use form encoding. Supply a double-quoted string or a prior `$capture`. `capture token from form login _csrf` requires one form with that ID and one matching descendant input by name with a value. `capture id from json /message/id` reads a non-null scalar via object keys only (up to 16). Missing, ambiguous, empty or over-4096-byte values fail. Names use ASCII letters, digits, underscores or hyphens (1–64). Use `{id}` only as a whole path segment. Paths start with `/` and use unreserved ASCII segments, not dot segments, URLs, queries, fragments or percent escapes.
+- Each journey gets a separate supervised child, clean environment, temporary working directory, loopback port assigned at bind (not `--port`) and `NTNT_JOURNEY_DB` path. Use that path explicitly; the runner cannot redirect arbitrary file or network access. Use trusted local code, not real credentials or production state. This is not a sandbox or browser. Use the CLI for files containing journeys; Studio and embedded server checks do not run them.
+- Limits: 32 steps, 32 directives per step, 64 KiB of plan text, 1 MiB per response, 10 seconds for startup, a 5-second HTTP timeout and 30 seconds for the child. Cleanup failure fails the case.
+"""
 
 [intent_file.structure]
 example = """

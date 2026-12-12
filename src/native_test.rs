@@ -78,7 +78,7 @@ pub fn execute(request: &NativeRequest) -> NativeResponse {
 
 const MAX_REPORT_BYTES: usize = 1024 * 1024;
 
-fn read_transport<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_transport<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut bytes = Vec::new();
@@ -91,7 +91,7 @@ fn read_transport<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Stri
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid native transport: {e}"))
 }
 
-fn write_transport<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub(crate) fn write_transport<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     struct BoundedBytes(Vec<u8>);
     impl std::io::Write for BoundedBytes {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -126,7 +126,8 @@ pub fn execute_isolated(
     executable: &Path,
     request: &NativeRequest,
 ) -> Result<NativeResponse, String> {
-    execute_for_report(executable, request).map_err(|error| match error {
+    execute_for_report(executable, request, &|| false).map_err(|error| match error {
+        NativeChildError::Interrupted => "Native test interrupted".into(),
         NativeChildError::Timeout => "Native test child timed out after 30 seconds".into(),
         NativeChildError::Execution(message) | NativeChildError::Cleanup(message) => message,
     })
@@ -135,6 +136,7 @@ pub fn execute_isolated(
 pub(crate) fn execute_for_report(
     executable: &Path,
     request: &NativeRequest,
+    interrupted: &dyn Fn() -> bool,
 ) -> Result<NativeResponse, NativeChildError> {
     let executable = executable
         .canonicalize()
@@ -152,11 +154,13 @@ pub(crate) fn execute_for_report(
         let request_path = root.path().join("request.json");
         let response_path = root.path().join("response.json");
         write_transport(&request_path, &request)?;
-        crate::stdlib::process::run_native_test_child(
+        crate::stdlib::process::run_fixture_child(
             &executable,
             root.path(),
             &request_path,
             &response_path,
+            None,
+            &|_| interrupted(),
         )?;
         read_transport(&response_path).map_err(NativeChildError::Execution)
     })();

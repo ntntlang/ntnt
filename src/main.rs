@@ -420,6 +420,7 @@ enum IntentCommands {
     ///   ntnt intent check server.tnt -v
     ///   ntnt intent check server.tnt -vv
     ///   ntnt intent check server.tnt --intent requirements.intent
+    ///   ntnt intent check examples/session_journey/server.intent --case "Send a message"
     Check {
         /// The NTNT source file to check
         #[arg(value_name = "FILE")]
@@ -433,7 +434,7 @@ enum IntentCommands {
         #[arg(long = "port", default_value = "18081")]
         port: u16,
 
-        /// Run one exact scenario name (must be unique within this Intent file)
+        /// Run one exact scenario or journey name (must be unique within this Intent file)
         #[arg(long = "case")]
         case: Option<String>,
 
@@ -1062,6 +1063,18 @@ fn main() {
     // Internal native-case transport. It is not an authority or sandbox boundary:
     // callers already have permission to execute local NTNT code.
     let internal_args: Vec<_> = std::env::args_os().collect();
+    if internal_args
+        .get(1)
+        .is_some_and(|arg| arg == "__intent-journey")
+    {
+        let ok = internal_args.len() == 4
+            && intent::journey::run_child(
+                Path::new(&internal_args[2]),
+                Path::new(&internal_args[3]),
+            )
+            .is_ok();
+        exit_with_runtime_cleanup(if ok { 0 } else { 1 });
+    }
     if internal_args
         .get(1)
         .is_some_and(|arg| arg == "__native-test")
@@ -4556,6 +4569,13 @@ fn run_intent_check_command(
     // Parse intent file (new IAL format)
     let mut intent_file = match intent::IntentFile::parse(&intent_file_path) {
         Ok(intent) => intent,
+        Err(e) if json_output => {
+            println!(
+                "{}",
+                serde_json::json!({"passed":false,"total_assertions":0,"parse_error":e.to_string()})
+            );
+            exit_with_runtime_cleanup(1);
+        }
         Err(e) => {
             anyhow::bail!("Failed to parse intent file: {}", e);
         }
@@ -4604,6 +4624,26 @@ fn run_intent_check_command(
         })
         .collect();
 
+    let native_exe = std::env::current_exe()?;
+    let fixture = if intent_file.has_journeys() {
+        let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            signal_hook::flag::register(signal, interrupted.clone())?;
+        }
+        #[cfg(not(unix))]
+        {
+            let signal = interrupted.clone();
+            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Release))?;
+        }
+        Some(intent::journey::Fixture {
+            executable: native_exe.clone(),
+            app: tnt_path_opt.clone(),
+            interrupted: Box::new(move || interrupted.load(std::sync::atomic::Ordering::Acquire)),
+        })
+    } else {
+        None
+    };
     // Native-only selections never start an application or bind a listener.
     let mut app_process = if intent::requires_http(&intent_file) {
         let ntnt_path = tnt_path_opt.as_ref().ok_or_else(|| {
@@ -4661,14 +4701,25 @@ fn run_intent_check_command(
     };
 
     // Run tests using the shared Intent execution path.
-    let native_exe = std::env::current_exe()?;
-    let results =
-        intent::run_tests_with_native_runner(&intent_file, port, &source_files, Some(&native_exe));
+    let mut results = intent::run_selected_tests(
+        &intent_file,
+        port,
+        &source_files,
+        Some(&native_exe),
+        fixture.as_ref(),
+    );
 
     // Reap the owned HTTP child before rendering or selecting an exit code.
     if let Some(ref mut child) = app_process {
         child.kill()?;
         child.wait()?;
+    }
+    if fixture.as_ref().is_some_and(|f| (f.interrupted)()) {
+        results.interrupted = true;
+        results.passed = false;
+        if !json_output {
+            eprintln!("Intent check interrupted");
+        }
     }
 
     // JSON output mode: print JSON and exit
@@ -4790,8 +4841,8 @@ fn run_intent_check_command(
                 };
                 println!("{} {}", icon, scenario.name.escape_debug());
 
-                // Verbosity 2+: Show assertions and term resolution
-                if verbosity >= 2 {
+                // Journey steps are rendered once below, at every verbosity.
+                if verbosity >= 2 && scenario.journey.is_none() {
                     if let Some(ref given) = scenario.given_clause {
                         println!("      Given {}", given.dimmed());
                     }
@@ -4896,6 +4947,11 @@ fn run_intent_check_command(
         }
     }
 
+    for scenario in results.features.iter().flat_map(|f| &f.scenarios) {
+        if let Some(report) = &scenario.journey {
+            report.display(&scenario.name);
+        }
+    }
     for failure in &results.native_failures {
         let observation = &failure.observation;
         println!(
@@ -5139,6 +5195,12 @@ fn run_intent_studio_command(
         }
     };
 
+    // Studio launches an ordinary app in the caller's environment, not a fixture.
+    if intent::IntentFile::parse(&intent_path)?.has_journeys() {
+        anyhow::bail!(
+            "Journeys require an isolated fixture. Use ntnt intent check instead of Studio."
+        );
+    }
     // .tnt file is optional (Studio can still show intent without running tests)
     let tnt_path = tnt_path_opt;
 
