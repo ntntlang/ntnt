@@ -1,5 +1,7 @@
 # Unreleased
 
+A failing native `ntnt intent check` now reports the scenario line, what failed and a focused rerun command when one name selects the case. JSON exposes `native_failures` and argument arrays. Native CLI reports omit raw call bindings, row values, and arbitrary expected/actual payloads. Rerunning selects a case in your checkout, not a saved environment (#436).
+
 Set response defaults once before starting the server, for example `response_headers(map { "X-Robots-Tag": "noindex" })` on staging. Explicit response headers win. Restart the listener to apply changes (#499).
 
 Use `close(store)` before replacing a cached `std/kv` connection, or `with_store(url, callback)` for temporary work. Existing handles stay open until explicitly closed. Closing one copy invalidates all copies without retrying an operation (#320).

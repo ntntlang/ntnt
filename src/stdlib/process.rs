@@ -1417,6 +1417,18 @@ fn supervise_process(process: Arc<ProcessEntry>) {
     });
 }
 
+pub(crate) enum NativeChildError {
+    Execution(String),
+    Timeout,
+    Cleanup(String),
+}
+
+impl From<String> for NativeChildError {
+    fn from(value: String) -> Self {
+        Self::Execution(value)
+    }
+}
+
 /// Launch only the native test child protocol using the existing supervisor.
 /// This Rust-only entry does not authorize any std/process operation in .tnt.
 pub(crate) fn run_native_test_child(
@@ -1424,7 +1436,7 @@ pub(crate) fn run_native_test_child(
     cwd: &Path,
     request_path: &Path,
     response_path: &Path,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), NativeChildError> {
     let options = ProcessOptions {
         cwd: Some(cwd.to_path_buf()),
         clear_env: true,
@@ -1437,11 +1449,11 @@ pub(crate) fn run_native_test_child(
         "__native-test".to_string(),
         request_path
             .to_str()
-            .ok_or("Native request path is not UTF-8")?
+            .ok_or_else(|| "Native request path is not UTF-8".to_string())?
             .to_string(),
         response_path
             .to_str()
-            .ok_or("Native response path is not UTF-8")?
+            .ok_or_else(|| "Native response path is not UTF-8".to_string())?
             .to_string(),
     ];
     let process = spawn_process(executable, &arguments, options)?;
@@ -1454,18 +1466,21 @@ pub(crate) fn run_native_test_child(
         Err(error) => match stop_and_reap(&process)
             .and_then(|status| finalize_process(&process, status, false).map(|_| ()))
         {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(format!("{error}; cleanup failed: {cleanup}")),
+            Ok(()) => Err(error.into()),
+            Err(cleanup) => Err(NativeChildError::Cleanup(format!(
+                "{error}; cleanup failed: {cleanup}"
+            ))),
         },
-        Ok(Some(summary)) if summary.timed_out => {
-            Err("Native test child timed out after 30 seconds".into())
-        }
+        Ok(Some(summary)) if summary.timed_out => Err(NativeChildError::Timeout),
         Ok(Some(summary)) if !summary.success => Err(format!(
             "Native test child failed (exit {:?}, signal {:?}): {}",
             summary.exit_code, summary.signal, summary.stderr
-        )),
+        )
+        .into()),
         Ok(Some(_)) => Ok(()),
-        Ok(None) => Err("Native child monitor unexpectedly returned pending".into()),
+        Ok(None) => Err(NativeChildError::Execution(
+            "Native child monitor unexpectedly returned pending".into(),
+        )),
     };
     RUNTIME.remove(id);
     result
