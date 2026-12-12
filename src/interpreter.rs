@@ -3267,8 +3267,10 @@ impl Interpreter {
             return false;
         }
         let mut current = HashMap::new();
-        for batch in &self.server_state.file_registrations {
+        let mut pending: Vec<_> = self.server_state.file_registrations.iter().collect();
+        while let Some(batch) = pending.pop() {
             current.extend(Self::collect_dir_mtimes(&batch.directory));
+            pending.extend(&batch.nested);
         }
         current != self.routes_dir_mtimes && self.rediscover_file_routes()
     }
@@ -5636,6 +5638,11 @@ impl Interpreter {
 
     fn load_routes_directory(&mut self, base_dir: &std::path::Path) -> Result<Value> {
         use std::fs;
+        // Middleware and route modules can register handlers or invoke routes()
+        // themselves. Replay those effects only through the enclosing call.
+        let route_start = self.server_state.route_count();
+        let middleware_start = self.server_state.middleware.len();
+        let nested_start = self.server_state.file_registrations.len();
         // Check for lib/ directory and load shared modules
         let lib_dir = base_dir
             .parent()
@@ -5683,7 +5690,6 @@ impl Interpreter {
         // Store lib_modules for hot-reload
         self.lib_modules = lib_modules.clone();
 
-        let middleware_start = self.server_state.middleware.len();
         // Check for middleware/ directory and load middleware in order
         let middleware_dir = base_dir
             .parent()
@@ -5731,7 +5737,7 @@ impl Interpreter {
         // Scan routes directory recursively
         let routes = self.discover_routes(base_dir, base_dir, &lib_modules)?;
 
-        let route_start = self.server_state.route_count();
+        let export_start = self.server_state.route_count();
         // Register all discovered routes with source info for hot-reload
         for (method, pattern, handler, file, imports, rate) in &routes {
             // The first registration of a (method, pattern) serves requests,
@@ -5771,9 +5777,20 @@ impl Interpreter {
             }
         }
 
+        if nested_start > self.server_state.file_registrations.len()
+            || route_start > export_start
+            || middleware_start > self.server_state.middleware.len()
+        {
+            return Err(IntentError::runtime_error(
+                "Server registrations were cleared during route discovery".to_string(),
+            ));
+        }
+        let nested = self.server_state.file_registrations.split_off(nested_start);
         self.server_state
             .file_registrations
             .push(crate::stdlib::http_server::FileRegistration {
+                nested,
+                exports: export_start..self.server_state.route_count(),
                 directory: base_dir.to_owned(),
                 routes: route_start..self.server_state.route_count(),
                 middleware: middleware_start..self.server_state.middleware.len(),

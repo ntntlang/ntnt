@@ -936,7 +936,9 @@ fn rediscovery_keeps_server_block_routes_and_middleware() {
     std::fs::write(&other, later).unwrap();
     std::fs::create_dir(dir.join("middleware")).unwrap();
     let middleware = dir.join("middleware/check.tnt");
-    let check = r#"export fn middleware(req) {
+    let check = r#"
+get("/side", fn(req) { return text("old-side") })
+export fn middleware(req) {
         if req.path == "/check" { return text("file-v1") }
         return req
     }"#;
@@ -966,6 +968,7 @@ server 0 {
         assert!(reply.body.contains(body), "{path}: {reply}");
     };
     expect("/check", "file-v1");
+    expect("/side", "old-side");
     expect("/guard", "protected");
     // A new subdirectory changes the directory count even on coarse filesystems.
     let nested = routes.join("more");
@@ -981,8 +984,15 @@ server 0 {
     edit_app(&middleware, "export fn middleware(req) {");
     expect("/check", "file-v1");
     expect("/more", "added");
-    edit_app(&middleware, &check.replace("file-v1", "file-v2"));
+    edit_app(
+        &middleware,
+        &check
+            .replace("file-v1", "file-v2")
+            .replace("/side", "/renamed"),
+    );
     expect("/check", "file-v2");
+    assert_eq!(send(addr, "GET", "/side", &[]).status, 404);
+    expect("/renamed", "old-side");
     expect("/between", "inline");
     expect("/guard", "protected");
     expect("/more", "added");
@@ -991,6 +1001,39 @@ server 0 {
     expect("/health", "ready");
     expect("/later", "later-v2");
     assert_eq!(send(addr, "GET", "/more", &[]).status, 404);
+}
+
+#[test]
+fn nested_discovery_replays_only_through_its_owner() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    std::fs::create_dir(dir.join("routes")).unwrap();
+    std::fs::create_dir(dir.join("middleware")).unwrap();
+    std::fs::create_dir_all(dir.join("nested/routes")).unwrap();
+    let layer = dir.join("middleware/pass.tnt");
+    let source = r#"
+fn pass(req) { return req }
+use_middleware(pass)
+routes("../nested/routes/")
+export fn middleware(req) { if req.path == "/check" { return text("before") } return req }
+"#;
+    std::fs::write(&layer, source).unwrap();
+    edit_app(
+        &dir.join("fixture.tnt"),
+        r#"
+routes("routes/")
+fn check(req) { return text("missed") }
+server 0 { GET /check -> check }
+"#,
+    );
+    let reply = send(addr, "GET", "/check", &[]);
+    assert_eq!(reply.status, 200, "{reply}");
+    assert!(reply.body.contains("before"));
+    edit_app(&layer, &source.replace("before", "after"));
+    let reply = send(addr, "GET", "/check", &[]);
+    assert_eq!(reply.status, 200, "{reply} {}", server.stderr());
+    assert!(reply.body.contains("after"));
 }
 
 #[test]

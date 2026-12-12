@@ -563,6 +563,16 @@ pub(crate) struct FileRegistration {
     pub directory: std::path::PathBuf,
     pub routes: Range<usize>,
     pub middleware: Range<usize>,
+    // Only exported handlers support per-file reload. Other routes created
+    // by module evaluation belong to the batch, but are not exports.
+    pub exports: Range<usize>,
+    pub nested: Vec<Self>,
+}
+
+impl FileRegistration {
+    fn exports_route(&self, index: usize) -> bool {
+        self.exports.contains(&index) || self.nested.iter().any(|child| child.exports_route(index))
+    }
 }
 
 /// Server state stored in the interpreter
@@ -583,7 +593,7 @@ pub struct ServerState {
     pub route_rates: HashMap<(String, String), crate::stdlib::rate_limit::RouteRate>,
     // A discovered file can temporarily hide a later inline registration.
     // Its removal must restore the inline handler's rate, not the file's.
-    inline_rates: HashMap<(String, String), crate::stdlib::rate_limit::RouteRate>,
+    inline_rates: HashMap<usize, crate::stdlib::rate_limit::RouteRate>,
 }
 
 /// A directory mounted by `serve_static`, with its optional served-extension allowlist.
@@ -838,28 +848,21 @@ impl ServerState {
         Ok(())
     }
 
-    /// Record an already-validated route rate. The first registration of a
-    /// (method, pattern) serves requests, so a later duplicate cannot change
-    /// its rate; it is ignored with a warning.
+    /// Set the rate immediately before registering the handler. Keep each
+    /// declaration with its slot, even while a file route shadows it.
     pub fn set_parsed_route_rate(
         &mut self,
         method: &str,
         pattern: &str,
         rate: crate::stdlib::rate_limit::RouteRate,
     ) {
-        if self
-            .routes
-            .iter()
-            .any(|(r, _, _)| r.method == method && r.pattern == pattern)
-        {
-            eprintln!(
-                "[WARN] {method} {pattern} is already registered; the rate on the duplicate registration is ignored"
-            );
+        self.inline_rates.insert(self.routes.len(), rate);
+        if self.has_route(method, pattern) {
+            eprintln!("[WARN] {method} {pattern} is already registered; the rate on the duplicate registration is ignored while shadowed");
             return;
         }
-        let key = (method.to_string(), pattern.to_string());
-        self.inline_rates.insert(key.clone(), rate);
-        self.route_rates.insert(key, rate);
+        self.route_rates
+            .insert((method.to_string(), pattern.to_string()), rate);
     }
 
     /// Add a route with source file info for hot-reload
@@ -932,13 +935,10 @@ impl ServerState {
     ) {
         self.middleware
             .extend_from_slice(&previous.middleware[middleware]);
-        for (route, handler, source) in &previous.routes[routes] {
-            let key = (route.method.clone(), route.pattern.clone());
-            if let Some(&rate) = previous.inline_rates.get(&key) {
-                self.inline_rates.insert(key.clone(), rate);
-                if !self.has_route(&route.method, &route.pattern) {
-                    self.route_rates.insert(key, rate);
-                }
+        for index in routes {
+            let (route, handler, source) = &previous.routes[index];
+            if let Some(&rate) = previous.inline_rates.get(&index) {
+                self.set_parsed_route_rate(&route.method, &route.pattern, rate);
             }
             self.push_route(route.clone(), handler.clone(), source.clone());
         }
@@ -1020,12 +1020,15 @@ impl ServerState {
         RouteMatchResult::NotFound
     }
 
+    fn is_file_handler(&self, index: usize) -> bool {
+        self.file_registrations
+            .iter()
+            .any(|batch| batch.exports_route(index))
+    }
+
     pub(crate) fn file_handler_to_reload(&self, index: usize, libs_changed: bool) -> Option<&str> {
         if self.hot_reload
-            && self
-                .file_registrations
-                .iter()
-                .any(|batch| batch.routes.contains(&index))
+            && self.is_file_handler(index)
             && (libs_changed || self.needs_reload(index))
         {
             self.get_route_source(index)?.file_path.as_deref()
@@ -4658,6 +4661,25 @@ mod tests {
 
         state.clear();
         assert_eq!(state.route_count(), 0);
+    }
+
+    #[test]
+    fn removing_a_file_route_restores_the_first_shadowed_inline_rate() {
+        let mut state = ServerState::new();
+        state.add_route("GET", "/page", Value::String("file".into()));
+        state.set_route_rate("GET", "/page", "1/minute").unwrap();
+        state.add_route("GET", "/page", Value::String("first".into()));
+        state.set_route_rate("GET", "/page", "off").unwrap();
+        state.add_route("GET", "/page", Value::String("second".into()));
+        assert!(state.route_rates.is_empty());
+        let previous = state.clone();
+        state.clear_routes_and_middleware();
+        state.restore_app_handlers(&previous, 1..3, 0..0);
+        assert_value_string(&state.find_route("GET", "/page").unwrap().0, "first");
+        assert_eq!(
+            state.route_rates.get(&("GET".into(), "/page".into())),
+            Some(&crate::stdlib::rate_limit::RouteRate::parse("1/minute").unwrap())
+        );
     }
 
     #[test]
