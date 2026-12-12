@@ -530,6 +530,19 @@ fn a_refused_flag_is_named() {
             "--adopt-through",
             "--against",
         ),
+        // #449: the refused flag is reported without also reading an
+        // unrelated --against file, so its I/O failure is not reported too.
+        (
+            &[
+                "status",
+                "--adopt-through",
+                "1",
+                "--against",
+                "missing.json",
+            ],
+            "--adopt-through",
+            "--against",
+        ),
         (
             &["verify", "--adopt-through", "1"],
             "--adopt-through",

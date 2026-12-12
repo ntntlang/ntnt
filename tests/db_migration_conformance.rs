@@ -608,6 +608,60 @@ fn history_refusals_name_the_migration(f: Fixture) {
     .unwrap();
     assert_eq!(passes()["history"]["pending_count"], 2);
 }
+/// #449: with no ID above the ledger's last one (here u64::MAX) an unapplied
+/// migration below it cannot be renumbered, so the advice moves the SQL and
+/// its paired sidecar out of the inventory instead of naming an impossible
+/// ID. `ntnt db` never moves files; following the advice restores a passing
+/// history.
+fn no_higher_id_advice_moves_the_unapplied_migration(f: Fixture) {
+    let s = f.schema().to_owned();
+    f.sql(
+        "18446744073709551615_last.sql",
+        &format!("CREATE TABLE {s}.last(id INTEGER PRIMARY KEY);\n"),
+    );
+    let plan = f.plan("initial.json");
+    let applied = f.apply("initial.json", plan["plan_digest"].as_str());
+    assert_eq!(applied["outcome"], "pass", "{applied}");
+    f.sql(
+        "0015_merged.sql",
+        &format!("CREATE TABLE {s}.merged(id INTEGER PRIMARY KEY);\n"),
+    );
+    f.sql("0015_merged.toml", "intent_ids = [\"merged\"]\n");
+    let r = f.command("status", &[]);
+    let d = diagnostic(&r, "DB_HISTORY_DIVERGENT");
+    assert_eq!(d["source"], "0015_merged.sql", "{d}");
+    let advice = d["next_action"].as_str().unwrap();
+    assert!(
+        advice.contains("No unused ID above 18446744073709551615 is available"),
+        "{d}"
+    );
+    assert!(!advice.contains("Rename"), "{d}");
+    assert!(!advice.contains("to an unused ID above"), "{d}");
+    assert!(
+        advice.contains("Move migrations/0015_merged.sql and its sidecar migrations/0015_merged.toml out of migrations/"),
+        "{d}"
+    );
+    assert!(
+        advice.contains("only if no target has applied or adopted it yet; never move a migration once any target has applied or adopted it."),
+        "{d}"
+    );
+    assert!(
+        advice.contains("`ntnt db` never moves migration files."),
+        "{d}"
+    );
+    assert!(!d.to_string().contains("CREATE TABLE"), "{d}");
+    // Nothing moved it: the pair is still in the inventory.
+    let dir = f.root().join("migrations");
+    assert!(dir.join("0015_merged.sql").is_file(), "{d}");
+    assert!(dir.join("0015_merged.toml").is_file(), "{d}");
+    // Following the advice: moving both out restores a passing history.
+    for name in ["0015_merged.sql", "0015_merged.toml"] {
+        std::fs::rename(dir.join(name), f.root().join(name)).unwrap();
+    }
+    let r = f.command("status", &[]);
+    assert_eq!(r["outcome"], "pass", "{r}");
+    assert_eq!(r["history"]["pending_count"], 0, "{r}");
+}
 /// CodeRabbit (report.rs:284): an applied migration renamed with its
 /// sidecar, its ID kept, is named as applied, with advice to restore both
 /// files. Renaming only the SQL back orphans the sidecar; followed as
@@ -1471,6 +1525,15 @@ fn sqlite_history_refusals_name_the_migration() {
 #[ignore = "requires disposable PostgreSQL; mandatory CI conformance"]
 fn postgres_history_refusals_name_the_migration() {
     history_refusals_name_the_migration(Fixture::pg())
+}
+#[test]
+fn sqlite_no_higher_id_advice_moves_the_unapplied_migration() {
+    no_higher_id_advice_moves_the_unapplied_migration(Fixture::sqlite())
+}
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI conformance"]
+fn postgres_no_higher_id_advice_moves_the_unapplied_migration() {
+    no_higher_id_advice_moves_the_unapplied_migration(Fixture::pg())
 }
 #[test]
 fn sqlite_a_renamed_applied_migration_is_restored_with_its_sidecar() {
