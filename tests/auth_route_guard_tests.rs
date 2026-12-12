@@ -746,7 +746,10 @@ fn make_handler() {
     return health
 }
 fn boot() { server 0 { GET /health -> make_handler() } }
-if true { boot(); new_server() }
+mod service {
+    if true { boot(); new_server() }
+    new_server()
+}
 export fn after_shutdown() { true }
 "#,
     )

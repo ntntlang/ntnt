@@ -2920,8 +2920,7 @@ impl Interpreter {
         // Set hot-reload mode so listen() knows to skip re-binding
         self.execution_mode = ExecutionMode::HotReload;
 
-        self.block_replay = BlockReplay::Pending;
-        let result = match self.eval_file_source(&parsed_source) {
+        let result = match self.replay_http_setup(&parsed_source) {
             Ok(_) => {
                 self.main_source_reload_incomplete = false;
                 // Update main file mtime
@@ -2945,7 +2944,6 @@ impl Interpreter {
             }
         };
 
-        self.block_replay = BlockReplay::Off;
         self.execution_mode = ExecutionMode::Normal;
         result
     }
@@ -5601,6 +5599,13 @@ impl Interpreter {
 
         // Evaluate the module
         let eval_result = self.eval_file_source(&parsed_source);
+        // A module that starts the listener remains a reload dependency even
+        // though its caller never reaches the export bindings.
+        if eval_result.is_ok() || self.block_replay == BlockReplay::Complete {
+            if let Ok(mtime) = std::fs::metadata(&file_path).and_then(|m| m.modified()) {
+                self.imported_files.insert(source_key.clone(), mtime);
+            }
+        }
         if let Err(e) = eval_result {
             // Restore environment on error
             cycles::retire(std::mem::replace(&mut self.environment, previous_env));
@@ -5627,18 +5632,6 @@ impl Interpreter {
         self.loaded_modules
             .insert(source_key.clone(), module_exports.clone());
 
-        // Track for hot-reload (record mtime)
-        if let Ok(metadata) = std::fs::metadata(&file_path) {
-            if let Ok(mtime) = metadata.modified() {
-                self.imported_files.insert(source_key.clone(), mtime);
-            }
-        }
-
-        // A module that started the server never returned to its importer.
-        // Exports below the block are unreachable, not missing declarations.
-        if self.block_replay == BlockReplay::Complete {
-            return Ok(Value::Return(Box::new(Value::Unit)));
-        }
         self.bind_imports(items, &module_exports, &source_key, alias, wildcard)
     }
 
@@ -6234,6 +6227,22 @@ impl Interpreter {
         Ok(result)
     }
 
+    fn replay_http_setup(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<()> {
+        self.block_replay = BlockReplay::Pending;
+        let outcome = if self.execution_mode == ExecutionMode::Worker {
+            self.eval_source(source)
+        } else {
+            self.eval_file_source(source)
+        };
+        // Completion is interpreter-owned, never inferred from an error message.
+        // Ordinary failures before the block finishes must still fail setup.
+        if std::mem::replace(&mut self.block_replay, BlockReplay::Off) == BlockReplay::Complete {
+            self.error_trace.clear();
+            return Ok(());
+        }
+        outcome.map(|_| ())
+    }
+
     fn eval_file_source(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<Value> {
         self.loaded_sources.record(source);
         self.eval_program(source.program())
@@ -6338,9 +6347,6 @@ impl Interpreter {
             if let Value::Return(v) = result {
                 return Ok(*v);
             }
-            if self.block_replay == BlockReplay::Complete {
-                break;
-            }
         }
         Ok(result)
     }
@@ -6374,6 +6380,7 @@ impl Interpreter {
                         };
                         match evaluated {
                             Ok(v) => v,
+                            Err(e) if self.block_replay == BlockReplay::Complete => return Err(e),
                             Err(e) => {
                                 // A handled error's trace ends with it.
                                 self.error_trace.clear();
@@ -6609,6 +6616,7 @@ impl Interpreter {
                         };
                         match evaluated {
                             Ok(v) => v,
+                            Err(e) if self.block_replay == BlockReplay::Complete => return Err(e),
                             Err(e) => {
                                 // A handled error's trace ends with it.
                                 self.error_trace.clear();
@@ -8504,6 +8512,7 @@ impl Interpreter {
                             other => Ok(Value::ok(other)),
                         }
                     }
+                    Err(e) if self.block_replay == BlockReplay::Complete => Err(e),
                     Err(e) => {
                         // A handled error's trace ends with it.
                         self.error_trace.clear();
@@ -10315,12 +10324,6 @@ impl Interpreter {
         self.run_deferred_above(deferred_base);
 
         let result = body_outcome?;
-        // A replay stop belongs to the whole setup, not just this function.
-        // Propagate it to callers without running postconditions for a return
-        // that never occurred on the primary.
-        if self.block_replay == BlockReplay::Complete {
-            return Ok(Value::Return(Box::new(Value::Unit)));
-        }
 
         // Store result for postcondition evaluation
         self.current_result = Some(result.clone());
@@ -11587,19 +11590,17 @@ impl Interpreter {
         let mut interpreter = Interpreter::new();
         interpreter.set_execution_mode(ExecutionMode::Worker);
         interpreter.http_worker_phase = Some(HttpWorkerPhase::Setup);
-        interpreter.block_replay = BlockReplay::Pending;
         interpreter.server_state.hot_reload = false; // Workers don't hot-reload
         interpreter.set_current_file(source_file);
 
         // Evaluate the source to register routes, middleware, etc.
-        if let Err(e) = interpreter.eval_source(&ast) {
+        if let Err(e) = interpreter.replay_http_setup(&ast) {
             eprintln!("[worker {}] Eval error: {}", worker_id, e);
             return WorkerExit::StartupFailed(format!("eval error in '{source_file}': {e}"));
         }
 
         // Worker mode suppresses once-only side effects during initialization.
         // Requests need task APIs, not Normal-mode server lifecycle authority.
-        interpreter.block_replay = BlockReplay::Off;
         interpreter.http_worker_phase = Some(HttpWorkerPhase::Serving);
 
         // Realtime workers report the source they loaded where setup reached
@@ -12584,8 +12585,11 @@ impl Interpreter {
         self.record_listen_source();
         if self.execution_mode != ExecutionMode::Normal {
             self.block_replay = BlockReplay::Complete;
-            // Use normal statement unwinding for a block inside an if or loop.
-            return Ok(Value::Return(Box::new(Value::Unit)));
+            // Use the evaluator's short-circuit path to unwind to replay_http_setup.
+            // A normal return would be consumed by a function or argument list.
+            return Err(IntentError::runtime_error(
+                "HTTP setup reached its listener",
+            ));
         }
 
         let port_val = self.eval_expression(port)?;
@@ -17208,7 +17212,8 @@ fn boot() {
         GET /guard -> health
     }
 }
-fn outer() { boot(); new_server() }
+fn consume(x, y) { new_server() }
+fn outer() { consume(try { boot() }, assert(false)); new_server() }
 if true { outer(); new_server() }
 "#,
         )

@@ -45,8 +45,8 @@ server 0 { GET /health -> factory() }
         std::fs::write(&helper, format!("fn health(req) {{ text(\"{version}\") }}")).unwrap();
         let mut worker = Interpreter::new();
         worker.set_execution_mode(ExecutionMode::Worker);
-        worker.block_replay = BlockReplay::Pending;
-        execute(&mut worker, &app);
+        let source = SourceFile::read(&app).unwrap();
+        worker.replay_http_setup(&source.parse().unwrap()).unwrap();
         worker.listen_source.unwrap().unwrap()
     };
     assert_ne!(generation("v1"), generation("v2"));
