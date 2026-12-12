@@ -2918,7 +2918,7 @@ impl Interpreter {
         // Replay up to the first server start without replacing the fingerprint
         // recorded for the live HTTP workers.
         let startup_listen_source = self.listen_source.take();
-        let result = match self.eval_file_source(&parsed_source) {
+        let result = match self.eval_source_program(&parsed_source, true) {
             Ok(_) => {
                 self.main_source_reload_incomplete = false;
                 // Update main file mtime
@@ -6393,8 +6393,16 @@ impl Interpreter {
     }
 
     fn eval_file_source(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<Value> {
+        self.eval_source_program(source, false)
+    }
+
+    fn eval_source_program(
+        &mut self,
+        source: &crate::source::ParsedSource<'_>,
+        stop_at_listener: bool,
+    ) -> Result<Value> {
         self.loaded_sources.record(source);
-        self.eval_program(source.program())
+        self.eval_program(source.program(), stop_at_listener)
             .inspect_err(|error| self.trace_file_exit(error, source.file().path()))
     }
 
@@ -6477,10 +6485,10 @@ impl Interpreter {
     /// attest to the bytes from which a caller constructed this Program.
     pub fn eval(&mut self, program: &Program) -> Result<Value> {
         self.loaded_sources.source_less();
-        self.eval_program(program)
+        self.eval_program(program, false)
     }
 
-    fn eval_program(&mut self, program: &Program) -> Result<Value> {
+    fn eval_program(&mut self, program: &Program, stop_at_listener: bool) -> Result<Value> {
         // Clear warning dedup state so each eval/request gets fresh warnings
         crate::config::clear_type_warnings();
         let mut result = Value::Unit;
@@ -6488,12 +6496,9 @@ impl Interpreter {
             let evaluated = self.eval_statement(stmt);
             cycles::collect(false);
             result = evaluated?;
-            // The serving process blocks at the listener. Main-source replay
-            // must not run later statements that could reset the rebuilt app.
-            if self.execution_mode == ExecutionMode::HotReload
-                && self.main_source_reload_incomplete
-                && self.listen_source.is_some()
-            {
+            // Only the replayed entry program stops here. Imports evaluated
+            // while constructing a handler must finish defining their exports.
+            if stop_at_listener && self.listen_source.is_some() {
                 break;
             }
             // Unwrap return values at top level

@@ -1251,6 +1251,35 @@ server 0 { GET /check -> check }
 }
 
 #[test]
+fn main_replay_finishes_imports_inside_the_listener() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    std::fs::write(
+        dir.join("factory.tnt"),
+        r#"
+import { text } from "std/http/server"
+export fn health(req) { text("factory-ready") }
+"#,
+    )
+    .unwrap();
+    edit_app(
+        &dir.join("fixture.tnt"),
+        r#"
+fn factory() {
+    import { health } from "./factory.tnt"
+    return health
+}
+server 0 { GET /health -> factory() }
+new_server()
+"#,
+    );
+    let reply = send(addr, "GET", "/health", &[]);
+    assert_eq!(reply.status, 200, "{}", server.stderr());
+    assert!(reply.body.contains("factory-ready"));
+}
+
+#[test]
 fn development_reload_replaces_server_block_handler_body() {
     let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
     let addr = server.ready();
