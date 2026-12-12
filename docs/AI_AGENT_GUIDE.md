@@ -4017,7 +4017,8 @@ if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 | `req.params` | Map | Route parameters (e.g. `req.params["id"]` for `/users/{id}`) |
 | `req.query_params` | Map | Query string parameters (e.g. `?page=2`) |
 | `req.headers` | Map | Request headers (lowercase keys) |
-| `req.body` | String | Raw request body |
+| `req.body` | String | Body as text, empty on file routes |
+| `req.body_file` | Map | Only on file routes. Contains `path`, `size` in bytes and lowercase hex `sha256` |
 | `req.json` | Map \| None | Parsed JSON body (if Content-Type is JSON) |
 | `req.form` | Map \| None | Parsed form body (if Content-Type is form) |
 | `req.ip` | String | Legacy client IP: first `X-Forwarded-For` hop, which any client can spoof. Do not use for limits or auth. |
@@ -4026,7 +4027,43 @@ if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 | `req.id` | String | Unique request ID |
 | `req.context` | Map | Middleware-injected context |
 
-Request bodies are limited to 10MB. Set `NTNT_MAX_BODY_SIZE` (bytes, or a `KB`, `MB` or `GB` suffix, e.g. `1MB`) to change the limit, no higher than the largest body the app needs. A larger request never reaches middleware or the handler: `ntnt run` answers `413` with `{"error":"payload_too_large","max_body_size":<bytes>,"message":"..."}`.
+### Request limits and binary uploads
+
+`ntnt run` and `ntnt test` default to 10MB per request. Set `NTNT_MAX_BODY_SIZE` to change the default. A route can raise or lower it with `max_body`, even when reading text. Use a byte count or a size such as `"512KB"`, `"64MB"` or `"2GB"` (multiples of 1024).
+
+```ntnt
+import { get_env } from "std/env"
+import { rename } from "std/fs"
+import { json, status, text } from "std/http/server"
+
+post("/notes", fn(req: Request) { return text(req.body) }, map { "max_body": 4096 })
+
+put("/original", fn(req: Request) {
+    let part = req.body_file
+    // Check authorization and choose a trusted destination before keeping the file.
+    if is_err(rename(part["path"], "private/" + req.id)) {
+        return status(500, "Could not store upload")
+    }
+    return json(map { "size": part["size"], "sha256": part["sha256"] })
+}, map { "body": "file", "max_body": get_env("UPLOAD_PART_LIMIT") ?? "64MB" })
+```
+
+Send the original bytes as the request body. The server writes them to a private file (0600 on Unix) and computes SHA-256 as they arrive. A multipart request stores the whole envelope. Both `req.body` and `req.body_bytes` stay empty. Set `NTNT_UPLOAD_DIR` to an existing writable directory on the same filesystem as the destination for `rename()`. It defaults to the system temp directory. Keep both directories outside public static mounts.
+
+The built-in rate limiter runs first. Middleware and the handler run after the file is complete. Returning without moving it discards the upload. Aborted uploads and storage failures skip middleware and the handler and remove partial files. An oversized body gets 413. With `Content-Length` and `Expect: 100-continue`, the client can get that refusal before sending any data. Allow enough time in `NTNT_TIMEOUT` for the upload.
+
+In a route file, export `body` or `max_body` for every method, or use a suffix like `body_put` and `max_body_put` for one method. Method settings take precedence independently. Restart after changing these options.
+
+```ntnt
+// routes/check.tnt
+import { json } from "std/http/server"
+export let max_body = "4KB"
+export let body_put = "file"
+export let max_body_put = "64MB"
+export fn put(req: Request) {
+    return json(map { "sha256": req.body_file["sha256"] })
+}
+```
 
 ### Response Helpers
 

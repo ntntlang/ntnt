@@ -37,7 +37,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// A serializable HTTP request that can be sent across thread boundaries
+/// A completed upload. Dropping the last reference removes the original
+/// temporary path. A file moved by the handler survives at its new name.
+#[derive(Debug)]
+pub struct BodyFile {
+    pub path: tempfile::TempPath,
+    pub size: i64,
+    pub sha256: String,
+}
+
+/// An HTTP request that can be sent across thread boundaries
 #[derive(Debug, Clone)]
 pub struct BridgeRequest {
     /// HTTP method (GET, POST, etc.)
@@ -58,6 +67,8 @@ pub struct BridgeRequest {
     pub body: String,
     /// Raw request body bytes for binary-safe handlers such as multipart uploads
     pub body_bytes: Vec<u8>,
+    /// Present only on routes with `body: "file"`.
+    pub body_file: Option<Arc<BodyFile>>,
     /// Unique request ID
     pub id: String,
     /// Client IP address after application/proxy header handling
@@ -98,6 +109,19 @@ impl BridgeRequest {
         map.insert("url".to_string(), Value::String(self.url));
         map.insert("query".to_string(), Value::String(self.query));
         map.insert("body".to_string(), Value::String(self.body));
+        if let Some(file) = self.body_file {
+            map.insert(
+                "body_file".into(),
+                Value::Map(HashMap::from([
+                    (
+                        "path".into(),
+                        Value::String(file.path.to_string_lossy().into_owned()),
+                    ),
+                    ("size".into(), Value::Int(file.size)),
+                    ("sha256".into(), Value::String(file.sha256.clone())),
+                ])),
+            );
+        }
         let exposed_body_bytes = if is_multipart_request(&self.headers) {
             Value::byte_array(self.body_bytes)
         } else {
@@ -358,6 +382,7 @@ mod tests {
                 .collect(),
             body: "{}".to_string(),
             body_bytes: vec![1, 2, 3],
+            body_file: None,
             id: "req-json".to_string(),
             ip: "203.0.113.99".to_string(),
             peer_ip: "127.0.0.1".to_string(),
@@ -366,6 +391,7 @@ mod tests {
         };
 
         let value = req.to_value();
+        assert!(matches!(&value, Value::Map(map) if !map.contains_key("body_file")));
         match value {
             Value::Map(map) => match map.get("body_bytes") {
                 Some(Value::Array(bytes)) => assert!(bytes.is_empty()),
@@ -415,6 +441,7 @@ mod tests {
                 .collect(),
             body: "".to_string(),
             body_bytes: Vec::new(),
+            body_file: None,
             id: "req-123".to_string(),
             ip: "203.0.113.99".to_string(),
             peer_ip: "127.0.0.1".to_string(),
@@ -548,6 +575,7 @@ mod tests {
             headers: HashMap::new(),
             body: "".to_string(),
             body_bytes: Vec::new(),
+            body_file: None,
             id: "1".to_string(),
             ip: "203.0.113.99".to_string(),
             peer_ip: "127.0.0.1".to_string(),

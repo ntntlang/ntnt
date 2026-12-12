@@ -29,7 +29,7 @@ Environment variables that control NTNT runtime behavior. Host security policy (
 | `NTNT_DB_POOL_SIZE` | `any positive integer` | 5 | Maximum number of connections per shared PostgreSQL database pool. Each worker keeps its own process-local pools keyed by connection string, so total connections = num_workers × num_databases × pool_size. Repeated connect(url) calls within a worker reuse the same shared pool. For multi-worker production deployments with multiple databases, keep this low (2-5) to avoid exhausting PostgreSQL max_connections. |
 | `NTNT_ENV` | `development`, `production`, `prod` | development (when unset) | Controls runtime mode. Production mode disables hot-reload for better performance. `load_env` warns once per process when a `.env` file changes this value from the value in the environment that starts ntnt, naming both values; an unset or matching host value stays quiet. |
 | `NTNT_LINT_MODE` | `default`, `warn`, `strict` | default | Controls lint strictness for type annotations. `default`: only check annotated code. `warn`: also warn about missing annotations (non-fatal). `strict`: missing annotations are errors. CLI flags (`--strict`, `--warn-untyped`) override this. |
-| `NTNT_MAX_BODY_SIZE` | size: bytes, or a number with a KB, MB or GB suffix | 10MB | Largest request body the HTTP server accepts. Suffixes are multiples of 1024. Under `ntnt run`, a larger request gets `413` with `{"error":"payload_too_large","max_body_size":<bytes>,"message":"..."}` before middleware or the handler runs, and the server logs a `[WARN]` line that names this setting. For a refused body of up to twice the limit, the server normally lets the client finish sending and discards the body before returning `413`. If `NTNT_TIMEOUT` expires during that read, the server stops waiting; the client may see a timeout or a closed connection instead of `413`. A larger one is refused without reading the rest, and a client that only reads after it has sent everything may see the connection close instead of the `413`. A client that declares a length over the limit and sends `Expect: 100-continue` gets the `413` before it uploads anything. A value that is not a size in that form (`64MiB`, `1.5GB`), or is too large to count in bytes, is ignored and the default applies. Set it in the environment or with `load_env` before `listen()`. A body is held in memory while its request is handled, so set the limit no higher than the largest body the application needs. |
+| `NTNT_MAX_BODY_SIZE` | size: bytes, or a number with a KB, MB or GB suffix | 10MB | Default request body limit for `ntnt run` and `ntnt test`. Suffixes are multiples of 1024. Set it before `listen()`. Invalid or overflowing environment values fall back to 10MB. A route can raise or lower the limit with `max_body`, including on buffered routes. Invalid route limits fail registration. Excess bodies get `413` with `{"error":"payload_too_large","max_body_size":<bytes>,"message":"..."}` before middleware or the handler runs. With `body: "file"` or an explicit limit, the server refuses an oversized Content-Length before reading and stops an undeclared body at the first excess chunk. Ordinary buffered routes can drain and discard up to twice the limit before responding. A timeout or a connection closed while the client is sending may prevent it from seeing the response. Use `Expect: 100-continue` with Content-Length to receive an early refusal on any route. |
 | `NTNT_MAX_RECURSION` | integer | 256 | Maximum recursion depth for function calls. Prevents stack overflow from runaway recursion. |
 | `NTNT_NETMON_ENABLE` | `1`, `true`, `yes`, `on` | unset (disabled — std/netmon protocol calls rejected) | Explicitly enables std/netmon protocol calls for the process. This gate is required for public and private targets. Private/internal targets additionally require NTNT_NET_ALLOW_PRIVATE=1 and per-call allow_private: true. |
 | `NTNT_NET_ALLOW_PRIVATE` | `1`, `true`, `yes` | unset (disabled — private targets blocked) | Process-level opt-in for `std/net` probes (`ping`, `tcp_connect`, `reachable`, `port_scan`, `tls_info`, `traceroute`) and `std/netmon` protocol calls against private/internal targets. Each call must also pass `allow_private: true`; std/netmon independently requires `NTNT_NETMON_ENABLE=1`. Special-purpose targets such as cloud metadata, multicast, broadcast, unspecified, and documentation ranges remain blocked. This is separate from `NTNT_ALLOW_PRIVATE_IPS`, which only applies to `fetch()`. |
@@ -53,6 +53,7 @@ Environment variables that control NTNT runtime behavior. Host security policy (
 | `NTNT_TIMEOUT` | integer (seconds) | 30 | Request timeout for HTTP server in seconds. Also bounds how long async-server graceful shutdown waits for in-flight connections after SIGTERM/Ctrl+C before closing them. |
 | `NTNT_TRUSTED_PROXIES` | `comma-separated CIDRs or addresses, IPv4 and IPv6` | unset (no proxy is trusted; req.client_ip is the TCP peer) | Proxies whose client IP header is believed when computing `req.client_ip`. Behind Cloudflare Tunnel or Docker, trust the tunnel/Docker network CIDR (e.g. `172.18.0.0/16`). No provider IP lists are built in. List only proxies you operate: each must set or overwrite the client IP header itself. IPv4-mapped networks (`::ffff:10.0.0.0/104`) are accepted. Parsed once at `listen()`; an invalid entry (bad address, prefix out of range, host bits set) fails startup. `req.ip` is unchanged. |
 | `NTNT_TYPE_MODE` | `strict`, `warn`, `forgiving` | warn | Controls runtime behavior for type mismatches. `strict`: type mismatches crash (fail-closed, recommended for auth/payments). `warn`: log `[WARN]` and continue (default). `forgiving`: silent degradation (pre-v0.4 behavior). See [Type Safety Modes](#type-safety-modes). |
+| `NTNT_UPLOAD_DIR` | directory path | system temporary directory | Existing writable directory for routes using `body: "file"`. Each request gets a new private file (0600 on Unix). Use a trusted directory outside public static mounts on the same filesystem as the final destination so `rename()` can keep the file. The server removes the temporary path after handling, on cancellation and on upload errors. A storage failure returns 500 before middleware or the handler runs. |
 | `NTNT_WORKER_GROUP` | nonempty string | default | Stable worker group within a canonical project. CLI --worker-group and embedded worker_group options win. Different groups have different default endpoints; an explicit socket path overrides group-based path selection. Explicit groups are unsupported on Windows. |
 
 ### Examples
@@ -76,7 +77,7 @@ NTNT_ENV=production ntnt run server.tnt
 # Controls lint strictness for type annotations
 NTNT_LINT_MODE=strict ntnt lint server.tnt
 
-# Largest request body the HTTP server accepts
+# Default request body limit for `ntnt run` and `ntnt test`
 NTNT_MAX_BODY_SIZE=1MB ntnt run server.tnt
 
 # Maximum recursion depth for function calls
@@ -147,6 +148,9 @@ NTNT_TRUSTED_PROXIES=172.18.0.0/16 NTNT_CLIENT_IP_HEADER=CF-Connecting-IP ntnt r
 
 # Controls runtime behavior for type mismatches
 NTNT_TYPE_MODE=strict ntnt run server.tnt
+
+# Existing writable directory for routes using `body: "file"`
+NTNT_UPLOAD_DIR=/srv/app/incoming ntnt run server.tnt
 
 # Stable worker group within a canonical project
 NTNT_WORKER_GROUP=emails ntnt worker app.tnt
@@ -262,7 +266,8 @@ Built-in HTTP server runtime behavior. Global listen(port, options?) supports li
 
 | Property | Description |
 |----------|-------------|
-| `req.body` | Raw request body string |
+| `req.body` | Request body as text, empty for file uploads |
+| `req.body_file` | Only for `body: "file"`. Map containing `path` (temporary filename), `size` (bytes) and `sha256` (lowercase hex). Move the file with `rename()` before returning to keep it. |
 | `req.headers` | Request headers map |
 | `req.id` | Server-generated request ID. Read a caller-supplied X-Request-ID separately from req.headers. |
 | `req.ip` | Client IP address (supports X-Forwarded-For) |
@@ -273,7 +278,7 @@ Built-in HTTP server runtime behavior. Global listen(port, options?) supports li
 
 ### Defaults
 
-- **max_body_size:** 10MB (override with NTNT_MAX_BODY_SIZE)
+- **max_body_size:** 10MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)
 - **port:** 8080 (convention, set in listen() call)
 - **timeout:** 30 seconds (override with NTNT_TIMEOUT or --timeout)
 
@@ -295,7 +300,7 @@ Convention-based routing from directory structure
 
 ### Handler Functions
 
-Export functions named after HTTP methods
+Export functions named after HTTP methods. Use `export let body = "file"` and `export let max_body = "64MB"` for the whole file. Each option also accepts a method suffix, such as `body_put` or `max_body_post`. Restart the listener after changing these exports.
 
 **Supported methods:** `get`, `post`, `put`, `delete`, `patch`, `head`, `options`
 

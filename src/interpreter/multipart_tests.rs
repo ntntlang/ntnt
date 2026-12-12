@@ -38,6 +38,7 @@ post("/upload", fn(req) {
         .into(),
         body: String::from_utf8_lossy(bytes).into_owned(),
         body_bytes: bytes.to_vec(),
+        body_file: None,
         id: "upload".into(),
         ip: "127.0.0.1".into(),
         peer_ip: "127.0.0.1".into(),

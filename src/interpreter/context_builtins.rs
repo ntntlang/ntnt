@@ -148,31 +148,13 @@ fn register_route(interp: &mut Interpreter, method: &str, args: &[Value]) -> Res
     // Capability (HttpServer) is enforced by the call gate before this runs.
     match &args[0] {
         Value::String(pattern) if pattern.starts_with('/') => {
-            // Optional route options: map { "rate": "5/minute" | "off" } (#294).
-            // Validate everything before changing any state.
-            let mut rate: Option<String> = None;
+            // Validate all options before publishing any part of this route.
+            let mut options = RouteOptions::default();
             match args.get(2) {
                 None | Some(Value::Unit) => {}
                 Some(Value::Map(opts)) => {
                     for (key, value) in opts {
-                        match (key.as_str(), value) {
-                            ("rate", Value::String(r)) => {
-                                crate::stdlib::rate_limit::RouteRate::parse(r).map_err(|e| {
-                                    IntentError::runtime_error(format!("{method} {pattern}: {e} (or \"off\")"))
-                                })?;
-                                rate = Some(r.clone());
-                            }
-                            ("rate", _) => {
-                                return Err(IntentError::type_error(
-                                    "route option `rate` must be a string like \"5/minute\" or \"off\"".to_string(),
-                                ))
-                            }
-                            (other, _) => {
-                                return Err(IntentError::type_error(format!(
-                                    "unknown route option `{other}` (supported: rate)"
-                                )))
-                            }
-                        }
+                        options.set(key, value, &format!("{method} {pattern}"))?;
                     }
                 }
                 Some(_) => {
@@ -182,15 +164,16 @@ fn register_route(interp: &mut Interpreter, method: &str, args: &[Value]) -> Res
                     )))
                 }
             }
-            if let Some(r) = rate {
-                interp.server_state.set_route_rate(method, pattern, &r)?;
+            if let Some(rate) = options.rate {
+                interp.server_state.set_parsed_route_rate(method, pattern, rate);
             }
-            interp.server_state.add_route_with_source(
+            interp.server_state.add_route_with_body(
                 method,
                 pattern,
                 args[1].clone(),
                 interp.current_file.clone(),
                 interp.imported_files.clone(),
+                options.body,
             );
             Ok(Value::Unit)
         }

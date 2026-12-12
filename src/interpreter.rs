@@ -1021,6 +1021,7 @@ mod serve_wait_tests {
                 headers: HashMap::new(),
                 body: String::new(),
                 body_bytes: Vec::new(),
+                body_file: None,
                 id: "lost-wakeup".into(),
                 ip: "127.0.0.1".into(),
                 peer_ip: "127.0.0.1".into(),
@@ -4721,13 +4722,15 @@ impl Interpreter {
         );
 
         // @ntnt get
-        // @signature get(pattern: String, handler: Function) -> Unit
+        // @signature get(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
         // Registers a GET route handler.
         //
         // The pattern can include path parameters using {param} syntax.
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also post, put, delete, patch, listen
         // @since v0.1.0
@@ -4744,17 +4747,20 @@ impl Interpreter {
         );
 
         // @ntnt post
-        // @signature post(pattern: String, handler: Function) -> Unit
+        // @signature post(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
         // Registers a POST route handler.
         //
         // The pattern can include path parameters using {param} syntax.
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users")
         // @param handler A function(req: Request) -> Response
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, put, delete, patch, listen
         // @since v0.1.0
         // @example post("/users", fn(req) { return json(map { "created": true }) }) => Unit ~ "Register user creation route"
+        // @example post("/notes", fn(req) { return text(req.body) }, map { "max_body": "4KB" }) => Unit ~ "Limit a buffered body"
         self.environment.borrow_mut().define(
             "post".to_string(),
             Value::ContextFunction {
@@ -4767,17 +4773,28 @@ impl Interpreter {
         );
 
         // @ntnt put
-        // @signature put(pattern: String, handler: Function) -> Unit
+        // @signature put(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
         // Registers a PUT route handler.
         //
         // The pattern can include path parameters using {param} syntax.
         // The handler function receives a Request and must return a Response.
+        //
+        // With `body: "file"`, the server writes the raw bytes to `NTNT_UPLOAD_DIR`
+        // (the system temp directory by default) and computes SHA-256 as they arrive.
+        // Middleware and the handler receive `req.body_file` with `path`, `size` in bytes
+        // and lowercase hex `sha256`. Both `req.body` and `req.body_bytes` are empty.
+        // Use `rename` from `std/fs` on the same filesystem to keep the upload.
+        // The server removes the temporary path after the handler returns.
+        // File-based routes can export `body` and `max_body` or `body_put` and `max_body_put`.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty).
+        // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, post, delete, patch, listen
         // @since v0.1.0
         // @example put("/users/{id}", fn(req) { return json(map { "updated": true }) }) => Unit ~ "Register user update route"
+        // @example put("/check", fn(req) { return json(map { "sha256": req.body_file["sha256"] }) }, map { "body": "file", "max_body": "64MB" }) => Unit ~ "Hash a binary upload and discard it"
         self.environment.borrow_mut().define(
             "put".to_string(),
             Value::ContextFunction {
@@ -4790,13 +4807,15 @@ impl Interpreter {
         );
 
         // @ntnt delete
-        // @signature delete(pattern: String, handler: Function) -> Unit
+        // @signature delete(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
         // Registers a DELETE route handler.
         //
         // The pattern can include path parameters using {param} syntax.
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, post, put, patch, listen
         // @since v0.1.0
@@ -4813,13 +4832,15 @@ impl Interpreter {
         );
 
         // @ntnt patch
-        // @signature patch(pattern: String, handler: Function) -> Unit
+        // @signature patch(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
         // Registers a PATCH route handler.
         //
         // The pattern can include path parameters using {param} syntax.
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, post, put, delete, listen
         // @since v0.1.0
@@ -5865,7 +5886,7 @@ impl Interpreter {
         let routes = self.discover_routes(&base_dir, &base_dir, &lib_modules)?;
 
         // Register all discovered routes with source info for hot-reload
-        for (method, pattern, handler, file, imports, rate) in &routes {
+        for (method, pattern, handler, file, imports, options) in &routes {
             // The first registration of a (method, pattern) serves requests,
             // so only its rate applies; a duplicate file's rate is ignored.
             let first = !self
@@ -5874,10 +5895,10 @@ impl Interpreter {
                 .iter()
                 .any(|(r, _, _)| r.method == *method && r.pattern == *pattern);
             if first {
-                if let Some(r) = rate {
+                if let Some(r) = options.rate {
                     self.server_state
                         .route_rates
-                        .insert((method.clone(), pattern.clone()), *r);
+                        .insert((method.clone(), pattern.clone()), r);
                 }
             } else {
                 eprintln!(
@@ -5885,12 +5906,13 @@ impl Interpreter {
                     method, pattern, file
                 );
             }
-            self.server_state.add_route_with_source(
+            self.server_state.add_route_with_body(
                 method,
                 pattern,
                 handler.clone(),
                 Some(file.clone()),
                 imports.clone(),
+                options.body,
             );
             let import_count = imports.len();
             if import_count > 0 {
@@ -6025,10 +6047,8 @@ impl Interpreter {
     }
 
     /// Process a single route file and extract HTTP method handlers.
-    /// Returns one `DiscoveredRoute` per handler: (method, pattern, handler,
-    /// file_path, imported_files, parsed per-route rate).
-    /// Fails when an exported `rate` or `rate_<method>` is invalid, not a
-    /// string, or names an unknown method; interpreter state is restored first.
+    /// Validate all exported options, restoring interpreter state before
+    /// reporting any errors. Each handler inherits the file-wide defaults.
     fn process_route_file(
         &mut self,
         file_path: &std::path::Path,
@@ -6090,33 +6110,20 @@ impl Interpreter {
         // Capture imports made by this route file
         let route_imports = std::mem::take(&mut self.imported_files);
 
-        // Find exported HTTP method handlers
-        let http_methods = ["get", "post", "put", "delete", "patch", "head", "options"];
-
-        // `export let rate = "5/minute"` applies to every method in the file;
-        // `export let rate_post = ...` overrides one method; "off" exempts (#294).
-        // Only explicitly exported names count, so a lib module or ordinary
-        // binding called `rate` is not mistaken for a declaration.
-        let declared = exported_route_rate_names(ast);
-        let rates = {
-            let env = self.environment.borrow();
-            route_rate_exports(&env.values, &declared, &file_path.display().to_string())
-        };
-
         let env = self.environment.borrow();
-        if let Ok((file_rate, method_rates)) = &rates {
-            for method in http_methods {
+        let options = route_option_exports(ast, &env.values, &file_path.display().to_string());
+        if let Ok(options) = &options {
+            for method in ROUTE_METHODS {
                 if let Some(handler) = env.values.get(method) {
                     if matches!(handler, Value::Function { .. }) {
                         let http_method = method.to_uppercase();
-                        let rate = method_rates.get(method).or(file_rate.as_ref()).copied();
                         routes.push((
                             http_method,
                             url_pattern.clone(),
                             handler.clone(),
                             file_path.to_string_lossy().to_string(),
                             route_imports.clone(),
-                            rate,
+                            options[method],
                         ));
                     }
                 }
@@ -6129,7 +6136,7 @@ impl Interpreter {
         self.current_file = previous_file;
         self.imported_files = previous_imports;
 
-        rates?;
+        options?;
 
         Ok(routes)
     }
@@ -6194,9 +6201,8 @@ impl Interpreter {
         let method_name = method.to_lowercase();
         let env = self.environment.borrow();
         let handler = env.values.get(&method_name).cloned();
-        // Rate exports are applied at discovery; a changed rate needs a restart.
-        let declared = exported_route_rate_names(ast);
-        let rates = route_rate_exports(&env.values, &declared, file_path);
+        // Request options are applied before the interpreter can reload a handler.
+        let options = route_option_exports(ast, &env.values, file_path);
         drop(env);
 
         // Restore environment and imports
@@ -6204,30 +6210,27 @@ impl Interpreter {
         self.current_file = previous_file;
         self.imported_files = previous_imports;
 
-        // An invalid or non-string rate is reported, not silently treated as absent.
-        let (file_rate, method_rates) = rates?;
-        let reloaded = method_rates
-            .get(&method_name)
-            .or(file_rate.as_ref())
-            .copied();
+        let reloaded = options?[method_name.as_str()];
         let upper = method.to_uppercase();
-        let patterns: Vec<_> = self
-            .server_state
-            .routes
-            .iter()
-            .filter(|(r, _, src)| r.method == upper && src.file_path.as_deref() == Some(file_path))
-            .map(|(r, _, _)| r.pattern.clone())
-            .collect();
-        for pattern in patterns {
+        for (route, _, source) in &self.server_state.routes {
+            if route.method != upper || source.file_path.as_deref() != Some(file_path) {
+                continue;
+            }
             let current = self
                 .server_state
                 .route_rates
-                .get(&(upper.clone(), pattern.clone()))
+                .get(&(upper.clone(), route.pattern.clone()))
                 .copied();
-            if current != reloaded {
+            if current != reloaded.rate {
                 eprintln!(
                     "[hot-reload] {} {}: rate limit change takes effect after restart",
-                    upper, pattern
+                    upper, route.pattern
+                );
+            }
+            if route.body != reloaded.body {
+                eprintln!(
+                    "[hot-reload] {} {}: body option changes take effect after restart",
+                    upper, route.pattern
                 );
             }
         }
@@ -10917,7 +10920,9 @@ impl Interpreter {
                 full_request.params.insert(k, v);
             }
 
-            // Convert to NTNT Value
+            // The NTNT map holds only the path. Keep its owner through middleware,
+            // the handler and on_error, even if the HTTP caller times out.
+            let _body_file = full_request.body_file.clone();
             let req_value = full_request.into_value();
 
             // The auth guard exempts std/auth's public routes by the handler
@@ -12312,31 +12317,83 @@ mod source_provenance_tests;
 #[cfg(test)]
 mod frame_restore_tests;
 
-/// (method, pattern, handler, file, imports, per-route rate) from discovery.
+/// (method, pattern, handler, file, imports, options) from discovery.
 type DiscoveredRoute = (
     String,
     String,
     Value,
     String,
     HashMap<String, std::time::SystemTime>,
-    Option<crate::stdlib::rate_limit::RouteRate>,
+    RouteOptions,
 );
 
-/// Names of explicitly exported route rate declarations in a route file:
-/// `export let rate = ...`, `export let rate_<method> = ...`, or `export { rate }`.
-fn exported_route_rate_names(ast: &Program) -> std::collections::HashSet<String> {
-    let is_rate = |n: &str| n == "rate" || n.starts_with("rate_");
+const ROUTE_METHODS: [&str; 7] = ["get", "post", "put", "delete", "patch", "head", "options"];
+const ROUTE_OPTIONS: [&str; 3] = ["rate", "body", "max_body"];
+
+#[derive(Clone, Copy, Default)]
+struct RouteOptions {
+    rate: Option<crate::stdlib::rate_limit::RouteRate>,
+    body: crate::stdlib::http_server::RouteBody,
+}
+
+impl RouteOptions {
+    /// Shared validation for evaluated options, including computed limits.
+    fn set(&mut self, key: &str, value: &Value, context: &str) -> Result<()> {
+        match (key, value) {
+            ("rate", Value::String(r)) => {
+                self.rate = Some(crate::stdlib::rate_limit::RouteRate::parse(r).map_err(|e| {
+                    IntentError::runtime_error(format!("{context}: {e} (or \"off\")"))
+                })?);
+            }
+            ("rate", _) => {
+                return Err(IntentError::type_error(format!(
+                    "{context}: route option `rate` must be a string like \"5/minute\" or \"off\""
+                )))
+            }
+            ("body", Value::String(mode)) if mode == "file" => self.body.file = true,
+            ("body", _) => {
+                return Err(IntentError::type_error(format!(
+                    "{context}: route option `body` must be \"file\""
+                )))
+            }
+            ("max_body", value) => {
+                let bytes = match value {
+                    Value::String(s) => crate::stdlib::http_server::parse_size(s),
+                    Value::Int(n) => usize::try_from(*n).ok(),
+                    _ => None,
+                };
+                self.body.max_body = Some(bytes.ok_or_else(|| IntentError::type_error(format!(
+                    "{context}: route option `max_body` must be a non-negative byte count or a size like \"64MB\" (KB, MB or GB)"
+                )))?);
+            }
+            (other, _) => {
+                return Err(IntentError::type_error(format!(
+                    "{context}: unknown route option `{other}` (supported: rate, body, max_body)"
+                )))
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Only explicit exports declare options, including destructuring and `export { body }`.
+fn exported_route_option_names(ast: &Program) -> std::collections::BTreeSet<String> {
+    let is_option = |n: &str| {
+        ROUTE_OPTIONS
+            .iter()
+            .any(|key| n == *key || n.strip_prefix(key).is_some_and(|s| s.starts_with('_')))
+    };
     fn unwrap(stmt: &Statement) -> &Statement {
         match stmt {
             Statement::Located { stmt, .. } => unwrap(stmt),
             other => other,
         }
     }
-    let mut names = std::collections::HashSet::new();
+    let mut names = std::collections::BTreeSet::new();
     for stmt in &ast.statements {
         if let Statement::Export { items, statement } = unwrap(stmt) {
             for item in items {
-                if is_rate(item) {
+                if is_option(item) {
                     names.insert(item.clone());
                 }
             }
@@ -12348,7 +12405,7 @@ fn exported_route_rate_names(ast: &Program) -> std::collections::HashSet<String>
                         None => bound.push(name.clone()),
                     }
                     for n in bound {
-                        if is_rate(&n) {
+                        if is_option(&n) {
                             names.insert(n);
                         }
                     }
@@ -12388,51 +12445,41 @@ fn pattern_binding_names(pattern: &Pattern, out: &mut Vec<String>) {
     }
 }
 
-/// Parse every declared route rate (file-wide and per method), so an invalid
-/// file-wide rate fails even when each method overrides it.
-#[allow(clippy::type_complexity)]
-fn route_rate_exports(
+/// Validate file defaults even if every handler overrides them, then apply
+/// each method's overrides independently.
+fn route_option_exports(
+    ast: &Program,
     values: &HashMap<String, Value>,
-    declared: &std::collections::HashSet<String>,
     file: &str,
-) -> Result<(
-    Option<crate::stdlib::rate_limit::RouteRate>,
-    HashMap<String, crate::stdlib::rate_limit::RouteRate>,
-)> {
-    use crate::stdlib::rate_limit::RouteRate;
-    let parse = |name: &str| -> Result<Option<RouteRate>> {
-        if !declared.contains(name) {
-            return Ok(None);
-        }
-        match values.get(name) {
-            Some(Value::String(r)) => RouteRate::parse(r).map(Some).map_err(|e| {
-                IntentError::runtime_error(format!("{file}: `{name}`: {e} (or \"off\")"))
-            }),
-            _ => Err(IntentError::runtime_error(format!(
-                "{file}: `{name}` must be a string like \"5/minute\" or \"off\""
-            ))),
-        }
-    };
-    let file_rate = parse("rate")?;
-    let mut per_method = HashMap::new();
-    let mut names: Vec<&String> = declared.iter().filter(|n| n.as_str() != "rate").collect();
-    names.sort();
-    for name in names {
-        let method = &name["rate_".len()..];
-        if !["get", "post", "put", "delete", "patch", "head", "options"].contains(&method) {
-            return Err(IntentError::runtime_error(format!(
-                "{file}: `{name}` is not a route rate (use rate or rate_<method>)"
-            )));
-        }
-        if let Some(r) = parse(name)? {
-            per_method.insert(method.to_string(), r);
+) -> Result<HashMap<&'static str, RouteOptions>> {
+    let mut names = exported_route_option_names(ast);
+    let mut defaults = RouteOptions::default();
+    for key in ROUTE_OPTIONS {
+        if names.remove(key) {
+            defaults.set(key, values.get(key).unwrap_or(&Value::Unit), file)?;
         }
     }
-    Ok((file_rate, per_method))
+    let mut options: HashMap<_, _> = ROUTE_METHODS.into_iter().map(|m| (m, defaults)).collect();
+    for name in names {
+        let (key, method) = name
+            .rsplit_once('_')
+            .expect("file-wide option names were removed");
+        let Some(target) = options.get_mut(method) else {
+            return Err(IntentError::runtime_error(format!(
+                "{file}: `{name}` is not a route option (use <option>_<method>)"
+            )));
+        };
+        target.set(
+            key,
+            values.get(&name).unwrap_or(&Value::Unit),
+            &format!("{file}: `{name}`"),
+        )?;
+    }
+    Ok(options)
 }
 
 #[cfg(test)]
-mod route_rate_export_tests {
+mod route_option_export_tests {
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
@@ -12442,76 +12489,98 @@ mod route_rate_export_tests {
         Parser::new(tokens).parse().unwrap()
     }
 
-    fn vals(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect()
-    }
-
     #[test]
-    fn only_explicit_exports_are_rate_declarations() {
+    fn only_explicit_exports_apply_and_methods_override_independently() {
         let ast = parse(
-            "let rate = 5\nexport let rate_post = \"2/minute\"\nexport fn post(req) { return 1 }\n",
+            r#"
+            let rate = 5
+            let body = "ignored"
+            export let rate_post = "2/minute"
+            export let body_put = "file"
+            let max_body = "1KB"
+            export { max_body }
+            export let max_body_post = 0
+        "#,
         );
-        let names = exported_route_rate_names(&ast);
-        assert!(names.contains("rate_post"));
-        assert!(
-            !names.contains("rate"),
-            "non-exported binding (or a lib module) is not a declaration"
-        );
-        let s = |t: &str| Value::String(t.to_string());
-        // A lib module named `rate` is a Struct value: ignored because not exported.
-        let lib = Value::Struct {
-            name: "lib:rate".into(),
-            fields: HashMap::new(),
-        };
-        let (file, per) = route_rate_exports(
-            &vals(&[("rate", lib), ("rate_post", s("2/minute"))]),
-            &names,
-            "f",
-        )
-        .unwrap();
-        assert!(file.is_none());
-        assert!(per.contains_key("post"));
+        let values = HashMap::from([
+            (
+                "rate".into(),
+                Value::Struct {
+                    name: "lib:rate".into(),
+                    fields: HashMap::new(),
+                },
+            ),
+            ("body".into(), Value::String("ignored".into())),
+            ("rate_post".into(), Value::String("2/minute".into())),
+            ("body_put".into(), Value::String("file".into())),
+            ("max_body".into(), Value::String("1KB".into())),
+            ("max_body_post".into(), Value::Int(0)),
+        ]);
+        let options = route_option_exports(&ast, &values, "f").unwrap();
+        assert!(options["get"].rate.is_none());
+        assert!(options["post"].rate.is_some());
+        assert!(!options["post"].body.file);
+        assert_eq!(options["post"].body.max_body, Some(0));
+        assert!(options["put"].body.file);
+        assert_eq!(options["put"].body.max_body, Some(1024));
     }
 
     #[test]
-    fn destructured_exports_are_rate_declarations() {
+    fn destructured_exports_are_route_declarations() {
         let ast = parse("export let { rate } = map { \"rate\": \"2/minute\" }\n");
-        assert!(exported_route_rate_names(&ast).contains("rate"));
-        let ast = parse("export let [rate_get, other] = [\"1/minute\", 2]\n");
-        assert!(exported_route_rate_names(&ast).contains("rate_get"));
+        assert!(exported_route_option_names(&ast).contains("rate"));
+        let ast = parse("export let [rate_get, body] = [\"1/minute\", \"file\"]\n");
+        let names = exported_route_option_names(&ast);
+        assert!(names.contains("rate_get") && names.contains("body"));
     }
 
     #[test]
-    fn invalid_file_rate_fails_even_when_overridden() {
-        let ast = parse("export let rate = \"lots\"\nexport let rate_post = \"2/minute\"\n");
-        let names = exported_route_rate_names(&ast);
-        let s = |t: &str| Value::String(t.to_string());
-        let err = route_rate_exports(
-            &vals(&[("rate", s("lots")), ("rate_post", s("2/minute"))]),
-            &names,
-            "f",
-        );
-        assert!(err.is_err());
+    fn invalid_options_fail_even_when_overridden() {
+        for (key, invalid) in [
+            ("rate", Value::String("lots".into())),
+            ("rate", Value::Int(5)),
+            ("rate_fetch", Value::String("1/minute".into())),
+            ("body", Value::String("disk".into())),
+            ("body_fetch", Value::String("file".into())),
+            ("max_body", Value::Int(-1)),
+            ("max_body", Value::String("18446744073709551615GB".into())),
+            ("max_body_get", Value::String("1.5MB".into())),
+            ("max_body_fetch", Value::Int(5)),
+        ] {
+            let ast = parse(&format!("export let {key} = 5\nexport let rate_post = \"2/minute\"\nexport let max_body_post = 10\n"));
+            let values = HashMap::from([
+                (key.into(), invalid),
+                ("rate_post".into(), Value::String("2/minute".into())),
+                ("max_body_post".into(), Value::Int(10)),
+            ]);
+            assert!(route_option_exports(&ast, &values, "f").is_err(), "{key}");
+        }
     }
 
     #[test]
-    fn non_string_and_unknown_rate_exports_fail() {
-        let ast = parse("export let rate = 5\n");
-        let names = exported_route_rate_names(&ast);
-        assert!(route_rate_exports(&vals(&[("rate", Value::Int(5))]), &names, "f").is_err());
-        let ast = parse("export let rate_fetch = \"1/minute\"\n");
-        let names = exported_route_rate_names(&ast);
-        assert!(route_rate_exports(
-            &vals(&[("rate_fetch", Value::String("1/minute".into()))]),
-            &names,
-            "f"
-        )
-        .is_err());
-        let ast = parse("let rate = \"x\"\nexport { rate }\n");
-        assert!(exported_route_rate_names(&ast).contains("rate"));
+    fn file_body_applies_to_every_method() {
+        let ast = parse("export let body = \"file\"\nexport let max_body = \"1GB\"\n");
+        let values = HashMap::from([
+            ("body".into(), Value::String("file".into())),
+            ("max_body".into(), Value::String("1GB".into())),
+        ]);
+        for options in route_option_exports(&ast, &values, "f").unwrap().values() {
+            assert!(options.body.file);
+            assert_eq!(options.body.max_body, Some(1024 * 1024 * 1024));
+        }
+    }
+
+    #[test]
+    fn invalid_inline_options_leave_no_partial_registration() {
+        let mut interpreter = Interpreter::new();
+        for option in [r#""body": true"#, r#""max_body": -1"#, r#""unknown": 5"#] {
+            let src = format!(
+                r#"post("/bad", fn(req: Request) {{ return req }}, map {{ "rate": "off", {option} }})"#
+            );
+            assert!(interpreter.eval(&parse(&src)).is_err());
+            assert!(interpreter.server_state.routes.is_empty());
+            assert!(interpreter.server_state.route_rates.is_empty());
+        }
     }
 
     #[test]
@@ -16858,6 +16927,7 @@ if true { outer(); new_server() }
                 headers: HashMap::new(),
                 body: String::new(),
                 body_bytes: Vec::new(),
+                body_file: None,
                 id: path.into(),
                 ip: "127.0.0.1".into(),
                 peer_ip: "127.0.0.1".into(),
@@ -17132,6 +17202,7 @@ listen(0)
                     headers: HashMap::new(),
                     body: String::new(),
                     body_bytes: Vec::new(),
+                    body_file: None,
                     id: path.into(),
                     ip: "127.0.0.1".into(),
                     peer_ip: "127.0.0.1".into(),
