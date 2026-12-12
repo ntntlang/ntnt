@@ -22,7 +22,7 @@ fn check_call(source: &str, call: &str, outcome: &str, json: bool) -> Output {
     if json {
         cmd.arg("--json");
     }
-    cmd.output().unwrap()
+    cmd.bounded_output()
 }
 
 #[test]
@@ -229,8 +229,7 @@ fn run_suite(path: &std::path::Path, args: &[&str]) -> Output {
         .args(["intent", "check"])
         .arg(path)
         .args(args)
-        .output()
-        .unwrap()
+        .bounded_output()
 }
 
 #[path = "support/bounded_output.rs"]
@@ -341,6 +340,65 @@ fn native_failure_does_not_publish_bindings_or_runtime_data() {
                 if kind == "assertion" {
                     assert_eq!(report["native_failures"][0]["step"], 2);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn component_and_legacy_native_reports_omit_private_data() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("helpers.tnt"),
+        r#"fn sample() { return "PRIVATE_ACTUAL" }"#,
+    )
+    .unwrap();
+    let suite = dir.path().join("library.intent");
+    for (legacy, spec) in [
+        (
+            false,
+            r#"Component: Native
+  id: component.native
+  Inherent Behavior:
+    → result is "PRIVATE_COMPONENT"
+  Scenario: Selected helper
+    When exercising the helper
+    → result is true
+"#,
+        ),
+        (
+            true,
+            r#"Feature: Legacy
+  id: feature.legacy
+  test:
+    - request: FUNCTION_CALL helpers.tnt::sample
+      assert:
+        - body contains "PRIVATE_EXPECTED"
+"#,
+        ),
+    ] {
+        std::fs::write(&suite, format!("# Native\n\n## Glossary\n\n| Term | Means |\n|------|-------|\n| exercising the helper | call: sample(), source: helpers.tnt |\n| unused | call: sample(\"PRIVATE_BINDING\"), source: helpers.tnt |\n\n{spec}")).unwrap();
+        for arg in ["--json", "-vv"] {
+            let output = run_suite(&suite, &[arg]);
+            assert_eq!(output.status.code(), Some(1));
+            if arg == "--json" {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(
+                    report["failed_assertions"].as_u64().unwrap() > 0,
+                    "{report}"
+                );
+                if legacy {
+                    assert_eq!(report["features"][0]["tests"][0]["method"], "FUNCTION_CALL");
+                } else {
+                    assert_eq!(
+                        report["native_failures"][0]["kind"], "predicate",
+                        "{report}"
+                    );
+                }
+            }
+            for stream in [&output.stdout, &output.stderr] {
+                let rendered = String::from_utf8_lossy(stream);
+                assert!(!rendered.contains("PRIVATE_"), "{rendered}");
             }
         }
     }
@@ -523,8 +581,7 @@ fn native_clean_environment_and_failure_cleanup() {
             .arg("--json")
             .env("DATABASE_URL", "must-not-inherit")
             .env("NTNT_PROCESS_ENABLE", "1")
-            .output()
-            .unwrap();
+            .bounded_output();
         assert_eq!(
             output.status.success(),
             ending == "assert(true)",

@@ -194,6 +194,15 @@ impl LiveTestResults {
     // The legacy verbose and JSON views also contain expanded rows, raw call
     // bindings and assertion messages. Sanitize the shared CLI result once.
     pub(super) fn omit_native_data(&mut self, intent: &IntentFile) {
+        let mut has_native = false;
+        for feature in &mut self.features {
+            for test in &mut feature.tests {
+                if test.method == "FUNCTION_CALL" {
+                    has_native = true;
+                    test.omit_native_data();
+                }
+            }
+        }
         for scenario in self
             .features
             .iter_mut()
@@ -213,7 +222,7 @@ impl LiveTestResults {
             if !native {
                 continue;
             }
-            self.glossary = None;
+            has_native = true;
             scenario.when_clause = "native call".into();
             scenario.outcomes.clear();
             scenario.given_clause = None;
@@ -225,13 +234,28 @@ impl LiveTestResults {
             if let Some(name) = &test.scenario_name {
                 scenario.name.clone_from(name);
             }
-            test.path = "native".into();
-            for assertion in test.assertions.iter_mut().chain(&mut test.preconditions) {
-                if !(assertion.passed && assertion.assertion_text == "native assertions pass") {
-                    assertion.message = None;
-                }
-                assertion.assertion_text = "native check".into();
+            test.omit_native_data();
+        }
+        if has_native {
+            // A feature can also pull predicates from another component.
+            self.glossary = None;
+            for component in &mut self.components {
+                component.inherent_behavior.clear();
             }
+        }
+    }
+}
+
+impl LiveTestResult {
+    fn omit_native_data(&mut self) {
+        self.path = "native".into();
+        for assertion in self.assertions.iter_mut().chain(&mut self.preconditions) {
+            if !(assertion.passed && assertion.assertion_text == "native assertions pass") {
+                assertion.message = None;
+            }
+            assertion.assertion_text = "native check".into();
+            assertion.resolution_trace = None;
+            assertion.checks.clear();
         }
     }
 }
