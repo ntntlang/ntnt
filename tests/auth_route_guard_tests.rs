@@ -745,8 +745,8 @@ fn make_handler() {
     import { health } from "./handlers.tnt"
     return health
 }
-server 0 { GET /health -> make_handler() }
-new_server()
+fn boot() { server 0 { GET /health -> make_handler() } }
+if true { boot(); new_server() }
 export fn after_shutdown() { true }
 "#,
     )

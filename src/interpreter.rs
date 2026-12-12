@@ -6308,6 +6308,10 @@ impl Interpreter {
     /// may run while an error unwinds; an error one of them raises is
     /// dropped and must not replace the unwinding error's trace.
     fn run_deferred_expressions(&mut self, pending: Vec<Expression>) {
+        // These scopes are still live on the primary, blocked in the listener.
+        if self.block_replay == BlockReplay::Complete {
+            return;
+        }
         let unwinding = std::mem::take(&mut self.error_trace);
         for deferred_expr in pending.into_iter().rev() {
             let _ = self.eval_expression(&deferred_expr);
@@ -10311,6 +10315,12 @@ impl Interpreter {
         self.run_deferred_above(deferred_base);
 
         let result = body_outcome?;
+        // A replay stop belongs to the whole setup, not just this function.
+        // Propagate it to callers without running postconditions for a return
+        // that never occurred on the primary.
+        if self.block_replay == BlockReplay::Complete {
+            return Ok(Value::Return(Box::new(Value::Unit)));
+        }
 
         // Store result for postcondition evaluation
         self.current_result = Some(result.clone());
@@ -12507,9 +12517,6 @@ impl Interpreter {
     ) -> Result<Value> {
         use crate::ast::ServerDirective;
 
-        // A server block is a server start like listen: fingerprint it in
-        // every mode so realtime workers compare the same setup point.
-        self.record_listen_source();
         if self.execution_mode != ExecutionMode::Normal && self.block_replay != BlockReplay::Pending
         {
             return Ok(Value::Unit);
@@ -12572,6 +12579,9 @@ impl Interpreter {
             self.eval_server_group(group, "")?;
         }
 
+        // Both primary and secondary fingerprints include imports made by
+        // handler factories; taking the snapshot on block entry misses them.
+        self.record_listen_source();
         if self.execution_mode != ExecutionMode::Normal {
             self.block_replay = BlockReplay::Complete;
             // Use normal statement unwinding for a block inside an if or loop.
@@ -12675,13 +12685,6 @@ impl Interpreter {
 
     /// Start the HTTP server (delegates to existing mechanism)
     fn start_http_server(&mut self, port: u16) -> Result<Value> {
-        self.record_listen_source();
-        // Check execution mode
-        if self.execution_mode == ExecutionMode::HotReload {
-            // In hot-reload mode, skip re-binding the port
-            return Ok(Value::Unit);
-        }
-
         // Use sync server for test mode (intent check), async for production
         if self.test_mode.is_some() {
             self.run_http_server(port, crate::stdlib::http_server::ListenOptions::default())
@@ -17197,14 +17200,16 @@ c")
             r#"
 fn guard(req) { if req.path == "/guard" { return text("guarded") } return req }
 fn health(req) { text("ready") }
-if true {
+fn boot() {
+    defer new_server()
     server 0 {
         middleware [guard]
         GET /health -> health
         GET /guard -> health
     }
-    new_server()
 }
+fn outer() { boot(); new_server() }
+if true { outer(); new_server() }
 "#,
         )
         .unwrap();
