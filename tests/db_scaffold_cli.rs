@@ -749,6 +749,86 @@ connection_secret = "ANALYTICS_DATABASE_FILE"
     );
 }
 
+/// #449: each database numbers its own migrations from 0001, so with several
+/// databases `ntnt db new` names the review file after the database. The names
+/// differ, each is one portable file name, and each printed command runs as
+/// printed.
+#[test]
+fn new_suggests_a_distinct_review_file_for_each_database() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("app-migrations")).unwrap();
+    std::fs::create_dir(root.path().join("analytics-migrations")).unwrap();
+    std::fs::write(
+        root.path().join("ntnt.toml"),
+        r#"
+[databases.app]
+engine = "sqlite"
+schema = "main"
+migrations_dir = "app-migrations"
+[databases.app.targets.development]
+connection_secret = "APP_DATABASE_FILE"
+
+[databases.analytics]
+engine = "sqlite"
+schema = "main"
+migrations_dir = "analytics-migrations"
+[databases.analytics.targets.development]
+connection_secret = "ANALYTICS_DATABASE_FILE"
+
+[secrets.APP_DATABASE_FILE]
+[secrets.ANALYTICS_DATABASE_FILE]
+"#,
+    )
+    .unwrap();
+    let mut names = Vec::new();
+    for database in ["app", "analytics"] {
+        let output = db(root.path())
+            .args(["new", "events", "--database", database])
+            .bounded_output();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{database}: {stdout}");
+        let printed = commands(&stdout);
+        assert_eq!(printed.len(), 1, "{database}: {stdout}");
+        let command = printed[0].replace("<target>", "development");
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let out = words[words.iter().position(|word| *word == "--out").unwrap() + 1];
+        assert_eq!(
+            out.rsplit_once('.').map(|(_, extension)| extension),
+            Some("json"),
+            "{command}"
+        );
+        assert_eq!(
+            Path::new(out).components().count(),
+            1,
+            "{command}: --out must be one file name"
+        );
+        // Runs as printed: the database selection and --out are valid, and only
+        // the unset target secret stops it. The failure report is then saved
+        // under that name, so the name is writable and was free beforehand.
+        assert!(
+            !root.path().join(out).exists(),
+            "{command}: --out already exists"
+        );
+        let run = db(root.path())
+            .args(&words[2..])
+            .arg("--json")
+            .env_remove("APP_DATABASE_FILE")
+            .env_remove("ANALYTICS_DATABASE_FILE")
+            .bounded_output();
+        assert_eq!(
+            report(&run)["diagnostics"][0]["code"],
+            "DB_SECRET",
+            "{command}"
+        );
+        assert!(root.path().join(out).is_file(), "{command}");
+        names.push(out.to_owned());
+    }
+    assert_eq!(
+        names,
+        ["review-app-0001.json", "review-analytics-0001.json"]
+    );
+}
+
 /// Every command init prints for a manifest path that needs shell quoting runs as
 /// printed in a POSIX shell, through migrate, and `new` prints the same plan command.
 #[cfg(unix)]

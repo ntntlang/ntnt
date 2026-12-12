@@ -1014,20 +1014,26 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
         ),
     };
     let executes = execution_plan.is_some();
+    // A refused flag combination must not trigger I/O on an unrelated --against file.
+    let refused = refused_flag(command, &options);
     // Capture a review artifact before database I/O; never reopen it later.
-    let prior = options.against.as_ref().map(|p| {
-        inventory::file_bytes(inventory::Input::Plan(p, "--against")).and_then(|b| {
-            serde_json::from_slice::<serde_json::Value>(&b).map_err(|_| {
-                let shown = inventory::shown_os(p.as_os_str());
-                let mut d = Diagnostic::new(
-                    "DB_PLAN_INVALID",
-                    &format!("--against file {shown}: not a saved plan (invalid JSON)."),
-                );
-                d.source = Some(shown);
-                d
+    let prior = if refused.is_some() {
+        None
+    } else {
+        options.against.as_ref().map(|p| {
+            inventory::file_bytes(inventory::Input::Plan(p, "--against")).and_then(|b| {
+                serde_json::from_slice::<serde_json::Value>(&b).map_err(|_| {
+                    let shown = inventory::shown_os(p.as_os_str());
+                    let mut d = Diagnostic::new(
+                        "DB_PLAN_INVALID",
+                        &format!("--against file {shown}: not a saved plan (invalid JSON)."),
+                    );
+                    d.source = Some(shown);
+                    d
+                })
             })
         })
-    });
+    };
     let inputs = inventory::CapturedInputs::load(
         &options.manifest,
         &options.target,
@@ -1070,8 +1076,8 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
             if options.json { " --json" } else { "" },
         );
         let work = inputs.and_then(|inputs| {
-            if let Some(refused) = refused_flag(command, &options) {
-                return Err(refused);
+            if let Some(refused) = &refused {
+                return Err(refused.clone());
             }
             if let Some(d) = refused_output.clone() {
                 return Err(d);
@@ -1123,8 +1129,8 @@ pub fn run(args: DbArgs) -> anyhow::Result<()> {
     } else {
         inputs
             .and_then(|inputs| {
-                if let Some(refused) = refused_flag(command, &options) {
-                    return Err(refused);
+                if let Some(refused) = &refused {
+                    return Err(refused.clone());
                 }
                 if let Some(d) = refused_output.clone() {
                     return Err(d);
