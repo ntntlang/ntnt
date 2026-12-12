@@ -1337,8 +1337,8 @@ pub struct Interpreter {
     /// Tracks which export names each lib file injected (source_key -> set of names)
     /// Used to undefine stale bindings when a lib file is deleted or its exports change.
     lib_injected_names: HashMap<String, std::collections::HashSet<String>>,
-    /// Tracked middleware files for hot-reload (file_path -> mtime)
-    middleware_files: HashMap<String, std::time::SystemTime>,
+    /// Middleware and route modules whose setup registers more than method exports.
+    discovery_files: HashMap<String, std::time::SystemTime>,
     /// Tracked routes directory mtimes for detecting new/deleted files (dir_path -> mtime)
     routes_dir_mtimes: HashMap<String, std::time::SystemTime>,
     /// Jobs directory path for hot-reload directory watching
@@ -1633,7 +1633,7 @@ impl Interpreter {
             libs_flat_directories: Vec::new(),
             libs_flat_files: std::collections::HashSet::new(),
             lib_injected_names: HashMap::new(),
-            middleware_files: HashMap::new(),
+            discovery_files: HashMap::new(),
             routes_dir_mtimes: HashMap::new(),
             jobs_dir: None,
             jobs_dir_mtimes: HashMap::new(),
@@ -2886,7 +2886,7 @@ impl Interpreter {
         self.main_source_reload_incomplete = true;
         self.server_state.clear();
         self.routes_dir_mtimes.clear();
-        self.middleware_files.clear();
+        self.discovery_files.clear();
         // Keep the previous callbacks for already-open connections if the reload fails.
         let previous_ws_endpoints = std::mem::take(&mut self.ws_endpoints);
 
@@ -3140,37 +3140,15 @@ impl Interpreter {
         true
     }
 
-    /// Check if any middleware file has changed, and reload if so.
-    /// Returns true if middleware was reloaded (triggers full route re-discovery).
-    fn check_and_reload_middleware(&mut self) -> bool {
-        if !self.server_state.hot_reload || self.middleware_files.is_empty() {
-            return false;
-        }
-
-        // Check if any middleware file has changed
-        let mut changed_file: Option<String> = None;
-        for (file_path, cached_mtime) in &self.middleware_files {
-            if let Ok(metadata) = std::fs::metadata(file_path) {
-                if let Ok(current_mtime) = metadata.modified() {
-                    if current_mtime > *cached_mtime {
-                        changed_file = Some(file_path.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        let changed_file = match changed_file {
-            Some(f) => f,
-            None => return false,
-        };
-
-        println!(
-            "\n[hot-reload] {} changed, reloading middleware...",
-            changed_file
-        );
-
-        self.rediscover_file_routes()
+    fn watch_discovery_file(&mut self, path: &std::path::Path) -> Result<()> {
+        let mtime = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map_err(|error| {
+                IntentError::runtime_error(format!("Cannot inspect {}: {error}", path.display()))
+            })?;
+        self.discovery_files
+            .insert(path.to_string_lossy().into_owned(), mtime);
+        Ok(())
     }
 
     fn rediscover_file_routes(&mut self) -> bool {
@@ -3178,7 +3156,7 @@ impl Interpreter {
             return false;
         }
         let previous = Rc::new(self.server_state.clone());
-        let middleware = std::mem::take(&mut self.middleware_files);
+        let watched = std::mem::take(&mut self.discovery_files);
         let directories = std::mem::take(&mut self.routes_dir_mtimes);
         let libs = self.lib_modules.clone();
         let modules = self.loaded_modules.clone();
@@ -3197,7 +3175,7 @@ impl Interpreter {
         if let Err(error) = result {
             eprintln!("[hot-reload] Error re-discovering routes: {error}");
             self.server_state = Rc::unwrap_or_clone(previous);
-            self.middleware_files = middleware;
+            self.discovery_files = watched;
             self.routes_dir_mtimes = directories;
             self.lib_modules = libs;
             self.loaded_modules = modules;
@@ -3296,12 +3274,22 @@ impl Interpreter {
         mtimes
     }
 
-    /// Check if the routes directory structure has changed (new/deleted files).
-    /// If so, clear routes and re-discover them.
-    /// Returns true if routes were reloaded.
-    fn check_and_reload_routes_dir(&mut self) -> bool {
+    /// Rebuild registrations as a unit when their directory, setup code,
+    /// or a dependency changes. A failed rebuild leaves the old table intact.
+    fn check_and_reload_routes_dir(&mut self, libs_changed: bool) -> bool {
         if !self.server_state.hot_reload || self.server_state.file_registrations.is_empty() {
             return false;
+        }
+        if (libs_changed && !self.discovery_files.is_empty())
+            || self.discovery_files.iter().any(|(path, cached)| {
+                std::fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .as_ref()
+                    != Some(cached)
+            })
+        {
+            return self.rediscover_file_routes();
         }
         let mut current = HashMap::new();
         let mut pending: Vec<_> = self.server_state.file_registrations.iter().collect();
@@ -5793,20 +5781,11 @@ impl Interpreter {
                 .filter(|p| p.extension().is_some_and(|ext| ext == "tnt"))
             {
                 // Never publish a partial chain when a middleware edit fails to load.
+                self.watch_discovery_file(&path)?;
                 let exports = self.load_module_exports(&path)?;
                 if let Some(handler) = exports.get("middleware").or_else(|| exports.get("handler"))
                 {
-                    let mtime = fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .map_err(|e| {
-                            IntentError::runtime_error(format!(
-                                "Cannot inspect middleware {}: {e}",
-                                path.display()
-                            ))
-                        })?;
                     self.server_state.add_middleware(handler.clone());
-                    self.middleware_files
-                        .insert(path.to_string_lossy().into_owned(), mtime);
                     println!("  Loaded middleware: {}", path.display());
                 }
             }
@@ -6048,6 +6027,9 @@ impl Interpreter {
             );
         }
 
+        // A module that registers extra handlers cannot be refreshed by
+        // replacing its exported method alone. Its old registrations must go.
+        let before = self.server_state.registration_counts();
         // Evaluate the module; restore interpreter state on every error path.
         if let Err(e) = self.eval_file_source(&parsed_source) {
             cycles::retire(std::mem::replace(&mut self.environment, previous_env));
@@ -6099,6 +6081,10 @@ impl Interpreter {
         self.imported_files = previous_imports;
 
         rates?;
+        if before != self.server_state.registration_counts() {
+            self.watch_discovery_file(file_path)?;
+            self.discovery_files.extend(route_imports);
+        }
 
         Ok(routes)
     }
@@ -10528,14 +10514,12 @@ impl Interpreter {
             // Hot-reload check: if any lib module changed, reload them
             let lib_modules_changed = self.check_and_reload_lib_modules();
 
-            // Hot-reload check: if routes directory changed (new/deleted files)
-            self.check_and_reload_routes_dir();
+            // Refresh file routes and middleware before dispatch.
+            let rebuilt = self.check_and_reload_routes_dir(lib_modules_changed);
+            let lib_modules_changed = lib_modules_changed && !rebuilt;
 
             // Hot-reload check: if jobs directory changed (new/deleted/modified job files)
             self.check_and_reload_jobs_dir();
-
-            // Hot-reload check: if middleware file content changed
-            self.check_and_reload_middleware();
 
             let method = request.method().to_string();
             let url = request.url().to_string();
@@ -10621,6 +10605,7 @@ impl Interpreter {
                 if let Some(file_path) = self
                     .server_state
                     .file_handler_to_reload(route_index, lib_modules_changed)
+                    .filter(|path| !self.discovery_files.contains_key(*path))
                     .map(str::to_owned)
                 {
                     // Re-parse and reload the handler
@@ -11156,8 +11141,9 @@ impl Interpreter {
                     // Hot-reload check: if any lib module changed, reload them
                     let lib_modules_changed = self.check_and_reload_lib_modules();
 
-                    // Hot-reload check: if routes directory changed (new/deleted files)
-                    if self.check_and_reload_routes_dir() {
+                    // Refresh file routes and middleware before dispatch.
+                    let rebuilt = self.check_and_reload_routes_dir(lib_modules_changed);
+                    if rebuilt {
                         sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
                         reloaded = true;
                     }
@@ -11165,11 +11151,6 @@ impl Interpreter {
                     // Hot-reload check: if jobs directory changed (new/deleted/modified job files)
                     self.check_and_reload_jobs_dir();
 
-                    // Hot-reload check: if middleware file content changed
-                    if self.check_and_reload_middleware() {
-                        sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
-                        reloaded = true;
-                    }
                     // Open WebSockets must not keep running callbacks against
                     // code that has changed underneath them.
                     if reloaded || lib_modules_changed {
@@ -11177,7 +11158,8 @@ impl Interpreter {
                     }
 
                     // Process the request and send response
-                    let bridge_response = self.process_request(request, lib_modules_changed);
+                    let bridge_response =
+                        self.process_request(request, lib_modules_changed && !rebuilt);
                     let _ = reply_tx.send(bridge_response);
                 }
                 ServeWork::Closed => {
@@ -11331,6 +11313,7 @@ impl Interpreter {
             if let Some(file_path) = self
                 .server_state
                 .file_handler_to_reload(route_index, lib_modules_changed)
+                .filter(|path| !self.discovery_files.contains_key(*path))
                 .map(str::to_owned)
             {
                 match self.reload_route_handler(&file_path, &method) {

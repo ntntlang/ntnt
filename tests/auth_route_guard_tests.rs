@@ -877,6 +877,41 @@ fn ntnt_test_serves_server_block_routes_and_404s_unknown_paths() {
 }
 
 #[test]
+fn typed_route_beats_a_broader_pattern_in_either_order() {
+    let typed = "GET /x/{id: Int}/k -> narrow";
+    let broad = "GET /x/{one}/{two} -> fallback";
+    for (first, second) in [(broad, typed), (typed, broad)] {
+        let app = format!(
+            r#"
+fn narrow(req) {{ text("narrow") }}
+fn fallback(req) {{ text("fallback") }}
+server 0 {{
+    {first}
+    {second}
+}}
+"#
+        );
+        let mut run = ntnt_test(
+            &app,
+            &["--get", "/x/abc/k", "--get", "/x/42/k", "--get", "/x/abc/y"],
+        );
+        let reported = reported_requests(&mut run);
+        assert_eq!(
+            statuses(&reported),
+            [
+                ("GET /x/abc/k", 400),
+                ("GET /x/42/k", 200),
+                ("GET /x/abc/y", 200)
+            ],
+            "first: {first}, stderr: {}",
+            run.stderr()
+        );
+        assert_eq!(reported[1].body.trim(), "narrow");
+        assert_eq!(reported[2].body.trim(), "fallback");
+    }
+}
+
+#[test]
 fn library_edit_does_not_replay_the_server_block_as_a_file_route() {
     let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
     let addr = server.ready();
@@ -1025,6 +1060,45 @@ server 0 {
     expect("/health", "ready");
     expect("/later", "later-v2");
     assert_eq!(send(addr, "GET", "/more", &[]).status, 404);
+}
+
+#[test]
+fn in_place_route_edit_replaces_module_registrations() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    std::fs::create_dir(dir.join("routes")).unwrap();
+    let page = dir.join("routes/page.tnt");
+    std::fs::create_dir(dir.join("lib")).unwrap();
+    let library = dir.join("lib/labels.tnt");
+    std::fs::write(&library, "export fn label() { return 1 }").unwrap();
+    let source = r#"
+get("/side", fn(req) { text("side-v1") })
+export fn get(req) { text("page-v1") }
+"#;
+    std::fs::write(&page, source).unwrap();
+    edit_app(
+        &dir.join("fixture.tnt"),
+        r#"
+routes("routes/")
+fn health(req) { text("ready") }
+server 0 { GET /health -> health }
+"#,
+    );
+    assert!(send(addr, "GET", "/side", &[]).body.contains("side-v1"));
+    edit_app(&library, "export fn label() { return 2 }");
+    assert!(send(addr, "GET", "/page", &[]).body.contains("page-v1"));
+    edit_app(
+        &page,
+        &source.replace("/side", "/renamed").replace("v1", "v2"),
+    );
+    assert_eq!(send(addr, "GET", "/side", &[]).status, 404);
+    assert!(send(addr, "GET", "/renamed", &[]).body.contains("side-v2"));
+    assert!(send(addr, "GET", "/page", &[]).body.contains("page-v2"));
+    edit_app(&page, r#"export fn get(req) { text("page-v3") }"#);
+    assert!(send(addr, "GET", "/page", &[]).body.contains("page-v3"));
+    assert_eq!(send(addr, "GET", "/renamed", &[]).status, 404);
+    assert_eq!(send(addr, "GET", "/health", &[]).status, 200);
 }
 
 #[test]

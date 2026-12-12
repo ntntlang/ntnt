@@ -2213,6 +2213,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typed_route_rate_beats_a_broader_untyped_match() {
+        let state = AsyncServerState::new();
+        let rate = crate::stdlib::rate_limit::RouteRate::parse("3/minute").unwrap();
+        state.register_route("GET", "/x/{one}/{two}", "broad").await;
+        state.register_route("GET", "/x/{one}/y", "untyped").await;
+        state
+            .register_route_with_rate("GET", "/x/{id: Int}/k", "typed", Some(rate))
+            .await;
+        for path in ["/x/42/k", "/x/abc/k"] {
+            let matched = state.find_route_with_rate("HEAD", path).await.unwrap();
+            assert_eq!(matched.handler_name, "typed");
+            assert_eq!(matched.rate, Some(rate));
+        }
+        // No typed route matches this shape. Existing registration order wins.
+        assert_eq!(
+            state.find_route("GET", "/x/abc/y").await.unwrap().0,
+            "broad"
+        );
+    }
+
+    #[tokio::test]
     async fn test_static_dir_registration() {
         let state = AsyncServerState::new();
         assert_eq!(state.static_dir_count().await, 0);

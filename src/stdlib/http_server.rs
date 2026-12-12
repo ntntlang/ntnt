@@ -955,6 +955,14 @@ impl ServerState {
         }
     }
 
+    pub(crate) fn registration_counts(&self) -> (usize, usize, usize) {
+        (
+            self.routes.len(),
+            self.middleware.len(),
+            self.file_registrations.len(),
+        )
+    }
+
     pub fn route_count(&self) -> usize {
         self.routes.len()
     }
@@ -1317,30 +1325,46 @@ pub fn canonical_route_path(path: &str) -> String {
     canonical
 }
 
-/// Both the async rate lookup and the interpreter must choose the same route.
-/// Keep registration order for ordinary matches and ties. A typed candidate
-/// must not reject a path owned by a more specific literal route.
+/// Dispatch and async rate lookup must agree even when type validation fails.
+/// Prefer more literal segments if any matching pattern is typed. Otherwise
+/// (and for ties), keep the first registration.
 pub(crate) fn prefer_literal_match<'a, T>(
     mut matches: impl Iterator<Item = (&'a str, T)>,
 ) -> Option<T> {
-    let (first, mut best) = matches.next()?;
-    let is_param = |s: &str| s.starts_with('{') && s.ends_with('}');
-    if !first.contains(':') || !route_path_segments(first).any(|s| is_param(s) && s.contains(':')) {
-        return Some(best);
-    }
-    let count_params = |pattern: &str| route_path_segments(pattern).filter(|s| is_param(s)).count();
-    let mut fewest = count_params(first);
-    for (pattern, candidate) in matches {
-        let params = count_params(pattern);
-        if params < fewest {
-            best = candidate;
-            fewest = params;
-            if fewest == 0 {
-                break;
+    fn shape(pattern: &str) -> (usize, bool) {
+        let mut params = 0;
+        let mut typed = false;
+        for segment in route_path_segments(pattern) {
+            if segment.starts_with('{') && segment.ends_with('}') {
+                params += 1;
+                typed |= segment.contains(':');
             }
         }
+        (params, typed)
     }
-    Some(best)
+
+    let (pattern, first) = matches.next()?;
+    let (mut fewest, mut typed) = shape(pattern);
+    if fewest == 0 {
+        return Some(first);
+    }
+    let mut more_specific = None;
+    for (pattern, candidate) in matches {
+        let (params, has_type) = shape(pattern);
+        typed |= has_type;
+        if params < fewest {
+            fewest = params;
+            more_specific = Some(candidate);
+        }
+        if typed && fewest == 0 {
+            break;
+        }
+    }
+    if typed {
+        more_specific.or(Some(first))
+    } else {
+        Some(first)
+    }
 }
 
 /// Match a URL path with type validation, returning detailed result
