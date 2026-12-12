@@ -1,0 +1,17 @@
+# Built-in rate limit demo
+# NTNT_RATE_LIMIT=on NTNT_RATE_LIMIT_HEADERS=all ntnt intent check server.tnt --intent builtin.intent
+# Run separately from server.intent: the outer limiter reports its own budget.
+
+## Glossary
+
+| Term | Means |
+|------|-------|
+| I send a message as {body} | POST /contact body {body} |
+| the route advertises its budget | header "ratelimit-limit" equals "5" |
+
+Feature: Built-in route rate limit
+  id: feature.route_limit
+  Scenario: The contact route overrides the default write limit
+    When I send a message as {"email": "fixture@example.test"}
+    → status 200
+    → the route advertises its budget

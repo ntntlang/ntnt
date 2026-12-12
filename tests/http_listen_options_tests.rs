@@ -275,6 +275,88 @@ listen(0)
 }
 
 #[test]
+fn test_client_accepts_many_short_response_headers() {
+    let headers = (0..128)
+        .map(|n| format!(r#""x-test-{n}": "v""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!("response_headers(map {{ {headers} }})\n{ROUTES}\nlisten(0)");
+    let mut app = fixture::Fixture::start(&source, &["test", "--port", "0", "--get", "/"], &[]);
+    assert!(app.wait().success(), "{} {}", app.stdout(), app.stderr());
+    assert!(app.stdout().contains("hello"));
+}
+
+#[test]
+fn test_client_and_live_server_agree_on_handler_contract_errors() {
+    let source = r#"import { text } from "std/http/server"
+fn checked(req) requires req.body != "" { text(req.body) }
+post("/", checked)
+listen(0, map { "fixture": true, "readiness": "json" })"#;
+    let mut live = fixture::Fixture::start(source, &["run"], &[]);
+    assert!(headers(&request(live.ready(), "/", "POST")).contains("500"));
+    let mut app = fixture::Fixture::start(source, &["test", "--port", "0", "--post", "/"], &[]);
+    assert!(!app.wait().success());
+    assert!(
+        app.stdout().contains("[RESPONSE] 500"),
+        "{} {}",
+        app.stdout(),
+        app.stderr()
+    );
+}
+
+#[test]
+fn test_cli_never_connects_to_another_listener_on_bind_failure() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    occupied.set_nonblocking(true).unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let mut app = fixture::Fixture::start(
+        &format!("{ROUTES}\nlisten(0)"),
+        &["test", "--port", &port, "--get", "/json"],
+        &[],
+    );
+    assert!(!app.wait().success());
+    assert!(
+        app.stdout().contains("0 passed, 1 failed"),
+        "{}",
+        app.stdout()
+    );
+    assert_eq!(
+        occupied.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn test_cli_finishes_on_static_only_and_on_a_response_limit_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("asset.txt"), "asset").unwrap();
+    let source = format!(
+        "serve_static(\"/assets\", {})\nlisten(0)",
+        serde_json::to_string(dir.path()).unwrap()
+    );
+    for (limit, pass) in [("5", true), ("4", false)] {
+        let mut app = fixture::Fixture::start(
+            &source,
+            &["test", "--port", "0", "--get", "/assets/asset.txt"],
+            &[("NTNT_MAX_RESPONSE_SIZE", limit)],
+        );
+        assert_eq!(
+            app.wait().success(),
+            pass,
+            "{} {}",
+            app.stdout(),
+            app.stderr()
+        );
+        assert_eq!(
+            app.stdout().lines().any(|s| s == "asset"),
+            pass,
+            "{}",
+            app.stdout()
+        );
+    }
+}
+
+#[test]
 fn test_cli_old_listen_and_options() {
     for listen in ["listen(0)","listen(0, map { \"fixture\": true, \"readiness\": \"json\", \"suppress_server_header\": true, \"suppress_cache_control\": true })"] {
         let mut child=fixture::Fixture::start(&format!("{ROUTES}\n{listen}"),&["test","--port","0","--get","/json"],&[]);

@@ -1,6 +1,6 @@
 # Unreleased
 
-`ntnt test` now exercises the same HTTP stack as `ntnt run`, with one interpreter worker and a loopback listener. Oversized requests return 413 instead of a generic 500. Rate limiting applies when enabled. Buffered requests decode HTTP framing and fail on truncated responses. Live streams and upgrades still require `ntnt run`. Rust embedders using the removed `tiny_http` adapters should use the async bridge or the test harness (#304).
+`ntnt test` now exercises the same HTTP stack as `ntnt run`, with one interpreter worker and a loopback listener. In `ntnt test`, oversized requests now return 413 instead of a generic 500, and an unhandled `requires` failure returns 500 rather than 400. Both match the existing live server. Rate limiting applies when enabled. Buffered requests decode HTTP framing and fail on truncated responses. Live streams and upgrades still require `ntnt run`. Rust embedders using the removed `tiny_http` adapters should use the async bridge or the test harness (#304).
 
 `ntnt lint` now flags invalid literal `enable_auth` options, presets and provider configurations at their source. Local-only `[]` remains valid. Computed values still go through the runtime checks (#225).
 

@@ -617,7 +617,7 @@ impl ResponseHeaders {
                 .try_insert(name.clone(), value.clone())
                 .map_err(|_| IntentError::type_error("response_headers(): too many headers"))?;
         }
-        // Keep the static contribution bounded before starting either transport.
+        // Keep the static contribution bounded before starting the listener.
         let bytes: usize = merged
             .iter()
             .map(|(key, value)| key.as_str().len() + value.len() + 4)
@@ -3705,6 +3705,67 @@ pub fn get_mime_type(path: &str) -> &'static str {
         // Catch-all
         _ => "application/octet-stream",
     }
+}
+
+/// Build a buffered response for Rust callers. Binary content is lossy UTF-8;
+/// the HTTP server streams files directly and does not use this helper.
+pub fn serve_static_file(file_path: &str) -> Result<Value> {
+    use std::fs;
+    use std::io::Read;
+
+    let path = std::path::Path::new(file_path);
+
+    // Check if file exists
+    if !path.exists() {
+        return Ok(create_error_response(404, "File not found"));
+    }
+
+    // Check if it's a file (not directory)
+    if !path.is_file() {
+        // If it's a directory, try index.html
+        let index_path = path.join("index.html");
+        if index_path.is_file() {
+            return serve_static_file(&index_path.to_string_lossy());
+        }
+        return Ok(create_error_response(404, "Not a file"));
+    }
+
+    // Get MIME type
+    let mime_type = get_mime_type(file_path);
+
+    // Read file content
+    let content = if mime_type.starts_with("text/")
+        || mime_type.contains("javascript")
+        || mime_type.contains("json")
+        || mime_type.contains("xml")
+        || mime_type.contains("yaml")
+    {
+        // Text files - read as string
+        fs::read_to_string(path)
+            .map_err(|e| IntentError::runtime_error(format!("Failed to read file: {}", e)))?
+    } else {
+        let mut file = fs::File::open(path)
+            .map_err(|e| IntentError::runtime_error(format!("Failed to open file: {}", e)))?;
+        let mut buffer = Vec::new();
+        file.read_to_end(&mut buffer)
+            .map_err(|e| IntentError::runtime_error(format!("Failed to read file: {}", e)))?;
+
+        String::from_utf8_lossy(&buffer).to_string()
+    };
+
+    let mut headers = HashMap::new();
+    headers.insert(
+        "content-type".to_string(),
+        Value::String(mime_type.to_string()),
+    );
+
+    // Add cache control based on file type
+    headers.insert(
+        "cache-control".to_string(),
+        Value::String(super::http_server_async::cache_control_for(file_path).to_string()),
+    );
+
+    Ok(create_response_value(200, headers, content))
 }
 
 #[cfg(test)]

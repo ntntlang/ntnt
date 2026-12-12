@@ -10492,49 +10492,7 @@ impl Interpreter {
         // Create async server state with registered routes
         let async_routes = Arc::new(AsyncServerState::new());
 
-        // Helper function to sync routes from interpreter to async state
-        fn sync_routes_to_async(
-            server_state: &crate::stdlib::http_server::ServerState,
-            async_routes: &AsyncServerState,
-            rt: &tokio::runtime::Runtime,
-        ) {
-            // Clear existing async routes
-            async_routes.clear_blocking(rt);
-
-            // Copy routes
-            for (route, _handler, _source) in &server_state.routes {
-                let rate = server_state
-                    .route_rates
-                    .get(&(route.method.clone(), route.pattern.clone()))
-                    .copied();
-                async_routes.register_route_with_rate_blocking(
-                    rt,
-                    &route.method,
-                    &route.pattern,
-                    "handler",
-                    rate,
-                );
-            }
-
-            // Copy static directories
-            for mount in &server_state.static_dirs {
-                async_routes.register_static_dir_blocking(
-                    rt,
-                    &mount.prefix,
-                    &mount.directory,
-                    mount.extensions.clone(),
-                );
-            }
-        }
-
-        // Create the async runtime for route registration and hot-reload sync
-        let sync_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| IntentError::runtime_error(format!("Failed to create runtime: {}", e)))?;
-
-        // Initial route sync from interpreter to async state
-        sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
+        async_routes.replace_from(&self.server_state);
 
         // Create interpreter handle for async handlers
         let interpreter_handle = Arc::new(InterpreterHandle::new(tx));
@@ -10588,11 +10546,14 @@ impl Interpreter {
         // Existing buffered-only apps keep listener-first startup. Realtime
         // registration (or an explicit realtime map for lazy bus creation)
         // requires every secondary interpreter to initialize before binding.
-        let realtime_startup = options.realtime_configured
-            || crate::stdlib::realtime::has_live_buses()
-            || crate::stdlib::websocket::has_endpoints();
-        // WebSocket callbacks share the HTTP workers through one bounded queue.
-        let callback_rx = crate::stdlib::websocket::has_endpoints().then(|| {
+        // Buffered tests have no secondary interpreters or upgrades. They
+        // must not replace a live listener's process-wide callback queue.
+        let live_endpoints = test.is_none() && crate::stdlib::websocket::has_endpoints();
+        let realtime_startup = test.is_none()
+            && (options.realtime_configured
+                || crate::stdlib::realtime::has_live_buses()
+                || live_endpoints);
+        let callback_rx = live_endpoints.then(|| {
             let (tx, rx) = crate::stdlib::websocket::callback_channel();
             crate::stdlib::websocket::install_callbacks(tx);
             crate::stdlib::websocket::reset_callback_slots();
@@ -10715,7 +10676,7 @@ impl Interpreter {
                     let mut reloaded = false;
                     if self.check_and_reload_main_source() {
                         // Routes changed - sync to async state
-                        sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
+                        async_routes.replace_from(&self.server_state);
                         reloaded = true;
                     }
                     if self.main_source_reload_incomplete {
@@ -10731,7 +10692,7 @@ impl Interpreter {
 
                     // Hot-reload check: if routes directory changed (new/deleted files)
                     if self.check_and_reload_routes_dir() {
-                        sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
+                        async_routes.replace_from(&self.server_state);
                         reloaded = true;
                     }
 
@@ -10740,12 +10701,12 @@ impl Interpreter {
 
                     // Hot-reload check: if middleware file content changed
                     if self.check_and_reload_middleware() {
-                        sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
+                        async_routes.replace_from(&self.server_state);
                         reloaded = true;
                     }
                     // Open WebSockets must not keep running callbacks against
                     // code that has changed underneath them.
-                    if reloaded || lib_modules_changed {
+                    if (reloaded || lib_modules_changed) && self.test_mode.is_none() {
                         self.code_generation = crate::stdlib::websocket::code_reloaded();
                     }
 

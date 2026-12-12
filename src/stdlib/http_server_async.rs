@@ -128,6 +128,26 @@ pub struct RouteInfo {
     pub route_id: Arc<str>,
 }
 
+impl RouteInfo {
+    fn new(
+        method: &str,
+        pattern: &str,
+        handler_name: &str,
+        rate: Option<crate::stdlib::rate_limit::RouteRate>,
+    ) -> Self {
+        Self {
+            route: Route {
+                method: method.to_owned(),
+                pattern: pattern.to_owned(),
+                segments: parse_route_pattern(pattern),
+            },
+            handler_name: handler_name.to_owned(),
+            rate,
+            route_id: Arc::from(format!("{method} {pattern}")),
+        }
+    }
+}
+
 /// A matched dynamic route.
 #[derive(Debug, Clone)]
 pub struct RouteMatch {
@@ -163,6 +183,43 @@ impl AsyncServerState {
         }
     }
 
+    /// Publish the interpreter's route metadata at startup or after a reload.
+    /// Never enter a second runtime on a Tokio caller's thread. Only owned
+    /// routing data can cross threads, not the interpreter's handler values.
+    pub(crate) fn replace_from(&self, state: &super::http_server::ServerState) {
+        let routes = state
+            .routes
+            .iter()
+            .map(|(route, _, _)| {
+                let rate = state
+                    .route_rates
+                    .get(&(route.method.clone(), route.pattern.clone()))
+                    .copied();
+                RouteInfo::new(&route.method, &route.pattern, "handler", rate)
+            })
+            .collect();
+        let mounts = state
+            .static_dirs
+            .iter()
+            .map(|mount| StaticDir {
+                url_prefix: mount.prefix.clone(),
+                fs_path: mount.directory.clone(),
+                extensions: mount.extensions.clone(),
+            })
+            .collect();
+        let publish = move || {
+            *self.routes.blocking_write() = routes;
+            *self.static_dirs.blocking_write() = mounts;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope.spawn(publish);
+            });
+        } else {
+            publish();
+        }
+    }
+
     /// Register a route pattern
     pub async fn register_route(&self, method: &str, pattern: &str, handler_name: &str) {
         self.register_route_with_rate(method, pattern, handler_name, None)
@@ -177,20 +234,8 @@ impl AsyncServerState {
         handler_name: &str,
         rate: Option<crate::stdlib::rate_limit::RouteRate>,
     ) {
-        let route = Route {
-            method: method.to_string(),
-            pattern: pattern.to_string(),
-            segments: parse_route_pattern(pattern),
-        };
-        let route_id: Arc<str> = Arc::from(format!("{method} {pattern}"));
-        let info = RouteInfo {
-            route,
-            handler_name: handler_name.to_string(),
-            rate,
-            route_id,
-        };
-        let mut routes = self.routes.write().await;
-        routes.push(info);
+        let info = RouteInfo::new(method, pattern, handler_name, rate);
+        self.routes.write().await.push(info);
     }
 
     /// Register a static directory

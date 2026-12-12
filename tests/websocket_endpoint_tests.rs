@@ -653,31 +653,16 @@ async fn stale_development_worker_never_mixes_old_and_new_code() {
 
 #[test]
 fn ntnt_test_reports_websocket_as_unsupported() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = dir.path().join("app.tnt");
-    std::fs::write(
-        &app,
-        r#"
+    let source = r#"
 import { ws_endpoint, websocket } from "std/http/server"
 let echo = ws_endpoint("echo", fn(conn, message, state) { state })
 get("/ws", fn(req) { websocket(echo) })
 listen(8080)
-"#,
-    )
-    .unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
-        .args(["test"])
-        .arg(&app)
-        .args(["--get", "/ws", "--port", "18197"])
-        .env_remove("NTNT_ENV")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("501"),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+"#;
+    let mut app = fixture::Fixture::start(source, &["test", "--get", "/ws", "--port", "0"], &[]);
+    assert!(!app.wait().success());
+    let stdout = app.stdout();
+    assert!(stdout.contains("501"), "{stdout}{}", app.stderr());
     assert!(
         stdout.contains("websocket() requires the async HTTP server"),
         "{stdout}"

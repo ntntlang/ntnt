@@ -1355,8 +1355,8 @@ Use contracts to specify function behavior - they become automatic validation in
 
 ```ntnt
 // In HTTP routes:
-// - Failed requires → 400 Bad Request
-// - Failed ensures → 500 Internal Server Error
+// - Unhandled contract failures return 500. For a client error,
+//   validate the request explicitly and return a 400 response.
 
 fn create_user(req)
     requires len(req.body) > 0
@@ -4223,7 +4223,7 @@ error[E005]
 
 ### Contract Violations in HTTP Routes
 
-`requires` failure → 400 Bad Request. `ensures` failure → 500 Internal Server Error.
+Unhandled `requires` and `ensures` failures return 500 in both `ntnt run` and `ntnt test`. Return 400 explicitly for a client input error, or use an `on_error` handler.
 
 ### Intent Check Failures
 

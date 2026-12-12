@@ -63,7 +63,11 @@ async fn send(
     let stream = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(|_| "Connection failed")?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    // Hyper defaults to 100 headers. Even a 16 KiB registration of short
+    // response defaults can exceed that, before runtime headers are added.
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_headers(4096)
+        .handshake(TokioIo::new(stream))
         .await
         .map_err(|_| "HTTP handshake failed")?;
     let _driver = tokio::spawn(connection);
