@@ -801,7 +801,7 @@ fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) 
             // contention that callers retry, not a generic storage failure.
             let shared = wait_for_lock(&SQLITE_KV_REGISTRY)?
                 .get(&(*id as u64))
-                .cloned()
+                .map(|entry| Arc::clone(&entry.store))
                 .ok_or_else(|| conditional::error(()))?;
             let mut guard = match shared.try_lock() {
                 Ok(guard) => guard,

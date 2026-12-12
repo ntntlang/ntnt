@@ -9597,13 +9597,14 @@ stringify_pretty(map { "a": 1 })  // Pretty-printed with newlines and indentatio
 Key-value store with SQLite and Redis/Valkey backends
 
 ```ntnt
-import { open, get, get_int } from "std/kv"
+import { open, close, with_store } from "std/kv"
 ```
 
 ### Functions
 
 | Function | Description |
 |----------|-------------|
+| [`close`](#close) | Release an open store. Persistent data is not deleted. All copies of the handle become invalid. Already acquired operations may finish before the connection is released. No operation is retried. |
 | [`decr`](#decr) | Atomically decrement an integer value by 1. |
 | [`decr_by`](#decr_by) | Atomically decrement an integer value by amount. |
 | [`del`](#del) | Delete a key from the KV store. |
@@ -9618,10 +9619,40 @@ import { open, get, get_int } from "std/kv"
 | [`incr`](#incr) | Atomically increment an integer value by 1. |
 | [`incr_by`](#incr_by) | Atomically increment an integer value by amount. |
 | [`list`](#list) | List keys in the KV store, optionally filtered by prefix. |
-| [`open`](#open) | Open a KV store connection. |
+| [`open`](#open) | Open a KV store connection. Reuse it or call close() when finished; dropping the handle alone does not release the connection. |
 | [`set`](#set) | Set a key-value pair in the KV store. |
 | [`set_nx`](#set_nx) | Set a key only if it doesn't already exist (atomic NX operation). |
 | [`ttl`](#ttl) | Get the remaining TTL (time-to-live) for a key in seconds. |
+| [`with_store`](#with_store) | Run a callback with a temporary store. Return its value or propagate its error unchanged. The store closes when the call returns or unwinds; escaped copies are then invalid. Do not return the handle for later use. |
+
+#### `close`
+
+```ntnt
+close(kv: KVStore) -> Result<Bool, String>
+```
+
+Release an open store. Persistent data is not deleted. All copies of the handle become invalid. Already acquired operations may finish before the connection is released. No operation is retried.
+
+**Parameters:**
+
+- `kv` — The complete, unmodified handle from open().
+
+**Returns:** Ok(true) on removal, Ok(false) if already absent, Err for an invalid handle.
+
+**Examples:**
+
+```ntnt
+close(cache)  // Release a store
+close(cache)  // Returns Ok(false) when already closed
+```
+
+**Errors:**
+
+- **Err**: Invalid KV close handle — *Fix: Pass the unmodified store returned by open()*
+
+**See also:** `open`, `with_store`
+
+---
 
 #### `decr`
 
@@ -10015,7 +10046,7 @@ list(cache)  // List all keys
 open(url: String) -> Result<KVStore, String>
 ```
 
-Open a KV store connection.
+Open a KV store connection. Reuse it or call close() when finished; dropping the handle alone does not release the connection.
 
 For SQLite (bundled, zero-config), pass a file path or ":memory:". For Redis/Valkey (production), pass a URL like "redis://host:6379". redis:// and valkey:// connect in plaintext. rediss:// and valkeys:// connect over TLS: the server certificate must chain to the host CA store (SSL_CERT_FILE / SSL_CERT_DIR select a private CA) and be valid for the URL's host name. There is no unverified mode (#insecure is rejected) and no plaintext fallback. Trust is read once per process. Connecting waits at most 10 seconds for each answer from the server (the TCP connect, the TLS handshake and the setup commands), so a server that stops answering makes open() fail with a timeout instead of hanging.
 
@@ -10118,6 +10149,37 @@ Returns None if the key doesn't exist or has no expiration set.
 ```ntnt
 ttl(cache, "session:abc")  // Get remaining TTL
 ```
+
+---
+
+#### `with_store`
+
+```ntnt
+with_store(url: String, callback: Function) -> Any
+```
+
+Run a callback with a temporary store. Return its value or propagate its error unchanged. The store closes when the call returns or unwinds; escaped copies are then invalid. Do not return the handle for later use.
+
+**Parameters:**
+
+- `url` — A SQLite path, :memory:, or Redis/Valkey URL as for open().
+- `callback` — Function accepting one KV store handle.
+
+**Returns:** The callback result, without an extra Result wrapper.
+
+**Examples:**
+
+```ntnt
+with_store(":memory:", fn(kv) { get_int(kv, "count", 0) })  // Temporary store
+with_store("cache.db", fn(kv) { has(kv, "status") })  // Scoped lookup
+```
+
+**Errors:**
+
+- **RuntimeError**: Store open or callback failure — *Fix: Check the store URL and the callback error; cleanup does not retry the call*
+- **TypeError**: with_store() requires a callable second argument — *Fix: Pass a function that accepts the store*
+
+**See also:** `open`, `close`
 
 ---
 

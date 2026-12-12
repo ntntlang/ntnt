@@ -82,6 +82,30 @@ fn imported_definitions_shadow_builtins() {
 }
 
 #[test]
+fn scoped_kv_releases_escaped_handles_on_return_and_failure() {
+    let value = run(r#"
+        import { with_store, close, set, get_int } from "std/kv"
+        let escaped = with_store(":memory:", fn(store) {
+            unwrap(set(store, "k", 42))
+            assert(get_int(store, "k") == 42)
+            return store
+        })
+        assert(!unwrap(close(escaped)))
+        let mut alias = map {}
+        let failed = try {
+            with_store(":memory:", fn(store) {
+                alias = store
+                unwrap(Err("callback failed"))
+            })
+        }
+        assert(is_err(failed))
+        assert(!unwrap(close(alias)))
+        with_store(":memory:", fn(store) { "done" })
+    "#);
+    assert_eq!(text(value), "done");
+}
+
+#[test]
 fn kv_get_import_is_the_kv_function_not_a_route() {
     let out = run(
         "import { get } from \"std/kv\"\nlet r = get(\"/x\", \"k\") otherwise { return \"KV_ERR\" }\n\"NO_ERR\"",

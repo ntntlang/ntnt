@@ -23,23 +23,69 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Thread-safe SQLite KV store registry
-static SQLITE_KV_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, Arc<Mutex<SQLiteKV>>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+// Language handles are copyable maps. An integer ID alone must not authorize
+// closing another store, especially an internal job worker's connection.
+struct Entry<T> {
+    store: Arc<Mutex<T>>,
+    close_key: Option<u128>,
+}
 
-/// Thread-safe Redis KV store registry
-static REDIS_KV_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, Arc<Mutex<RedisKV>>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+type Registry<T> = std::sync::LazyLock<Mutex<HashMap<u64, Entry<T>>>>;
+static SQLITE_KV_REGISTRY: Registry<SQLiteKV> = std::sync::LazyLock::new(Default::default);
+static REDIS_KV_REGISTRY: Registry<RedisKV> = std::sync::LazyLock::new(Default::default);
 
-static KV_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn next_id() -> Result<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        (id <= i64::MAX as u64).then_some(id + 1)
+    })
+    .map_err(|_| IntentError::runtime_error("KV store IDs exhausted"))
+}
+
+fn register<T>(registry: &Registry<T>, id: u64, store: T, close_key: Option<u128>) {
+    let entry = Entry {
+        store: Arc::new(Mutex::new(store)),
+        close_key,
+    };
+    registry
+        .lock()
+        .expect("KV registry poisoned while opening store")
+        .insert(id, entry);
+}
+
+fn detach<T>(
+    registry: &Registry<T>,
+    id: u64,
+    key: Option<u128>,
+) -> std::result::Result<bool, &'static str> {
+    let removed = {
+        let mut stores = registry
+            .lock()
+            .expect("KV registry poisoned while closing store");
+        let Some(entry) = stores.get(&id) else {
+            return Ok(false);
+        };
+        if entry.close_key != key {
+            return Err("Invalid KV close handle");
+        }
+        stores.remove(&id)
+    };
+    // Operations that already cloned the Arc can finish. Never take the store
+    // lock or destroy a backend while holding the registry lock.
+    Ok(removed.is_some())
+}
 
 /// A registry-backed handle whose connection is removed when its owner exits.
-/// Public language handles remain process-lived for compatibility; workers use
-/// this guard for their bounded per-slot Redis connections.
+/// Used by private worker connections and scoped public stores.
 pub(crate) struct OwnedKvHandle {
     handle: Value,
-    backend: KVBackend,
-    id: u64,
+    owner: Owner,
+}
+
+enum Owner {
+    Worker(u64),
+    Scope,
 }
 
 impl OwnedKvHandle {
@@ -50,18 +96,12 @@ impl OwnedKvHandle {
 
 impl Drop for OwnedKvHandle {
     fn drop(&mut self) {
-        match self.backend {
-            KVBackend::SQLite => {
-                SQLITE_KV_REGISTRY
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(&self.id);
+        match self.owner {
+            Owner::Worker(id) => {
+                let _ = detach(&REDIS_KV_REGISTRY, id, None);
             }
-            KVBackend::Redis => {
-                REDIS_KV_REGISTRY
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(&self.id);
+            Owner::Scope => {
+                let _ = close_public_kv(&self.handle);
             }
         }
     }
@@ -91,7 +131,10 @@ fn start_sqlite_ttl_maintenance() -> Result<()> {
 
 fn sweep_sqlite_ttl() {
     let stores: Vec<_> = match SQLITE_KV_REGISTRY.try_lock() {
-        Ok(registry) => registry.values().cloned().collect(),
+        Ok(registry) => registry
+            .values()
+            .map(|entry| Arc::clone(&entry.store))
+            .collect(),
         Err(_) => return,
     };
     // Never hold the registry during SQL, or wait behind an active store.
@@ -1212,7 +1255,7 @@ fn get_sqlite_kv(handle: &Value) -> Result<Arc<Mutex<SQLiteKV>>> {
             if let Some(Value::Int(id)) = map.get("_kv_store_id") {
                 if let Ok(registry) = SQLITE_KV_REGISTRY.lock() {
                     if let Some(kv) = registry.get(&(*id as u64)) {
-                        return Ok(Arc::clone(kv));
+                        return Ok(Arc::clone(&kv.store));
                     }
                 }
                 Err(IntentError::runtime_error(
@@ -1237,7 +1280,7 @@ fn get_redis_kv(handle: &Value) -> Result<Arc<Mutex<RedisKV>>> {
             if let Some(Value::Int(id)) = map.get("_kv_store_id") {
                 if let Ok(registry) = REDIS_KV_REGISTRY.lock() {
                     if let Some(kv) = registry.get(&(*id as u64)) {
-                        return Ok(Arc::clone(kv));
+                        return Ok(Arc::clone(&kv.store));
                     }
                 }
                 Err(IntentError::runtime_error(
@@ -1336,7 +1379,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // @module std/kv
     // @module_description Key-value store with SQLite and Redis/Valkey backends
     // @signature open(url: String) -> Result<KVStore, String>
-    // Open a KV store connection.
+    // Open a KV store connection. Reuse it or call close() when finished;
+    // dropping the handle alone does not release the connection.
     //
     // For SQLite (bundled, zero-config), pass a file path or ":memory:".
     // For Redis/Valkey (production), pass a URL like "redis://host:6379".
@@ -1370,7 +1414,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                 }
 
                 let url = match &args[0] {
-                    Value::String(s) => s.clone(),
+                    Value::String(s) => s,
                     _ => {
                         return Err(IntentError::type_error(
                             "open() requires a string argument".to_string(),
@@ -1378,44 +1422,65 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                 };
 
-                let id = KV_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Value::ok(open_public_kv(url)?))
+            },
+        },
+    );
 
-                // Determine backend from URL
-                if crate::stdlib::redis_tls::is_redis_url(&url) {
-                    // Redis/Valkey backend
-                    let kv = RedisKV::new(&url)?;
-                    let shared = Arc::new(Mutex::new(kv));
+    // @ntnt close
+    // @module std/kv
+    // @signature close(kv: KVStore) -> Result<Bool, String>
+    // Release an open store. Persistent data is not deleted.
+    // All copies of the handle become invalid. Already acquired operations
+    // may finish before the connection is released. No operation is retried.
+    // @param kv The complete, unmodified handle from open().
+    // @returns Ok(true) on removal, Ok(false) if already absent, Err for an invalid handle.
+    // @error Err ~ "Invalid KV close handle" fix: "Pass the unmodified store returned by open()"
+    // @see_also open, with_store
+    // @example close(cache) ~ "Release a store"
+    // @example close(cache) ~ "Returns Ok(false) when already closed"
+    module.insert(
+        "close".into(),
+        Value::NativeFunction {
+            name: "close".into(),
+            arity: 1,
+            max_arity: 1,
+            requires: None,
+            func: |args| match args {
+                [handle] => Ok(match close_public_kv(handle) {
+                    Ok(removed) => Value::ok(Value::Bool(removed)),
+                    Err(message) => Value::err(Value::String(message.into())),
+                }),
+                _ => Err(IntentError::type_error("close() requires one KV store")),
+            },
+        },
+    );
 
-                    if let Ok(mut registry) = REDIS_KV_REGISTRY.lock() {
-                        registry.insert(id, shared);
-                    }
-
-                    let backend_name = crate::stdlib::redis_tls::backend_name(&url);
-                    let mut handle = HashMap::new();
-                    handle.insert(
-                        "_backend".to_string(),
-                        Value::String(backend_name.to_string()),
-                    );
-                    handle.insert("_url".to_string(), Value::String(url));
-                    handle.insert("_kv_store_id".to_string(), Value::Int(id as i64));
-
-                    return Ok(Value::ok(Value::Map(handle)));
-                }
-
-                // SQLite backend (default for file paths)
-                let kv = SQLiteKV::new(&url)?;
-                let shared = Arc::new(Mutex::new(kv));
-
-                if let Ok(mut registry) = SQLITE_KV_REGISTRY.lock() {
-                    registry.insert(id, shared);
-                }
-
-                let mut handle = HashMap::new();
-                handle.insert("_backend".to_string(), Value::String("sqlite".to_string()));
-                handle.insert("_url".to_string(), Value::String(url));
-                handle.insert("_kv_store_id".to_string(), Value::Int(id as i64));
-
-                Ok(Value::ok(Value::Map(handle)))
+    // @ntnt with_store
+    // @module std/kv
+    // @signature with_store(url: String, callback: Function) -> Any
+    // Run a callback with a temporary store. Return its value or propagate its
+    // error unchanged. The store closes when the call returns or unwinds;
+    // escaped copies are then invalid. Do not return the handle for later use.
+    // @param url A SQLite path, :memory:, or Redis/Valkey URL as for open().
+    // @param callback Function accepting one KV store handle.
+    // @returns The callback result, without an extra Result wrapper.
+    // @error RuntimeError ~ "Store open or callback failure" fix: "Check the store URL and the callback error; cleanup does not retry the call"
+    // @error TypeError ~ "with_store() requires a callable second argument" fix: "Pass a function that accepts the store"
+    // @see_also open, close
+    // @example with_store(":memory:", fn(kv) { get_int(kv, "count", 0) }) ~ "Temporary store"
+    // @example with_store("cache.db", fn(kv) { has(kv, "status") }) ~ "Scoped lookup"
+    module.insert(
+        "with_store".into(),
+        Value::NativeFunction {
+            name: "with_store".into(),
+            arity: 2,
+            max_arity: 2,
+            requires: None,
+            func: |_| {
+                Err(IntentError::runtime_error(
+                    "with_store() requires interpreter context",
+                ))
             },
         },
     );
@@ -2431,44 +2496,65 @@ pub fn create_kv_module() -> HashMap<String, Value> {
 // Public API for cross-module use (used by std/jobs)
 // ============================================================================
 
-/// Open a KV store connection by URL. Returns the KV handle as a Value::Map.
-/// This is the programmatic equivalent of the `open()` stdlib function.
+pub(crate) fn open_scoped_kv(url: &str) -> Result<OwnedKvHandle> {
+    Ok(OwnedKvHandle {
+        handle: open_public_kv(url)?,
+        owner: Owner::Scope,
+    })
+}
+
+fn open_public_kv(url: &str) -> Result<Value> {
+    open_store(url, Some(rand::random()))
+}
+
+fn close_public_kv(handle: &Value) -> std::result::Result<bool, &'static str> {
+    const INVALID: &str = "Invalid KV close handle";
+    let Value::Map(map) = handle else {
+        return Err(INVALID);
+    };
+    let (Some(Value::Int(id)), Some(Value::String(token))) =
+        (map.get("_kv_store_id"), map.get("_kv_close"))
+    else {
+        return Err(INVALID);
+    };
+    if *id <= 0 || token.len() != 32 {
+        return Err(INVALID);
+    }
+    let key = u128::from_str_radix(token, 16).map_err(|_| INVALID)?;
+    match get_backend_type(handle).map_err(|_| INVALID)? {
+        KVBackend::SQLite => detach(&SQLITE_KV_REGISTRY, *id as u64, Some(key)),
+        KVBackend::Redis => detach(&REDIS_KV_REGISTRY, *id as u64, Some(key)),
+    }
+}
+
+/// Internal job handles use the `sqlite:` prefix and cannot be closed by app code.
 pub fn open_kv(url: &str) -> Result<Value> {
-    let id = KV_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    open_store(url, None)
+}
 
-    if crate::stdlib::redis_tls::is_redis_url(url) {
-        let kv = RedisKV::new(url)?;
-        let shared = Arc::new(Mutex::new(kv));
-
-        if let Ok(mut registry) = REDIS_KV_REGISTRY.lock() {
-            registry.insert(id, shared);
-        }
-
-        let backend_name = crate::stdlib::redis_tls::backend_name(url);
-        let mut handle = HashMap::new();
-        handle.insert(
-            "_backend".to_string(),
-            Value::String(backend_name.to_string()),
-        );
-        handle.insert("_url".to_string(), Value::String(url.to_string()));
-        handle.insert("_kv_store_id".to_string(), Value::Int(id as i64));
-        return Ok(Value::Map(handle));
+fn open_store(url: &str, close_key: Option<u128>) -> Result<Value> {
+    let id = next_id()?;
+    let backend = if crate::stdlib::redis_tls::is_redis_url(url) {
+        register(&REDIS_KV_REGISTRY, id, RedisKV::new(url)?, close_key);
+        crate::stdlib::redis_tls::backend_name(url)
+    } else {
+        let path = if close_key.is_some() {
+            url
+        } else {
+            url.strip_prefix("sqlite:").unwrap_or(url)
+        };
+        register(&SQLITE_KV_REGISTRY, id, SQLiteKV::new(path)?, close_key);
+        "sqlite"
+    };
+    let mut map = HashMap::from([
+        ("_backend".to_string(), Value::String(backend.to_string())),
+        ("_url".to_string(), Value::String(url.to_string())),
+        ("_kv_store_id".to_string(), Value::Int(id as i64)),
+    ]);
+    if let Some(key) = close_key {
+        map.insert("_kv_close".into(), Value::String(format!("{key:032x}")));
     }
-
-    // SQLite backend
-    let clean_url = url.strip_prefix("sqlite:").unwrap_or(url);
-    let kv = SQLiteKV::new(clean_url)?;
-    let shared = Arc::new(Mutex::new(kv));
-
-    if let Ok(mut registry) = SQLITE_KV_REGISTRY.lock() {
-        registry.insert(id, shared);
-    }
-
-    let mut handle = HashMap::new();
-    handle.insert("_backend".to_string(), Value::String("sqlite".to_string()));
-    handle.insert("_url".to_string(), Value::String(url.to_string()));
-    handle.insert("_kv_store_id".to_string(), Value::Int(id as i64));
-    Ok(Value::Map(handle))
+    Ok(Value::Map(map))
 }
 
 /// Open an owned Redis/Valkey connection without allowing connect to stall a worker.
@@ -2478,12 +2564,9 @@ pub(crate) fn open_owned_kv(url: &str, timeout: std::time::Duration) -> Result<O
             "Bounded owned connections require Redis or Valkey",
         ));
     }
-    let id = KV_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let id = next_id()?;
     let kv = RedisKV::new_with_timeout(url, timeout)?;
-    REDIS_KV_REGISTRY
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(id, Arc::new(Mutex::new(kv)));
+    register(&REDIS_KV_REGISTRY, id, kv, None);
     let backend_name = crate::stdlib::redis_tls::backend_name(url);
     let mut map = HashMap::new();
     map.insert(
@@ -2494,8 +2577,7 @@ pub(crate) fn open_owned_kv(url: &str, timeout: std::time::Duration) -> Result<O
     map.insert("_kv_store_id".to_string(), Value::Int(id as i64));
     Ok(OwnedKvHandle {
         handle: Value::Map(map),
-        backend: KVBackend::Redis,
-        id,
+        owner: Owner::Worker(id),
     })
 }
 
@@ -2899,6 +2981,102 @@ mod tests {
                 .unwrap(),
             "persistent"
         );
+    }
+
+    #[test]
+    fn scoped_store_releases_on_unwind() {
+        let scoped = open_scoped_kv(":memory:").unwrap();
+        let escaped = scoped.value().clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _store = scoped;
+            panic!("callback unwound");
+        }));
+        assert!(result.is_err());
+        assert!(get_sqlite_kv(&escaped).is_err());
+        assert_eq!(close_public_kv(&escaped), Ok(false));
+    }
+
+    #[test]
+    fn redis_close_drains_the_acquired_connection_without_replaying_a_write() {
+        use crate::stdlib::redis_test_server::{self, Event, Plan};
+        let server = redis_test_server::start(vec![Plan::Serve, Plan::Serve], None);
+        let url = format!("valkey://127.0.0.1:{}/0", server.port);
+        let store = open_public_kv(&url).unwrap();
+        let bounded_connection = |handle: &Value| {
+            let shared = get_redis_kv(handle).unwrap();
+            let timeout = Some(Duration::from_secs(30));
+            {
+                let store = shared.lock().unwrap();
+                store.conn.set_read_timeout(timeout).unwrap();
+                store.conn.set_write_timeout(timeout).unwrap();
+            }
+            shared
+        };
+        let old = bounded_connection(&store);
+        assert_eq!(close_public_kv(&store), Ok(true));
+        let replacement = open_public_kv(&url).unwrap();
+        drop(bounded_connection(&replacement));
+        assert_eq!(close_public_kv(&store), Ok(false));
+        assert!(kv_get(&store, "stale").is_err());
+        // A call already holding the connection can finish even after replacement.
+        let _: () = old.lock().unwrap().conn.set("key", "only once").unwrap();
+        drop(old);
+        let Event::Served {
+            connection: 0,
+            commands,
+        } = server.next()
+        else {
+            panic!("old connection not closed")
+        };
+        assert_eq!(commands.iter().filter(|cmd| *cmd == "SET").count(), 1);
+        kv_get(&replacement, "probe").unwrap();
+        assert_eq!(close_public_kv(&replacement), Ok(true));
+        let Event::Served {
+            connection: 1,
+            commands,
+        } = server.next()
+        else {
+            panic!("replacement not closed")
+        };
+        assert!(!commands.iter().any(|cmd| cmd == "SET"));
+    }
+
+    #[test]
+    fn public_close_detaches_only_its_store_and_allows_in_flight_work() {
+        let module = create_kv_module();
+        let open = get_fn(&module, "open");
+        let close = get_fn(&module, "close");
+        let handle = unwrap_ok(open(&[Value::String(":memory:".into())]).unwrap());
+        let alias = handle.clone();
+        let acquired = get_sqlite_kv(&alias).unwrap();
+        let guard = acquired.lock().unwrap();
+        let other = unwrap_ok(open(&[Value::String(":memory:".into())]).unwrap());
+        let Value::Map(mut forged) = handle.clone() else {
+            unreachable!()
+        };
+        let Value::Map(ref fields) = other else {
+            unreachable!()
+        };
+        forged.insert("_kv_store_id".into(), fields["_kv_store_id"].clone());
+        unwrap_err(close(&[Value::Map(forged)]).unwrap());
+        assert!(get_sqlite_kv(&other).is_ok());
+        // Hold the actual operation lock across close: it can only take the registry lock.
+        assert!(matches!(
+            unwrap_ok(close(&[handle]).unwrap()),
+            Value::Bool(true)
+        ));
+        guard.set("done", &Value::Int(1), None).unwrap();
+        assert!(matches!(guard.get("done").unwrap(), Some(Value::Int(1))));
+        assert!(matches!(
+            unwrap_ok(close(std::slice::from_ref(&alias)).unwrap()),
+            Value::Bool(false)
+        ));
+        let failure = kv_get(&alias, "done").unwrap_err().to_string();
+        assert!(failure.contains("Invalid or closed KV store"), "{failure}");
+        assert!(matches!(
+            unwrap_ok(close(&[other]).unwrap()),
+            Value::Bool(true)
+        ));
     }
 
     #[test]

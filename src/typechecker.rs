@@ -4839,6 +4839,8 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("stringify_pretty", ["value" => Type::Any], Type::String);
         }
         "std/kv" => {
+            sig!("with_store", ["url" => Type::String, "callback" => Type::Any], Type::Any);
+            sig!("close", ["kv" => Type::Any], Type::Generic { name: "Result".into(), args: vec![Type::Bool, Type::String] });
             sig!("get_int", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Int], Type::Int, required(2));
             sig!("get_float", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Float], Type::Float, required(2));
             sig!("get_json", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Any], Type::Any, required(2));
