@@ -493,3 +493,34 @@ fn glossary_cannot_silently_discard_the_rest_of_a_journey() {
         assert!(!error.to_string().contains("PRIVATE_value"));
     }
 }
+
+#[test]
+fn technical_binding_names_can_start_with_journey_keywords() {
+    use ntnt::intent::IntentFile;
+    for name in [
+        "capture succeeds",
+        "field validates",
+        "GET health",
+        "POST message",
+    ] {
+        let content = format!(
+            r#"## Glossary
+| Term | Means |
+|------|-------|
+| {name} | status: 200 |
+
+{ONE}## Glossary [Technical Bindings]
+{name}:
+  action: GET /health
+"#
+        );
+        let parsed = IntentFile::parse_content(&content, "bindings.intent".into()).unwrap();
+        let term = parsed.glossary.as_ref().unwrap().get(name).unwrap();
+        assert_eq!(
+            term.binding.as_ref().unwrap().action.as_deref(),
+            Some("GET /health")
+        );
+        let stray = format!("{content}GET /missing\n→ status 200\n");
+        assert!(IntentFile::parse_content(&stray, "bindings.intent".into()).is_err());
+    }
+}

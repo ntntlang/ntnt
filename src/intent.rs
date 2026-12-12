@@ -3058,9 +3058,12 @@ impl IntentFile {
                 continue;
             }
 
-            // A glossary can end a journey but cannot split its steps. The
-            // outer parser otherwise ignores requests outside a declaration.
-            if current_scenario.is_none()
+            // A binding name like `capture succeeds:` is a declaration, not
+            // a leftover journey step. Use the binding parser's exact grammar.
+            let binding_declaration =
+                _in_glossary_bindings && !line.starts_with([' ', '\t']) && trimmed.ends_with(':');
+            if !binding_declaration
+                && current_scenario.is_none()
                 && current_feature
                     .as_ref()
                     .and_then(|f| f.scenarios.last())
@@ -3207,8 +3210,7 @@ impl IntentFile {
             //       - assertion 2
             //     path: /some/path
             if _in_glossary_bindings {
-                // Term declaration (not indented, ends with :)
-                if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
+                if binding_declaration {
                     // Save previous binding term
                     if let Some((term, binding)) = current_binding_term.take() {
                         glossary.set_binding(&term, binding);
