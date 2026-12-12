@@ -4,6 +4,7 @@ use crate::ast::{Expression, Statement, UnaryOp};
 use crate::interpreter::Value;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
+use crate::stdlib::process::NativeChildError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ pub struct NativeResponse {
     pub value: Option<NativeValue>,
     pub assertions: Vec<NativeAssertion>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub rejected: bool,
 }
 
 pub fn execute(request: &NativeRequest) -> NativeResponse {
@@ -62,11 +65,13 @@ pub fn execute(request: &NativeRequest) -> NativeResponse {
             value: Some(value),
             assertions,
             error: None,
+            rejected: false,
         },
         Err(error) => NativeResponse {
             value: None,
             assertions,
             error: Some(format!("{}: {error}", request.source.display())),
+            rejected: interpreter.native_test_error().is_some(),
         },
     }
 }
@@ -121,6 +126,16 @@ pub fn execute_isolated(
     executable: &Path,
     request: &NativeRequest,
 ) -> Result<NativeResponse, String> {
+    execute_for_report(executable, request).map_err(|error| match error {
+        NativeChildError::Timeout => "Native test child timed out after 30 seconds".into(),
+        NativeChildError::Execution(message) | NativeChildError::Cleanup(message) => message,
+    })
+}
+
+pub(crate) fn execute_for_report(
+    executable: &Path,
+    request: &NativeRequest,
+) -> Result<NativeResponse, NativeChildError> {
     let executable = executable
         .canonicalize()
         .map_err(|e| format!("Native executable: {e}"))?;
@@ -143,15 +158,12 @@ pub fn execute_isolated(
             &request_path,
             &response_path,
         )?;
-        read_transport(&response_path)
+        read_transport(&response_path).map_err(NativeChildError::Execution)
     })();
-    match (result, root.close()) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(format!("Native fixture cleanup failed: {error}")),
-        (Err(error), Err(cleanup)) => {
-            Err(format!("{error}; native fixture cleanup failed: {cleanup}"))
-        }
-    }
+    root.close().map_err(|error| {
+        NativeChildError::Cleanup(format!("Native fixture cleanup failed: {error}"))
+    })?;
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

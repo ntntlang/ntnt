@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Show focused rerun commands and safe failure details for native Intent scenarios in text and JSON (#436).
 - Add `response_headers(map)` for static listener-wide response defaults, including static assets and errors (#499).
 - Add `std/kv.close` and `with_store` for explicit and scoped release of SQLite and Redis/Valkey connections (#320).
 - `load_env` warns once when a `.env` file overrides the host's `NTNT_ENV`. The file's value still wins (#409).

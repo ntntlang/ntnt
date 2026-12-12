@@ -79,6 +79,8 @@ ntnt intent check hello.tnt -v   # Verify intent specs pass
 ntnt run hello.tnt               # Visit http://localhost:3000
 ```
 
+For a failed native Intent scenario, use the printed `ntnt intent check … --case …` selector in a POSIX shell, or use `native_failures[].rerun.argv` from `--json` without invoking a shell. Check `rerun.from` for the working directory. This runs trusted code in the current checkout; it is not a portable replay. A case using table data reruns all its rows. See [native Intent checks](IAL_REFERENCE.md) for the failure fields and privacy limits.
+
 ### Set Up Your Agent for NTNT Development
 
 After trying NTNT, set up persistent agent knowledge so every future session writes correct code. Add the following to your project's agent configuration (`CLAUDE.md`, `.cursor/rules/*.mdc`, `AGENTS.md`, or equivalent):
