@@ -18,4 +18,6 @@ Workers no longer report a brief job-store lock conflict as a failure. After two
 
 In multi-database projects `ntnt db new` suggests separate review files per database. When migration IDs are exhausted the diagnostic no longer suggests a higher ID, and refused flag combinations no longer read unrelated `--against` files (#449).
 
+PostgreSQL migration refusals now show the same first 100 protected targets in the message and the object list, with the total when truncated (#449).
+
 See [NTNT v0.6.7](v0.6.7.md) for the release announcement and upgrade guidance.

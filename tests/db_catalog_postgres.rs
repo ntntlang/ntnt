@@ -1384,6 +1384,32 @@ fn changes_to_the_ledger_schema_and_system_schemas_are_refused() {
     }
 }
 
+#[test]
+#[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
+fn protected_target_refusals_list_and_name_the_same_first_hundred() {
+    let f = Fixture::new();
+    for count in [100, 101] {
+        let sql = (0..count)
+            .map(|index| format!("DROP TABLE _ntnt.t{index}"))
+            .collect::<Vec<_>>()
+            .join(";\n");
+        f.sql("0001_guard.sql", &sql);
+        let report = f.command("plan");
+        let d = diagnostic(&report, "DB_OUTSIDE_SCOPE").unwrap();
+        let objects = names(&d["objects"]);
+        let message = d["message"].as_str().unwrap();
+        assert_eq!(objects.len(), 100);
+        assert_eq!(objects[0], "_ntnt.t0");
+        assert_eq!(objects[99], "_ntnt.t99");
+        assert!(message.contains("statement 100 names _ntnt.t99"));
+        assert!(!message.contains("_ntnt.t100"));
+        assert_eq!(
+            message.contains("The first 100 of 101 are listed."),
+            count == 101
+        );
+    }
+}
+
 /// Managed objects may refer to objects the history creates outside the
 /// managed scope, as they may to a created schema: such foreign keys,
 /// defaults, checks, indexes, triggers, policies and views are covered, and a
