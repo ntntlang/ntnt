@@ -33,7 +33,7 @@ use axum::{
     body::Body,
     extract::{ConnectInfo, State},
     http::{header, Request, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
     Router,
 };
 use std::collections::HashMap;
@@ -54,9 +54,23 @@ use tower_http::{
 
 use super::http_server::{get_default_security_headers, get_mime_type, CorsConfig, CspConfig};
 
-/// Apply security headers to a built Response<Body>.
-/// Only adds headers not already set by the application (app can override).
-fn apply_async_security_headers(response: &mut Response<Body>, csp_header: Option<(&str, &str)>) {
+/// Explicit CSP, like a handler header, takes precedence over listener defaults.
+fn apply_csp(response: &mut Response<Body>, csp_header: Option<(&str, &str)>) {
+    // Apply CSP header independently of NTNT_SECURITY_HEADERS toggle —
+    // CSP is explicitly configured by the user via enable_csp(), not a default header.
+    if let Some((csp_name, csp_value)) = csp_header {
+        let headers = response.headers_mut();
+        if let Ok(name) = header::HeaderName::try_from(csp_name) {
+            if !headers.contains_key(&name) {
+                if let Ok(hv) = header::HeaderValue::from_str(csp_value) {
+                    headers.insert(name, hv);
+                }
+            }
+        }
+    }
+}
+
+fn apply_runtime_defaults(response: &mut Response<Body>) {
     let disabled = std::env::var("NTNT_SECURITY_HEADERS")
         .map(|v| v == "0" || v.to_lowercase() == "false")
         .unwrap_or(false);
@@ -72,19 +86,6 @@ fn apply_async_security_headers(response: &mut Response<Body>, csp_header: Optio
                             headers.insert(name, hv);
                         }
                     }
-                }
-            }
-        }
-    }
-
-    // Apply CSP header independently of NTNT_SECURITY_HEADERS toggle —
-    // CSP is explicitly configured by the user via enable_csp(), not a default header.
-    if let Some((csp_name, csp_value)) = csp_header {
-        let headers = response.headers_mut();
-        if let Ok(name) = header::HeaderName::try_from(csp_name) {
-            if !headers.contains_key(&name) {
-                if let Ok(hv) = header::HeaderValue::from_str(csp_value) {
-                    headers.insert(name, hv);
                 }
             }
         }
@@ -701,7 +702,7 @@ fn bridge_to_axum_response(
             .body(Body::from("Failed to build response"))
             .unwrap()
     });
-    apply_async_security_headers(&mut resp, csp_header);
+    apply_csp(&mut resp, csp_header);
     resp
 }
 
@@ -775,7 +776,7 @@ fn ws_refusal(
     }
     let mut resp = builder.body(Body::from(message)).expect("static response");
     resp.extensions_mut().insert(FixedWsRefusal);
-    apply_async_security_headers(&mut resp, csp);
+    apply_csp(&mut resp, csp);
     resp
 }
 
@@ -856,7 +857,7 @@ fn ws_to_axum_response(
         header::SERVER,
         header::HeaderValue::from_static("ntnt-async"),
     );
-    apply_async_security_headers(&mut resp, csp);
+    apply_csp(&mut resp, csp);
     resp
 }
 
@@ -913,7 +914,7 @@ fn sse_to_axum_response(
                         .body(Body::from(message))
                         .expect("static response")
                 });
-            apply_async_security_headers(&mut resp, csp_header);
+            apply_csp(&mut resp, csp_header);
             return resp;
         }
     };
@@ -925,7 +926,7 @@ fn sse_to_axum_response(
         .header("server", "ntnt-async")
         .body(Body::from_stream(stream))
         .expect("validated SSE headers");
-    apply_async_security_headers(&mut resp, csp_header);
+    apply_csp(&mut resp, csp_header);
     resp
 }
 
@@ -1049,7 +1050,7 @@ async fn serve_static_file(
                 .header("server", "ntnt-async")
                 .body(Body::empty())
                 .unwrap();
-            apply_async_security_headers(&mut resp, csp_header);
+            apply_csp(&mut resp, csp_header);
             return resp;
         }
     }
@@ -1078,7 +1079,7 @@ async fn serve_static_file(
                 .header("server", "ntnt-async")
                 .body(Body::from("Range Not Satisfiable"))
                 .unwrap();
-            apply_async_security_headers(&mut resp, csp_header);
+            apply_csp(&mut resp, csp_header);
             return resp;
         }
     };
@@ -1114,7 +1115,7 @@ async fn serve_static_file(
             .body(Body::from_stream(ReaderStream::new(file.take(len))))
             .unwrap_or_else(|_| failed())
     };
-    apply_async_security_headers(&mut resp, csp_header);
+    apply_csp(&mut resp, csp_header);
     resp
 }
 
@@ -1244,7 +1245,7 @@ fn too_many_requests_response(
         .unwrap_or_else(|_| Response::new(Body::empty()));
     add_rate_headers(&mut response, d);
     // Same protection headers (CSP, HSTS in production, ...) as other responses.
-    apply_async_security_headers(&mut response, csp);
+    apply_csp(&mut response, csp);
     response
 }
 
@@ -1286,15 +1287,25 @@ fn body_too_large_response(
         .header("server", "ntnt-async")
         .body(Body::from(body))
         .unwrap_or_else(|_| Response::new(Body::empty()));
-    apply_async_security_headers(&mut response, csp);
+    apply_csp(&mut response, csp);
     response
 }
 
 async fn handle_request(
+    peer: ConnectInfo<SocketAddr>,
+    state: State<AppState>,
+    req: Request<Body>,
+) -> Response<Body> {
+    let mut response = dispatch_request(peer, state, req).await;
+    apply_runtime_defaults(&mut response);
+    response
+}
+
+async fn dispatch_request(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     req: Request<Body>,
-) -> impl IntoResponse {
+) -> Response<Body> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -1613,7 +1624,7 @@ Set <code>NTNT_ENV=production</code> to show a clean error page to users.
                 .body(Body::from("Internal Server Error"))
                 .unwrap()
         });
-    apply_async_security_headers(&mut resp, csp_header);
+    apply_csp(&mut resp, csp_header);
     resp
 }
 
@@ -1721,6 +1732,15 @@ pub async fn start_server_with_bridge(
     interpreter_handle: SharedHandle,
     routes: Arc<AsyncServerState>,
 ) -> Result<()> {
+    start_server_with_headers(config, interpreter_handle, routes, Default::default()).await
+}
+
+pub(crate) async fn start_server_with_headers(
+    config: AsyncServerConfig,
+    interpreter_handle: SharedHandle,
+    routes: Arc<AsyncServerState>,
+    defaults: axum::http::HeaderMap,
+) -> Result<()> {
     let addr = SocketAddr::new(
         config
             .host
@@ -1736,7 +1756,7 @@ pub async fn start_server_with_bridge(
         .map(|v| v == "production" || v == "prod")
         .unwrap_or(false);
 
-    let app = build_app(&config, interpreter_handle, routes, is_production);
+    let app = build_app(&config, interpreter_handle, routes, is_production, defaults);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| IntentError::runtime_error(format!("Failed to bind: {e}")))?;
@@ -1784,6 +1804,7 @@ fn build_app(
     interpreter_handle: SharedHandle,
     routes: Arc<AsyncServerState>,
     is_production: bool,
+    defaults: axum::http::HeaderMap,
 ) -> Router {
     // Pre-compute CSP header value for AppState
     let csp_header = config
@@ -1798,8 +1819,15 @@ fn build_app(
         csp_header,
     };
 
-    // Build the router with catch-all handler
-    let mut app = Router::new().fallback(handle_request).with_state(state);
+    // Choose once. Without registration the request path needs no extra
+    // layer or shared header state. Configured listeners finalize outside
+    // CORS and timeouts, which can respond without running the handler.
+    let mut app = if defaults.is_empty() {
+        Router::new().fallback(handle_request)
+    } else {
+        Router::new().fallback(dispatch_request)
+    }
+    .with_state(state);
 
     // Add middleware layers (last .layer() becomes outermost wrapper)
     // 1. Request timeout
@@ -1834,15 +1862,24 @@ fn build_app(
     }
 
     let policy = config.fixture_headers;
+    let defaults = (!defaults.is_empty()).then(|| Arc::new(defaults));
     app = app.layer(axum::middleware::map_response(
-        move |mut response: axum::response::Response| async move {
+        move |mut response: Response<Body>| {
+            if let Some(defaults) = &defaults {
+                for (name, value) in defaults.iter() {
+                    if !response.headers().contains_key(name) {
+                        response.headers_mut().insert(name.clone(), value.clone());
+                    }
+                }
+                apply_runtime_defaults(&mut response);
+            }
             if policy.suppress_server {
                 response.headers_mut().remove(header::SERVER);
             }
             if policy.suppress_cache_control {
                 response.headers_mut().remove(header::CACHE_CONTROL);
             }
-            response
+            std::future::ready(response)
         },
     ));
     app
@@ -1860,7 +1897,13 @@ pub async fn serve_on_listener(
     let is_production = std::env::var("NTNT_ENV")
         .map(|v| v == "production" || v == "prod")
         .unwrap_or(false);
-    let app = build_app(&config, interpreter_handle, routes, is_production);
+    let app = build_app(
+        &config,
+        interpreter_handle,
+        routes,
+        is_production,
+        Default::default(),
+    );
     serve_connections(listener, app, config.request_timeout_secs).await
 }
 

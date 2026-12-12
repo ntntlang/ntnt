@@ -1304,6 +1304,20 @@ enable_cors(map {
 
 Also available as a directive in server blocks: `cors map { "origins": ["*"] }`.
 
+### Default response headers
+
+Call `response_headers` during application setup, before `listen()` or a `server` block. For example, keep a staging site and its assets out of search results:
+
+```ntnt
+import { get_env } from "std/env"
+if (get_env("SITE_NOINDEX") ?? "") == "true" {
+    response_headers(map { "X-Robots-Tag": "noindex, nofollow" })
+}
+response_headers(map { "Permissions-Policy": "camera=(), microphone=()" })
+```
+
+Defaults apply to dynamic responses, early middleware replies, static files, redirects and errors on both HTTP servers. Existing response headers win, including a helper's own cache policy. Names match without regard to case. Later calls replace earlier defaults; conflicting spellings in one map are rejected. Values must be ASCII strings without CR or LF. The combined limit is 16 KiB including names and separators. Use cookie helpers for `Set-Cookie`; framing, connection and WebSocket handshake headers are reserved. The listener takes a snapshot at startup. Restart it to change these defaults; there is no per-request callback.
+
 ### Content Security Policy (CSP)
 
 Configure CSP with `enable_csp()` (v0.4.4+):
@@ -4099,6 +4113,7 @@ with_header(resp, "X-Custom", "value")                  // Add header
 | `use_middleware(fn)` | Add middleware |
 | `enable_cors(options?)` | Configure CORS |
 | `enable_csp(options?)` | Configure Content Security Policy |
+| `response_headers(headers)` | Register default response headers before startup |
 | `on_shutdown(fn)` | Cleanup handler on server stop |
 | `on_error(fn)` | Custom error handler |
 

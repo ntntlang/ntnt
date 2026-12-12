@@ -68,6 +68,146 @@ fn async_readiness_headers_port_zero_and_production_workers() {
     }
 }
 #[test]
+fn response_headers_cover_both_servers_and_respect_response_values() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("asset.txt"), "asset").unwrap();
+    let source = r#"
+response_headers(map { "X-Robots-Tag": "old", "Permissions-Policy": "camera=()" })
+response_headers(map { "x-robots-tag": "noindex" })
+serve_static("/assets", ASSET_DIR)
+use_middleware(fn(req) { if req.path == "/deny" { return status(403, "denied") } return req })
+get("/", fn(req) { text("ok") })
+get("/deny", fn(req) { text("unexpected") })
+get("/redirect", fn(req) { redirect("/") })
+get("/method", fn(req) { status(405, "method") })
+get("/error", fn(req) { unwrap(None) })
+get("/invalid", fn(req) { 7 })
+get("/late", fn(req) { response_headers(map { "X-Late": "oops" }); text("unexpected") })
+get("/own", fn(req) { map { "status": 200, "body": "own", "headers": map { "X-ROBOTS-tag": "index" } } })
+listen(0, map { "fixture": true, "readiness": "json" })
+"#.replace("ASSET_DIR", &serde_json::to_string(dir.path()).unwrap());
+    let check = |addr| {
+        for (path, status) in [
+            ("/", 200),
+            ("/deny", 403),
+            ("/redirect", 302),
+            ("/assets/asset.txt", 200),
+            ("/missing", 404),
+            ("/method", 405),
+            ("/error", 500),
+            ("/invalid", 500),
+            ("/late", 500),
+            ("/own", 200),
+        ] {
+            let h = headers(&request(addr, path, "GET"));
+            assert!(h.starts_with(&format!("http/1.1 {status}")), "{path}: {h}");
+            let expected = if path == "/own" { "index" } else { "noindex" };
+            assert_eq!(h.matches("\r\nx-robots-tag:").count(), 1, "{path}: {h}");
+            assert!(
+                h.contains(&format!("x-robots-tag: {expected}\r\n"))
+                    || h.ends_with(&format!("x-robots-tag: {expected}")),
+                "{path}: {h}"
+            );
+            assert!(h.contains("permissions-policy: camera=()"), "{path}: {h}");
+            assert!(!h.contains("x-late:"));
+        }
+    };
+    let mut app = fixture::Fixture::start(
+        &source,
+        &["run"],
+        &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "2")],
+    );
+    check(app.ready());
+    // Drive the same sync interpreter used by ntnt test, inspecting wire headers
+    // that the CLI does not print. The listener owns port zero throughout.
+    let (tx, rx) = mpsc::channel();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop = shutdown.clone();
+    let worker = std::thread::spawn(move || {
+        let ast = ntnt::parser::Parser::new(ntnt::lexer::Lexer::new(&source).collect())
+            .parse()
+            .unwrap();
+        let mut interp = ntnt::interpreter::Interpreter::new();
+        interp.set_test_mode(0, 0, stop);
+        interp.report_test_server_address(tx);
+        interp.eval(&ast).unwrap();
+    });
+    let addr = rx.recv_timeout(fixture::HANG_GUARD).unwrap().unwrap();
+    let outcome = std::panic::catch_unwind(|| check(addr));
+    shutdown.store(true, Ordering::SeqCst);
+    worker.join().unwrap();
+    outcome.unwrap();
+}
+
+#[test]
+fn response_headers_reject_invalid_registration_before_listening() {
+    for invalid in [
+        r#"map { "Bad Name": "bad" }"#,
+        r#"map { "X-Test": "a\r\nb" }"#,
+        r#"map { "sEt-COOKIE": "x" }"#,
+        r#"map { "content-length": "55" }"#,
+        r#"map { "x-test": 1 }"#,
+        r#"map { "X-Foo": "a", "x-foo": "b" }"#,
+    ] {
+        let mut child = fixture::Fixture::start(&format!("response_headers({invalid})\n{ROUTES}\nlisten(0, map {{ \"readiness\": \"json\" }})"), &["run"], &[]);
+        assert!(!child.wait().success(), "{invalid}");
+        assert!(
+            child.stderr().contains("response_headers")
+                && !child.stderr().contains("Undefined variable"),
+            "{}",
+            child.stderr()
+        );
+        assert!(!child.stdout().contains("NTNT_READY"));
+    }
+}
+
+#[test]
+fn response_headers_reach_preflight_and_body_refusals_without_security_defaults() {
+    let source = r#"
+response_headers(map { "X-Robots-Tag": "noindex" })
+enable_cors()
+post("/upload", fn(req) { text("ok") })
+listen(0, map { "fixture": true, "readiness": "json" })
+"#;
+    let mut app = fixture::Fixture::start(
+        source,
+        &["run"],
+        &[
+            ("NTNT_SECURITY_HEADERS", "false"),
+            ("NTNT_MAX_BODY_SIZE", "1"),
+        ],
+    );
+    let addr = app.ready();
+    for (line, extra, status) in [
+        (
+            "OPTIONS",
+            "Origin: https://example.test\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+            200,
+        ),
+        ("POST", "Content-Length: 2\r\n\r\nxx", 413),
+    ] {
+        let mut socket = TcpStream::connect_timeout(&addr, fixture::HANG_GUARD).unwrap();
+        socket.set_read_timeout(Some(fixture::HANG_GUARD)).unwrap();
+        socket.set_write_timeout(Some(fixture::HANG_GUARD)).unwrap();
+        write!(
+            socket,
+            "{line} /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}"
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        socket.take(65536).read_to_end(&mut bytes).unwrap();
+        let h = headers(&bytes);
+        assert!(h.starts_with(&format!("http/1.1 {status}")), "{h}");
+        assert!(h.contains("x-robots-tag: noindex"), "{h}");
+        assert!(!h.contains("permissions-policy:"), "{h}");
+    }
+}
+
+#[test]
 fn async_default_headers_and_failed_startup_never_ready() {
     let source =
         format!("{ROUTES}\nlisten(0, map {{ \"fixture\": true, \"readiness\": \"json\" }})");

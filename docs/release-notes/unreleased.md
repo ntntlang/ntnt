@@ -1,5 +1,7 @@
 # Unreleased
 
+Set response defaults once before starting the server, for example `response_headers(map { "X-Robots-Tag": "noindex" })` on staging. Explicit response headers win. Restart the listener to apply changes (#499).
+
 Use `close(store)` before replacing a cached `std/kv` connection, or `with_store(url, callback)` for temporary work. Existing handles stay open until explicitly closed. Closing one copy invalidates all copies without retrying an operation (#320).
 
 If the host sets `NTNT_ENV=production` but an app loads a `.env` that sets `NTNT_ENV=development`, `load_env` now writes one warning to stderr naming both values. The file still takes precedence. Hosts that leave `NTNT_ENV` unset, or set it to the same value as the file, stay quiet (#409).
