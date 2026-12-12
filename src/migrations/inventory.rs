@@ -467,7 +467,7 @@ const RENUMBER: &str = "Rename whichever of the two named migrations has not bee
 const SAVE_AS_UTF8: &str = "Save the named file as UTF-8 text; the migrations directory holds only UTF-8 migrations and sidecars.";
 const FIX_SIDECAR: &str = "Correct the named sidecar at the reported position. A sidecar holds only intent_ids = [\"<id>\", ...], [requires] and [ensures] tables that map check names to SQL strings, and, for SQLite, sqlite_rebuild = \"<table>\"; a migration without metadata needs no sidecar. See docs/DATABASE_MIGRATIONS.md#immutable-sql-inventory.";
 const FIX_INTENT_IDS: &str =
-    "Give each intent_ids entry in the named sidecar 1-128 characters and no control characters.";
+    "Give each intent_ids entry in the named sidecar 1-128 UTF-8 bytes and no control characters.";
 const FIX_CHECKS: &str = "Rewrite each named check in the sidecar as one schema-qualified SELECT within the documented check subset, or remove it. Check names are simple ASCII identifiers, each check is at most 64 KiB and a migration has at most 64. See docs/DATABASE_MIGRATIONS.md#immutable-sql-inventory.";
 const FIX_REBUILD: &str = "Remove sqlite_rebuild from the named sidecar, or set it to the one ordinary table (not a sqlite_ table) that the SQLite migration rebuilds; PostgreSQL migrations take no sqlite_rebuild. See docs/DATABASE_MIGRATIONS.md#sqlite-native-files-and-rebuilds.";
 const ORPHAN: &str = "Add the matching .sql migration to the migrations directory, rename the sidecar to the stem of the migration it belongs to, or remove it.";
@@ -512,15 +512,19 @@ fn entry_label(dir: &str, name: &std::ffi::OsStr) -> String {
 fn shown_entry(dir: &str, name: &str) -> String {
     entry_label(dir, std::ffi::OsStr::new(name))
 }
-/// A check name or metadata key as diagnostics show it: as written when it is
-/// a simple name, otherwise quoted and escaped, at most 64 characters.
-fn shown_key(key: &str) -> String {
-    if !key.is_empty()
+/// Whether `key` is a plain name: 1-64 ASCII letters, digits, underscores or
+/// hyphens. Display these without quotes or truncation.
+fn plain_key(key: &str) -> bool {
+    !key.is_empty()
         && key.len() <= 64
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+}
+/// A check name or metadata key as diagnostics show it: as written when it is
+/// a simple name, otherwise quoted and escaped, at most 64 characters.
+fn shown_key(key: &str) -> String {
+    if plain_key(key) {
         return key.to_owned();
     }
     let mut bounded: String = key.chars().take(64).collect();
@@ -759,12 +763,13 @@ impl Input<'_> {
                     Io(_) => "Make the saved plan readable by this user, then rerun.".to_owned(),
                 },
             ),
-            Self::Entry(..) => (
+            Self::Entry(path, _) => (
                 format!("{shown}: {reason}."),
                 match cause {
                     Missing => "Rerun once nothing is changing the migrations directory.",
                     Symlink => "Replace the link with a copy of the file it points to, or remove it from the migrations directory.",
                     NotRegular => "Move the named entry out of the migrations directory, which holds only regular files.",
+                    TooLarge if path.extension() == Some(std::ffi::OsStr::new("toml")) => "Reduce the named .toml sidecar to at most 1 MiB. Remove unnecessary comments or whitespace while preserving the migration checks and metadata.",
                     TooLarge => "Split the named migration into migrations of at most 1 MiB each; the migrations directory holds no larger file.",
                     Linked => "Give the named entry a single link: copy it to a new name outside the migrations directory, then move the copy over it.",
                     Changed => "Rerun once nothing is writing the migrations directory.",
@@ -1067,14 +1072,14 @@ impl CapturedInputs {
             d.next_action = if config.targets.is_empty() {
                 format!("Declare a [databases.{database}.targets.<name>] table with its connection_secret in the manifest, then pass --target <name>.")
             } else {
-                let choices = config
-                    .targets
-                    .keys()
+                // A display label can be truncated or escaped; it is not a CLI argument.
+                let choices = config.targets.keys()
+                    .filter(|name| plain_key(name) && !name.starts_with('-'))
                     .take(NAMES_SHOWN)
-                    .map(|name| format!("--target {}", shown_key(name)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("Pass one of the declared targets ({choices}); names are case-sensitive. To add a target, declare [databases.{database}.targets.<name>] with its connection_secret in the manifest.")
+                    .map(|name| format!("--target {name}"))
+                    .collect::<Vec<_>>();
+                let examples = if choices.is_empty() { String::new() } else { format!(" (for example, {})", choices.join(", ")) };
+                format!("Pass the full, case-sensitive target name from the manifest with --target <name>{examples}. To add a target, declare [databases.{database}.targets.<name>] with its connection_secret in the manifest.")
             };
             d
         })?;
@@ -1267,7 +1272,7 @@ impl CapturedInputs {
                 return Err(refuse_entry(
                     "DB_CONFIG",
                     &sidecar,
-                    "each intent_ids entry needs 1-128 characters and no control characters.",
+                    "each intent_ids entry needs 1-128 UTF-8 bytes and no control characters.",
                     FIX_INTENT_IDS,
                 ));
             }
@@ -2208,6 +2213,119 @@ role="target_role"
                 panic!("{} after following its advice: {d}", case.entry);
             }
         }
+    }
+
+    /// #449: intent_ids entries are bounded by UTF-8 bytes, not characters.
+    /// The message and advice say so, and a multibyte entry at the byte limit
+    /// is accepted while one over it is refused.
+    #[test]
+    fn intent_ids_limit_is_utf8_bytes_not_characters() {
+        let root = project();
+        put(
+            root.path(),
+            "migrations/0001_initial.sql",
+            "CREATE TABLE app.t(id INT);",
+        );
+        let sidecar = root.path().join("migrations/0001_initial.toml");
+        let manifest = root.path().join("ntnt.toml");
+
+        // 64 × 'é' = 128 UTF-8 bytes (only 64 characters): accepted.
+        let at_limit = "é".repeat(64);
+        assert_eq!((at_limit.len(), at_limit.chars().count()), (128, 64));
+        std::fs::write(&sidecar, format!("intent_ids = [{at_limit:?}]\n")).unwrap();
+        CapturedInputs::load(&manifest, "local", None).unwrap();
+
+        // 65 × 'é' = 130 UTF-8 bytes (only 65 characters): refused as bytes.
+        let over = "é".repeat(65);
+        assert_eq!((over.len(), over.chars().count()), (130, 65));
+        std::fs::write(&sidecar, format!("intent_ids = [{over:?}]\n")).unwrap();
+        let d = CapturedInputs::load(&manifest, "local", None)
+            .err()
+            .unwrap();
+        assert_eq!(d.code, "DB_CONFIG", "{d}");
+        assert!(d.message.contains("1-128 UTF-8 bytes"), "{d}");
+        assert!(d.next_action.contains("1-128 UTF-8 bytes"), "{d}");
+        assert!(!d.message.contains("1-128 characters"), "{d}");
+    }
+
+    /// #449: an oversized .toml sidecar is metadata, so its advice must not
+    /// tell the user to split a SQL migration; SQL entries keep that advice.
+    #[test]
+    fn an_oversized_sidecar_is_advised_as_metadata_not_sql_to_split() {
+        let root = project();
+        put(
+            root.path(),
+            "migrations/0001_initial.sql",
+            "CREATE TABLE app.t(id INT);",
+        );
+        put(
+            root.path(),
+            "migrations/0001_initial.toml",
+            vec![b'x'; MAX_INPUT_BYTES + 1],
+        );
+        let d = CapturedInputs::load(&root.path().join("ntnt.toml"), "local", None)
+            .err()
+            .unwrap();
+        assert_eq!(d.code, "DB_INPUT_IO", "{d}");
+        assert!(d.message.contains("larger than 1 MiB"), "{d}");
+        assert!(d.next_action.contains("sidecar"), "{d}");
+        assert!(!d.next_action.contains("Split the named migration"), "{d}");
+
+        // The SQL advice is preserved.
+        let root = project();
+        put(
+            root.path(),
+            "migrations/0001_initial.sql",
+            "CREATE TABLE app.t(id INT);",
+        );
+        put(
+            root.path(),
+            "migrations/0002_big.sql",
+            vec![b'x'; MAX_INPUT_BYTES + 1],
+        );
+        let d = CapturedInputs::load(&root.path().join("ntnt.toml"), "local", None)
+            .err()
+            .unwrap();
+        assert_eq!(d.code, "DB_INPUT_IO", "{d}");
+        assert!(d.next_action.contains("Split the named migration"), "{d}");
+    }
+
+    /// #449: a declared target key longer than 64 bytes must not be offered as
+    /// a truncated `--target ...` value. The message stays bounded and the
+    /// advice interpolates no part of the key into a command.
+    #[test]
+    fn a_long_target_key_is_not_suggested_as_a_truncated_command() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("migrations")).unwrap();
+        let target = "t".repeat(70);
+        std::fs::write(
+            root.path().join("ntnt.toml"),
+            format!(
+                "[databases.app]\nengine = \"postgresql\"\nschema = \"app\"\nmigrations_dir = \"migrations\"\n[databases.app.targets.{target}]\nconnection_secret = \"TEST_URL\"\ndatabase = \"target\"\nrole = \"target_role\"\n[secrets.TEST_URL]\n"
+            ),
+        )
+        .unwrap();
+        put(
+            root.path(),
+            "migrations/0001_initial.sql",
+            "CREATE TABLE app.t(id INT);",
+        );
+        let d = CapturedInputs::load(&root.path().join("ntnt.toml"), "typo", None)
+            .err()
+            .unwrap();
+        assert_eq!(d.code, "DB_CONFIG", "{d}");
+        // The declared name is still shown, bounded and escaped.
+        assert!(d.message.contains("declared targets"), "{d}");
+        assert!(d.message.contains('…'), "{d}");
+        assert!(d.message.chars().count() < 512, "{d}");
+        // The advice offers no truncated value and no raw part of the key.
+        assert!(!d.next_action.contains('…'), "{d}");
+        assert!(!d.next_action.contains(&target[..64]), "{d}");
+        assert!(d.next_action.contains("--target <name>"), "{d}");
+        assert!(
+            d.next_action.contains("full, case-sensitive target name"),
+            "{d}"
+        );
     }
 
     /// #422: names starting with `.` (`.gitkeep`, `.DS_Store`, editor swap
