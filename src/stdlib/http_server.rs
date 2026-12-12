@@ -575,6 +575,13 @@ impl FileRegistration {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct LibrarySetup {
+    pub routes: Range<usize>,
+    pub middleware: Range<usize>,
+    pub nested: Vec<FileRegistration>,
+}
+
 /// Server state stored in the interpreter
 #[derive(Debug, Clone)]
 pub struct ServerState {
@@ -582,6 +589,7 @@ pub struct ServerState {
     /// Route index for O(1) lookup by (method, segment_count) -> route indices
     route_index: HashMap<(String, usize), Vec<usize>>,
     pub(crate) file_registrations: Vec<FileRegistration>,
+    pub(crate) library_setups: HashMap<String, LibrarySetup>,
     pub static_dirs: Vec<StaticMount>,
     pub middleware: Vec<Value>, // Middleware functions to run before handlers
     pub hot_reload: bool,       // Whether hot-reload is enabled
@@ -688,6 +696,7 @@ impl ServerState {
             routes: Vec::new(),
             route_index: HashMap::new(),
             file_registrations: Vec::new(),
+            library_setups: HashMap::new(),
             static_dirs: Vec::new(),
             middleware: Vec::new(),
             hot_reload: true, // Enable hot-reload by default in dev
@@ -706,6 +715,7 @@ impl ServerState {
         self.inline_rates.clear();
         self.route_index.clear();
         self.file_registrations.clear();
+        self.library_setups.clear();
         self.static_dirs.clear();
         self.middleware.clear();
         self.shutdown_handlers.clear();
@@ -721,6 +731,7 @@ impl ServerState {
         self.inline_rates.clear();
         self.route_index.clear();
         self.file_registrations.clear();
+        self.library_setups.clear();
         self.middleware.clear();
     }
 

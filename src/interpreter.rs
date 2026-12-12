@@ -1302,6 +1302,9 @@ pub struct Interpreter {
     current_file: Option<String>,
     /// HTTP server state for routing
     server_state: crate::stdlib::http_server::ServerState,
+    // Available only while rebuilding routes: a cached library needs its
+    // original handlers, not another evaluation of its top-level code.
+    rediscovery_source: Option<Rc<crate::stdlib::http_server::ServerState>>,
     /// Test mode: if Some, contains (port, max_requests, shutdown_flag)
     test_mode: Option<(u16, usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Told the test server's address once it listens (`ntnt test`).
@@ -1612,6 +1615,7 @@ impl Interpreter {
             code_generation: 0,
             current_file: None,
             server_state: crate::stdlib::http_server::ServerState::new(),
+            rediscovery_source: None,
             test_mode: None,
             test_server_listening: None,
             main_source_file: None,
@@ -3173,38 +3177,71 @@ impl Interpreter {
         if self.server_state.file_registrations.is_empty() {
             return false;
         }
-        let previous = self.server_state.clone();
-        self.server_state.clear_routes_and_middleware();
+        let previous = Rc::new(self.server_state.clone());
         let middleware = std::mem::take(&mut self.middleware_files);
         let directories = std::mem::take(&mut self.routes_dir_mtimes);
         let libs = self.lib_modules.clone();
-        // Rebuild every routes() call in order: several directories may
-        // share the same middleware, including short-circuiting handlers.
-        let (mut route, mut layer) = (0, 0);
-        for batch in &previous.file_registrations {
+        let modules = self.loaded_modules.clone();
+        let lib_files = self.lib_module_files.clone();
+        let lib_dirs = self.libs_directories.clone();
+        let imports = self.imported_files.clone();
+        self.server_state.clear_routes_and_middleware();
+        self.rediscovery_source = Some(Rc::clone(&previous));
+        let result = self.replay_registrations(
+            &previous,
+            0..previous.routes.len(),
+            0..previous.middleware.len(),
+            &previous.file_registrations,
+        );
+        self.rediscovery_source = None;
+        if let Err(error) = result {
+            eprintln!("[hot-reload] Error re-discovering routes: {error}");
+            self.server_state = Rc::unwrap_or_clone(previous);
+            self.middleware_files = middleware;
+            self.routes_dir_mtimes = directories;
+            self.lib_modules = libs;
+            self.loaded_modules = modules;
+            self.lib_module_files = lib_files;
+            self.libs_directories = lib_dirs;
+            self.imported_files = imports;
+            return false;
+        }
+        println!("[hot-reload] Middleware and routes reloaded.");
+        true
+    }
+
+    // Replay every routes() call in order, preserving the handlers in between.
+    // This also applies to a library whose setup included nested routes().
+    fn replay_registrations(
+        &mut self,
+        previous: &crate::stdlib::http_server::ServerState,
+        routes: std::ops::Range<usize>,
+        middleware: std::ops::Range<usize>,
+        batches: &[crate::stdlib::http_server::FileRegistration],
+    ) -> Result<()> {
+        let (mut route, mut layer) = (routes.start, middleware.start);
+        for batch in batches {
+            if route > batch.routes.start
+                || batch.routes.end > routes.end
+                || layer > batch.middleware.start
+                || batch.middleware.end > middleware.end
+            {
+                return Err(IntentError::runtime_error(
+                    "Overlapping registrations during route discovery".to_string(),
+                ));
+            }
             self.server_state.restore_app_handlers(
-                &previous,
+                previous,
                 route..batch.routes.start,
                 layer..batch.middleware.start,
             );
-            if let Err(error) = self.load_routes_directory(&batch.directory) {
-                eprintln!("[hot-reload] Error re-discovering routes: {error}");
-                self.server_state = previous;
-                self.middleware_files = middleware;
-                self.routes_dir_mtimes = directories;
-                self.lib_modules = libs;
-                return false;
-            }
+            self.load_routes_directory(&batch.directory)?;
             route = batch.routes.end;
             layer = batch.middleware.end;
         }
-        self.server_state.restore_app_handlers(
-            &previous,
-            route..previous.routes.len(),
-            layer..previous.middleware.len(),
-        );
-        println!("[hot-reload] Middleware and routes reloaded.");
-        true
+        self.server_state
+            .restore_app_handlers(previous, route..routes.end, layer..middleware.end);
+        Ok(())
     }
 
     /// Recursively collect mtimes for a directory and all its subdirectories.
@@ -5636,10 +5673,62 @@ impl Interpreter {
         self.load_routes_directory(&base_dir)
     }
 
+    fn load_route_library(
+        &mut self,
+        path: &std::path::Path,
+        key: &str,
+    ) -> Result<HashMap<String, Value>> {
+        let route = self.server_state.route_count();
+        let layer = self.server_state.middleware.len();
+        let start = self.server_state.file_registrations.len();
+        let exports = if let Some(module) = self.loaded_modules.get(key).cloned() {
+            // Only the first discovery of a shared module owns its setup.
+            if self.server_state.library_setups.contains_key(key) {
+                return Ok(module);
+            }
+            if let Some(previous) = self.rediscovery_source.clone() {
+                if let Some(setup) = previous.library_setups.get(key) {
+                    self.replay_registrations(
+                        &previous,
+                        setup.routes.clone(),
+                        setup.middleware.clone(),
+                        &setup.nested,
+                    )?;
+                }
+            }
+            module
+        } else {
+            let exports = self.load_module_exports(path)?;
+            self.loaded_modules.insert(key.to_owned(), exports.clone());
+            exports
+        };
+        if route < self.server_state.route_count()
+            || layer < self.server_state.middleware.len()
+            || start < self.server_state.file_registrations.len()
+        {
+            let nested = self
+                .server_state
+                .file_registrations
+                .get(start..)
+                .ok_or_else(|| {
+                    IntentError::runtime_error(
+                        "Server registrations were cleared during library setup".to_string(),
+                    )
+                })?;
+            self.server_state.library_setups.insert(
+                key.to_owned(),
+                crate::stdlib::http_server::LibrarySetup {
+                    routes: route..self.server_state.route_count(),
+                    middleware: layer..self.server_state.middleware.len(),
+                    nested: nested.to_vec(),
+                },
+            );
+        }
+        Ok(exports)
+    }
+
     fn load_routes_directory(&mut self, base_dir: &std::path::Path) -> Result<Value> {
         use std::fs;
-        // Middleware and route modules can register handlers or invoke routes()
-        // themselves. Replay those effects only through the enclosing call.
         let route_start = self.server_state.route_count();
         let middleware_start = self.server_state.middleware.len();
         let nested_start = self.server_state.file_registrations.len();
@@ -5664,18 +5753,7 @@ impl Interpreter {
                     let module_name =
                         Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
 
-                    let exports = if let Some(module) =
-                        self.loaded_modules.get(&source_key).cloned()
-                    {
-                        module
-                    } else if let Ok(module_exports) = self.load_module_exports(&canonical_path) {
-                        self.loaded_modules
-                            .insert(source_key.clone(), module_exports.clone());
-                        module_exports
-                    } else {
-                        continue;
-                    };
-
+                    let exports = self.load_route_library(&canonical_path, &source_key)?;
                     lib_modules.insert(module_name, exports);
                     // Track file mtime for hot-reload
                     if let Ok(metadata) = std::fs::metadata(&canonical_path) {

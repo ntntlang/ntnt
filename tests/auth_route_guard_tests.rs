@@ -931,6 +931,22 @@ fn rediscovery_keeps_server_block_routes_and_middleware() {
     let routes = dir.join("routes");
     std::fs::create_dir(&routes).unwrap();
     std::fs::create_dir(dir.join("other")).unwrap();
+    std::fs::create_dir(dir.join("lib")).unwrap();
+    let ran = dir.join("lib-ran");
+    let setup = format!(
+        r#"
+import {{ exists, write_file }} from "std/fs"
+assert(!exists({ran}))
+unwrap(write_file({ran}, "once"))
+get("/fromlib", fn(req) {{ return text("lib-route") }})
+use_middleware(fn(req) {{
+    if req.path == "/libguard" {{ return text("lib-guard") }}
+    return req
+}})
+"#,
+        ran = serde_json::to_string(&ran).unwrap()
+    );
+    std::fs::write(dir.join("lib/setup.tnt"), setup).unwrap();
     let other = dir.join("other/later.tnt");
     let later = r#"export fn get(req) { return text("later-v1") }"#;
     std::fs::write(&other, later).unwrap();
@@ -958,6 +974,7 @@ server 0 {
     middleware [guard]
     GET /health -> health
     GET /guard -> health
+    GET /libguard -> health
     GET /check -> health
 }
 "#,
@@ -968,7 +985,10 @@ server 0 {
         assert!(reply.body.contains(body), "{path}: {reply}");
     };
     expect("/check", "file-v1");
+    assert!(ran.is_file());
     expect("/side", "old-side");
+    expect("/fromlib", "lib-route");
+    expect("/libguard", "lib-guard");
     expect("/guard", "protected");
     // A new subdirectory changes the directory count even on coarse filesystems.
     let nested = routes.join("more");
@@ -977,6 +997,8 @@ server 0 {
     std::fs::write(&page, r#"export fn get(req) { return text("added") }"#).unwrap();
     expect("/health", "ready");
     expect("/more", "added");
+    expect("/fromlib", "lib-route");
+    expect("/libguard", "lib-guard");
     expect("/guard", "protected");
     edit_app(&other, &later.replace("later-v1", "later-v2"));
     expect("/later", "later-v2");
@@ -994,6 +1016,8 @@ server 0 {
     assert_eq!(send(addr, "GET", "/side", &[]).status, 404);
     expect("/renamed", "old-side");
     expect("/between", "inline");
+    expect("/fromlib", "lib-route");
+    expect("/libguard", "lib-guard");
     expect("/guard", "protected");
     expect("/more", "added");
     std::fs::remove_file(&page).unwrap();
@@ -1011,6 +1035,12 @@ fn nested_discovery_replays_only_through_its_owner() {
     std::fs::create_dir(dir.join("routes")).unwrap();
     std::fs::create_dir(dir.join("middleware")).unwrap();
     std::fs::create_dir_all(dir.join("nested/routes")).unwrap();
+    std::fs::create_dir(dir.join("nested/lib")).unwrap();
+    std::fs::write(
+        dir.join("nested/lib/setup.tnt"),
+        r#"get("/nestedlib", fn(req) { return text("nested library") })"#,
+    )
+    .unwrap();
     let layer = dir.join("middleware/pass.tnt");
     let source = r#"
 fn pass(req) { return req }
@@ -1030,10 +1060,12 @@ server 0 { GET /check -> check }
     let reply = send(addr, "GET", "/check", &[]);
     assert_eq!(reply.status, 200, "{reply}");
     assert!(reply.body.contains("before"));
+    assert_eq!(send(addr, "GET", "/nestedlib", &[]).status, 200);
     edit_app(&layer, &source.replace("before", "after"));
     let reply = send(addr, "GET", "/check", &[]);
     assert_eq!(reply.status, 200, "{reply} {}", server.stderr());
     assert!(reply.body.contains("after"));
+    assert_eq!(send(addr, "GET", "/nestedlib", &[]).status, 200);
 }
 
 #[test]
