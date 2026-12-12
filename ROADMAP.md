@@ -109,6 +109,7 @@ evolution remains deferred rather than being forced through the relational adapt
 - [x] External templates with `template()` function (Mustache-style syntax)
 - [x] Async HTTP server (Axum + Tokio) with bridge to sync interpreter
 - [x] Per-route request limits and streaming binary uploads to temporary files (#526)
+- [x] Stream handler-selected files with `send_file()`, single byte ranges and cache validators (#526)
 - [x] Hot-reload for file-based routes (routes/*.tnt) in async server
 - [x] Hot-reload tracks imported files (lib modules, local imports)
 - [x] Hot-reload for lib modules, middleware, and route directory changes

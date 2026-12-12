@@ -280,6 +280,7 @@ Built-in HTTP server runtime behavior. Global listen(port, options?) supports li
 
 - **max_body_size:** 10MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)
 - **port:** 8080 (convention, set in listen() call)
+- **send_file:** `application/octet-stream`, `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. File responses support single byte ranges and are never gzipped.
 - **timeout:** 30 seconds (override with NTNT_TIMEOUT or --timeout)
 
 ---

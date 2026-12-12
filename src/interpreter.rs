@@ -180,6 +180,9 @@ pub enum Value {
     Broadcast(std::sync::Arc<crate::stdlib::realtime::Bus>),
     /// Opaque WebSocket endpoint or connection (DD-041 Slice B).
     WebSocket(std::sync::Arc<crate::stdlib::websocket::WsValue>),
+    /// Only send_file() can authorize a path. A plain response map (e.g. from
+    /// parsed JSON) must never be enough to make the server open a file.
+    FileResponse(std::sync::Arc<crate::stdlib::http_server::FileSpec>),
 
     /// Return value (for control flow)
     Return(Box<Value>),
@@ -309,6 +312,7 @@ impl Value {
             Value::ScheduleHandle(_) => "Schedule",
             Value::Broadcast(_) => "Broadcast",
             Value::WebSocket(value) => value.type_name(),
+            Value::FileResponse(_) => "FileResponse",
             Value::Return(_) => "Return",
             Value::Break => "Break",
             Value::Continue => "Continue",
@@ -438,6 +442,7 @@ impl fmt::Display for Value {
             Value::ScheduleHandle(id) => write!(f, "Schedule({})", id),
             Value::Broadcast(bus) => write!(f, "<broadcast {}>", bus.name()),
             Value::WebSocket(value) => write!(f, "{value}"),
+            Value::FileResponse(_) => f.write_str("<file response>"),
             Value::Return(v) => write!(f, "{}", v),
             Value::Break => write!(f, "<break>"),
             Value::Continue => write!(f, "<continue>"),
@@ -2777,7 +2782,7 @@ impl Interpreter {
     /// Resolve a path relative to the current script's directory
     /// If the path is absolute, return it as-is
     /// If relative, resolve it relative to the .tnt file's directory (not cwd)
-    fn resolve_path_relative_to_script(&self, path: &str) -> String {
+    pub(crate) fn resolve_path_relative_to_script(&self, path: &str) -> String {
         let path_obj = std::path::Path::new(path);
 
         // If already absolute, return as-is
@@ -11770,6 +11775,7 @@ impl Interpreter {
             (Value::ScheduleHandle(a), Value::ScheduleHandle(b)) => a == b,
             (Value::Broadcast(a), Value::Broadcast(b)) => std::sync::Arc::ptr_eq(a, b),
             (Value::WebSocket(a), Value::WebSocket(b)) => a.same(b),
+            (Value::FileResponse(a), Value::FileResponse(b)) => std::sync::Arc::ptr_eq(a, b),
             _ => false, // Different types → not equal
         }
     }
@@ -11800,6 +11806,7 @@ impl Interpreter {
                     | Value::ScheduleHandle(_)
                     | Value::Broadcast(_)
                     | Value::WebSocket(_)
+                    | Value::FileResponse(_)
             );
             let rhs_is_handle = matches!(
                 &rhs,
@@ -11816,6 +11823,7 @@ impl Interpreter {
                     | Value::ScheduleHandle(_)
                     | Value::Broadcast(_)
                     | Value::WebSocket(_)
+                    | Value::FileResponse(_)
             );
 
             if lhs_is_enum || rhs_is_enum || lhs_is_handle || rhs_is_handle {
@@ -16957,6 +16965,50 @@ if true { outer(); new_server() }
                 return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn send_file_crosses_test_and_secondary_worker_dispatch_without_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.tnt");
+        std::fs::write(
+            &script,
+            r#"
+import { send_file, with_cookie } from "std/http/server"
+get("/file", fn(req: Request) {
+    return with_cookie(send_file("later.bin"), "download", "1")
+})
+"#,
+        )
+        .unwrap();
+        let source = crate::source::SourceFile::read(&script).unwrap();
+        let expected = source.path().parent().unwrap().join("later.bin");
+        let (tx, rx) = flume::unbounded();
+        let _client = enqueue_worker_get(&tx, "/file");
+        let mut test = Interpreter::new();
+        test.set_test_mode(0, 1, Default::default());
+        test.eval_source(&source.parse().unwrap()).unwrap();
+        let test_reply = test.process_request(rx.try_recv().unwrap().request, false);
+
+        let mut worker = enqueue_worker_get(&tx, "/file");
+        drop(tx);
+        assert!(matches!(
+            Interpreter::run_worker(
+                1,
+                rx,
+                None,
+                script.to_str().unwrap(),
+                &mut None,
+                &Default::default()
+            ),
+            WorkerExit::Shutdown
+        ));
+        for reply in [test_reply, worker.try_recv().unwrap()] {
+            assert_eq!(reply.status, 200);
+            assert!(reply.body.is_empty());
+            assert!(reply.headers.iter().any(|(key, _)| key == "set-cookie"));
+            assert_eq!(std::path::Path::new(&reply.file.unwrap().path), expected);
         }
     }
 

@@ -1424,6 +1424,105 @@ fn create_response_value(status: i64, headers: HashMap<String, Value>, body: Str
     Value::Map(response_map)
 }
 
+/// A validated download description, with no open file or buffered contents.
+#[derive(Debug)]
+pub struct FileSpec {
+    pub(crate) path: String,
+    pub(crate) content_type: String,
+    pub(crate) cache_control: String,
+    pub(crate) disposition: Option<String>,
+}
+
+/// RFC 6266: put the quoted ASCII fallback first for older clients. Avoid
+/// backslash escapes and percent sequences that clients interpret differently.
+fn attachment(name: &str) -> Result<String> {
+    if name.trim().is_empty()
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(IntentError::type_error(
+            "send_file() download_name must be a filename without paths or control characters",
+        ));
+    }
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !matches!(c, '"' | '%') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        urlencoding::encode(name)
+    ))
+}
+
+fn send_file(interp: &mut crate::interpreter::Interpreter, args: &[Value]) -> Result<Value> {
+    let Some(Value::String(path)) = args.first() else {
+        return Err(IntentError::type_error("send_file() path must be a String"));
+    };
+    let mut spec = FileSpec {
+        path: interp.resolve_path_relative_to_script(path),
+        content_type: "application/octet-stream".into(),
+        cache_control: "private, no-cache".into(),
+        disposition: None,
+    };
+    if let Some(options) = args.get(1) {
+        let Value::Map(options) = options else {
+            return Err(IntentError::type_error("send_file() options must be a Map"));
+        };
+        for (key, value) in options {
+            match (key.as_str(), value) {
+                ("content_type", Value::String(s))
+                    if s.is_ascii()
+                        && !s.chars().any(char::is_control)
+                        && s.parse::<mime::Mime>().is_ok() =>
+                {
+                    spec.content_type.clone_from(s);
+                }
+                ("download_name", Value::String(name)) => {
+                    spec.disposition = Some(attachment(name)?)
+                }
+                ("max_age", Value::Int(age)) if *age >= 0 => {
+                    spec.cache_control = format!("private, max-age={age}");
+                }
+                ("content_type", _) => {
+                    return Err(IntentError::type_error(
+                        "send_file() content_type must be a valid media type",
+                    ))
+                }
+                ("download_name", _) => {
+                    return Err(IntentError::type_error(
+                        "send_file() download_name must be a String",
+                    ))
+                }
+                ("max_age", _) => {
+                    return Err(IntentError::type_error(
+                        "send_file() max_age must be a non-negative Int",
+                    ))
+                }
+                _ => {
+                    return Err(IntentError::type_error(format!(
+                        "unknown send_file() option: {key}"
+                    )))
+                }
+            }
+        }
+    }
+    let mut response = create_response_value(200, HashMap::new(), String::new());
+    if let Value::Map(map) = &mut response {
+        map.insert(
+            "_send_file".into(),
+            Value::FileResponse(std::sync::Arc::new(spec)),
+        );
+    }
+    Ok(response)
+}
+
 /// Initialize the std/http/server module
 pub fn init() -> HashMap<String, Value> {
     let mut module: HashMap<String, Value> = HashMap::new();
@@ -2175,6 +2274,37 @@ pub fn init() -> HashMap<String, Value> {
                     "error() requires a string".to_string(),
                 )),
             },
+        },
+    );
+
+    // @ntnt send_file
+    // @module std/http/server
+    // @signature send_file(path: String, options?: Map) -> Response
+    // Stream a file from disk after the handler returns. The server opens the
+    // file only when sending the response and returns 404 if it is gone.
+    //
+    // Supports HEAD, single byte ranges, ETag and Last-Modified. The server
+    // never gzips the file and always sends `X-Content-Type-Options: nosniff`.
+    // The default cache policy is `private, no-cache`. Setting `max_age` keeps
+    // the response private and allows caching for that many seconds.
+    // @param path Absolute or script-relative path. Authorize access and choose the path on the server.
+    // @param options Optional map with `content_type` (default `application/octet-stream`), `download_name` (RFC 6266 attachment filename) and `max_age` (non-negative integer seconds).
+    // @returns A file response with no file bytes in the handler.
+    // @example get("/archive", fn(req: Request) { return send_file("files/archive.zip") }) => Unit ~ "Stream a ZIP file"
+    // @example send_file("reports/latest.pdf", map { "content_type": "application/pdf", "download_name": "Résumé.pdf", "max_age": 60 }) => Response ~ "Download a named PDF"
+    // @error TypeError ~ "send_file() max_age must be a non-negative Int" fix: "Pass a number of seconds or omit max_age"
+    // @error TypeError ~ "send_file() content_type must be a valid media type" fix: "Pass a MIME type such as application/pdf"
+    // @see_also serve_static, static_file, response
+    // @since v0.6.8
+    // @tags #http, #server
+    module.insert(
+        "send_file".to_string(),
+        Value::ContextFunction {
+            name: "send_file".to_string(),
+            arity: 1,
+            max_arity: 2,
+            requires: None,
+            func: send_file,
         },
     );
 
@@ -4368,6 +4498,7 @@ mod tests {
 
         // Check all response helper functions exist
         assert!(module.contains_key("text"));
+        assert!(module.contains_key("send_file"));
         assert!(module.contains_key("html"));
         assert!(module.contains_key("json"));
         assert!(module.contains_key("status"));

@@ -1,6 +1,7 @@
 //! Video and audio over the async production server: single byte ranges
 //! (206, 416, If-Range, HEAD), media types, and no gzip. Safari and iOS only
 //! play `<video>` from a server that answers byte ranges.
+//! Handler downloads use the same sender for all types, in both HTTP modes.
 #[path = "support/system_fixture.rs"]
 mod fixture;
 use std::fs;
@@ -64,6 +65,98 @@ fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) ->
         headers,
         body: raw[split + 4..].to_vec(),
     }
+}
+
+#[test]
+fn send_file_streams_binary_ranges_in_run_and_test() {
+    const APP: &str = r#"
+import { send_file } from "std/http/server"
+import { remove } from "std/fs"
+get("/file", fn(req: Request) { return send_file("data.bin") })
+get("/download", fn(req: Request) {
+    return send_file("data.bin", map {
+        "content_type": "text/plain", "download_name": "Café.txt", "max_age": 90
+    })
+})
+get("/gone", fn(req: Request) {
+    let reply = send_file("gone.txt")
+    unwrap(remove("gone.txt"))
+    return reply
+})
+listen(0, map { "fixture": true, "readiness": "json" })
+"#;
+    let data: Vec<u8> = (0..=255).cycle().take(200_000).collect();
+    let prepare = |dir: &std::path::Path| {
+        fs::write(dir.join("data.bin"), &data).unwrap();
+        fs::write(dir.join("gone.txt"), "removed by handler").unwrap();
+    };
+    let exercise = |addr| {
+        let gzip = ("Accept-Encoding", "gzip");
+        let whole = send(addr, "GET", "/file", &[gzip]);
+        assert_eq!(whole.status, 200);
+        assert_eq!(
+            whole.header("content-type"),
+            Some("application/octet-stream")
+        );
+        assert_eq!(whole.header("content-length"), Some("200000"));
+        assert_eq!(whole.header("content-encoding"), None);
+        assert_eq!(whole.header("cache-control"), Some("private, no-cache"));
+        assert_eq!(whole.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(whole.body, data);
+        let etag = whole.header("etag").unwrap();
+        let date = whole.header("last-modified").unwrap();
+        let range = ("Range", "bytes=150000-150010");
+        let part = send(addr, "GET", "/download", &[gzip, range, ("If-Range", etag)]);
+        assert_eq!(part.status, 206);
+        assert_eq!(
+            part.header("content-range"),
+            Some("bytes 150000-150010/200000")
+        );
+        assert_eq!(part.header("content-type"), Some("text/plain"));
+        assert_eq!(part.header("content-encoding"), None);
+        assert_eq!(part.header("cache-control"), Some("private, max-age=90"));
+        assert_eq!(
+            part.header("content-disposition"),
+            Some("attachment; filename=\"Caf_.txt\"; filename*=UTF-8''Caf%C3%A9.txt")
+        );
+        assert_eq!(part.body, &data[150000..=150010]);
+        let head = send(addr, "HEAD", "/download", &[gzip, range]);
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header("accept-ranges"), Some("bytes"));
+        assert_eq!(head.header("content-length"), Some("200000"));
+        assert_eq!(head.header("last-modified"), Some(date));
+        assert_eq!(head.header("etag"), Some(etag));
+        assert!(head.body.is_empty());
+        let cached = send(addr, "GET", "/file", &[range, ("If-None-Match", etag)]);
+        assert_eq!(cached.status, 304);
+        assert!(cached.body.is_empty());
+        let gone = send(addr, "GET", "/gone", &[gzip]);
+        assert_eq!(gone.status, 404);
+        assert_eq!(gone.header("x-content-type-options"), Some("nosniff"));
+    };
+
+    // Both listeners start outside the script directory.
+    let mut server = fixture::Fixture::start(
+        APP,
+        &["run"],
+        &[
+            ("NTNT_ENV", "production"),
+            ("NTNT_WORKERS", "2"),
+            ("NTNT_SECURITY_HEADERS", "false"),
+        ],
+    );
+    prepare(server.dir.path());
+    exercise(server.ready());
+    drop(server);
+
+    let dir = tempfile::tempdir().unwrap();
+    prepare(dir.path());
+    let script = dir.path().join("main.tnt");
+    fs::write(&script, APP).unwrap();
+    let file = ntnt::source::SourceFile::read(&script).unwrap();
+    let ((), shutdown) =
+        ntnt::interpreter::Interpreter::run_http_test(&file.parse().unwrap(), 0, exercise).unwrap();
+    shutdown.unwrap();
 }
 
 #[test]

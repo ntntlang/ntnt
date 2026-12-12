@@ -7879,6 +7879,7 @@ import { sse, ws_endpoint, websocket } from "std/http/server"
 | [`redirect_safe`](#redirect_safe) | Create a safe HTTP 302 redirect response that prevents open redirect attacks. |
 | [`response`](#response) | Create a fully custom HTTP response. |
 | [`save_upload`](#save_upload) | Save an uploaded file to disk. |
+| [`send_file`](#send_file) | Stream a file from disk after the handler returns. The server opens the file only when sending the response and returns 404 if it is gone. |
 | [`set_cookie`](#set_cookie) | Build a Set-Cookie header value string. |
 | [`sse`](#sse) | Return a Server-Sent Events stream of a broadcast bus from a GET handler. |
 | [`static_file`](#static_file) | Create a cacheable HTTP response for static assets. |
@@ -8440,6 +8441,41 @@ save_upload(fields["photo"], "uploads/photo.jpg")  // => Ok(1024)  // Save to re
 **See also:** `parse_multipart`
 
 *Since v0.3.11*
+
+---
+
+#### `send_file`
+
+```ntnt
+send_file(path: String, options?: Map) -> Response
+```
+
+Stream a file from disk after the handler returns. The server opens the file only when sending the response and returns 404 if it is gone.
+
+Supports HEAD, single byte ranges, ETag and Last-Modified. The server never gzips the file and always sends `X-Content-Type-Options: nosniff`. The default cache policy is `private, no-cache`. Setting `max_age` keeps the response private and allows caching for that many seconds.
+
+**Parameters:**
+
+- `path` — Absolute or script-relative path. Authorize access and choose the path on the server.
+- `options` — Optional map with `content_type` (default `application/octet-stream`), `download_name` (RFC 6266 attachment filename) and `max_age` (non-negative integer seconds).
+
+**Returns:** A file response with no file bytes in the handler.
+
+**Examples:**
+
+```ntnt
+get("/archive", fn(req: Request) { return send_file("files/archive.zip") })  // => Unit  // Stream a ZIP file
+send_file("reports/latest.pdf", map { "content_type": "application/pdf", "download_name": "Résumé.pdf", "max_age": 60 })  // => Response  // Download a named PDF
+```
+
+**Errors:**
+
+- **TypeError**: send_file() max_age must be a non-negative Int — *Fix: Pass a number of seconds or omit max_age*
+- **TypeError**: send_file() content_type must be a valid media type — *Fix: Pass a MIME type such as application/pdf*
+
+**See also:** `serve_static`, `static_file`, `response`
+
+*Since v0.6.8*
 
 ---
 
