@@ -501,9 +501,20 @@ fn exercise_uploads(addr: SocketAddr, root: &std::path::Path) {
     let mut partial = begin_post(addr, "/reject", "Content-Length: 1048576");
     partial.write_all(&binary[..256 * 1024]).unwrap();
     wait_until(|| {
-        fs::read_dir(&incoming)
-            .unwrap()
-            .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+        // Windows directory entries can report a stale length while the
+        // writer is open. Observe the upload itself before disconnecting.
+        fs::read_dir(&incoming).unwrap().any(|entry| {
+            let mut file = fs::File::open(entry.unwrap().path()).unwrap();
+            let mut prefix = [0u8; 8];
+            match file.read_exact(&mut prefix) {
+                Ok(()) => {
+                    assert_eq!(prefix, binary[..prefix.len()]);
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                Err(e) => panic!("reading partial upload: {e}"),
+            }
+        })
     });
     assert!(!entered.exists());
     drop(partial);
