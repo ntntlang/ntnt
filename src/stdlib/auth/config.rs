@@ -38,36 +38,37 @@ pub fn ensure_auth_session_store(config: &AuthConfig) -> std::result::Result<(),
     initialize_session_store(&config.session_store)
 }
 
-pub(super) fn auth_option_suggestion(key: &str) -> Option<String> {
-    let valid = [
-        "session_secret",
-        "session_ttl",
-        "refresh_ttl",
-        "sliding_sessions",
-        "refresh_throttle",
-        "max_session_ttl",
-        "success_url",
-        "after_login",
-        "failure_url",
-        "after_failure",
-        "logout_url",
-        "after_logout",
-        "route_prefix",
-        "login_page",
-        "login_page_title",
-        "login_page_logo_url",
-        "login_page_heading",
-        "login_page_copy",
-        "cookie_name",
-        "cookie_secure",
-        "cookie_same_site",
-        "session_store",
-        "store_tokens",
-        "health_endpoint",
-        "protected_paths",
-    ];
+pub(crate) const AUTH_OPTIONS: &[&str] = &[
+    "session_secret",
+    "session_ttl",
+    "refresh_ttl",
+    "sliding_sessions",
+    "refresh_throttle",
+    "max_session_ttl",
+    "success_url",
+    "after_login",
+    "failure_url",
+    "after_failure",
+    "logout_url",
+    "after_logout",
+    "route_prefix",
+    "login_page",
+    "login_page_title",
+    "login_page_logo_url",
+    "login_page_heading",
+    "login_page_copy",
+    "cookie_name",
+    "cookie_secure",
+    "cookie_same_site",
+    "cookie_http_only",
+    "session_store",
+    "store_tokens",
+    "health_endpoint",
+    "protected_paths",
+];
 
-    valid
+pub(crate) fn auth_option_suggestion(key: &str) -> Option<String> {
+    AUTH_OPTIONS
         .iter()
         .map(|candidate| {
             (

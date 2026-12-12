@@ -8,6 +8,9 @@ use crate::lexer::{
     StringPart as LexerStringPart, TemplatePart as LexerTemplatePart, Token, TokenKind,
 };
 
+mod auth_lint;
+pub use auth_lint::CallDiagnostic;
+
 /// Maximum parse errors collected per file in recovery mode
 pub const MAX_PARSE_ERRORS: usize = 5;
 /// Minimum token distance between recorded errors (cascade suppression)
@@ -33,6 +36,7 @@ pub struct Parser {
     last_error_line: usize,
     /// Token position of the last recorded error (cascade suppression)
     last_error_pos: usize,
+    call_lints: Option<Vec<CallDiagnostic>>,
 }
 
 impl Parser {
@@ -46,6 +50,7 @@ impl Parser {
             errors: Vec::new(),
             last_error_line: 0,
             last_error_pos: 0,
+            call_lints: None,
         }
     }
 
@@ -71,10 +76,22 @@ impl Parser {
     }
 
     /// Interpolation/template expressions may themselves contain function bodies.
-    fn child_parser(&self, tokens: Vec<Token>) -> Self {
-        let mut parser = Self::new(tokens);
+    fn child_expression(&mut self, source: &str) -> Result<Expression> {
+        let mut parser = Self::new(crate::lexer::Lexer::new(source).collect());
         parser.source_file = self.source_file.clone();
-        parser
+        parser.call_lints = self.call_lints.as_ref().map(|_| Vec::new());
+        let expr = parser.expression()?;
+        if let Some(mut diagnostics) = parser.call_lints.filter(|d| !d.is_empty()) {
+            if let Some(outer) = self.previous() {
+                for diag in &mut diagnostics {
+                    diag.in_interpolation(outer, source);
+                }
+            }
+            if let Some(issues) = &mut self.call_lints {
+                issues.extend(diagnostics);
+            }
+        }
+        Ok(expr)
     }
 
     /// Parse a complete program
@@ -86,6 +103,15 @@ impl Parser {
         }
 
         Ok(Program { statements })
+    }
+
+    /// Collect call diagnostics while the argument tokens are still available.
+    /// Ordinary parsing and validation do not run these lint checks.
+    pub fn parse_for_lint(&mut self) -> (Program, Vec<IntentError>, Vec<CallDiagnostic>) {
+        self.call_lints = Some(Vec::new());
+        let (program, errors) = self.parse_with_recovery();
+        let diagnostics = self.call_lints.take().unwrap_or_default();
+        (program, errors, diagnostics)
     }
 
     /// Parse a complete program, recovering at statement boundaries after
@@ -1658,9 +1684,11 @@ impl Parser {
     ///   x |> f        => f(x)
     ///   x |> f(a, b)  => f(x, a, b)
     fn pipe(&mut self) -> Result<Expression> {
+        let start = self.current;
         let mut expr = self.null_coalesce()?;
 
         while self.match_token(&[TokenKind::PipeArrow]) {
+            let arrow = self.current - 1;
             let right = self.null_coalesce()?;
 
             expr = match right {
@@ -1688,6 +1716,19 @@ impl Parser {
                     });
                 }
             };
+            if let (
+                Some(issues),
+                Expression::Call {
+                    function,
+                    arguments,
+                },
+            ) = (&mut self.call_lints, &expr)
+            {
+                if matches!(function.as_ref(), Expression::Identifier(name) if name == "enable_auth")
+                {
+                    auth_lint::check_first(arguments, &self.tokens[start..arrow], issues);
+                }
+            }
         }
 
         Ok(expr)
@@ -1919,9 +1960,20 @@ impl Parser {
     }
 
     fn finish_call(&mut self, callee: Expression) -> Result<Expression> {
+        let start = self.current;
         let arguments = self.arguments()?;
         self.consume(&TokenKind::RightParen, "Expected ')' after arguments")?;
 
+        if let Some(issues) = &mut self.call_lints {
+            if matches!(&callee, Expression::Identifier(name) if name == "enable_auth") {
+                auth_lint::check(
+                    &arguments,
+                    &self.tokens[start - 1..self.current],
+                    &self.tokens[..start - 1],
+                    issues,
+                );
+            }
+        }
         Ok(Expression::Call {
             function: Box::new(callee),
             arguments,
@@ -2331,10 +2383,7 @@ impl Parser {
                 }
                 LexerStringPart::Interpolation(expr_str) => {
                     // Parse the expression string
-                    let lexer = crate::lexer::Lexer::new(expr_str);
-                    let tokens: Vec<_> = lexer.collect();
-                    let mut parser = self.child_parser(tokens);
-                    match parser.expression() {
+                    match self.child_expression(expr_str) {
                         Ok(expr) => ast_parts.push(StringPart::Expr(expr)),
                         Err(e) => {
                             // Extract the original error message
@@ -2386,10 +2435,7 @@ impl Parser {
                 }
                 LexerTemplatePart::Expr(expr_str) => {
                     // Parse the expression string
-                    let lexer = crate::lexer::Lexer::new(expr_str);
-                    let tokens: Vec<_> = lexer.collect();
-                    let mut parser = self.child_parser(tokens);
-                    match parser.expression() {
+                    match self.child_expression(expr_str) {
                         Ok(expr) => ast_parts.push(TemplatePart::Expr(expr)),
                         Err(e) => {
                             let original_msg = match &e {
@@ -2409,34 +2455,26 @@ impl Parser {
                         }
                     }
                 }
-                LexerTemplatePart::RawExpr(expr_str) => {
-                    let lexer = crate::lexer::Lexer::new(expr_str);
-                    let tokens: Vec<_> = lexer.collect();
-                    let mut parser = self.child_parser(tokens);
-                    match parser.expression() {
-                        Ok(expr) => ast_parts.push(TemplatePart::RawExpr(expr)),
-                        Err(e) => {
-                            let original_msg = match &e {
-                                IntentError::ParserError { message, .. } => message.clone(),
-                                _ => e.to_string(),
-                            };
-                            return Err(IntentError::ParserError {
-                                line,
-                                column: 0,
-                                message: format!(
-                                    "Error in template raw interpolation '{{{{{{{{{}}}}}}}}}': {}",
-                                    expr_str, original_msg
-                                ),
-                            });
-                        }
+                LexerTemplatePart::RawExpr(expr_str) => match self.child_expression(expr_str) {
+                    Ok(expr) => ast_parts.push(TemplatePart::RawExpr(expr)),
+                    Err(e) => {
+                        let original_msg = match &e {
+                            IntentError::ParserError { message, .. } => message.clone(),
+                            _ => e.to_string(),
+                        };
+                        return Err(IntentError::ParserError {
+                            line,
+                            column: 0,
+                            message: format!(
+                                "Error in template raw interpolation '{{{{{{{{{}}}}}}}}}': {}",
+                                expr_str, original_msg
+                            ),
+                        });
                     }
-                }
+                },
                 LexerTemplatePart::FilteredExpr { expr, filters } => {
                     // Parse the base expression
-                    let lexer = crate::lexer::Lexer::new(expr);
-                    let tokens: Vec<_> = lexer.collect();
-                    let mut parser = self.child_parser(tokens);
-                    let base_expr = match parser.expression() {
+                    let base_expr = match self.child_expression(expr) {
                         Ok(e) => e,
                         Err(e) => {
                             let original_msg = match &e {
@@ -2459,10 +2497,7 @@ impl Parser {
                     for filter in filters {
                         let mut parsed_args = Vec::new();
                         for arg_str in &filter.args {
-                            let lexer = crate::lexer::Lexer::new(arg_str);
-                            let tokens: Vec<_> = lexer.collect();
-                            let mut parser = self.child_parser(tokens);
-                            match parser.expression() {
+                            match self.child_expression(arg_str) {
                                 Ok(arg_expr) => parsed_args.push(arg_expr),
                                 Err(e) => {
                                     let original_msg = match &e {
@@ -2493,10 +2528,7 @@ impl Parser {
                 }
                 LexerTemplatePart::RawFilteredExpr { expr, filters } => {
                     // Parse the base expression
-                    let lexer = crate::lexer::Lexer::new(expr);
-                    let tokens: Vec<_> = lexer.collect();
-                    let mut parser = self.child_parser(tokens);
-                    let base_expr = match parser.expression() {
+                    let base_expr = match self.child_expression(expr) {
                         Ok(e) => e,
                         Err(e) => {
                             let original_msg = match &e {
@@ -2518,10 +2550,7 @@ impl Parser {
                     for filter in filters {
                         let mut parsed_args = Vec::new();
                         for arg_str in &filter.args {
-                            let lexer = crate::lexer::Lexer::new(arg_str);
-                            let tokens: Vec<_> = lexer.collect();
-                            let mut parser = self.child_parser(tokens);
-                            match parser.expression() {
+                            match self.child_expression(arg_str) {
                                 Ok(arg_expr) => parsed_args.push(arg_expr),
                                 Err(e) => {
                                     let original_msg = match &e {
@@ -2557,10 +2586,7 @@ impl Parser {
                     empty_body,
                 } => {
                     // Parse the iterable expression
-                    let lexer = crate::lexer::Lexer::new(iterable);
-                    let tokens: Vec<_> = lexer.collect();
-                    let mut parser = self.child_parser(tokens);
-                    let iterable_expr = match parser.expression() {
+                    let iterable_expr = match self.child_expression(iterable) {
                         Ok(expr) => expr,
                         Err(e) => {
                             let original_msg = match &e {
@@ -2596,10 +2622,7 @@ impl Parser {
                     else_parts,
                 } => {
                     // Parse the condition expression
-                    let lexer = crate::lexer::Lexer::new(condition);
-                    let tokens: Vec<_> = lexer.collect();
-                    let mut parser = self.child_parser(tokens);
-                    let condition_expr = match parser.expression() {
+                    let condition_expr = match self.child_expression(condition) {
                         Ok(expr) => expr,
                         Err(e) => {
                             let original_msg = match &e {
@@ -2620,10 +2643,7 @@ impl Parser {
                     // Parse elif chains
                     let mut ast_elif_chains = Vec::new();
                     for (elif_condition, elif_body) in elif_chains {
-                        let lexer = crate::lexer::Lexer::new(elif_condition);
-                        let tokens: Vec<_> = lexer.collect();
-                        let mut parser = self.child_parser(tokens);
-                        let elif_cond_expr = match parser.expression() {
+                        let elif_cond_expr = match self.child_expression(elif_condition) {
                             Ok(expr) => expr,
                             Err(e) => {
                                 let original_msg = match &e {
@@ -2657,10 +2677,7 @@ impl Parser {
                 }
                 LexerTemplatePart::Partial { name, data_expr } => {
                     let data_ast = if let Some(expr_str) = data_expr {
-                        let lexer = crate::lexer::Lexer::new(expr_str);
-                        let tokens: Vec<_> = lexer.collect();
-                        let mut expr_parser = self.child_parser(tokens);
-                        match expr_parser.expression() {
+                        match self.child_expression(expr_str) {
                             Ok(expr) => Some(expr),
                             Err(e) => {
                                 return Err(crate::error::IntentError::ParserError {

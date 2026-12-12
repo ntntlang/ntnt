@@ -3854,12 +3854,18 @@ fn lint_project(
         let tokens: Vec<_> = lexer.collect();
         let mut parser = IntentParser::new(tokens).with_source_file(file_path);
 
-        let (ast, parse_errors) = parser.parse_with_recovery();
+        let (ast, parse_errors, call_lints) = parser.parse_for_lint();
 
         match parse_errors.as_slice() {
             [] => {
                 // Run comprehensive lint checks
                 let mut issues = lint_ast(&ast, &source, &relative_path);
+                issues.extend(call_lints.into_iter().map(|diag| {
+                    json!({
+                        "severity": "error", "rule": "auth_config", "line": diag.line,
+                        "column": diag.column, "message": diag.message, "hint": diag.hint,
+                    })
+                }));
 
                 // Run type checker with lint mode
                 let lint_file_path_str = file_path.to_string_lossy();
