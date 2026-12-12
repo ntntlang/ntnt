@@ -28,7 +28,9 @@
 //!     → they see "Welcome"
 //! ```
 
+mod focused;
 use colored::*;
+pub use focused::{NativeFailure, Observation};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -2275,6 +2277,8 @@ pub struct Invariant {
 /// A natural language scenario that can be executed as a test
 #[derive(Debug, Clone, Serialize)]
 pub struct Scenario {
+    #[serde(skip)]
+    pub line: usize,
     /// Scenario name (e.g., "Successful login")
     pub name: String,
     /// Optional description explaining why this scenario exists
@@ -2858,6 +2862,8 @@ pub struct AssertionResult {
 /// Result of running a test case
 #[derive(Debug, Clone, Serialize)]
 pub struct TestResult {
+    #[serde(skip)]
+    pub native_failure: Option<Observation>,
     pub test: TestCase,
     pub passed: bool,
     pub assertion_results: Vec<AssertionResult>,
@@ -3018,7 +3024,7 @@ impl IntentFile {
         let mut current_binding_term: Option<(String, TechnicalBinding)> = None;
         let mut in_binding_assert_list = false;
 
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             let trimmed = line.trim();
 
             // Skip empty lines
@@ -3563,6 +3569,7 @@ impl IntentFile {
 
                     let name = trimmed.trim_start_matches("Scenario:").trim().to_string();
                     current_scenario = Some(Scenario {
+                        line: index + 1,
                         name,
                         description: None,
                         given_clause: None,
@@ -3654,6 +3661,7 @@ impl IntentFile {
 
                     let name = trimmed.trim_start_matches("Scenario:").trim().to_string();
                     current_scenario = Some(Scenario {
+                        line: index + 1,
                         name,
                         description: None,
                         given_clause: None,
@@ -4096,6 +4104,7 @@ fn run_code_quality_test(test: &TestCase) -> TestResult {
     );
 
     TestResult {
+        native_failure: None,
         test: test.clone(),
         passed: all_passed,
         assertion_results,
@@ -4382,14 +4391,15 @@ fn run_function_call_test(
     let mut assertion_results = Vec::new();
 
     // Helper to create error result
-    let make_error = |msg: String| TestResult {
+    let make_error = |failure: Observation| TestResult {
+        native_failure: Some(failure.clone()),
         test: test.clone(),
         passed: false,
         assertion_results: vec![AssertionResult {
             assertion: Assertion::Status(500),
             passed: false,
             actual: None,
-            message: Some(msg),
+            message: Some(failure.reason.into()),
         }],
         response_status: 500,
         response_body: String::new(),
@@ -4399,7 +4409,7 @@ fn run_function_call_test(
     // Parse source_file and function_name from path
     let parts: Vec<&str> = test.path.splitn(2, "::").collect();
     if parts.len() != 2 {
-        return make_error(format!("Invalid function call path: {}", test.path));
+        return make_error(Observation::new("binding", "Invalid function call path"));
     }
 
     let source_file = parts[0];
@@ -4407,7 +4417,12 @@ fn run_function_call_test(
 
     let args: Vec<String> = match serde_json::from_str(test.body.as_deref().unwrap_or("[]")) {
         Ok(args) => args,
-        Err(error) => return make_error(format!("Invalid native argument binding: {error}")),
+        Err(_) => {
+            return make_error(Observation::new(
+                "binding",
+                "Invalid native argument binding",
+            ))
+        }
     };
 
     // Resolve source file path
@@ -4423,66 +4438,92 @@ fn run_function_call_test(
         .collect::<Result<Vec<_>, _>>()
     {
         Ok(args) => args,
-        Err(error) => return make_error(error),
+        Err(_) => {
+            return make_error(Observation::new(
+                "binding",
+                "Invalid native argument literal",
+            ))
+        }
     };
     let request = NativeRequest {
         source: source_path,
         function: function_name.to_string(),
         args: interpreter_args,
     };
-    let call = |request: &NativeRequest| match native_exe {
-        Some(exe) => native_test::execute_isolated(exe, request),
-        None => Ok(native_test::execute(request)),
+    let call = |request: &NativeRequest| {
+        let response = match native_exe {
+            Some(exe) => {
+                native_test::execute_for_report(exe, request).map_err(Observation::child)?
+            }
+            None => native_test::execute(request),
+        };
+        // A failing builtin assert can also raise. Prefer its recorded location.
+        if let Some((index, evidence)) = response
+            .assertions
+            .iter()
+            .enumerate()
+            .find(|(_, a)| !a.passed)
+        {
+            return Err(Observation::assertion(index, evidence));
+        }
+        if response.rejected {
+            return Err(Observation::new(
+                "execution",
+                "Unsupported native test capability or entry setup",
+            ));
+        }
+        if response.error.is_some() {
+            // The child error may contain user-supplied values or captured output.
+            return Err(Observation::new(
+                "execution",
+                "Native entry could not complete",
+            ));
+        }
+        let value = response
+            .value
+            .ok_or_else(|| Observation::new("execution", "Native call produced no result"))?;
+        Ok((value, response.assertions))
     };
-    let response = match call(&request) {
+    let (result, assertions) = match call(&request) {
         Ok(response) => response,
-        Err(error) => return make_error(error),
+        Err(failure) => return make_error(failure),
     };
-    if let Some(error) = response.error {
-        return make_error(error);
-    }
-    let Some(result) = response.value else {
-        return make_error("Native call produced no result".to_string());
-    };
-    // Formatting is diagnostic only; predicates below compare native values.
     let result_str = match &result {
         NativeValue::String(value) => value.clone(),
         _ => format!("{:?}", result),
     };
     if test.assertions.is_empty() {
-        return make_error("Native value calls require an explicit result predicate; use native assertions pass for test entries".to_string());
-    }
-    if response.assertions.iter().any(|a| !a.passed) {
-        let errors = response
-            .assertions
-            .iter()
-            .filter(|a| !a.passed)
-            .map(|a| format!("{}:{}: {}", a.source, a.line, a.message))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return make_error(errors);
+        return make_error(Observation::new(
+            "binding",
+            "Native call requires an explicit predicate",
+        ));
     }
 
-    // Check assertions against the result
+    // Only predicate observations need to be retained across successful steps.
+    let mut observed = None;
     let mut all_passed = true;
-    for assertion in &test.assertions {
+    for (index, assertion) in test.assertions.iter().enumerate() {
         if matches!(assertion, Assertion::NativeAssertions) {
-            if response.assertions.is_empty() {
-                return make_error("Native test entry executed zero assertions".to_string());
+            if assertions.is_empty() {
+                return make_error(Observation::new(
+                    "execution",
+                    "Native test entry executed zero assertions",
+                ));
             }
             if matches!(&result, NativeValue::Enum { enum_name, variant, .. } if enum_name == "Result" && variant == "Err")
             {
-                return make_error(format!("Native test entry returned Err: {result:?}"));
+                return make_error(Observation::new(
+                    "execution",
+                    "Native test entry returned Err",
+                ));
             }
-            for evidence in &response.assertions {
+            for evidence in &assertions {
                 assertion_results.push(AssertionResult {
                     assertion: Assertion::NativeAssertions,
                     passed: evidence.passed,
                     actual: None,
-                    message: Some(format!(
-                        "{}:{}: {}",
-                        evidence.source, evidence.line, evidence.message
-                    )),
+                    message: focused::assertion_location(evidence)
+                        .map(|at| format!("{at}: Assertion passed")),
                 });
             }
             continue;
@@ -4495,7 +4536,10 @@ fn run_function_call_test(
                 | Assertion::PropertyIdempotent
         ) && !matches!(result, NativeValue::String(_))
         {
-            return make_error("This native predicate requires a String result".to_string());
+            return make_error(Observation::new(
+                "predicate",
+                "This native predicate requires a String result",
+            ));
         }
         let (passed, actual, message) = match assertion {
             Assertion::BodyContains(expected) => {
@@ -4530,9 +4574,14 @@ fn run_function_call_test(
             Assertion::ResultEquals(expected) => {
                 let expected_value = match native_test::parse_literal(expected) {
                     Ok(value) => value,
-                    Err(error) => return make_error(error),
+                    Err(_) => {
+                        return make_error(Observation::new("binding", "Invalid expected literal"))
+                    }
                 };
                 let passed = result == expected_value;
+                if !passed && observed.is_none() {
+                    observed = Some(Observation::comparison(&expected_value, &result));
+                }
                 (
                     passed,
                     Some(result_str.clone()),
@@ -4660,28 +4709,15 @@ fn run_function_call_test(
                     repeat.args = vec![result.clone()];
                 }
                 match call(&repeat) {
-                    Ok(next)
-                        if next.error.is_none() && next.assertions.iter().all(|a| a.passed) =>
-                    {
-                        let passed = next.value.as_ref() == Some(&result);
+                    Ok((next, _)) => {
+                        let passed = next == result;
                         (
                             passed,
                             Some(result_str.clone()),
-                            if passed {
-                                None
-                            } else {
-                                Some("Native property comparison failed".to_string())
-                            },
+                            (!passed).then(|| "Native property comparison failed".to_string()),
                         )
                     }
-                    Ok(next) => (
-                        false,
-                        None,
-                        Some(next.error.unwrap_or_else(|| {
-                            "Native assertion failed during property check".to_string()
-                        })),
-                    ),
-                    Err(error) => (false, None, Some(error)),
+                    Err(failure) => return make_error(failure),
                 }
             }
             // Unsupported work is never successful evidence.
@@ -4694,6 +4730,10 @@ fn run_function_call_test(
 
         if !passed {
             all_passed = false;
+            let failure = observed.get_or_insert_with(|| {
+                Observation::new("predicate", "Native result did not satisfy the predicate")
+            });
+            failure.step.get_or_insert(index + 1);
         }
 
         assertion_results.push(AssertionResult {
@@ -4705,6 +4745,7 @@ fn run_function_call_test(
     }
 
     TestResult {
+        native_failure: observed,
         test: test.clone(),
         passed: all_passed,
         assertion_results,
@@ -4803,6 +4844,7 @@ fn run_single_test_with_base_dir(
                         let all_passed = assertion_results.iter().all(|r| r.passed);
 
                         return TestResult {
+                            native_failure: None,
                             test: test.clone(),
                             passed: all_passed,
                             assertion_results,
@@ -4821,6 +4863,7 @@ fn run_single_test_with_base_dir(
 
     // Connection failed
     TestResult {
+        native_failure: None,
         test: test.clone(),
         passed: false,
         assertion_results: vec![AssertionResult {
@@ -5104,6 +5147,8 @@ fn navigate_json_path<'a>(
 /// Results from running tests against a live server (for Intent Studio)
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveTestResults {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub native_failures: Vec<NativeFailure>,
     /// Overall execution success; unresolved/skipped/empty work is not success.
     pub passed: bool,
     pub features: Vec<LiveFeatureResult>,
@@ -5362,6 +5407,7 @@ pub fn run_tests_with_native_runner(
     source_files: &[(String, String)],
     native_exe: Option<&Path>,
 ) -> LiveTestResults {
+    let mut native_failures = Vec::new();
     let mut feature_results = Vec::new();
     let mut total_assertions = 0;
     let mut passed_assertions = 0;
@@ -5400,7 +5446,7 @@ pub fn run_tests_with_native_runner(
         if let Some(ref glossary) = intent.glossary {
             for scenario in &feature.scenarios {
                 // Use resolve_scenario_with_test_data which handles test data expansion
-                if let Some((resolved_tests, unresolved_outcomes, component_refs, _test_data_id)) =
+                if let Some((resolved_tests, unresolved_outcomes, component_refs, test_data_id)) =
                     glossary.resolve_scenario_with_test_data(
                         scenario,
                         &intent.components,
@@ -5420,7 +5466,7 @@ pub fn run_tests_with_native_runner(
                     }
                     // For test data scenarios, we may have multiple test cases
                     // Process each one
-                    for resolved_test in resolved_tests {
+                    for (row_index, resolved_test) in resolved_tests.into_iter().enumerate() {
                         // First, check preconditions if any exist
                         let mut precondition_results = Vec::new();
                         let mut preconditions_passed = true;
@@ -5493,6 +5539,14 @@ pub fn run_tests_with_native_runner(
                             base_path,
                             native_exe,
                         );
+                        if let Some(failure) = result.native_failure {
+                            native_failures.push(NativeFailure::new(
+                                intent,
+                                scenario,
+                                test_data_id.as_ref().map(|_| row_index + 1),
+                                failure,
+                            ));
+                        }
                         let mut assertion_results = Vec::new();
                         let mut test_passed = result.passed && preconditions_passed;
 
@@ -5676,7 +5730,7 @@ pub fn run_tests_with_native_runner(
 
             for scenario in &component.scenarios {
                 // Use resolve_scenario_with_test_data for test data expansion
-                if let Some((resolved_tests, unresolved_outcomes, component_refs, _test_data_id)) =
+                if let Some((resolved_tests, unresolved_outcomes, component_refs, test_data_id)) =
                     glossary_obj.resolve_scenario_with_test_data(
                         scenario,
                         &intent.components,
@@ -5695,7 +5749,7 @@ pub fn run_tests_with_native_runner(
                         continue;
                     }
                     // For test data scenarios, process each test case
-                    for resolved_test in resolved_tests {
+                    for (row_index, resolved_test) in resolved_tests.into_iter().enumerate() {
                         // Check preconditions
                         let mut precondition_results = Vec::new();
                         let mut preconditions_passed = true;
@@ -5738,6 +5792,14 @@ pub fn run_tests_with_native_runner(
                             base_path,
                             native_exe,
                         );
+                        if let Some(failure) = result.native_failure {
+                            native_failures.push(NativeFailure::new(
+                                intent,
+                                scenario,
+                                test_data_id.as_ref().map(|_| row_index + 1),
+                                failure,
+                            ));
+                        }
                         let mut assertion_results = Vec::new();
                         let mut test_passed = result.passed && preconditions_passed;
 
@@ -5882,6 +5944,7 @@ pub fn run_tests_with_native_runner(
     };
 
     let mut results = LiveTestResults {
+        native_failures,
         passed: false,
         features: feature_results,
         components: component_results,
@@ -5895,6 +5958,9 @@ pub fn run_tests_with_native_runner(
         summary: Some(summary),
     };
     results.passed = results.passed();
+    if native_exe.is_some() {
+        results.omit_native_data(intent);
+    }
     results
 }
 
@@ -7419,6 +7485,7 @@ Feature: Redirect
         }];
 
         let scenario = Scenario {
+            line: 1,
             name: "Test slugify function".to_string(),
             description: None,
             given_clause: None,

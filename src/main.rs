@@ -411,7 +411,7 @@ enum IntentCommands {
     /// Looks for <name>.intent file automatically, or specify with --intent.
     ///
     /// Verbosity levels:
-    ///   (default) - Summary: feature pass/fail counts only
+    ///   (default) - Summary: feature counts and focused native failures
     ///   -v        - Scenarios: show each scenario's pass/fail status
     ///   -vv       - Assertions: show all assertions and how terms resolved
     ///
@@ -4609,7 +4609,7 @@ fn run_intent_lint_command(input_path: &Path, json_output: bool) -> anyhow::Resu
 /// Run the intent check command
 ///
 /// Verbosity levels:
-/// - 0: Summary only (feature pass/fail counts)
+/// - 0: Summary plus focused native failures
 /// - 1: Show scenarios (current default behavior)
 /// - 2+: Show assertions and term resolution
 fn run_intent_check_command(
@@ -4676,15 +4676,21 @@ fn run_intent_check_command(
     };
 
     if let Some(name) = case {
-        let matches = intent_file
-            .features
-            .iter()
-            .flat_map(|f| &f.scenarios)
-            .chain(intent_file.components.iter().flat_map(|c| &c.scenarios))
-            .filter(|scenario| scenario.name == name)
-            .count();
-        if matches > 1 {
-            anyhow::bail!("Ambiguous case name {name:?}: {matches} scenarios match");
+        let matches = intent_file.case_count(name);
+        if matches != 1 {
+            let reason = if matches == 0 {
+                "Unknown case name"
+            } else {
+                "Ambiguous case name"
+            };
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({"passed":false,"total_assertions":0,"selection_error":reason,"matches":matches})
+                );
+                exit_with_runtime_cleanup(1);
+            }
+            anyhow::bail!("{reason} {name:?}: {matches} scenarios match");
         }
         for feature in &mut intent_file.features {
             feature.tests.clear();
@@ -4793,7 +4799,7 @@ fn run_intent_check_command(
     }
 
     // Print results based on verbosity level
-    // 0: Summary only (feature names + totals)
+    // 0: Summary and any focused native failures
     // 1: Show scenarios
     // 2+: Show assertions and term resolution
     println!();
@@ -4833,7 +4839,7 @@ fn run_intent_check_command(
         }
     }
 
-    // Verbosity 0: Summary only - just feature names with pass/fail counts
+    // Verbosity 0: feature counts; native failures are shown at every level.
     if verbosity == 0 {
         for feature in &results.features {
             let status_icon = if feature.passed {
@@ -4896,7 +4902,7 @@ fn run_intent_check_command(
                     "skip" => "  ⏭️ ".yellow(),
                     _ => "  ⧗".yellow(),
                 };
-                println!("{} {}", icon, scenario.name);
+                println!("{} {}", icon, scenario.name.escape_debug());
 
                 // Verbosity 2+: Show assertions and term resolution
                 if verbosity >= 2 {
@@ -4998,12 +5004,42 @@ fn run_intent_check_command(
                     "skip" => "  ⏭️ ".yellow(),
                     _ => "  ⧗".yellow(),
                 };
-                println!("{} {}", icon, scenario.name);
+                println!("{} {}", icon, scenario.name.escape_debug());
             }
             println!();
         }
     }
 
+    for failure in &results.native_failures {
+        let observation = &failure.observation;
+        println!(
+            "Failed: {:?} (scenario line {})",
+            failure.case, failure.scenario_line
+        );
+        if let Some(row) = failure.row {
+            println!("  Row {row} (reruns the entire scenario)");
+        }
+        if let Some(location) = &observation.location {
+            println!("  Location: {location}");
+        }
+        if let Some(step) = observation.step {
+            print!("  Step {step}: ");
+        } else {
+            print!("  ");
+        }
+        println!("{}", observation.reason);
+        if let (Some(expected), Some(actual)) = (observation.expected, observation.actual) {
+            println!("  Expected: {expected}\n  Observed: {actual}");
+        }
+        if let Some(rerun) = &failure.rerun {
+            if rerun.from == "suite_directory" {
+                println!("  Run from the directory containing the .intent file.");
+            }
+            println!("  Rerun (POSIX, local checkout): {}", rerun.posix);
+        } else if let Some(reason) = failure.unavailable {
+            println!("  Rerun unavailable: {reason}");
+        }
+    }
     println!("{}", "=== Summary ===".cyan().bold());
     println!(
         "Features: {} total, {} passed, {} failed",

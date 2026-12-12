@@ -233,6 +233,203 @@ fn run_suite(path: &std::path::Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+use bounded_output::BoundedOutput;
+
+#[test]
+fn native_rerun_selects_one_declared_case_without_shell_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let original = write_suite(root, "result is true");
+    let suite = "team's $HOME.intent";
+    let name = "Sam's $HOME; $(echo WRONG)";
+    let mut spec = std::fs::read_to_string(original)
+        .unwrap()
+        .replace("Selected helper", name);
+    spec.push_str(
+        "\n  Scenario: Not selected\n    When exercising the helper\n    → result is false\n",
+    );
+    std::fs::write(root.join(suite), spec).unwrap();
+    let helper = root.join("helpers.tnt");
+    std::fs::write(&helper, "fn sample() { return false }").unwrap();
+    let binary = env!("CARGO_BIN_EXE_ntnt");
+    let run = |args: &[&str]| {
+        Command::new(binary)
+            .current_dir(root)
+            .args(args)
+            .bounded_output()
+    };
+    let output = run(&["intent", "check", suite, "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let failure = &report["native_failures"][0];
+    assert_eq!(failure["kind"], "predicate", "{report}");
+    assert_eq!(failure["case"], name);
+    assert_eq!(failure["scenario_line"], 11);
+    assert_eq!(failure["step"], 1);
+    assert_eq!(failure["expected"], "true");
+    assert_eq!(failure["actual"], "false");
+    let argv = failure["rerun"]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(argv, ["ntnt", "intent", "check", suite, "--case", name]);
+    let check = |success: bool| {
+        let focused = run(&argv[1..]);
+        assert_eq!(focused.status.success(), success, "{:?}", focused);
+        let json = run(&[&argv[1..], &["--json"]].concat());
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(report["passed"], success);
+        assert_eq!(report["summary"]["total_scenarios"], 1);
+        #[cfg(unix)]
+        {
+            let command = failure["rerun"]["posix"].as_str().unwrap();
+            let result = Command::new("/bin/sh")
+                .args(["-c", &format!("exec {command}")])
+                .env("PATH", std::path::Path::new(binary).parent().unwrap())
+                .current_dir(root)
+                .bounded_output();
+            assert_eq!(result.status.success(), success, "{command}: {result:?}");
+            if !success {
+                let text = String::from_utf8(result.stdout).unwrap();
+                assert!(
+                    text.contains(command)
+                        && text.contains("Expected: true")
+                        && text.contains("Observed: false"),
+                    "{text}"
+                );
+            }
+        }
+    };
+    check(false);
+    std::fs::write(&helper, "fn sample() { return true }").unwrap();
+    check(true);
+}
+
+#[test]
+fn native_failure_does_not_publish_bindings_or_runtime_data() {
+    for (source, outcome, kind) in [
+        (
+            r#"fn sample(v) { print(v); return "SECRET_OBSERVATION" }"#,
+            r#"result is "SECRET_EXPECTATION""#,
+            "predicate",
+        ),
+        (
+            r#"fn sample(v) { assert(true); print("SECRET_MESSAGE"); assert(false) }"#,
+            "native assertions pass",
+            "assertion",
+        ),
+        (
+            r#"fn sample(v) { unwrap(Err("SECRET_ERROR")) }"#,
+            "native assertions pass",
+            "execution",
+        ),
+    ] {
+        for json in [true, false] {
+            let result = check_call(source, r#"sample("SECRET_INPUT")"#, outcome, json);
+            assert!(!result.status.success());
+            for stream in [&result.stdout, &result.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains("SECRET_"), "{text}");
+            }
+            if json {
+                let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(report["native_failures"][0]["kind"], kind, "{report}");
+                if kind == "assertion" {
+                    assert_eq!(report["native_failures"][0]["step"], 2);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn blocked_native_input_is_not_a_rerunnable_observation() {
+    let output = check_call(
+        "fn sample(v) { assert(false) }",
+        r#"sample("SECRET_BINDING"), input: test_data.missing"#,
+        "native assertions pass",
+        true,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["passed"], false);
+    assert_eq!(report["total_assertions"], 0);
+    assert!(report.get("native_failures").is_none());
+    assert!(!report.to_string().contains("SECRET_BINDING"), "{report}");
+}
+
+#[test]
+fn native_rerun_handles_components_and_rejects_ambiguous_names() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("helpers.tnt"),
+        "fn sample() { assert(false) }",
+    )
+    .unwrap();
+    let suite = write_suite(dir.path(), "native assertions pass");
+    let spec = std::fs::read_to_string(&suite)
+        .unwrap()
+        .replace("Feature: Native", "Component: Native");
+    std::fs::write(&suite, &spec).unwrap();
+    let report = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .args(["intent", "check"])
+            .arg(&suite)
+            .arg("--json")
+            .args(args)
+            .bounded_output();
+        assert_eq!(output.status.code(), Some(1));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let single = report(&[]);
+    assert_eq!(
+        single["native_failures"][0]["location"], "helpers.tnt:1",
+        "{single}"
+    );
+    assert!(single["native_failures"][0]["rerun"].is_object());
+    std::fs::write(&suite, format!("{spec}\nFeature: Another\n  id: feature.another\n  Scenario: Selected helper\n    When exercising the helper\n    → native assertions pass\n")).unwrap();
+    let all = report(&[]);
+    assert_eq!(all["native_failures"].as_array().unwrap().len(), 2);
+    for failure in all["native_failures"].as_array().unwrap() {
+        assert_eq!(failure["unavailable"], "ambiguous scenario name");
+        assert!(failure.get("rerun").is_none());
+    }
+    let duplicate = report(&["--case", "Selected helper"]);
+    assert_eq!(duplicate["passed"], false);
+    assert_eq!(duplicate["total_assertions"], 0);
+    assert_eq!(duplicate["matches"], 2);
+}
+
+#[test]
+fn native_rerun_uses_the_declared_name_not_expanded_row_data() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("helpers.tnt"), "fn sample(v) { return v }").unwrap();
+    let suite = write_suite(dir.path(), "result is true");
+    let spec = std::fs::read_to_string(&suite)
+        .unwrap()
+        .replace(
+            "sample(), source: helpers.tnt",
+            "sample({v}), source: helpers.tnt, input: test_data.rows",
+        )
+        .replace("Selected helper", "-Special");
+    std::fs::write(&suite, format!("{spec}\nTest Cases: Rows\n  id: test_data.rows\n  | v |\n  | true |\n  | \"PRIVATE_ROW\" |\n")).unwrap();
+    let result = run_suite(&suite, &["--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(!json.to_string().contains("PRIVATE_ROW"));
+    let failure = &json["native_failures"][0];
+    assert_eq!(failure["row"], 2, "{json}");
+    assert_eq!(failure["rerun"]["argv"][4], "--case=-Special");
+    assert_eq!(failure["rerun"]["from"], "suite_directory");
+    let rerun = run_suite(&suite, &["--case=-Special", "--json"]);
+    assert_eq!(rerun.status.code(), Some(1));
+    let focused: serde_json::Value = serde_json::from_slice(&rerun.stdout).unwrap();
+    assert_eq!(focused["native_failures"], json["native_failures"]);
+}
+
 #[test]
 fn native_relative_imports_and_assertion_source_locations() {
     let root = tempfile::tempdir().unwrap();
