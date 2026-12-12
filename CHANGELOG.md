@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `load_env` warns once when a `.env` file overrides the host's `NTNT_ENV`. The file's value still wins (#409).
+- Register `server { }` routes in the HTTP router for `ntnt test`, secondary workers and application reloads (#397).
 
 ## 0.6.7
 

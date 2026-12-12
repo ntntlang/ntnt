@@ -1166,6 +1166,15 @@ impl ExecutionMode {
     }
 }
 
+/// Replaying a server block builds the handler table but never binds a socket.
+/// Finish evaluating handler expressions (including imports) before stopping.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockReplay {
+    Off,
+    Pending,
+    Complete,
+}
+
 /// Only secondary HTTP workers enter these phases; job bootstrap also uses Worker mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HttpWorkerPhase {
@@ -1319,6 +1328,7 @@ pub struct Interpreter {
     /// Execution mode controls how server-related functions behave
     execution_mode: ExecutionMode,
     http_worker_phase: Option<HttpWorkerPhase>,
+    block_replay: BlockReplay,
     /// Lib modules for file-based routing (stored for hot-reload)
     lib_modules: HashMap<String, HashMap<String, Value>>,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
@@ -1623,6 +1633,7 @@ impl Interpreter {
             request_timeout_secs: 30,
             execution_mode: ExecutionMode::Normal,
             http_worker_phase: None,
+            block_replay: BlockReplay::Off,
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
             lib_module_files: HashMap::new(),
@@ -2075,6 +2086,10 @@ impl Interpreter {
 
     fn sa_listen(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
         interp.record_listen_source();
+        // A later server block is unreachable when listen() owns the socket.
+        if interp.block_replay == BlockReplay::Pending {
+            interp.block_replay = BlockReplay::Off;
+        }
         // listen() only runs in Normal mode (no server in Worker/HotReload/Job/UnitTest)
         if interp.execution_mode != ExecutionMode::Normal {
             return Ok(Value::Unit);
@@ -2905,7 +2920,7 @@ impl Interpreter {
         // Set hot-reload mode so listen() knows to skip re-binding
         self.execution_mode = ExecutionMode::HotReload;
 
-        // Re-evaluate the AST
+        self.block_replay = BlockReplay::Pending;
         let result = match self.eval_file_source(&parsed_source) {
             Ok(_) => {
                 self.main_source_reload_incomplete = false;
@@ -2930,7 +2945,7 @@ impl Interpreter {
             }
         };
 
-        // Reset to normal mode
+        self.block_replay = BlockReplay::Off;
         self.execution_mode = ExecutionMode::Normal;
         result
     }
@@ -5619,7 +5634,11 @@ impl Interpreter {
             }
         }
 
-        // Bind imports
+        // A module that started the server never returned to its importer.
+        // Exports below the block are unreachable, not missing declarations.
+        if self.block_replay == BlockReplay::Complete {
+            return Ok(Value::Return(Box::new(Value::Unit)));
+        }
         self.bind_imports(items, &module_exports, &source_key, alias, wildcard)
     }
 
@@ -6314,6 +6333,9 @@ impl Interpreter {
             // Unwrap return values at top level
             if let Value::Return(v) = result {
                 return Ok(*v);
+            }
+            if self.block_replay == BlockReplay::Complete {
+                break;
             }
         }
         Ok(result)
@@ -11555,6 +11577,7 @@ impl Interpreter {
         let mut interpreter = Interpreter::new();
         interpreter.set_execution_mode(ExecutionMode::Worker);
         interpreter.http_worker_phase = Some(HttpWorkerPhase::Setup);
+        interpreter.block_replay = BlockReplay::Pending;
         interpreter.server_state.hot_reload = false; // Workers don't hot-reload
         interpreter.set_current_file(source_file);
 
@@ -11566,6 +11589,7 @@ impl Interpreter {
 
         // Worker mode suppresses once-only side effects during initialization.
         // Requests need task APIs, not Normal-mode server lifecycle authority.
+        interpreter.block_replay = BlockReplay::Off;
         interpreter.http_worker_phase = Some(HttpWorkerPhase::Serving);
 
         // Realtime workers report the source they loaded where setup reached
@@ -12486,8 +12510,8 @@ impl Interpreter {
         // A server block is a server start like listen: fingerprint it in
         // every mode so realtime workers compare the same setup point.
         self.record_listen_source();
-        // Skip server block evaluation when not in Normal mode (listen() would also skip)
-        if self.execution_mode != ExecutionMode::Normal {
+        if self.execution_mode != ExecutionMode::Normal && self.block_replay != BlockReplay::Pending
+        {
             return Ok(Value::Unit);
         }
 
@@ -12548,7 +12572,12 @@ impl Interpreter {
             self.eval_server_group(group, "")?;
         }
 
-        // 4. Start server
+        if self.execution_mode != ExecutionMode::Normal {
+            self.block_replay = BlockReplay::Complete;
+            // Use normal statement unwinding for a block inside an if or loop.
+            return Ok(Value::Return(Box::new(Value::Unit)));
+        }
+
         let port_val = self.eval_expression(port)?;
         let port_num = match port_val {
             Value::Int(p) => p as u16,
@@ -12596,25 +12625,10 @@ impl Interpreter {
             )));
         }
 
-        let compiled_route = crate::stdlib::http_server::Route {
-            method: route.method.clone(),
-            pattern: full_pattern,
-            segments,
-        };
-
-        // Register the route
-        let source = crate::stdlib::http_server::RouteSource {
-            file_path: self.current_file.clone(),
-            mtime: self
-                .current_file
-                .as_ref()
-                .and_then(|f| std::fs::metadata(f).ok().and_then(|m| m.modified().ok())),
-            imported_files: std::collections::HashMap::new(),
-        };
-
+        // Block handlers are inline, not route files exporting get/post.
+        // Main-source reload owns them; never evaluate the app as a handler file.
         self.server_state
-            .routes
-            .push((compiled_route, handler, source));
+            .add_route(&route.method, &full_pattern, handler);
         Ok(())
     }
 
@@ -17163,6 +17177,54 @@ c")
         }
         for worker in workers {
             worker.join().expect("startup worker panicked");
+        }
+    }
+
+    #[test]
+    fn server_block_registers_only_for_http_setup() {
+        for mode in [
+            ExecutionMode::Worker,
+            ExecutionMode::Job,
+            ExecutionMode::UnitTest,
+            ExecutionMode::HotReload,
+        ] {
+            eval_in_mode("server 0 { GET /skip -> assert(false) }", mode).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.tnt");
+        std::fs::write(
+            &path,
+            r#"
+fn guard(req) { if req.path == "/guard" { return text("guarded") } return req }
+fn health(req) { text("ready") }
+if true {
+    server 0 {
+        middleware [guard]
+        GET /health -> health
+        GET /guard -> health
+    }
+    new_server()
+}
+"#,
+        )
+        .unwrap();
+        let (tx, rx) = flume::unbounded();
+        let health = enqueue_worker_get(&tx, "/health");
+        let guard = enqueue_worker_get(&tx, "/guard");
+        drop(tx);
+        let exit = Interpreter::run_worker(
+            1,
+            rx,
+            None,
+            path.to_str().unwrap(),
+            &mut None,
+            &Default::default(),
+        );
+        assert_eq!(exit, WorkerExit::Shutdown);
+        for (reply, expected) in [(health, "ready"), (guard, "guarded")] {
+            let response = reply.blocking_recv().unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, expected);
         }
     }
 
