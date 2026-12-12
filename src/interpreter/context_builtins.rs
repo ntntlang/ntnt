@@ -412,6 +412,21 @@ fs_wrappers! {
     fs_append_file => "append_file" [0],
 }
 
+fn with_store(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    let [Value::String(url), callback] = args else {
+        return Err(IntentError::type_error(
+            "with_store() requires a URL and callback",
+        ));
+    };
+    if !is_callable(callback) {
+        return Err(IntentError::type_error(
+            "with_store() requires a callable second argument",
+        ));
+    }
+    let store = crate::stdlib::kv::open_scoped_kv(url)?;
+    interp.call_function(callback.clone(), vec![store.value().clone()])
+}
+
 /// Replace module exports that need interpreter context with context
 /// functions, keeping each native's arity and capability metadata.
 pub(crate) fn install_module_overrides(modules: &mut HashMap<String, HashMap<String, Value>>) {
@@ -441,6 +456,7 @@ pub(crate) fn install_module_overrides(modules: &mut HashMap<String, HashMap<Str
     for (name, func) in FS_WRAPPERS {
         wrap("std/fs", name, *func);
     }
+    wrap("std/kv", "with_store", with_store);
     wrap("std/collections", "sort", sort);
     wrap("std/collections", "sort_by", sort_by);
     wrap("std/validate", "validate", validate);

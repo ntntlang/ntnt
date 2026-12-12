@@ -2786,19 +2786,18 @@ There is no `login_url` option. Local-only apps pass an empty provider array and
 Redis/Valkey or SQLite-backed key-value store with TTL support. `rediss://` and `valkeys://` URLs use verified TLS; `redis://` and `valkey://` are plaintext (see [Runtime TLS](#runtime-tls-postgresql-redisvalkey)).
 
 ```ntnt
-import { open, get as kv_get, set, del, has, list, expire, ttl } from "std/kv"
+import { open, close, get as kv_get, set, del, has, list, expire, ttl } from "std/kv"
 // Rename `get`: a plain `get` import would shadow the route builtin get("/path", handler)
 
-// Connect (Redis or SQLite)
-let kv = unwrap(open("redis://localhost:6379"))
-let kv = unwrap(open("sqlite:./cache.db"))
+// Choose one: a SQLite path, or a URL such as redis://localhost:6379.
+let kv = unwrap(open("./cache.db"))
 
 // Basic operations
 set(kv, "user:1", map { "name": "Alice", "role": "admin" })
 let user = unwrap(kv_get(kv, "user:1")) // Option<Any> — returns None if missing
 
 // TTL (time-to-live)
-set(kv, "session:abc", data, map { "ttl": 3600 })  // Expires in 1 hour
+set(kv, "session:abc", "active", map { "ttl": 3600 })  // Expires in 1 hour
 expire(kv, "user:1", 86400)                         // Set TTL on existing key
 let remaining = unwrap(ttl(kv, "session:abc"))       // Seconds remaining
 
@@ -2808,9 +2807,45 @@ let keys = unwrap(list(kv, "user:"))                  // All keys with prefix "u
 
 // Delete
 del(kv, "session:abc")
+unwrap(close(kv))
 ```
 
 Values are automatically serialized — maps and arrays are stored as JSON.
+
+### Store lifetime
+
+Keep a long-lived store per HTTP worker. Dropping or reassigning a handle does not close it. `close(kv)` returns `Ok(true)` for the first close and `Ok(false)` when the entry is already gone. It invalidates every copy immediately for new calls (`Invalid or closed KV store`); operations that already acquired the connection may finish. It does not delete persistent data. Treat handles as opaque, process-local values: never log, serialize, or edit them. They may contain credentials and carry close authority.
+
+Use `with_store` for temporary work. It returns exactly what the callback returns and propagates errors. The runtime closes the handle on normal or early return and on unwinding, including cancellation that unwinds the callback. It does not interrupt an operation that is still running. A copy that escapes the callback is no longer usable.
+
+```ntnt
+import { with_store, set, get_int } from "std/kv"
+let answer = with_store(":memory:", fn(db) {
+    unwrap(set(db, "answer", 42))
+    return get_int(db, "answer")
+})
+assert(answer == 42)
+```
+
+For replacement, probe with a read, clear the worker's cached slot, close the failed handle, then open a replacement. Publish only a successful replacement. If opening fails, leave the slot empty and report unavailable. Never replay a write whose outcome is unknown.
+
+```ntnt
+import { open, close, has as kv_has } from "std/kv"
+let mut cached = None
+fn ensure_cache(url) {
+    if is_some(cached) {
+        let old = unwrap(cached)
+        let checked = try { unwrap(kv_has(old, "probe")) }
+        if is_ok(checked) { return true }
+        cached = None
+        unwrap(close(old))
+    }
+    let next = try { unwrap(open(url)) }
+    if is_err(next) { return false }
+    cached = Some(unwrap(next))
+    return true
+}
+```
 
 ### KV Typed Helpers
 

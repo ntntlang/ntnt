@@ -165,7 +165,7 @@ pub(super) fn redis_call_raw<T>(
         .lock()
         .map_err(|_| StorageFailure::Other)?
         .get(&(*id as u64))
-        .cloned()
+        .map(|entry| Arc::clone(&entry.store))
         .ok_or(StorageFailure::Other)?;
     let mut store = lock_redis_store(&shared)?;
     if store.reconnecting {
