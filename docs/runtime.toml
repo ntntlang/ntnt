@@ -348,7 +348,7 @@ query_params = "Query string parameters map"
 headers = "Request headers map"
 body = "Raw request body string"
 ip = "Client IP address (supports X-Forwarded-For)"
-id = "Request ID (from X-Request-ID header or auto-generated)"
+id = "Server-generated request ID. Read a caller-supplied X-Request-ID separately from req.headers."
 
 [http_server.defaults]
 port = "8080 (convention, set in listen() call)"
@@ -457,7 +457,7 @@ example = "ntnt inspect server.tnt --pretty"
 # --- Test ---
 [cli.test]
 command = "ntnt test <FILE>"
-description = "Run HTTP tests against a server file. listen(port, options?) retains test-port precedence and forced loopback; explicitly exposed hosts are rejected. Optional readiness=json emits one flushed NTNT_READY JSON line after actual bind. Fixture options require loopback and may suppress Server/Cache-Control without changing security headers."
+description = "Run buffered HTTP tests on the normal async server with one interpreter worker. Use --port 0 for an OS-assigned loopback port. listen(port, options?) retains test-port precedence and forced loopback; explicitly exposed hosts are rejected. Optional readiness=json emits one flushed NTNT_READY JSON line after actual bind. Fixture options require loopback and may suppress Server/Cache-Control without changing security headers."
 options = [
     { name = "--get", short = "", type = "PATH", description = "Make a GET request to the specified path" },
     { name = "--post", short = "", type = "PATH", description = "Make a POST request to the specified path" },

@@ -128,6 +128,26 @@ pub struct RouteInfo {
     pub route_id: Arc<str>,
 }
 
+impl RouteInfo {
+    fn new(
+        method: &str,
+        pattern: &str,
+        handler_name: &str,
+        rate: Option<crate::stdlib::rate_limit::RouteRate>,
+    ) -> Self {
+        Self {
+            route: Route {
+                method: method.to_owned(),
+                pattern: pattern.to_owned(),
+                segments: parse_route_pattern(pattern),
+            },
+            handler_name: handler_name.to_owned(),
+            rate,
+            route_id: Arc::from(format!("{method} {pattern}")),
+        }
+    }
+}
+
 /// A matched dynamic route.
 #[derive(Debug, Clone)]
 pub struct RouteMatch {
@@ -163,6 +183,43 @@ impl AsyncServerState {
         }
     }
 
+    /// Publish the interpreter's route metadata at startup or after a reload.
+    /// Never enter a second runtime on a Tokio caller's thread. Only owned
+    /// routing data can cross threads, not the interpreter's handler values.
+    pub(crate) fn replace_from(&self, state: &super::http_server::ServerState) {
+        let routes = state
+            .routes
+            .iter()
+            .map(|(route, _, _)| {
+                let rate = state
+                    .route_rates
+                    .get(&(route.method.clone(), route.pattern.clone()))
+                    .copied();
+                RouteInfo::new(&route.method, &route.pattern, "handler", rate)
+            })
+            .collect();
+        let mounts = state
+            .static_dirs
+            .iter()
+            .map(|mount| StaticDir {
+                url_prefix: mount.prefix.clone(),
+                fs_path: mount.directory.clone(),
+                extensions: mount.extensions.clone(),
+            })
+            .collect();
+        let publish = move || {
+            *self.routes.blocking_write() = routes;
+            *self.static_dirs.blocking_write() = mounts;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope.spawn(publish);
+            });
+        } else {
+            publish();
+        }
+    }
+
     /// Register a route pattern
     pub async fn register_route(&self, method: &str, pattern: &str, handler_name: &str) {
         self.register_route_with_rate(method, pattern, handler_name, None)
@@ -177,20 +234,8 @@ impl AsyncServerState {
         handler_name: &str,
         rate: Option<crate::stdlib::rate_limit::RouteRate>,
     ) {
-        let route = Route {
-            method: method.to_string(),
-            pattern: pattern.to_string(),
-            segments: parse_route_pattern(pattern),
-        };
-        let route_id: Arc<str> = Arc::from(format!("{method} {pattern}"));
-        let info = RouteInfo {
-            route,
-            handler_name: handler_name.to_string(),
-            rate,
-            route_id,
-        };
-        let mut routes = self.routes.write().await;
-        routes.push(info);
+        let info = RouteInfo::new(method, pattern, handler_name, rate);
+        self.routes.write().await.push(info);
     }
 
     /// Register a static directory
@@ -1121,7 +1166,7 @@ async fn serve_static_file(
 
 /// Returns appropriate Cache-Control header based on file type.
 /// Images/fonts get long cache (1 year, immutable). CSS/JS get 1 day. HTML gets no-cache.
-fn cache_control_for(file_path: &str) -> &'static str {
+pub(super) fn cache_control_for(file_path: &str) -> &'static str {
     let ext = file_path.rsplit('.').next().unwrap_or("").to_lowercase();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" | "avif" | "woff" | "woff2"
@@ -1337,7 +1382,7 @@ async fn dispatch_request(
         }) => {
             // Built-in rate limit (#294): off unless NTNT_RATE_LIMIT=on. Runs
             // before the body is read or the interpreter is involved.
-            if let Some(limiter) = crate::stdlib::rate_limit::limiter() {
+            if let Some(limiter) = state.interpreter.limiter() {
                 if crate::stdlib::client_ip::no_trusted_proxies()
                     && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
                 {
@@ -1636,6 +1681,18 @@ fn html_escape_str(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[derive(Clone)]
+pub(crate) enum TestShutdown {
+    Client(tokio::sync::watch::Receiver<()>),
+    Flag(Arc<std::sync::atomic::AtomicBool>),
+}
+
+pub(crate) struct TestListener {
+    pub shutdown: TestShutdown,
+    pub listening: Option<std::sync::mpsc::Sender<Option<SocketAddr>>>,
+    pub middleware: usize,
+}
+
 /// Configuration for the async server
 #[derive(Clone)]
 pub struct AsyncServerConfig {
@@ -1732,7 +1789,7 @@ pub async fn start_server_with_bridge(
     interpreter_handle: SharedHandle,
     routes: Arc<AsyncServerState>,
 ) -> Result<()> {
-    start_server_with_headers(config, interpreter_handle, routes, Default::default()).await
+    start_server_with_headers(config, interpreter_handle, routes, Default::default(), None).await
 }
 
 pub(crate) async fn start_server_with_headers(
@@ -1740,6 +1797,7 @@ pub(crate) async fn start_server_with_headers(
     interpreter_handle: SharedHandle,
     routes: Arc<AsyncServerState>,
     defaults: axum::http::HeaderMap,
+    test: Option<TestListener>,
 ) -> Result<()> {
     let addr = SocketAddr::new(
         config
@@ -1771,6 +1829,34 @@ pub(crate) async fn start_server_with_headers(
             .send(())
             .map_err(|_| IntentError::runtime_error("HTTP startup receiver closed"))?;
     }
+    if let Some(test) = test {
+        if let Some(listening) = test.listening {
+            // The flag API's observer is optional; only the owned client
+            // must receive the address before the fixture can serve.
+            if listening.send(Some(addr)).is_err()
+                && matches!(test.shutdown, TestShutdown::Client(_))
+            {
+                return Err(IntentError::runtime_error("HTTP test client disconnected"));
+            }
+        }
+        println!("Starting test server on http://{addr}");
+        if route_count > 0 {
+            println!("Routes registered: {route_count}");
+        }
+        if static_count > 0 {
+            println!("Static directories: {static_count}");
+        }
+        if test.middleware > 0 {
+            println!("Middleware: {}", test.middleware);
+        }
+        return serve_connections(
+            listener,
+            app,
+            config.request_timeout_secs,
+            Some(test.shutdown),
+        )
+        .await;
+    }
     // Show user-friendly URL (0.0.0.0 means all interfaces, so use localhost for display)
     let display_url = if addr.ip().is_unspecified() {
         format!("http://localhost:{}", addr.port())
@@ -1795,7 +1881,7 @@ pub(crate) async fn start_server_with_headers(
     // connections, bounded by the request timeout; connections still open at
     // the deadline are spawned tasks that the caller cancels by shutting the
     // runtime down (see `run_async_http_server`).
-    serve_connections(listener, app, config.request_timeout_secs).await
+    serve_connections(listener, app, config.request_timeout_secs, None).await
 }
 
 /// The router with every middleware layer, shared by the real server and tests.
@@ -1907,7 +1993,7 @@ pub async fn serve_on_listener(
         is_production,
         Default::default(),
     );
-    serve_connections(listener, app, config.request_timeout_secs).await
+    serve_connections(listener, app, config.request_timeout_secs, None).await
 }
 
 /// HTTP/2 concurrent streams allowed per connection.
@@ -1919,6 +2005,7 @@ async fn serve_connections(
     listener: tokio::net::TcpListener,
     app: Router,
     request_timeout_secs: u64,
+    test: Option<TestShutdown>,
 ) -> Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
@@ -1929,7 +2016,8 @@ async fn serve_connections(
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .max_send_buf_size(H2_MAX_SEND_BUF);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let signal = shutdown_signal();
+    let upgrades_enabled = test.is_none();
+    let signal = shutdown_signal(test);
     tokio::pin!(signal);
     loop {
         let (stream, remote) = tokio::select! {
@@ -1966,7 +2054,9 @@ async fn serve_connections(
     // their owners to send close frames (shutdown already signalled them).
     let drained = async {
         graceful.shutdown().await;
-        crate::stdlib::websocket::wait_for_owners().await;
+        if upgrades_enabled {
+            crate::stdlib::websocket::wait_for_owners().await;
+        }
     };
     tokio::select! {
         _ = drained => {}
@@ -1986,7 +2076,23 @@ fn shutdown_drain_limit(request_timeout_secs: u64) -> Duration {
 }
 
 /// Signal handler for graceful shutdown
-async fn shutdown_signal() {
+async fn shutdown_signal(test: Option<TestShutdown>) {
+    // Test listeners must not install process-wide signal handlers or tear
+    // down runtimes owned by the embedding process.
+    match test {
+        Some(TestShutdown::Client(mut done)) => {
+            let _ = done.changed().await;
+            return;
+        }
+        Some(TestShutdown::Flag(flag)) => {
+            // Existing Rust embedders signal with an AtomicBool, not a waker.
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return;
+        }
+        None => {}
+    }
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -2076,6 +2182,7 @@ mod tests {
             .method("POST")
             .uri("/email-login")
             .header("x-forwarded-for", "203.0.113.99")
+            .header("x-request-id", "client-id")
             .body(Body::from("email=user%40example.com"))
             .unwrap();
         let peer_addr: SocketAddr = "198.51.100.7:43210".parse().unwrap();
@@ -2086,6 +2193,8 @@ mod tests {
 
         assert_eq!(bridge.ip, "203.0.113.99");
         assert_eq!(bridge.peer_ip, "198.51.100.7");
+        assert_eq!(bridge.headers["x-request-id"], "client-id");
+        assert!(uuid::Uuid::parse_str(&bridge.id).is_ok());
         let Value::Map(request_map) = bridge.to_value() else {
             panic!("bridge request should become a request map");
         };
@@ -2465,6 +2574,10 @@ mod tests {
         let (undeclared, _) = read_with_limit_8(None, vec![Ok("123"), Ok("45"), Ok("678")]).await;
         assert_eq!(&undeclared.unwrap()[..], b"12345678");
 
+        let largest = read_limited_body(Body::from("ok"), usize::MAX, false)
+            .await
+            .unwrap();
+        assert_eq!(&largest[..], b"ok");
         let empty = read_limited_body(Body::empty(), 0, false).await.unwrap();
         assert!(empty.is_empty());
     }

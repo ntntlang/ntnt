@@ -1,5 +1,6 @@
 // Rate limiting demo (#294).
-// Run:   ntnt intent check server.tnt
+// Per-email budget: ntnt intent check server.tnt
+// Built-in route budget: NTNT_RATE_LIMIT=on NTNT_RATE_LIMIT_HEADERS=all ntnt intent check server.tnt --intent builtin.intent
 // Live:  NTNT_RATE_LIMIT=on ntnt run server.tnt
 import { text } from "std/http/server"
 

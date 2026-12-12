@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Run `ntnt test` and Rust Intent HTTP checks on the production Axum server, including rate limiting and request body limits. Remove the `tiny_http` server and its Rust adapters (#304).
 - Check literal `enable_auth` configuration in `ntnt lint` and point to invalid options before startup (#225).
 - Show focused rerun commands and safe failure details for native Intent scenarios in text and JSON (#436).
 - Add `response_headers(map)` for static listener-wide response defaults, including static assets and errors (#499).

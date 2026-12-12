@@ -884,7 +884,7 @@ req.body          // String: raw body
 req.ip            // String: legacy client IP (first X-Forwarded-For hop; spoofable)
 req.client_ip     // String: trusted client IP (forwarded header only from NTNT_TRUSTED_PROXIES)
 req.peer_ip       // String: TCP peer address
-req.id            // String: request ID (from X-Request-ID or auto-generated)
+req.id            // String: server-generated request ID; inbound X-Request-ID is in req.headers
 ```
 
 **Accessing request data** (dot reads properties, brackets for dynamic/special keys):
@@ -1288,7 +1288,7 @@ Use `"json": map{...}` for JSON POST or `"form": map{...}` for form POST — aut
 
 ### CORS (Cross-Origin Resource Sharing)
 
-Configure CORS with `enable_cors()` — works on both sync and async (production) server paths:
+Configure CORS with `enable_cors()` — the same middleware runs in `ntnt run` and `ntnt test`:
 
 ```ntnt
 // Allow all origins (default)
@@ -1318,7 +1318,7 @@ if (get_env("SITE_NOINDEX") ?? "") == "true" {
 response_headers(map { "Permissions-Policy": "camera=(), microphone=()" })
 ```
 
-Defaults apply to dynamic responses, early middleware replies, static files, redirects and errors on both HTTP servers. Existing response headers win, including a helper's own cache policy. Names match without regard to case. Later calls replace earlier defaults; conflicting spellings in one map are rejected. Values must be ASCII strings without CR or LF. The combined limit is 16 KiB including names and separators. Use cookie helpers for `Set-Cookie`; framing, connection and WebSocket handshake headers are reserved. The listener takes a snapshot at startup. Restart it to change these defaults; there is no per-request callback.
+Defaults apply to dynamic responses, early middleware replies, static files, redirects and errors in both run and test modes. Existing response headers win, including a helper's own cache policy. Names match without regard to case. Later calls replace earlier defaults; conflicting spellings in one map are rejected. Values must be ASCII strings without CR or LF. The combined limit is 16 KiB including names and separators. Use cookie helpers for `Set-Cookie`; framing, connection and WebSocket handshake headers are reserved. The listener takes a snapshot at startup. Restart it to change these defaults; there is no per-request callback.
 
 ### Content Security Policy (CSP)
 
@@ -1355,8 +1355,8 @@ Use contracts to specify function behavior - they become automatic validation in
 
 ```ntnt
 // In HTTP routes:
-// - Failed requires → 400 Bad Request
-// - Failed ensures → 500 Internal Server Error
+// - Unhandled contract failures return 500. For a client error,
+//   validate the request explicitly and return a 400 response.
 
 fn create_user(req)
     requires len(req.body) > 0
@@ -3837,7 +3837,9 @@ let name = day_name(ts)                             // "Wednesday"
 
 ## Testing with `ntnt test`
 
-Test HTTP servers directly from the command line — starts the server, makes requests, prints responses, then shuts down:
+`ntnt test` uses the same Axum server and request handling as `ntnt run`, with one interpreter worker on loopback. Use `--port 0` to let the OS assign a port. The client waits for that actual listener, sends each request once, prints the results and shuts the server down. It does not follow redirects. The built-in limiter applies when `NTNT_RATE_LIMIT=on`.
+
+`ntnt test` and HTTP Intent checks buffer each response (15 seconds per request, `NTNT_MAX_RESPONSE_SIZE` bytes, 50 MiB by default). Incomplete or oversized responses fail the check. Use a streaming client against `ntnt run` for live SSE or WebSocket tests.
 
 ```bash
 # Simple GET
@@ -4221,7 +4223,7 @@ error[E005]
 
 ### Contract Violations in HTTP Routes
 
-`requires` failure → 400 Bad Request. `ensures` failure → 500 Internal Server Error.
+Unhandled `requires` and `ensures` failures return 500 in both `ntnt run` and `ntnt test`. Return 400 explicitly for a client input error, or use an `on_error` handler.
 
 ### Intent Check Failures
 
@@ -4388,7 +4390,7 @@ Downloads preserve existing file options and atomic promotion. Non-success diagn
 
 ## Server-Sent Events (live updates)
 
-Push live data to browsers with a broadcast bus and `sse()`. Requires the async server (`ntnt run`); `ntnt test` returns 501 for `sse()`.
+Push live data to browsers with a broadcast bus and `sse()`. Use `ntnt run` for live streams; the buffered `ntnt test` client returns 501 for `sse()`.
 
 ```ntnt
 import { json, parse_json, status, sse } from "std/http/server"
@@ -4464,8 +4466,8 @@ a public echo socket with per-connection state, and a signed-in feed that forwar
 a broadcast bus, with a CSRF-protected publish form and a browser client that
 reconnects after lifetime (1001), reload (1012) and overload (1013) closes.
 
-Two-way messages with `ws_endpoint()` and `websocket()`. Requires the async server
-(`ntnt run`); `ntnt test` returns 501 for `websocket()`. Prefer SSE plus ordinary
+Two-way messages with `ws_endpoint()` and `websocket()`. Use `ntnt run` for upgrades;
+the buffered `ntnt test` client returns 501 for `websocket()`. Prefer SSE plus ordinary
 POST requests unless clients really send frequent messages.
 
 ```ntnt
@@ -4569,7 +4571,7 @@ workers. The CLI exits on startup failure; a Rust embedder must not treat an err
 as proof that blocked setup/native work has been forcibly interrupted.
 Limits are fixed before binding/readiness and require a process restart to change;
 hot reload does not reconfigure them. Standalone scripts retain the default caps.
-The synchronous test server validates the configuration but still returns 501 for
+The buffered test harness validates the configuration but still returns 501 for
 SSE; use a real `ntnt run` process to test streaming behavior.
 
 ## Streaming HTTP Downloads

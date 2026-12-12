@@ -28,25 +28,19 @@
 //!     → they see "Welcome"
 //! ```
 
+mod fixture_http;
 mod focused;
 use colored::*;
+pub use fixture_http::fixture_request;
 pub use focused::{NativeFailure, Observation};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
 
 use crate::error::{safe_truncate, IntentError};
 use crate::ial::{self, standard_vocabulary, Context as IalContext, Term, Vocabulary};
 use crate::interpreter::Interpreter;
-use crate::lexer::Lexer;
-use crate::parser::Parser as IntentParser;
 
 // ============================================================================
 // GLOSSARY SYSTEM (IAL Core)
@@ -3908,18 +3902,32 @@ impl IntentFile {
     }
 }
 
-/// Run intent checks against an NTNT file
+/// Run intent checks against an NTNT file. A server error is an error even
+/// when every HTTP assertion passed before the application failed.
 pub fn run_intent_check(
     ntnt_path: &Path,
     intent_path: &Path,
     port: u16,
     _verbose: bool,
 ) -> Result<IntentCheckResult, IntentError> {
+    let (report, teardown) = run_intent_check_with_teardown(ntnt_path, intent_path, port)?;
+    teardown?;
+    Ok(report)
+}
+
+/// As [`run_intent_check`], but retain completed responses if the app fails
+/// after listening. Callers must also check the separate teardown result.
+/// Parse and startup failures return an outer `Err` without a report.
+pub fn run_intent_check_with_teardown(
+    ntnt_path: &Path,
+    intent_path: &Path,
+    port: u16,
+) -> Result<(IntentCheckResult, Result<(), IntentError>), IntentError> {
     // Parse intent file
     let intent = IntentFile::parse(intent_path)?;
 
     // Read NTNT source
-    let source = fs::read_to_string(ntnt_path)
+    let source = crate::source::SourceFile::read(ntnt_path)
         .map_err(|e| IntentError::runtime_error(format!("Failed to read NTNT file: {}", e)))?;
 
     // Count total tests
@@ -3931,57 +3939,30 @@ pub fn run_intent_check(
         ));
     }
 
-    // Setup for server
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let shutdown_flag_clone = shutdown_flag.clone();
-
-    // Collect all tests to run
-    let mut all_tests: Vec<(usize, usize, TestCase)> = Vec::new();
-    for (fi, feature) in intent.features.iter().enumerate() {
-        for (ti, test) in feature.tests.iter().enumerate() {
-            all_tests.push((fi, ti, test.clone()));
-        }
-    }
-
-    let all_tests_clone = all_tests.clone();
-    let results: Arc<std::sync::Mutex<Vec<(usize, usize, TestResult)>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let results_clone = results.clone();
-
-    // Spawn thread to run tests
-    let test_handle = thread::spawn(move || {
-        // Wait for server to start
-        thread::sleep(Duration::from_millis(300));
-
-        for (fi, ti, test) in all_tests_clone {
-            let result = run_single_test(&test, port);
-            results_clone.lock().unwrap().push((fi, ti, result));
-        }
-
-        // Signal shutdown
-        shutdown_flag_clone.store(true, Ordering::SeqCst);
-    });
-
-    // Start the server
-    let mut interpreter = Interpreter::new();
-    interpreter.set_test_mode(port, total_tests, shutdown_flag.clone());
-
-    let lexer = Lexer::new(&source);
-    let tokens: Vec<_> = lexer.collect();
-    let mut parser = IntentParser::new(tokens).with_source_file(ntnt_path);
-    let ast = parser.parse()?;
-
-    // Run (will exit when shutdown_flag is set)
-    let _ = interpreter.eval(&ast);
-
-    // Wait for test thread
-    test_handle.join().ok();
-
-    // Collect results
-    let test_results = results.lock().unwrap();
+    let parsed = source.parse()?;
+    let tests = intent
+        .features
+        .iter()
+        .enumerate()
+        .flat_map(|(fi, feature)| feature.tests.iter().map(move |test| (fi, test)))
+        .collect::<Vec<_>>();
+    let run = |port| {
+        tests
+            .iter()
+            .map(|(fi, test)| (*fi, run_single_test(test, port)))
+            .collect::<Vec<_>>()
+    };
+    let (test_results, teardown) = if tests
+        .iter()
+        .any(|(_, test)| !matches!(test.method.as_str(), "FUNCTION_CALL" | "CODE_QUALITY"))
+    {
+        Interpreter::run_http_test(&parsed, port, |addr| run(addr.port()))?
+    } else {
+        (run(port), Ok(()))
+    };
 
     // Parse annotations from source to check for implementations
-    let annotations = parse_annotations(&source, &ntnt_path.to_string_lossy());
+    let annotations = parse_annotations(source.text(), &ntnt_path.to_string_lossy());
 
     // Build feature results
     let mut feature_results: Vec<FeatureResult> = intent
@@ -4007,7 +3988,7 @@ pub fn run_intent_check(
         })
         .collect();
 
-    for (fi, _ti, result) in test_results.iter() {
+    for (fi, result) in test_results.iter() {
         if !result.passed {
             feature_results[*fi].passed = false;
         }
@@ -4037,14 +4018,17 @@ pub fn run_intent_check(
         }
     }
 
-    Ok(IntentCheckResult {
-        intent_file: intent.source_path,
-        features_passed,
-        features_failed,
-        assertions_passed,
-        assertions_failed,
-        feature_results,
-    })
+    Ok((
+        IntentCheckResult {
+            intent_file: intent.source_path,
+            features_passed,
+            features_failed,
+            assertions_passed,
+            assertions_failed,
+            feature_results,
+        },
+        teardown,
+    ))
 }
 
 /// Run a code quality test (lint/validate) without HTTP
@@ -4780,89 +4764,38 @@ fn run_single_test_with_base_dir(
         return run_function_call_test(test, base_dir, native_exe);
     }
 
-    let path = if test.path.starts_with('/') {
-        test.path.clone()
-    } else {
-        format!("/{}", test.path)
-    };
-
-    let body_content = test.body.clone().unwrap_or_default();
-    let request = if body_content.is_empty() {
-        format!(
-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-            test.method, path, port
-        )
-    } else {
-        format!(
-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            test.method, path, port, body_content.len(), body_content
-        )
-    };
-
-    // Try to connect (more attempts for slow-starting servers)
-    let mut attempts = 0;
-    let max_attempts = 50;
-
-    while attempts < max_attempts {
-        #[allow(clippy::single_match)]
-        match TcpStream::connect(format!("127.0.0.1:{}", port)) {
-            Ok(mut stream) => {
-                stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-                stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-                if stream.write_all(request.as_bytes()).is_ok() {
-                    let mut response = Vec::new();
-                    let _ = stream.read_to_end(&mut response);
-
-                    if !response.is_empty() {
-                        let response_str = String::from_utf8_lossy(&response).to_string();
-                        let parts: Vec<&str> = response_str.splitn(2, "\r\n\r\n").collect();
-                        let headers_str = parts.first().unwrap_or(&"");
-                        let body = parts.get(1).unwrap_or(&"").to_string();
-
-                        // Parse status code
-                        let status_code = headers_str
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("0")
-                            .parse::<u16>()
-                            .unwrap_or(0);
-
-                        // Parse headers
-                        let mut headers = HashMap::new();
-                        for line in headers_str.lines().skip(1) {
-                            if let Some(idx) = line.find(':') {
-                                let key = line[..idx].trim().to_lowercase();
-                                let value = line[idx + 1..].trim().to_string();
-                                headers.insert(key, value);
-                            }
-                        }
-
-                        // Run assertions
-                        let assertion_results =
-                            run_assertions(&test.assertions, status_code, &body, &headers);
-                        let all_passed = assertion_results.iter().all(|r| r.passed);
-
-                        return TestResult {
-                            native_failure: None,
-                            test: test.clone(),
-                            passed: all_passed,
-                            assertion_results,
-                            response_status: status_code,
-                            response_body: body,
-                            response_headers: headers,
-                        };
-                    }
-                }
-            }
-            Err(_) => {}
+    let reason = match fixture_request(
+        port,
+        &test.method,
+        &test.path,
+        test.body.as_deref().unwrap_or_default(),
+    ) {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect();
+            let body = response.into_body();
+            let assertion_results = run_assertions(&test.assertions, status, &body, &headers);
+            return TestResult {
+                native_failure: None,
+                test: test.clone(),
+                passed: assertion_results.iter().all(|r| r.passed),
+                assertion_results,
+                response_status: status,
+                response_body: body,
+                response_headers: headers,
+            };
         }
-        attempts += 1;
-        thread::sleep(Duration::from_millis(100));
-    }
+        Err(reason) => reason,
+    };
 
     // Connection failed
     TestResult {
@@ -4873,7 +4806,7 @@ fn run_single_test_with_base_dir(
             assertion: Assertion::Status(0),
             passed: false,
             actual: None,
-            message: Some("Connection failed".to_string()),
+            message: Some(reason.to_owned()),
         }],
         response_status: 0,
         response_body: String::new(),

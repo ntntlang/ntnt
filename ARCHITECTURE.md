@@ -43,7 +43,7 @@ permissions, and sync the descriptor they opened. Missing-path resolution expand
 symlinks before processing dotdot. These operations require trusted ancestors and
 are not a filesystem sandbox or a multi-operation authorization transaction.
 
-HTTP retains the existing Axum/interpreter bridge and tiny_http engines. Immutable
+HTTP uses one Axum/Tokio listener and interpreter bridge. Immutable
 listener options resolve one effective bind address. Buffered-only apps retain the
 listener-first startup handshake. A live setup broadcast bus or explicit realtime
 listen map selects a worker-first path: all secondary interpreters must finish
@@ -51,8 +51,13 @@ initial setup within one 10-second deadline before listener bind/readiness. Init
 errors/panics are fatal; post-start supervision/backoff is shared and unchanged.
 This initialization barrier does not establish source-generation or endpoint
 compatibility, and cannot preempt blocked user/native setup. Readiness uses the
-actual post-bind address. An outer Axum response filter and a bounded tiny_http serialization writer
-remove selected fixture headers without replacing HTTP parsing or framing.
+actual post-bind address. An outer Axum response filter removes selected fixture headers.
+
+`ntnt test` and the Rust `run_intent_check` harness bind loopback, report the
+bound address to the client and use one interpreter worker. Client completion
+replaces OS shutdown signals; it also covers requests the router handles without
+calling the interpreter. The CLI `ntnt intent check` runs HTTP apps in a separate
+`ntnt run` process. Both clients use Hyper for HTTP framing.
 
 ## Native database management (#245)
 

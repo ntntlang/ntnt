@@ -1,5 +1,4 @@
-//! `serve_static(prefix, dir, map { "extensions": [...] })` over the real servers:
-//! the async production server and the sync test-mode server must both answer
+//! `serve_static(prefix, dir, map { "extensions": [...] })` must answer
 //! 404 for files outside the allowlist, while unlisted mounts keep serving everything.
 #[path = "support/system_fixture.rs"]
 mod fixture;

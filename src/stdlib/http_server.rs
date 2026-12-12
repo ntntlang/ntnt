@@ -299,7 +299,7 @@ impl CspConfig {
         }
     }
 
-    /// Apply CSP header to a response map (sync path)
+    /// Apply CSP header to a response map
     pub fn apply_to_response(&self, response: &mut HashMap<String, Value>) {
         // Create headers map if missing (mirrors apply_security_headers behavior)
         if !response.contains_key("headers") {
@@ -617,7 +617,7 @@ impl ResponseHeaders {
                 .try_insert(name.clone(), value.clone())
                 .map_err(|_| IntentError::type_error("response_headers(): too many headers"))?;
         }
-        // Keep the static contribution bounded before starting either transport.
+        // Keep the static contribution bounded before starting the listener.
         let bytes: usize = merged
             .iter()
             .map(|(key, value)| key.as_str().len() + value.len() + 4)
@@ -629,16 +629,6 @@ impl ResponseHeaders {
         }
         self.0 = merged;
         Ok(())
-    }
-
-    pub(crate) fn sync_headers(&self) -> Vec<tiny_http::Header> {
-        self.0
-            .iter()
-            .map(|(name, value)| {
-                tiny_http::Header::from_bytes(name.as_str().as_bytes(), value.as_bytes())
-                    .expect("validated ASCII header")
-            })
-            .collect()
     }
 
     pub(crate) fn async_headers(&self) -> axum::http::HeaderMap {
@@ -1373,143 +1363,6 @@ pub fn match_route_typed(path: &str, route: &Route) -> MatchResult {
     MatchResult::Matched(params)
 }
 
-/// Convert a tiny_http Request to an Intent Value
-pub fn request_to_value(
-    request: &tiny_http::Request,
-    params: HashMap<String, String>,
-    body: String,
-    body_bytes: Vec<u8>,
-) -> Value {
-    let mut req_map: HashMap<String, Value> = HashMap::new();
-
-    // Method
-    req_map.insert(
-        "method".to_string(),
-        Value::String(request.method().to_string()),
-    );
-
-    // URL and path
-    let url = request.url().to_string();
-    let path = url.split('?').next().unwrap_or(&url).to_string();
-    req_map.insert("url".to_string(), Value::String(url.clone()));
-    req_map.insert("path".to_string(), Value::String(path));
-
-    // Query string
-    let query = if url.contains('?') {
-        url.split('?').nth(1).unwrap_or("").to_string()
-    } else {
-        String::new()
-    };
-    req_map.insert("query".to_string(), Value::String(query.clone()));
-
-    // Parse query params into a map (URL-decode values)
-    let mut query_params: HashMap<String, Value> = HashMap::new();
-    if !query.is_empty() {
-        for pair in query.split('&') {
-            if let Some((key, value)) = pair.split_once('=') {
-                // URL-decode the value to handle encoded characters like %2F -> /
-                let decoded_value = urlencoding::decode(value)
-                    .unwrap_or_else(|_| value.into())
-                    .to_string();
-                query_params.insert(key.to_string(), Value::String(decoded_value));
-            }
-        }
-    }
-    req_map.insert("query_params".to_string(), Value::Map(query_params));
-
-    // Route params (from path like /users/{id})
-    let param_map: HashMap<String, Value> = params
-        .into_iter()
-        .map(|(k, v)| (k, Value::String(v)))
-        .collect();
-    req_map.insert("params".to_string(), Value::Map(param_map));
-
-    // Headers
-    let mut headers: HashMap<String, Value> = HashMap::new();
-    let mut client_ip: Option<String> = None;
-    let mut request_id: Option<String> = None;
-
-    for header in request.headers() {
-        let field_lower = header.field.to_string().to_lowercase();
-        let value = header.value.to_string();
-
-        // Extract proxy headers
-        if field_lower == "x-forwarded-for" {
-            // X-Forwarded-For can be comma-separated, take the first (original client)
-            client_ip = Some(value.split(',').next().unwrap_or(&value).trim().to_string());
-        } else if field_lower == "x-real-ip" && client_ip.is_none() {
-            client_ip = Some(value.clone());
-        } else if field_lower == "x-request-id" {
-            request_id = Some(value.clone());
-        }
-
-        headers.insert(field_lower, Value::String(value));
-    }
-    let is_multipart = headers
-        .get("content-type")
-        .and_then(|value| match value {
-            Value::String(content_type) => Some(is_multipart_content_type(content_type)),
-            _ => None,
-        })
-        .unwrap_or(false);
-    req_map.insert("headers".to_string(), Value::Map(headers));
-
-    req_map.insert("body".to_string(), Value::String(body));
-    let exposed_body_bytes = if is_multipart {
-        Value::byte_array(body_bytes)
-    } else {
-        Value::array(Vec::new())
-    };
-    req_map.insert("body_bytes".to_string(), exposed_body_bytes);
-
-    // Preserve the socket peer independently from proxy-derived compatibility fields.
-    let peer_ip = request
-        .remote_addr()
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let ip = client_ip.unwrap_or_else(|| peer_ip.clone());
-    req_map.insert("ip".to_string(), Value::String(ip));
-    req_map.insert("peer_ip".to_string(), Value::String(peer_ip));
-    // Trusted client IP (NTNT_TRUSTED_PROXIES); `ip` above keeps legacy behaviour.
-    let peer_addr = request
-        .remote_addr()
-        .map(|addr| addr.ip())
-        .unwrap_or_else(crate::stdlib::client_ip::unknown_peer);
-    let trusted_client_ip = crate::stdlib::client_ip::resolve_string(peer_addr, |name| {
-        request
-            .headers()
-            .iter()
-            .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-            .map(|h| h.value.as_str())
-            .collect()
-    });
-    req_map.insert("client_ip".to_string(), Value::String(trusted_client_ip));
-
-    // Request ID (from header or generate one)
-    let id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    req_map.insert("id".to_string(), Value::String(id));
-
-    // Protocol (assume HTTP unless X-Forwarded-Proto says HTTPS)
-    let protocol =
-        headers_get_string(&req_map, "x-forwarded-proto").unwrap_or_else(|| "http".to_string());
-    req_map.insert("protocol".to_string(), Value::String(protocol));
-
-    // Empty context map for middleware to populate (e.g., authenticated user, feature flags)
-    req_map.insert("context".to_string(), Value::Map(HashMap::new()));
-
-    Value::Map(req_map)
-}
-
-/// Helper to get a string from the headers map
-fn headers_get_string(req_map: &HashMap<String, Value>, key: &str) -> Option<String> {
-    if let Some(Value::Map(headers)) = req_map.get("headers") {
-        if let Some(Value::String(value)) = headers.get(key) {
-            return Some(value.clone());
-        }
-    }
-    None
-}
-
 /// Convert Intent Value to JSON for response serialization in module tests.
 #[cfg(test)]
 fn intent_value_to_json(value: &Value) -> serde_json::Value {
@@ -1651,7 +1504,7 @@ pub fn init() -> HashMap<String, Value> {
     // subscribers are unaffected. A connection that falls behind the bus
     // capacity is closed with 1013; reconnect and refetch state. The source
     // subscription is released before the close handshake and `on_close`.
-    // Requires the async server (`ntnt run`); `ntnt test` returns 501.
+    // Use `ntnt run` for upgrades; the buffered `ntnt test` harness returns 501.
     // @param endpoint A WebSocketEndpoint from ws_endpoint()
     // @param options Optional map with `state` and `source` (a Broadcast)
     // @returns An upgrade response
@@ -3203,15 +3056,6 @@ pub fn init() -> HashMap<String, Value> {
     module
 }
 
-fn is_multipart_content_type(content_type: &str) -> bool {
-    content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .eq_ignore_ascii_case("multipart/form-data")
-}
-
 /// Parse a multipart/form-data body into fields
 fn parse_multipart_body(
     body: &[u8],
@@ -3651,257 +3495,6 @@ fn parse_cookie_header(header: &str) -> HashMap<String, String> {
     cookies
 }
 
-/// Start the HTTP server - this is called from the interpreter
-pub fn start_server(port: u16) -> Result<tiny_http::Server> {
-    let addr = format!("0.0.0.0:{}", port);
-    tiny_http::Server::http(&addr)
-        .map_err(|e| IntentError::runtime_error(format!("Failed to start server: {}", e)))
-}
-
-/// Start the HTTP server with timeout support (for test mode)
-/// Binds to 127.0.0.1 only for security in test mode
-pub fn start_server_with_timeout(
-    port: u16,
-    _timeout: std::time::Duration,
-) -> Result<tiny_http::Server> {
-    let addr = format!("127.0.0.1:{}", port);
-    tiny_http::Server::http(&addr)
-        .map_err(|e| IntentError::runtime_error(format!("Failed to start test server: {}", e)))
-}
-
-/// Read request body and create request Value
-/// Enforces the configured max body size limit (NTNT_MAX_BODY_SIZE, default 10MB)
-pub fn process_request(
-    request: tiny_http::Request,
-    params: HashMap<String, String>,
-) -> Result<(Value, tiny_http::Request)> {
-    process_request_with_defaults(request, params, FixtureHeaders::default(), &[])
-}
-
-// Dropping a tiny_http request on an error sends a bare 500. Keep that status
-// but use the listener's defaults when configured, including on read failures.
-fn failed_request(
-    request: tiny_http::Request,
-    policy: FixtureHeaders,
-    defaults: &[tiny_http::Header],
-    error: IntentError,
-) -> IntentError {
-    if !defaults.is_empty() {
-        if let Err(send_error) =
-            emit_response(request, tiny_http::Response::empty(500), policy, defaults)
-        {
-            eprintln!("Error sending 500 response: {send_error}");
-        }
-    }
-    error
-}
-
-pub(crate) fn process_request_with_defaults(
-    mut request: tiny_http::Request,
-    params: HashMap<String, String>,
-    policy: FixtureHeaders,
-    defaults: &[tiny_http::Header],
-) -> Result<(Value, tiny_http::Request)> {
-    match process_request_with_limit(&mut request, params, get_security_config().max_body_size) {
-        Ok(value) => Ok((value, request)),
-        Err(error) => Err(failed_request(request, policy, defaults, error)),
-    }
-}
-
-fn process_request_with_limit(
-    request: &mut tiny_http::Request,
-    params: HashMap<String, String>,
-    max_size: usize,
-) -> Result<Value> {
-    // Check Content-Length header first for early rejection
-    if let Some(content_length) = request
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str().to_ascii_lowercase() == "content-length")
-        .and_then(|h| h.value.as_str().parse::<usize>().ok())
-    {
-        if content_length > max_size {
-            return Err(IntentError::runtime_error(format!(
-                "Request body too large: {} bytes exceeds limit of {} bytes. \
-                 Configure with NTNT_MAX_BODY_SIZE environment variable.",
-                content_length, max_size
-            )));
-        }
-    }
-
-    // Read the request body with size limit using take(). Keep raw bytes for
-    // multipart/file uploads; expose a best-effort String body for text routes.
-    use std::io::Read;
-    let mut body_bytes = Vec::new();
-    let mut limited_reader = request
-        .as_reader()
-        .take((max_size as u64).saturating_add(1));
-
-    match limited_reader.read_to_end(&mut body_bytes) {
-        Ok(n) => {
-            if n > max_size {
-                return Err(IntentError::runtime_error(format!(
-                    "Request body too large: {} bytes exceeds limit of {} bytes. \
-                     Configure with NTNT_MAX_BODY_SIZE environment variable.",
-                    n, max_size
-                )));
-            }
-        }
-        Err(e) => {
-            return Err(IntentError::runtime_error(format!(
-                "Failed to read request body: {}",
-                e
-            )));
-        }
-    }
-    let body_string = String::from_utf8_lossy(&body_bytes).to_string();
-
-    // Create request value
-    Ok(request_to_value(request, params, body_string, body_bytes))
-}
-
-/// Send a response back to the client
-/// Automatically adds security headers (configurable via NTNT_SECURITY_HEADERS=false)
-pub fn send_response(request: tiny_http::Request, response: &Value) -> Result<()> {
-    send_response_with_options(request, response, FixtureHeaders::default())
-}
-pub fn send_response_with_options(
-    request: tiny_http::Request,
-    response: &Value,
-    policy: FixtureHeaders,
-) -> Result<()> {
-    send_response_with_defaults(request, response, policy, &[])
-}
-
-pub(crate) fn send_response_with_defaults(
-    request: tiny_http::Request,
-    response: &Value,
-    policy: FixtureHeaders,
-    defaults: &[tiny_http::Header],
-) -> Result<()> {
-    let config = get_security_config();
-
-    let (status, mut headers, body) = match response {
-        // The synchronous test server cannot hold a stream open: reject
-        // explicitly instead of sending an empty 200.
-        Value::Map(map) if map.contains_key(crate::stdlib::realtime::SSE_KEY) => (
-            501,
-            HashMap::new(),
-            "sse() requires the async HTTP server (ntnt run); it is unavailable in ntnt test"
-                .to_string(),
-        ),
-        Value::Map(map) if map.contains_key(crate::stdlib::websocket::WS_KEY) => (
-            501,
-            HashMap::new(),
-            "websocket() requires the async HTTP server (ntnt run); it is unavailable in ntnt test"
-                .to_string(),
-        ),
-        Value::Map(map) => {
-            let status = match map.get("status") {
-                Some(Value::Int(s)) => *s as u16,
-                _ => 200,
-            };
-
-            let headers = match map.get("headers") {
-                Some(Value::Map(h)) => h.clone(),
-                _ => HashMap::new(),
-            };
-
-            let body = match map.get("body") {
-                Some(Value::String(b)) => b.clone(),
-                _ => String::new(),
-            };
-
-            (status, headers, body)
-        }
-        _ => {
-            return Err(failed_request(
-                request,
-                policy,
-                defaults,
-                IntentError::type_error("Response must be a map"),
-            ))
-        }
-    };
-
-    // Add security headers if enabled (apps can override by setting headers explicitly)
-    if config.security_headers {
-        let security_headers = get_default_security_headers();
-        for (key, value) in security_headers {
-            let already_set = headers.keys().any(|k| k.eq_ignore_ascii_case(&key))
-                || defaults
-                    .iter()
-                    .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case(&key));
-            if !already_set {
-                headers.insert(key, value);
-            }
-        }
-    }
-
-    // Cache-Control for dynamic responses (independent of security headers toggle)
-    // Static files set their own Cache-Control in serve_static().
-    {
-        let has_cache_control = headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("cache-control"));
-        if !has_cache_control && !defaults.iter().any(|h| h.field.equiv("Cache-Control")) {
-            headers.insert(
-                "cache-control".to_string(),
-                Value::String("no-store".to_string()),
-            );
-        }
-    }
-
-    // from_string synthesizes text/plain before listener defaults can run.
-    // Keep that fallback only when the listener has no Content-Type default.
-    let mut response_builder = if defaults.iter().any(|h| h.field.equiv("Content-Type")) {
-        tiny_http::Response::from_data(body.into_bytes())
-    } else {
-        tiny_http::Response::from_string(body)
-    }
-    .with_status_code(status);
-
-    // Add headers (arrays emit multiple headers with same name, e.g., Set-Cookie)
-    for (key, value) in headers {
-        match value {
-            Value::String(v) => {
-                if let Ok(header) = tiny_http::Header::from_bytes(key.as_bytes(), v.as_bytes()) {
-                    response_builder = response_builder.with_header(header);
-                }
-            }
-            Value::Array(arr) => {
-                // Array values emit multiple headers with same key
-                for item in arr {
-                    if let Value::String(v) = item {
-                        if let Ok(header) =
-                            tiny_http::Header::from_bytes(key.as_bytes(), v.as_bytes())
-                        {
-                            response_builder = response_builder.with_header(header);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Force connection close to prevent stale responses on keep-alive connections
-    if let Ok(header) = tiny_http::Header::from_bytes("Connection".as_bytes(), "close".as_bytes()) {
-        response_builder = response_builder.with_header(header);
-    }
-
-    // Only add server identifier in development mode
-    if !config.production_mode {
-        if let Ok(header) =
-            tiny_http::Header::from_bytes("Server".as_bytes(), "ntnt-http".as_bytes())
-        {
-            response_builder = response_builder.with_header(header);
-        }
-    }
-
-    emit_response(request, response_builder, policy, defaults)
-}
-
 /// Create an error response
 /// In production mode (NTNT_ENV=production), error details are hidden unless
 /// NTNT_DETAILED_ERRORS=true is explicitly set.
@@ -4114,7 +3707,8 @@ pub fn get_mime_type(path: &str) -> &'static str {
     }
 }
 
-/// Serve a static file from the filesystem
+/// Build a buffered response for Rust callers. Binary content is lossy UTF-8;
+/// the HTTP server streams files directly and does not use this helper.
 pub fn serve_static_file(file_path: &str) -> Result<Value> {
     use std::fs;
     use std::io::Read;
@@ -4150,17 +3744,12 @@ pub fn serve_static_file(file_path: &str) -> Result<Value> {
         fs::read_to_string(path)
             .map_err(|e| IntentError::runtime_error(format!("Failed to read file: {}", e)))?
     } else {
-        // Binary files - read as bytes and encode as base64 or raw
-        // For now, we'll read as lossy UTF-8 (works for most text, not ideal for binary)
-        // A proper solution would need binary response support
         let mut file = fs::File::open(path)
             .map_err(|e| IntentError::runtime_error(format!("Failed to open file: {}", e)))?;
         let mut buffer = Vec::new();
         file.read_to_end(&mut buffer)
             .map_err(|e| IntentError::runtime_error(format!("Failed to read file: {}", e)))?;
 
-        // For binary files, we need to handle them differently
-        // For now, return raw bytes (this works with tiny_http's response)
         String::from_utf8_lossy(&buffer).to_string()
     };
 
@@ -4173,136 +3762,10 @@ pub fn serve_static_file(file_path: &str) -> Result<Value> {
     // Add cache control based on file type
     headers.insert(
         "cache-control".to_string(),
-        Value::String(sync_cache_control_for(file_path).to_string()),
+        Value::String(super::http_server_async::cache_control_for(file_path).to_string()),
     );
 
     Ok(create_response_value(200, headers, content))
-}
-
-/// Send a binary response (for static files) with ETag/conditional request support
-pub fn send_static_response(request: tiny_http::Request, file_path: &str) -> Result<()> {
-    send_static_response_with_options(request, file_path, FixtureHeaders::default())
-}
-pub fn send_static_response_with_options(
-    request: tiny_http::Request,
-    file_path: &str,
-    policy: FixtureHeaders,
-) -> Result<()> {
-    send_static_response_with_defaults(request, file_path, policy, &[])
-}
-
-pub(crate) fn send_static_response_with_defaults(
-    request: tiny_http::Request,
-    file_path: &str,
-    policy: FixtureHeaders,
-    defaults: &[tiny_http::Header],
-) -> Result<()> {
-    let path = std::path::Path::new(file_path);
-    if !path.is_file() {
-        let not_found = create_error_response(404, "File not found");
-        return send_response_with_defaults(request, &not_found, policy, defaults);
-    }
-    match static_response(&request, file_path) {
-        Ok(response) => emit_response(request, response, policy, defaults),
-        Err(error) => Err(failed_request(request, policy, defaults, error)),
-    }
-}
-
-fn static_response(
-    request: &tiny_http::Request,
-    file_path: &str,
-) -> Result<tiny_http::Response<std::io::Cursor<Vec<u8>>>> {
-    let path = std::path::Path::new(file_path);
-    use std::fs::{self, File};
-    use std::io::Read;
-
-    // Generate ETag from file metadata (size + mtime)
-    let metadata = fs::metadata(path)
-        .map_err(|e| IntentError::runtime_error(format!("Failed to stat file: {}", e)))?;
-    let etag = if let Ok(mtime) = metadata.modified() {
-        let duration = mtime
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        format!(
-            "\"{}_{}_{}\"",
-            metadata.len(),
-            duration.as_secs(),
-            duration.subsec_nanos()
-        )
-    } else {
-        format!("\"size-{}\"", metadata.len())
-    };
-
-    // Check If-None-Match header for conditional request
-    let if_none_match = request
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str() == "If-None-Match" || h.field.as_str() == "if-none-match")
-        .map(|h| h.value.as_str().to_string());
-
-    if let Some(ref client_etag) = if_none_match {
-        if client_etag == &etag || client_etag == "*" {
-            let etag_header = tiny_http::Header::from_bytes(b"ETag", etag.as_bytes())
-                .map_err(|_| IntentError::runtime_error("Invalid header".to_string()))?;
-            let cache_header = tiny_http::Header::from_bytes(
-                b"Cache-Control",
-                sync_cache_control_for(file_path).as_bytes(),
-            )
-            .map_err(|_| IntentError::runtime_error("Invalid header".to_string()))?;
-            let response = tiny_http::Response::from_data(Vec::<u8>::new())
-                .with_status_code(304)
-                .with_header(etag_header)
-                .with_header(cache_header);
-            return Ok(response);
-        }
-    }
-
-    // Get MIME type
-    let mime_type = get_mime_type(file_path);
-
-    // Open and read the file
-    let mut file = File::open(path)
-        .map_err(|e| IntentError::runtime_error(format!("Failed to open file: {}", e)))?;
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer)
-        .map_err(|e| IntentError::runtime_error(format!("Failed to read file: {}", e)))?;
-
-    // Build response with proper headers
-    let content_type = tiny_http::Header::from_bytes(b"Content-Type", mime_type.as_bytes())
-        .map_err(|_| IntentError::runtime_error("Invalid header".to_string()))?;
-    let cache_control = tiny_http::Header::from_bytes(
-        b"Cache-Control",
-        sync_cache_control_for(file_path).as_bytes(),
-    )
-    .map_err(|_| IntentError::runtime_error("Invalid header".to_string()))?;
-    let etag_header = tiny_http::Header::from_bytes(b"ETag", etag.as_bytes())
-        .map_err(|_| IntentError::runtime_error("Invalid header".to_string()))?;
-    let connection_close = tiny_http::Header::from_bytes(b"Connection", b"close")
-        .map_err(|_| IntentError::runtime_error("Invalid header".to_string()))?;
-    let server_header = tiny_http::Header::from_bytes(b"Server", b"ntnt-http")
-        .map_err(|_| IntentError::runtime_error("Invalid header".to_string()))?;
-
-    let response = tiny_http::Response::from_data(buffer)
-        .with_status_code(200)
-        .with_header(content_type)
-        .with_header(cache_control)
-        .with_header(etag_header)
-        .with_header(connection_close)
-        .with_header(server_header);
-
-    Ok(response)
-}
-
-/// Returns appropriate Cache-Control value based on file type (sync server).
-fn sync_cache_control_for(file_path: &str) -> &'static str {
-    let ext = file_path.rsplit('.').next().unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" | "avif" | "woff" | "woff2"
-        | "ttf" | "eot" => "public, max-age=31536000, immutable",
-        "css" | "js" => "public, max-age=86400",
-        "html" | "htm" => "no-cache",
-        _ => "public, max-age=3600",
-    }
 }
 
 #[cfg(test)]
@@ -4344,38 +3807,6 @@ mod tests {
             Some(Value::Map(m)) => m.clone(),
             other => panic!("Expected Map at key '{}', got {:?}", key, other),
         }
-    }
-
-    #[test]
-    fn test_sync_request_preserves_socket_peer_separately_from_forwarded_ip() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
-        let client = std::thread::spawn(move || {
-            use std::io::Write;
-            let mut stream = std::net::TcpStream::connect(addr).unwrap();
-            stream
-                .write_all(
-                    b"GET /email-login HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 203.0.113.99\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-        });
-
-        let request = server.recv().unwrap();
-        let Value::Map(request_map) =
-            request_to_value(&request, HashMap::new(), String::new(), Vec::new())
-        else {
-            panic!("sync request should become a request map");
-        };
-        match request_map.get("ip") {
-            Some(Value::String(ip)) => assert_eq!(ip, "203.0.113.99"),
-            other => panic!("expected compatibility forwarded IP, got {other:?}"),
-        }
-        match request_map.get("peer_ip") {
-            Some(Value::String(ip)) => assert_eq!(ip, "127.0.0.1"),
-            other => panic!("expected immutable socket peer IP, got {other:?}"),
-        }
-        request.respond(tiny_http::Response::empty(204)).unwrap();
-        client.join().unwrap();
     }
 
     // ===========================================
@@ -4549,7 +3980,7 @@ mod tests {
             assert_eq!(canonical_route_path(path), canonical, "{path:?}");
         }
 
-        // Sync and async routers select a route for exactly the paths whose
+        // Interpreter and Axum routers select a route for exactly the paths whose
         // canonical form is that route.
         let mut state = ServerState::new();
         state.add_route("GET", "/admin/panel", Value::Unit);
@@ -5427,34 +4858,49 @@ mod tests {
     #[test]
     fn test_cache_control_images_immutable() {
         assert_eq!(
-            sync_cache_control_for("photo.jpg"),
+            crate::stdlib::http_server_async::cache_control_for("photo.jpg"),
             "public, max-age=31536000, immutable"
         );
         assert_eq!(
-            sync_cache_control_for("icon.svg"),
+            crate::stdlib::http_server_async::cache_control_for("icon.svg"),
             "public, max-age=31536000, immutable"
         );
         assert_eq!(
-            sync_cache_control_for("font.woff2"),
+            crate::stdlib::http_server_async::cache_control_for("font.woff2"),
             "public, max-age=31536000, immutable"
         );
     }
 
     #[test]
     fn test_cache_control_css_js_daily() {
-        assert_eq!(sync_cache_control_for("style.css"), "public, max-age=86400");
-        assert_eq!(sync_cache_control_for("app.js"), "public, max-age=86400");
+        assert_eq!(
+            crate::stdlib::http_server_async::cache_control_for("style.css"),
+            "public, max-age=86400"
+        );
+        assert_eq!(
+            crate::stdlib::http_server_async::cache_control_for("app.js"),
+            "public, max-age=86400"
+        );
     }
 
     #[test]
     fn test_cache_control_html_no_cache() {
-        assert_eq!(sync_cache_control_for("index.html"), "no-cache");
+        assert_eq!(
+            crate::stdlib::http_server_async::cache_control_for("index.html"),
+            "no-cache"
+        );
     }
 
     #[test]
     fn test_cache_control_default() {
-        assert_eq!(sync_cache_control_for("data.json"), "public, max-age=3600");
-        assert_eq!(sync_cache_control_for("readme.txt"), "public, max-age=3600");
+        assert_eq!(
+            crate::stdlib::http_server_async::cache_control_for("data.json"),
+            "public, max-age=3600"
+        );
+        assert_eq!(
+            crate::stdlib::http_server_async::cache_control_for("readme.txt"),
+            "public, max-age=3600"
+        );
     }
 
     // ===========================================
@@ -5613,17 +5059,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_body_reader_preserves_a_small_body_at_the_largest_valid_limit() {
-        let req = tiny_http::TestRequest::new().with_body("ok");
-        let value =
-            process_request_with_limit(&mut req.into(), HashMap::new(), usize::MAX).unwrap();
-        let Value::Map(map) = value else {
-            panic!("expected request map")
-        };
-        assert_eq!(get_map_string(&map, "body"), "ok");
-    }
-
-    #[test]
     fn test_parse_size_reads_suffixes_and_refuses_what_it_cannot_count() {
         assert_eq!(parse_size("2048"), Some(2048));
         assert_eq!(parse_size("2048B"), Some(2048));
@@ -5646,38 +5081,6 @@ mod tests {
             assert_eq!(parse_size(&format!("{fits}{suffix}")), Some(fits * unit));
             assert_eq!(parse_size(&format!("{}{suffix}", fits + 1)), None);
             assert_eq!(parse_size(&format!("{most}{suffix}")), None);
-        }
-    }
-
-    #[test]
-    fn test_request_to_value_limits_body_bytes_to_multipart() {
-        let request = tiny_http::TestRequest::new()
-            .with_header("content-type: application/json".parse().unwrap())
-            .with_body("{}");
-        let (value, _request) = process_request(request.into(), HashMap::new()).unwrap();
-        match value {
-            Value::Map(map) => match map.get("body_bytes") {
-                Some(Value::Array(bytes)) => assert!(bytes.is_empty()),
-                other => panic!("Expected empty body_bytes array, got {:?}", other),
-            },
-            other => panic!("Expected request map, got {:?}", other),
-        }
-
-        let body = "--ntnt-boundary--\r\n";
-        let request = tiny_http::TestRequest::new()
-            .with_header(
-                "content-type: multipart/form-data; boundary=ntnt-boundary"
-                    .parse()
-                    .unwrap(),
-            )
-            .with_body(body);
-        let (value, _request) = process_request(request.into(), HashMap::new()).unwrap();
-        match value {
-            Value::Map(map) => match map.get("body_bytes") {
-                Some(value) => assert_eq!(value.as_packed_bytes(), Some(body.as_bytes())),
-                other => panic!("Expected populated body_bytes array, got {:?}", other),
-            },
-            other => panic!("Expected request map, got {:?}", other),
         }
     }
 
@@ -5998,121 +5401,11 @@ fn write_readiness(
     writer.flush()
 }
 
-/// Filters tiny_http's serialized headers (including dependency-inserted Server),
-/// then streams body bytes unchanged. No request parsing or alternate framing.
-struct HeaderFilter<W> {
-    writer: W,
-    pending: Vec<u8>,
-    headers: FixtureHeaders,
-    complete: bool,
-}
-impl<W: std::io::Write> std::io::Write for HeaderFilter<W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.complete {
-            return self.writer.write(bytes);
-        }
-        for (i, byte) in bytes.iter().enumerate() {
-            if self.pending.len() == 65536 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "response headers exceed 64 KiB",
-                ));
-            }
-            self.pending.push(*byte);
-            if self.pending.ends_with(b"\r\n\r\n") {
-                for line in self.pending.split_inclusive(|b| *b == b'\n') {
-                    let name = line.split(|b| *b == b':').next().unwrap_or_default();
-                    if (self.headers.suppress_server && name.eq_ignore_ascii_case(b"server"))
-                        || (self.headers.suppress_cache_control
-                            && name.eq_ignore_ascii_case(b"cache-control"))
-                    {
-                        continue;
-                    }
-                    self.writer.write_all(line)?;
-                }
-                self.pending.clear();
-                self.complete = true;
-                self.writer.write_all(&bytes[i + 1..])?;
-                return Ok(bytes.len());
-            }
-        }
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
-    }
-}
-fn emit_response<R: std::io::Read>(
-    request: tiny_http::Request,
-    mut response: tiny_http::Response<R>,
-    headers: FixtureHeaders,
-    defaults: &[tiny_http::Header],
-) -> Result<()> {
-    use std::io::Write;
-    for header in defaults {
-        if !response.headers().iter().any(|h| h.field == header.field) {
-            response.add_header(header.clone());
-        }
-    }
-    let result = if !headers.suppress_server && !headers.suppress_cache_control {
-        request.respond(response)
-    } else {
-        let version = request.http_version().clone();
-        let request_headers = request.headers().to_vec();
-        let head = request.method() == &tiny_http::Method::Head;
-        let mut filter = HeaderFilter {
-            writer: request.into_writer(),
-            pending: Vec::new(),
-            headers,
-            complete: false,
-        };
-        response
-            .raw_print(&mut filter, version, &request_headers, head, None)
-            .and_then(|()| {
-                if !filter.complete {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "incomplete response headers",
-                    ));
-                }
-                filter.flush()
-            })
-    };
-    result.map_err(|e| IntentError::runtime_error(format!("Failed to send response: {e}")))
-}
-
 #[cfg(test)]
 mod listener_option_tests {
     use super::*;
     use std::io::{self, Write};
-    #[test]
-    fn fragmented_header_filter_caps_headers_and_preserves_body() {
-        let mut filter = HeaderFilter {
-            writer: Vec::new(),
-            pending: Vec::new(),
-            headers: FixtureHeaders {
-                suppress_server: true,
-                suppress_cache_control: true,
-            },
-            complete: false,
-        };
-        let wire=b"HTTP/1.1 200 OK\r\nServer: tiny-http\r\ncAcHe-CoNtRoL: no-cache\r\nX-Keep: true\r\n\r\n\0\xff\r\n";
-        for byte in wire {
-            filter.write_all(&[*byte]).unwrap();
-        }
-        assert_eq!(
-            filter.writer,
-            b"HTTP/1.1 200 OK\r\nX-Keep: true\r\n\r\n\0\xff\r\n"
-        );
-        let mut filter = HeaderFilter {
-            writer: Vec::new(),
-            pending: Vec::new(),
-            headers: FixtureHeaders::default(),
-            complete: false,
-        };
-        assert!(filter.write_all(&vec![b'x'; 65537]).is_err());
-        assert!(filter.writer.is_empty());
-    }
+
     struct FlushFailure;
     impl Write for FlushFailure {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -6123,17 +5416,7 @@ mod listener_option_tests {
         }
     }
     #[test]
-    fn readiness_and_response_flush_failures_propagate() {
+    fn readiness_flush_failures_propagate() {
         assert!(write_readiness(&mut FlushFailure, "127.0.0.1:1234".parse().unwrap()).is_err());
-        let mut filter = HeaderFilter {
-            writer: FlushFailure,
-            pending: Vec::new(),
-            headers: FixtureHeaders::default(),
-            complete: false,
-        };
-        filter
-            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-            .unwrap();
-        assert!(filter.flush().is_err());
     }
 }

@@ -68,7 +68,7 @@ fn async_readiness_headers_port_zero_and_production_workers() {
     }
 }
 #[test]
-fn response_headers_cover_both_servers_and_respect_response_values() {
+fn response_headers_cover_run_and_test_and_respect_response_values() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -129,7 +129,7 @@ listen(0, map { "fixture": true, "readiness": "json" })
         &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "2")],
     );
     check(app.ready());
-    // Drive the same sync interpreter used by ntnt test, inspecting wire headers
+    // Drive the same test listener used by ntnt test, inspecting wire headers
     // that the CLI does not print. The listener owns port zero throughout.
     let (tx, rx) = mpsc::channel();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -250,43 +250,182 @@ fn async_default_headers_and_failed_startup_never_ready() {
     }
 }
 #[test]
-fn sync_cli_old_listen_and_options() {
+fn test_cli_uses_the_async_body_limit_and_drains_the_last_response() {
+    let source = r#"
+import { text } from "std/http/server"
+post("/echo", fn(req) { text(req.body) })
+on_shutdown(fn() { print("STOPPED_ONCE") })
+listen(0)
+"#;
+    for (limit, status, success) in [("2", "200", true), ("1", "413", false)] {
+        let mut app = fixture::Fixture::start(
+            source,
+            &["test", "--port", "0", "--post", "/echo", "--body", "ok"],
+            &[("NTNT_MAX_BODY_SIZE", limit), ("NTNT_WORKERS", "3")],
+        );
+        let result = app.wait();
+        let out = app.stdout();
+        assert_eq!(result.success(), success, "{out} {}", app.stderr());
+        assert!(out.contains(&format!("[RESPONSE] {status}")), "{out}");
+        if success {
+            assert!(out.lines().any(|line| line == "ok"), "{out}");
+        }
+        assert_eq!(out.matches("STOPPED_ONCE").count(), 1, "{out}");
+    }
+}
+
+#[test]
+fn test_client_accepts_many_short_response_headers() {
+    let headers = (0..128)
+        .map(|n| format!(r#""x-test-{n}": "v""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!("response_headers(map {{ {headers} }})\n{ROUTES}\nlisten(0)");
+    let mut app = fixture::Fixture::start(&source, &["test", "--port", "0", "--get", "/"], &[]);
+    assert!(app.wait().success(), "{} {}", app.stdout(), app.stderr());
+    assert!(app.stdout().contains("hello"));
+    let mut live = fixture::Fixture::start(
+        &source.replace(
+            "listen(0)",
+            r#"listen(0, map { "fixture": true, "readiness": "json" })"#,
+        ),
+        &["run"],
+        &[],
+    );
+    let response = ntnt::intent::fixture_request(live.ready().port(), "GET", "/", "").unwrap();
+    for n in 0..128 {
+        assert_eq!(response.headers()[format!("x-test-{n}")], "v");
+    }
+}
+
+#[test]
+fn test_client_and_live_server_agree_on_handler_contract_errors() {
+    let source = r#"import { text } from "std/http/server"
+fn checked(req) requires req.body != "" { text(req.body) }
+post("/", checked)
+listen(0, map { "fixture": true, "readiness": "json" })"#;
+    let mut live = fixture::Fixture::start(source, &["run"], &[]);
+    assert!(headers(&request(live.ready(), "/", "POST")).contains("500"));
+    let mut app = fixture::Fixture::start(source, &["test", "--port", "0", "--post", "/"], &[]);
+    assert!(!app.wait().success());
+    assert!(
+        app.stdout().contains("[RESPONSE] 500"),
+        "{} {}",
+        app.stdout(),
+        app.stderr()
+    );
+}
+
+#[test]
+fn test_cli_matches_live_static_mount_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "explicit index").unwrap();
+    let source = format!(
+        r#"serve_static("/assets", {})
+listen(0, map {{ "fixture": true, "readiness": "json" }})"#,
+        serde_json::to_string(dir.path()).unwrap()
+    );
+    let mut live = fixture::Fixture::start(&source, &["run"], &[]);
+    let addr = live.ready();
+    for (path, status) in [
+        ("/assets", 404),
+        ("/assets/", 404),
+        ("/assets/index.html", 200),
+    ] {
+        assert!(headers(&request(addr, path, "GET")).starts_with(&format!("http/1.1 {status}")));
+        let mut app =
+            fixture::Fixture::start(&source, &["test", "--port", "0", "--get", path], &[]);
+        assert_eq!(app.wait().success(), status == 200);
+        assert!(
+            app.stdout().contains(&format!("[RESPONSE] {status}")),
+            "{}",
+            app.stdout()
+        );
+    }
+}
+
+#[test]
+fn test_cli_keeps_completed_responses_on_teardown_failure() {
+    let mut app = fixture::Fixture::start(
+        &format!("{ROUTES}\nlisten(0)\nunwrap(Err(\"after-listen\"))"),
+        &["test", "--port", "0", "--get", "/"],
+        &[],
+    );
+    assert!(!app.wait().success());
+    assert!(app.stdout().contains("[RESPONSE] 200"), "{}", app.stdout());
+    assert!(app.stderr().contains("after-listen"), "{}", app.stderr());
+}
+
+#[test]
+fn test_cli_never_connects_to_another_listener_on_bind_failure() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    occupied.set_nonblocking(true).unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let mut app = fixture::Fixture::start(
+        &format!("{ROUTES}\nlisten(0)"),
+        &["test", "--port", &port, "--get", "/json"],
+        &[],
+    );
+    assert!(!app.wait().success());
+    assert!(
+        app.stdout().contains("0 passed, 1 failed"),
+        "{}",
+        app.stdout()
+    );
+    assert_eq!(
+        occupied.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn test_cli_finishes_on_static_only_and_on_a_response_limit_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("asset.txt"), "asset").unwrap();
+    let source = format!(
+        "serve_static(\"/assets\", {})\nlisten(0)",
+        serde_json::to_string(dir.path()).unwrap()
+    );
+    for (limit, pass) in [("5", true), ("4", false)] {
+        let mut app = fixture::Fixture::start(
+            &source,
+            &["test", "--port", "0", "--get", "/assets/asset.txt"],
+            &[("NTNT_MAX_RESPONSE_SIZE", limit)],
+        );
+        assert_eq!(
+            app.wait().success(),
+            pass,
+            "{} {}",
+            app.stdout(),
+            app.stderr()
+        );
+        assert_eq!(
+            app.stdout().lines().any(|s| s == "asset"),
+            pass,
+            "{}",
+            app.stdout()
+        );
+    }
+}
+
+#[test]
+fn test_cli_old_listen_and_options() {
     for listen in ["listen(0)","listen(0, map { \"fixture\": true, \"readiness\": \"json\", \"suppress_server_header\": true, \"suppress_cache_control\": true })"] {
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = reservation.local_addr().unwrap().port().to_string();
-        drop(reservation);
-        let mut child=fixture::Fixture::start(&format!("{ROUTES}\n{listen}"),&["test","--port",&port,"--get","/json"],&[]);
+        let mut child=fixture::Fixture::start(&format!("{ROUTES}\n{listen}"),&["test","--port","0","--get","/json"],&[]);
         assert!(child.wait().success(),"{} {}",child.stdout(),child.stderr());assert!(child.stdout().contains("version"),"{}",child.stdout());
         assert_eq!(child.stdout().matches("NTNT_READY ").count(),usize::from(listen.contains("readiness")));
     }
 }
 #[test]
-fn sync_wire_filter_preserves_binary_head_and_dependency_framing() {
-    use ntnt::stdlib::http_server::{send_static_response_with_options, FixtureHeaders};
+fn fixture_headers_preserve_binary_get_and_head_framing() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("asset.bin");
-    std::fs::write(&path, [0, 255, 13, 10, 1]).unwrap();
+    std::fs::write(dir.path().join("asset.bin"), [0, 255, 13, 10, 1]).unwrap();
+    let source = r#"serve_static("/assets", ASSET_DIR)
+listen(0, map { "fixture": true, "readiness": "json", "suppress_server_header": true, "suppress_cache_control": true })"#.replace("ASSET_DIR", &serde_json::to_string(dir.path()).unwrap());
+    let mut app = fixture::Fixture::start(&source, &["run"], &[]);
+    let addr = app.ready();
     for method in ["GET", "HEAD"] {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
-        let path = path.clone();
-        let worker = std::thread::spawn(move || {
-            let request = server
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
-                .expect("client request");
-            send_static_response_with_options(
-                request,
-                path.to_str().unwrap(),
-                FixtureHeaders {
-                    suppress_server: true,
-                    suppress_cache_control: true,
-                },
-            )
-            .unwrap();
-        });
-        let response = request(addr, "/asset.bin", method);
-        worker.join().unwrap();
+        let response = request(addr, "/assets/asset.bin", method);
         let h = headers(&response);
         assert!(!h.contains("\r\nserver:"));
         assert!(!h.contains("\r\ncache-control:"));
@@ -432,16 +571,15 @@ fn route_file_edited_in_place_keeps_the_prelude() {
     );
 }
 #[test]
-fn sync_test_port_precedes_environment_override() {
+fn test_port_precedes_environment_override() {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reservation.local_addr().unwrap().port();
-    drop(reservation);
+    let occupied = reservation.local_addr().unwrap().port();
     let source =
         format!("{ROUTES}\nlisten(0, map {{ \"readiness\": \"json\", \"host\": \"127.0.0.1\" }})");
     let mut child = fixture::Fixture::start(
         &source,
-        &["test", "--port", &port.to_string(), "--get", "/json"],
-        &[("NTNT_LISTEN_PORT", "0")],
+        &["test", "--port", "0", "--get", "/json"],
+        &[("NTNT_LISTEN_PORT", &occupied.to_string())],
     );
     assert!(
         child.wait().success(),
@@ -455,7 +593,8 @@ fn sync_test_port_precedes_environment_override() {
         .find_map(|s| s.strip_prefix("NTNT_READY "))
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(ready).unwrap();
-    assert_eq!(value["port"], port);
+    assert_ne!(value["port"], occupied);
+    assert_ne!(value["port"], 0);
     assert_eq!(value["host"], "127.0.0.1");
 }
 

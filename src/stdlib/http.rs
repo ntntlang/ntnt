@@ -761,7 +761,7 @@ fn response_to_value(
 
 /// Maximum response body size (50MB default, configurable via NTNT_MAX_RESPONSE_SIZE)
 /// @since v0.3.14
-fn max_response_size() -> usize {
+pub(crate) fn max_response_size() -> usize {
     static MAX_SIZE: OnceLock<usize> = OnceLock::new();
     *MAX_SIZE.get_or_init(|| {
         std::env::var("NTNT_MAX_RESPONSE_SIZE")

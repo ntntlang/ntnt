@@ -344,17 +344,10 @@ fn sigterm_ends_open_and_stalled_streams_promptly() {
 }
 
 #[test]
-fn sync_test_server_rejects_sse_explicitly() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("app.tnt");
-    std::fs::write(&file, APP).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
-        .args(["test"])
-        .arg(&file)
-        .args(["--get", "/events"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+fn buffered_test_client_rejects_sse_explicitly() {
+    let mut app = fixture::Fixture::start(APP, &["test", "--port", "0", "--get", "/events"], &[]);
+    assert!(!app.wait().success());
+    let stdout = app.stdout();
     assert!(stdout.contains("501"), "{stdout}");
     assert!(
         stdout.contains("requires the async HTTP server"),

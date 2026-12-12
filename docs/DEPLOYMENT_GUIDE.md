@@ -399,7 +399,7 @@ networks:
 - Without `NTNT_TRUSTED_PROXIES`, every visitor shares the proxy's address and one budget. With the limiter on and no trusted proxies, NTNT warns once when a request arrives from a private, loopback, link-local or unique-local address (a public proxy address does not trigger the warning).
 - Per-route limits (`export let rate = "5/minute"`) and `check_limit(key, rate)` are described in the AI Agent Guide.
 - The limiter keeps state in process memory: it is per process, resets on restart and is not shared across hosts. It is not volumetric DDoS protection; keep Cloudflare's WAF and rate-limiting rules for floods.
-- `ntnt test` and `ntnt intent check` run apps on the single-threaded test server, which does not apply the built-in limiter. `check_limit` works in both.
+- `ntnt test` and HTTP cases in `ntnt intent check` exercise the same built-in limiter as `ntnt run` when `NTNT_RATE_LIMIT=on`. To check the configured budget on one request, set `NTNT_RATE_LIMIT_HEADERS=all` and assert the `RateLimit-Limit` header. `check_limit` works independently of the switch.
 
 ---
 
