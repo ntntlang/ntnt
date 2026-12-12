@@ -252,12 +252,34 @@ pub struct HandlerRequest {
 #[derive(Clone)]
 pub struct InterpreterHandle {
     tx: flume::Sender<HandlerRequest>,
+    budget: Budget,
+}
+
+#[derive(Clone)]
+enum Budget {
+    Process,
+    Fixture(Option<Arc<super::rate_limit::Limiter>>),
 }
 
 impl InterpreterHandle {
     /// Create a new handle with the given sender
     pub fn new(tx: flume::Sender<HandlerRequest>) -> Self {
-        InterpreterHandle { tx }
+        InterpreterHandle {
+            tx,
+            budget: Budget::Process,
+        }
+    }
+
+    pub(crate) fn for_test(tx: flume::Sender<HandlerRequest>) -> Result<Self> {
+        let budget = Budget::Fixture(super::rate_limit::from_env()?.map(Arc::new));
+        Ok(Self { tx, budget })
+    }
+
+    pub(crate) fn limiter(&self) -> Option<&super::rate_limit::Limiter> {
+        match &self.budget {
+            Budget::Process => super::rate_limit::limiter(),
+            Budget::Fixture(local) => local.as_deref(),
+        }
     }
 
     /// Send a request to the interpreter and wait for response

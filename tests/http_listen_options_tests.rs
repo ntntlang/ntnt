@@ -284,6 +284,18 @@ fn test_client_accepts_many_short_response_headers() {
     let mut app = fixture::Fixture::start(&source, &["test", "--port", "0", "--get", "/"], &[]);
     assert!(app.wait().success(), "{} {}", app.stdout(), app.stderr());
     assert!(app.stdout().contains("hello"));
+    let mut live = fixture::Fixture::start(
+        &source.replace(
+            "listen(0)",
+            r#"listen(0, map { "fixture": true, "readiness": "json" })"#,
+        ),
+        &["run"],
+        &[],
+    );
+    let response = ntnt::intent::fixture_request(live.ready().port(), "GET", "/", "").unwrap();
+    for n in 0..128 {
+        assert_eq!(response.headers()[format!("x-test-{n}")], "v");
+    }
 }
 
 #[test]
@@ -302,6 +314,46 @@ listen(0, map { "fixture": true, "readiness": "json" })"#;
         app.stdout(),
         app.stderr()
     );
+}
+
+#[test]
+fn test_cli_matches_live_static_mount_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "explicit index").unwrap();
+    let source = format!(
+        r#"serve_static("/assets", {})
+listen(0, map {{ "fixture": true, "readiness": "json" }})"#,
+        serde_json::to_string(dir.path()).unwrap()
+    );
+    let mut live = fixture::Fixture::start(&source, &["run"], &[]);
+    let addr = live.ready();
+    for (path, status) in [
+        ("/assets", 404),
+        ("/assets/", 404),
+        ("/assets/index.html", 200),
+    ] {
+        assert!(headers(&request(addr, path, "GET")).starts_with(&format!("http/1.1 {status}")));
+        let mut app =
+            fixture::Fixture::start(&source, &["test", "--port", "0", "--get", path], &[]);
+        assert_eq!(app.wait().success(), status == 200);
+        assert!(
+            app.stdout().contains(&format!("[RESPONSE] {status}")),
+            "{}",
+            app.stdout()
+        );
+    }
+}
+
+#[test]
+fn test_cli_keeps_completed_responses_on_teardown_failure() {
+    let mut app = fixture::Fixture::start(
+        &format!("{ROUTES}\nlisten(0)\nunwrap(Err(\"after-listen\"))"),
+        &["test", "--port", "0", "--get", "/"],
+        &[],
+    );
+    assert!(!app.wait().success());
+    assert!(app.stdout().contains("[RESPONSE] 200"), "{}", app.stdout());
+    assert!(app.stderr().contains("after-listen"), "{}", app.stderr());
 }
 
 #[test]

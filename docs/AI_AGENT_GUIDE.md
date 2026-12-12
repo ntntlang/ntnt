@@ -884,7 +884,7 @@ req.body          // String: raw body
 req.ip            // String: legacy client IP (first X-Forwarded-For hop; spoofable)
 req.client_ip     // String: trusted client IP (forwarded header only from NTNT_TRUSTED_PROXIES)
 req.peer_ip       // String: TCP peer address
-req.id            // String: request ID (from X-Request-ID or auto-generated)
+req.id            // String: server-generated request ID; inbound X-Request-ID is in req.headers
 ```
 
 **Accessing request data** (dot reads properties, brackets for dynamic/special keys):

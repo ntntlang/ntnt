@@ -348,7 +348,7 @@ query_params = "Query string parameters map"
 headers = "Request headers map"
 body = "Raw request body string"
 ip = "Client IP address (supports X-Forwarded-For)"
-id = "Request ID (from X-Request-ID header or auto-generated)"
+id = "Server-generated request ID. Read a caller-supplied X-Request-ID separately from req.headers."
 
 [http_server.defaults]
 port = "8080 (convention, set in listen() call)"

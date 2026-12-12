@@ -1382,7 +1382,7 @@ async fn dispatch_request(
         }) => {
             // Built-in rate limit (#294): off unless NTNT_RATE_LIMIT=on. Runs
             // before the body is read or the interpreter is involved.
-            if let Some(limiter) = crate::stdlib::rate_limit::limiter() {
+            if let Some(limiter) = state.interpreter.limiter() {
                 if crate::stdlib::client_ip::no_trusted_proxies()
                     && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
                 {
@@ -1831,9 +1831,13 @@ pub(crate) async fn start_server_with_headers(
     }
     if let Some(test) = test {
         if let Some(listening) = test.listening {
-            listening
-                .send(Some(addr))
-                .map_err(|_| IntentError::runtime_error("HTTP test client disconnected"))?;
+            // The flag API's observer is optional; only the owned client
+            // must receive the address before the fixture can serve.
+            if listening.send(Some(addr)).is_err()
+                && matches!(test.shutdown, TestShutdown::Client(_))
+            {
+                return Err(IntentError::runtime_error("HTTP test client disconnected"));
+            }
         }
         println!("Starting test server on http://{addr}");
         if route_count > 0 {
@@ -2012,6 +2016,7 @@ async fn serve_connections(
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .max_send_buf_size(H2_MAX_SEND_BUF);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let upgrades_enabled = test.is_none();
     let signal = shutdown_signal(test);
     tokio::pin!(signal);
     loop {
@@ -2049,7 +2054,9 @@ async fn serve_connections(
     // their owners to send close frames (shutdown already signalled them).
     let drained = async {
         graceful.shutdown().await;
-        crate::stdlib::websocket::wait_for_owners().await;
+        if upgrades_enabled {
+            crate::stdlib::websocket::wait_for_owners().await;
+        }
     };
     tokio::select! {
         _ = drained => {}
@@ -2175,6 +2182,7 @@ mod tests {
             .method("POST")
             .uri("/email-login")
             .header("x-forwarded-for", "203.0.113.99")
+            .header("x-request-id", "client-id")
             .body(Body::from("email=user%40example.com"))
             .unwrap();
         let peer_addr: SocketAddr = "198.51.100.7:43210".parse().unwrap();
@@ -2185,6 +2193,8 @@ mod tests {
 
         assert_eq!(bridge.ip, "203.0.113.99");
         assert_eq!(bridge.peer_ip, "198.51.100.7");
+        assert_eq!(bridge.headers["x-request-id"], "client-id");
+        assert!(uuid::Uuid::parse_str(&bridge.id).is_ok());
         let Value::Map(request_map) = bridge.to_value() else {
             panic!("bridge request should become a request map");
         };

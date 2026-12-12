@@ -264,7 +264,7 @@ Built-in HTTP server runtime behavior. Global listen(port, options?) supports li
 |----------|-------------|
 | `req.body` | Raw request body string |
 | `req.headers` | Request headers map |
-| `req.id` | Request ID (from X-Request-ID header or auto-generated) |
+| `req.id` | Server-generated request ID. Read a caller-supplied X-Request-ID separately from req.headers. |
 | `req.ip` | Client IP address (supports X-Forwarded-For) |
 | `req.method` | HTTP method (GET, POST, etc.) |
 | `req.params` | Route parameters map (e.g., req.params["id"]) |

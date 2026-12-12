@@ -2906,9 +2906,11 @@ fn test_http_server(
             .collect::<Vec<_>>()
     });
     ntnt::stdlib::shutdown_runtimes();
-    let responses = responses.unwrap_or_else(|err| {
-        eprintln!("HTTP test server: {err}");
-        vec![(0, "Connection failed".into()); requests.len()]
+    let (responses, server_error) = responses.unwrap_or_else(|err| {
+        (
+            vec![(0, "Connection failed".into()); requests.len()],
+            Some(err),
+        )
     });
     println!();
     let mut passed = 0;
@@ -2970,7 +2972,9 @@ fn test_http_server(
     }
 
     println!("Server shutdown.");
-
+    if let Some(error) = server_error {
+        anyhow::bail!("HTTP test server: {error}");
+    }
     if failed > 0 {
         exit_with_runtime_cleanup(1);
     }

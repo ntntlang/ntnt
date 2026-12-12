@@ -201,6 +201,26 @@ async fn run_tests(State(state): State<Arc<StudioState>>) -> Response {
                 })
                 .collect();
 
+            // Studio can be opened while its app is still starting. Wait only
+            // for a connection, never retry a request that may have run.
+            if intent::requires_http(&intent_file) {
+                let address = SocketAddr::from(([127, 0, 0, 1], state.app_port));
+                let ready = async {
+                    while tokio::net::TcpStream::connect(address).await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                };
+                if tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+                    .await
+                    .is_err()
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({"error": "App server did not become ready"})),
+                    )
+                        .into_response();
+                }
+            }
             let results =
                 intent::run_tests_against_server(&intent_file, state.app_port, &source_files);
 

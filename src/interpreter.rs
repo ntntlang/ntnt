@@ -1702,12 +1702,14 @@ impl Interpreter {
     /// Run one in-process HTTP fixture. The client receives only the address
     /// bound by this listener. Its return or panic stops the server, including
     /// when the last response never reached an interpreter (e.g. a static file).
+    /// A failure after listening accompanies the completed responses rather
+    /// than turning them into synthetic connection failures.
     #[doc(hidden)]
     pub fn run_http_test<T: Send>(
         source: &crate::source::ParsedSource<'_>,
         port: u16,
         client: impl FnOnce(std::net::SocketAddr) -> T + Send,
-    ) -> Result<T> {
+    ) -> Result<(T, Option<IntentError>)> {
         use crate::stdlib::http_server_async::TestShutdown;
         std::thread::scope(|scope| {
             let (bound, ready) = std::sync::mpsc::channel();
@@ -1726,8 +1728,15 @@ impl Interpreter {
             let responses = handle
                 .join()
                 .map_err(|_| IntentError::runtime_error("HTTP test client panicked"))?;
-            result?;
-            responses.ok_or_else(|| IntentError::runtime_error("HTTP test server did not listen"))
+            match responses {
+                Some(completed) => Ok((completed, result.err())),
+                None => {
+                    result?;
+                    Err(IntentError::runtime_error(
+                        "HTTP test server did not listen",
+                    ))
+                }
+            }
         })
     }
 
@@ -10494,9 +10503,6 @@ impl Interpreter {
 
         async_routes.replace_from(&self.server_state);
 
-        // Create interpreter handle for async handlers
-        let interpreter_handle = Arc::new(InterpreterHandle::new(tx));
-
         // Determine worker count: --workers flag > NTNT_WORKERS env > mode default
         let num_workers = if test.is_some() {
             1
@@ -10520,7 +10526,13 @@ impl Interpreter {
         // Create server config
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
         crate::stdlib::client_ip::init_from_env()?;
-        if let Some(limiter) = crate::stdlib::rate_limit::init_from_env()? {
+        let interpreter_handle = Arc::new(if test.is_some() {
+            InterpreterHandle::for_test(tx)?
+        } else {
+            crate::stdlib::rate_limit::init_from_env()?;
+            InterpreterHandle::new(tx)
+        });
+        if let Some(limiter) = interpreter_handle.limiter() {
             eprintln!("[INFO] rate_limit: on ({})", limiter.config.summary());
             if std::env::var("NTNT_TRUSTED_PROXIES")
                 .map(|v| v.trim().is_empty())
@@ -10886,7 +10898,10 @@ impl Interpreter {
                                 println!("[hot-reload] Reloaded: {}", file_path);
                                 // Editing a route file in place does not change
                                 // its directory, so the serve loop did not see it.
-                                self.code_generation = crate::stdlib::websocket::code_reloaded();
+                                if self.test_mode.is_none() {
+                                    self.code_generation =
+                                        crate::stdlib::websocket::code_reloaded();
+                                }
                             }
                             Err(e) => {
                                 eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);

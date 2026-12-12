@@ -492,20 +492,20 @@ pub fn check_key(key: &str, rate: RateSpec) -> Decision {
         .check(hashed, OVERFLOW_WRITE, rate, rate.count, now)
 }
 
+/// A fresh store for one listener, independent of the process-wide budget.
+pub(crate) fn from_env() -> Result<Option<Limiter>> {
+    let config =
+        Config::from_lookup(|k| std::env::var(k).ok()).map_err(IntentError::runtime_error)?;
+    Ok(config.enabled.then(|| Limiter::new(config)))
+}
+
 /// Parse configuration once (from `listen()`); invalid values fail startup.
 /// Returns the limiter when enabled.
 pub fn init_from_env() -> Result<Option<&'static Limiter>> {
     if let Some(existing) = LIMITER.get() {
         return Ok(existing.as_ref());
     }
-    let config =
-        Config::from_lookup(|k| std::env::var(k).ok()).map_err(IntentError::runtime_error)?;
-    let limiter = if config.enabled {
-        Some(Limiter::new(config))
-    } else {
-        None
-    };
-    let _ = LIMITER.set(limiter);
+    let _ = LIMITER.set(from_env()?);
     Ok(LIMITER.get().and_then(|l| l.as_ref()))
 }
 

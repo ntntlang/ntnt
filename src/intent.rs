@@ -3942,7 +3942,12 @@ pub fn run_intent_check(
         .iter()
         .any(|(_, test)| !matches!(test.method.as_str(), "FUNCTION_CALL" | "CODE_QUALITY"))
     {
-        Interpreter::run_http_test(&parsed, port, |addr| run(addr.port()))?
+        let (completed, server_error) =
+            Interpreter::run_http_test(&parsed, port, |addr| run(addr.port()))?;
+        if let Some(error) = server_error {
+            eprintln!("HTTP test server after requests: {error}");
+        }
+        completed
     } else {
         run(port)
     };

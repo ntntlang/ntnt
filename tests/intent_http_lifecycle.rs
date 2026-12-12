@@ -24,6 +24,21 @@ listen(0)"#;
     let bound = rx.try_recv().unwrap().unwrap();
     assert!(bound.ip().is_loopback());
     assert_ne!(bound.port(), 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(rx);
+    let mut another = ntnt::interpreter::Interpreter::new();
+    another.set_test_mode(
+        0,
+        0,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    );
+    another.report_test_server_address(tx);
+    let ast = ntnt::parser::Parser::new(
+        ntnt::lexer::Lexer::new("get(\"/\", fn(req) { text(\"ok\") })\nlisten(0)").collect(),
+    )
+    .parse()
+    .unwrap();
+    another.eval(&ast).unwrap();
 }
 
 #[test]
@@ -41,6 +56,7 @@ fn intent_uses_its_bound_address_and_the_async_limiter() {
             .env("NTNT_RATE_LIMIT_READ", "17/minute")
             .env("NTNT_RATE_LIMIT_HEADERS", "all")
             .env_remove("NTNT_RATE_LIMIT_EXEMPT")
+            .env_remove("NTNT_RATE_LIMIT_BURST")
             .bounded_output();
         assert!(
             result.status.success(),
@@ -59,11 +75,18 @@ fn intent_uses_its_bound_address_and_the_async_limiter() {
         .enable_all()
         .build()
         .unwrap();
-    let result = runtime
-        .block_on(async { ntnt::intent::run_intent_check(&app, &suite, 0, false) })
-        .unwrap();
-    assert_eq!(result.assertions_passed, 2);
-    let response = &result.feature_results[0].test_results[0];
-    assert_eq!(response.response_headers["ratelimit-limit"], "17");
-    assert_eq!(response.response_body, "ready");
+    for _ in 0..2 {
+        let result = runtime
+            .block_on(async { ntnt::intent::run_intent_check(&app, &suite, 0, false) })
+            .unwrap();
+        assert_eq!(result.assertions_passed, 2);
+        let response = &result.feature_results[0].test_results[0];
+        assert_eq!(response.response_headers["ratelimit-limit"], "17");
+        assert_eq!(response.response_headers["ratelimit-remaining"], "16");
+        assert_eq!(response.response_body, "ready");
+    }
+    assert!(
+        ntnt::stdlib::rate_limit::limiter().is_none(),
+        "embedded test initialized the live budget"
+    );
 }
