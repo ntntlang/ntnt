@@ -8,6 +8,9 @@ use crate::lexer::{
     StringPart as LexerStringPart, TemplatePart as LexerTemplatePart, Token, TokenKind,
 };
 
+mod auth_lint;
+pub use auth_lint::CallDiagnostic;
+
 /// Maximum parse errors collected per file in recovery mode
 pub const MAX_PARSE_ERRORS: usize = 5;
 /// Minimum token distance between recorded errors (cascade suppression)
@@ -33,6 +36,7 @@ pub struct Parser {
     last_error_line: usize,
     /// Token position of the last recorded error (cascade suppression)
     last_error_pos: usize,
+    call_lints: Option<Vec<CallDiagnostic>>,
 }
 
 impl Parser {
@@ -46,6 +50,7 @@ impl Parser {
             errors: Vec::new(),
             last_error_line: 0,
             last_error_pos: 0,
+            call_lints: None,
         }
     }
 
@@ -86,6 +91,15 @@ impl Parser {
         }
 
         Ok(Program { statements })
+    }
+
+    /// Collect call diagnostics while the argument tokens are still available.
+    /// Ordinary parsing and validation do not run these lint checks.
+    pub fn parse_for_lint(&mut self) -> (Program, Vec<IntentError>, Vec<CallDiagnostic>) {
+        self.call_lints = Some(Vec::new());
+        let (program, errors) = self.parse_with_recovery();
+        let diagnostics = self.call_lints.take().unwrap_or_default();
+        (program, errors, diagnostics)
     }
 
     /// Parse a complete program, recovering at statement boundaries after
@@ -1919,9 +1933,15 @@ impl Parser {
     }
 
     fn finish_call(&mut self, callee: Expression) -> Result<Expression> {
+        let start = self.current;
         let arguments = self.arguments()?;
         self.consume(&TokenKind::RightParen, "Expected ')' after arguments")?;
 
+        if let Some(issues) = &mut self.call_lints {
+            if matches!(&callee, Expression::Identifier(name) if name == "enable_auth") {
+                auth_lint::check(&arguments, &self.tokens[start - 1..self.current], issues);
+            }
+        }
         Ok(Expression::Call {
             function: Box::new(callee),
             arguments,

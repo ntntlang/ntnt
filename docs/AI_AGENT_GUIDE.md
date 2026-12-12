@@ -2349,6 +2349,10 @@ SQLite or Redis bootstrap contract is changed by this PostgreSQL separation.
 
 ### Local Auth Quickstart
 
+Set `SESSION_SECRET` to a strong random secret before running this example. `get_env` returns an option, so unwrap the required secret before passing it to `enable_auth`.
+
+`ntnt lint` checks direct `enable_auth(...)` calls. An `auth_config` error gives the line, column and a correction for a literal option, preset or provider. Empty provider arrays select local-only auth. Both direct options and preset overrides accept the same cookie keys. Computed values are checked at runtime; lint does not run your app, open session storage or validate credentials.
+
 The local-auth path is intentionally explicit: `std/auth` owns credentials, reset and magic-link tokens, TOTP state, sessions, cookies, CSRF, and route protection; the app owns forms, email delivery, request throttling, roles, and policy copy. Local credentials and one-time tokens are stored by the configured auth backend: memory, SQLite, PostgreSQL, or Redis/Valkey.
 
 Supported local identifier kinds are:
@@ -2371,10 +2375,10 @@ import {
     verify_local_password
 } from "std/auth"
 import { get_env } from "std/env"
-import { json, parse_form, redirect } from "std/http/server"
+import { parse_form, redirect } from "std/http/server"
 
 enable_auth([], map {
-    "session_secret": get_env("SESSION_SECRET"),
+    "session_secret": unwrap(get_env("SESSION_SECRET")),
     "session_store": get_env("AUTH_STORE") ?? "sqlite:./auth.db",
     "logout_url": "/"
 })
@@ -2723,10 +2727,10 @@ import { oauth, enable_auth, get_user, logout_user } from "std/auth"
 import { json, html, redirect } from "std/http/server"
 import { get_env } from "std/env"
 
-let google = oauth("google", get_env("GOOGLE_CLIENT_ID"), get_env("GOOGLE_CLIENT_SECRET"))
+let google = oauth("google", unwrap(get_env("GOOGLE_CLIENT_ID")), unwrap(get_env("GOOGLE_CLIENT_SECRET")))
 
 enable_auth([google], map {
-    "session_secret": get_env("SESSION_SECRET"),
+    "session_secret": unwrap(get_env("SESSION_SECRET")),
     "session_store": "redis://localhost:6379",     // or "sqlite:./sessions.db"
     "session_ttl": 86400 * 7,                      // 7 days
     "logout_url": "/"

@@ -1,0 +1,260 @@
+//! Check direct server actions without evaluating any user code.
+use crate::ast::{Expression, UnaryOp};
+use crate::interpreter::Value;
+use crate::lexer::{Token, TokenKind};
+use crate::stdlib::auth::{
+    auth_option_suggestion, parse_auth_provider, parse_enable_auth_args, AUTH_OPTIONS,
+};
+use std::collections::HashMap;
+
+pub struct CallDiagnostic {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+    pub hint: String,
+}
+
+fn error(at: &Token, message: String, hint: String) -> CallDiagnostic {
+    CallDiagnostic {
+        line: at.line,
+        column: at.column,
+        message,
+        hint,
+    }
+}
+
+// Only used for positions: commas in strings, nested calls and containers
+// must not move a diagnostic to a different argument or option.
+fn parts(tokens: &[Token]) -> impl Iterator<Item = &[Token]> {
+    let mut depth = 0;
+    tokens.split(move |token| match token.kind {
+        TokenKind::LeftParen | TokenKind::LeftBrace | TokenKind::LeftBracket => {
+            depth += 1;
+            false
+        }
+        TokenKind::RightParen | TokenKind::RightBrace | TokenKind::RightBracket => {
+            depth -= 1;
+            false
+        }
+        TokenKind::Comma => depth == 0,
+        _ => false,
+    })
+}
+
+// Never invoke a function or resolve a variable. Array members whose values
+// are unknown cannot invalidate the types of their literal siblings.
+fn literal(expr: &Expression) -> Option<Value> {
+    match expr {
+        Expression::Integer(n) => Some(Value::Int(*n)),
+        Expression::Float(n) => Some(Value::Float(*n)),
+        Expression::Bool(b) => Some(Value::Bool(*b)),
+        Expression::String(s) => Some(Value::String(s.clone())),
+        Expression::Unit => Some(Value::Unit),
+        Expression::Unary {
+            operator: UnaryOp::Neg,
+            operand,
+        } => match operand.as_ref() {
+            Expression::Integer(n) => n.checked_neg().map(Value::Int),
+            Expression::Float(n) => Some(Value::Float(-n)),
+            _ => None,
+        },
+        Expression::Array(items) => Some(Value::array(items.iter().filter_map(literal).collect())),
+        Expression::MapLiteral(pairs) => {
+            let mut fields = HashMap::new();
+            for (k, v) in pairs {
+                let Expression::String(key) = k else {
+                    return None;
+                };
+                fields.insert(key.clone(), literal(v)?);
+            }
+            Some(Value::Map(fields))
+        }
+        _ => None,
+    }
+}
+
+fn providers(expr: &Expression, source: &[Token], issues: &mut Vec<CallDiagnostic>) {
+    let Some(at) = source.first() else { return };
+    let hint = "Use oauth() to build providers, or [] for local-only auth.";
+    if let Expression::Array(items) = expr {
+        let Some(open) = source.iter().position(|t| t.kind == TokenKind::LeftBracket) else {
+            return;
+        };
+        for (idx, (item, entry)) in items.iter().zip(parts(&source[open + 1..])).enumerate() {
+            if let Some(value) = literal(item) {
+                if let Err(err) = parse_auth_provider(idx, &value) {
+                    issues.push(error(
+                        entry.first().unwrap_or(at),
+                        err.to_string(),
+                        hint.into(),
+                    ));
+                }
+            }
+        }
+    } else if let Some(value) = literal(expr) {
+        if matches!(&value, Value::Map(map) if map.contains_key("_provider")) {
+            if let Err(err) = parse_auth_provider(0, &value) {
+                issues.push(error(at, err.to_string(), hint.into()));
+            }
+        } else {
+            issues.push(error(
+                at,
+                "enable_auth() requires a provider or provider array".into(),
+                hint.into(),
+            ));
+        }
+    }
+}
+
+fn options(
+    pairs: &[(Expression, Expression)],
+    source: &[Token],
+    combined: bool,
+    issues: &mut Vec<CallDiagnostic>,
+) {
+    let Some(open) = source.iter().position(|t| t.kind == TokenKind::LeftBrace) else {
+        return;
+    };
+    let mut last = HashMap::new();
+    let mut computed = None;
+    for (i, (key, _)) in pairs.iter().enumerate() {
+        if let Expression::String(key) = key {
+            last.insert(key.as_str(), i);
+        } else {
+            computed = Some(i);
+        }
+    }
+    if combined && !last.contains_key("providers") {
+        if computed.is_some() {
+            return;
+        }
+        issues.push(error(
+            &source[0],
+            "enable_auth() config map requires providers".into(),
+            r#"Add "providers": [] for local-only auth."#.into(),
+        ));
+    }
+    for (i, ((key, value), entry)) in pairs.iter().zip(parts(&source[open + 1..])).enumerate() {
+        let Some(at) = entry.first() else { continue };
+        if let Expression::Integer(n) = key {
+            issues.push(error(
+                at,
+                format!("enable_auth() unknown option {n}"),
+                "Use a named option from ntnt docs enable_auth.".into(),
+            ));
+        }
+        let Expression::String(key) = key else {
+            continue;
+        };
+        if last[key.as_str()] != i {
+            continue;
+        }
+        if combined && key == "providers" {
+            if !computed.is_some_and(|n| n > i) {
+                providers(value, entry, issues);
+            }
+            continue;
+        }
+        if !AUTH_OPTIONS.contains(&key.as_str()) {
+            let hint = if key == "login_url" {
+                "Use login_page to toggle the built-in page, or success_url for the post-login redirect.".into()
+            } else {
+                auth_option_suggestion(key)
+                    .map(|s| format!("Did you mean {s:?}?"))
+                    .unwrap_or_else(|| "See ntnt docs enable_auth for supported options.".into())
+            };
+            issues.push(error(
+                at,
+                format!("enable_auth() unknown option {key:?}"),
+                hint,
+            ));
+            continue;
+        }
+        // Later computed keys may replace a literal. The runtime also prefers
+        // canonical redirect keys over their aliases regardless of order.
+        let canonical = match key.as_str() {
+            "after_login" => Some("success_url"),
+            "after_failure" => Some("failure_url"),
+            "after_logout" => Some("logout_url"),
+            _ => None,
+        };
+        if computed.is_some_and(|n| n > i)
+            || canonical.is_some_and(|k| computed.is_some() || last.contains_key(k))
+        {
+            continue;
+        }
+        let Some(value) = literal(value) else {
+            continue;
+        };
+        let options = Value::Map(HashMap::from([(key.clone(), value)]));
+        if let Err(err) = parse_enable_auth_args(&[Value::array(vec![]), options]) {
+            issues.push(error(
+                at,
+                err.to_string(),
+                format!("Check {key:?} against ntnt docs enable_auth."),
+            ));
+        }
+    }
+}
+
+pub(super) fn check(args: &[Expression], tokens: &[Token], issues: &mut Vec<CallDiagnostic>) {
+    if !(1..=3).contains(&args.len()) {
+        issues.push(error(
+            &tokens[0],
+            "enable_auth() requires 1 to 3 arguments".into(),
+            "Use enable_auth(providers, options) or enable_auth(providers, preset, overrides)."
+                .into(),
+        ));
+        return;
+    }
+    for (i, (arg, source)) in args
+        .iter()
+        .zip(parts(&tokens[1..tokens.len() - 1]))
+        .enumerate()
+    {
+        let Some(at) = source.first() else { continue };
+        match (i, arg) {
+            (0, Expression::MapLiteral(pairs)) if args.len() == 1 => {
+                let has = |name: &str| {
+                    pairs
+                        .iter()
+                        .any(|(k, _)| matches!(k, Expression::String(s) if s == name))
+                };
+                if has("providers") || !has("_provider") {
+                    options(pairs, source, true, issues);
+                } else {
+                    providers(arg, source, issues);
+                }
+            }
+            (0, _) => providers(arg, source, issues),
+            (1, Expression::String(name)) => {
+                if let Err(err) =
+                    parse_enable_auth_args(&[Value::array(vec![]), Value::String(name.clone())])
+                {
+                    issues.push(error(
+                        at,
+                        err.to_string(),
+                        "Choose a supported auth preset or supply an options map.".into(),
+                    ));
+                }
+            }
+            (1, Expression::MapLiteral(_)) if args.len() == 3 => issues.push(error(
+                at,
+                "enable_auth() cannot combine an options map and overrides".into(),
+                "Merge the maps or pass a preset as the second argument.".into(),
+            )),
+            (_, Expression::MapLiteral(pairs)) => options(pairs, source, false, issues),
+            (1, _) if literal(arg).is_some() => issues.push(error(
+                at,
+                "enable_auth() requires a preset or options map here".into(),
+                "Use a preset name or map { ... }.".into(),
+            )),
+            (2, _) if literal(arg).is_some() => issues.push(error(
+                at,
+                "enable_auth() overrides must be a map".into(),
+                "Pass map { ... } after the preset.".into(),
+            )),
+            _ => {}
+        }
+    }
+}

@@ -58,7 +58,8 @@ mod sessions;
 mod storage;
 mod utils;
 
-use config::{auth_option_suggestion, initialize_session_store};
+use config::initialize_session_store;
+pub(crate) use config::{auth_option_suggestion, AUTH_OPTIONS};
 pub use config::{ensure_auth_session_store, init_auth, parse_auth_session_store};
 pub use cookies::default_auth_cookie_secure_env;
 use cookies::{
@@ -5268,6 +5269,17 @@ pub fn init() -> HashMap<String, Value> {
     module
 }
 
+pub(crate) fn parse_auth_provider(idx: usize, value: &Value) -> Result<ProviderConfig> {
+    let Value::Map(map) = value else {
+        return Err(IntentError::type_error(format!(
+            "[auth] Provider at index {idx} must be a map (use oauth() to create)"
+        )));
+    };
+    value_map_to_provider(map).map_err(|e| {
+        IntentError::type_error(format!("[auth] Invalid provider at index {idx}: {e}"))
+    })
+}
+
 /// Parse every `enable_auth` call form into one `AuthConfig` without side
 /// effects. Both the `std/auth` native function and the interpreter's
 /// server action use this, so every form accepts the same option keys.
@@ -5328,60 +5340,15 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
         }
     }
 
-    // Parse providers
-    let mut providers = Vec::new();
-    for (idx, pval) in providers_arr.iter().enumerate() {
-        match pval {
-            Value::Map(pmap) => {
-                let provider = value_map_to_provider(pmap).map_err(|e| {
-                    IntentError::type_error(format!(
-                        "[auth] Invalid provider at index {}: {}",
-                        idx, e
-                    ))
-                })?;
-                providers.push(provider);
-            }
-            _ => {
-                return Err(IntentError::type_error(format!(
-                    "[auth] Provider at index {} must be a map (use oauth() to create)",
-                    idx
-                )));
-            }
-        }
-    }
+    let providers = providers_arr
+        .iter()
+        .enumerate()
+        .map(|(idx, value)| parse_auth_provider(idx, value))
+        .collect::<Result<Vec<_>>>()?;
 
     if let Some(opts) = &options {
         for key in opts.keys() {
-            let known = matches!(
-                key.as_str(),
-                "session_secret"
-                    | "session_ttl"
-                    | "refresh_ttl"
-                    | "sliding_sessions"
-                    | "refresh_throttle"
-                    | "max_session_ttl"
-                    | "success_url"
-                    | "after_login"
-                    | "failure_url"
-                    | "after_failure"
-                    | "logout_url"
-                    | "after_logout"
-                    | "route_prefix"
-                    | "login_page"
-                    | "login_page_title"
-                    | "login_page_logo_url"
-                    | "login_page_heading"
-                    | "login_page_copy"
-                    | "cookie_name"
-                    | "cookie_secure"
-                    | "cookie_same_site"
-                    | "cookie_http_only"
-                    | "session_store"
-                    | "store_tokens"
-                    | "health_endpoint"
-                    | "protected_paths"
-            );
-            if !known {
+            if !AUTH_OPTIONS.contains(&key.as_str()) {
                 let suggestion = auth_option_suggestion(key)
                     .map(|s| format!(" Did you mean \"{}\"?", s))
                     .unwrap_or_default();
