@@ -91,6 +91,7 @@ These functions are available everywhere without importing.
 | [`put(pattern: String, handler: Function)`](#put) | Registers a PUT route handler. |
 | [`reduce(arr: Array, initial: Any, fn: Function)`](#reduce) | Reduce an array to a single value by applying a function cumulatively. |
 | [`render(compiled: Map, data: Map)`](#render) | Render a pre-compiled template with data. |
+| [`response_headers(headers: Map<String, String>)`](#response_headers) | Set default response headers for this listener before listen() or a server block. Explicit response headers win. Repeated calls replace names ignoring case; changes require a restart. Set-Cookie and transport headers are reserved. |
 | [`round(x: Int \| Float, decimals?: Int)`](#round) | Rounds to the nearest integer, or to N decimal places. |
 | [`serve_static(prefix: String, directory: String, options?: Map)`](#serve_static) | Serve static files from a directory under a URL prefix. |
 | [`sign(x: Int \| Float)`](#sign) | Returns the sign of a number: -1, 0, or 1. |
@@ -1492,6 +1493,38 @@ render(tpl, map { "title": "Home" })  // => "<html>..."  // Render a compiled te
 **See also:** `compile`, `template`
 
 *Since v0.3.0*
+
+---
+
+#### `response_headers`
+
+```ntnt
+response_headers(headers: Map<String, String>) -> Unit
+```
+
+Set default response headers for this listener before listen() or a server block. Explicit response headers win. Repeated calls replace names ignoring case; changes require a restart. Set-Cookie and transport headers are reserved.
+
+**Parameters:**
+
+- `headers` — Header names mapped to ASCII strings without CR or LF (16 KiB total including names and separators).
+
+**Returns:** Unit
+
+**Examples:**
+
+```ntnt
+response_headers(map { "X-Robots-Tag": "noindex" })  // Keep staging assets out of search results
+response_headers(map { "Permissions-Policy": "camera=()" })  // Set a site policy
+```
+
+**Errors:**
+
+- **TypeError**: Invalid header — *Fix: Use legal names and string values; do not set cookies or framing headers*
+- **RuntimeError**: Register before listen() — *Fix: Move the call to application setup*
+
+**See also:** `enable_csp`, `listen`
+
+*Since v0.6.8*
 
 ---
 

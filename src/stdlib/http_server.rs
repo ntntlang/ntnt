@@ -555,6 +555,97 @@ pub enum RouteMatchResult {
     NotFound,
 }
 
+/// Defaults belong to one listener. Parse them at setup, never from a request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResponseHeaders(axum::http::HeaderMap);
+
+impl ResponseHeaders {
+    pub(crate) fn register(&mut self, value: &Value) -> Result<()> {
+        use axum::http::{HeaderMap, HeaderName, HeaderValue};
+        let Value::Map(values) = value else {
+            return Err(IntentError::type_error(
+                "response_headers(): expected a map of strings",
+            ));
+        };
+        // A failed registration must not leave a subset of the map installed.
+        let mut next = HeaderMap::new();
+        for (key, value) in values {
+            let name = HeaderName::from_bytes(key.as_bytes())
+                .map_err(|_| IntentError::type_error("response_headers(): invalid header name"))?;
+            if matches!(
+                name.as_str(),
+                "set-cookie"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "content-encoding"
+                    | "connection"
+                    | "upgrade"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "trailer"
+                    | "te"
+            ) || name.as_str().starts_with("sec-websocket-")
+            {
+                return Err(IntentError::type_error(format!(
+                    "response_headers(): {name} is reserved"
+                )));
+            }
+            let Value::String(text) = value else {
+                return Err(IntentError::type_error(
+                    "response_headers(): header values must be strings",
+                ));
+            };
+            let value = HeaderValue::from_str(text)
+                .ok()
+                .filter(|_| text.is_ascii())
+                .ok_or_else(|| {
+                    IntentError::type_error("response_headers(): invalid header value")
+                })?;
+            if next
+                .try_insert(name, value)
+                .map_err(|_| IntentError::type_error("response_headers(): too many headers"))?
+                .is_some()
+            {
+                return Err(IntentError::type_error(
+                    "response_headers(): duplicate header name ignoring case",
+                ));
+            }
+        }
+        let mut merged = self.0.clone();
+        for (name, value) in &next {
+            merged
+                .try_insert(name.clone(), value.clone())
+                .map_err(|_| IntentError::type_error("response_headers(): too many headers"))?;
+        }
+        // Keep the static contribution bounded before starting either transport.
+        let bytes: usize = merged
+            .iter()
+            .map(|(key, value)| key.as_str().len() + value.len() + 4)
+            .sum();
+        if bytes > 16 * 1024 {
+            return Err(IntentError::type_error(
+                "response_headers(): defaults exceed 16 KiB",
+            ));
+        }
+        self.0 = merged;
+        Ok(())
+    }
+
+    pub(crate) fn sync_headers(&self) -> Vec<tiny_http::Header> {
+        self.0
+            .iter()
+            .map(|(name, value)| {
+                tiny_http::Header::from_bytes(name.as_str().as_bytes(), value.as_bytes())
+                    .expect("validated ASCII header")
+            })
+            .collect()
+    }
+
+    pub(crate) fn async_headers(&self) -> axum::http::HeaderMap {
+        self.0.clone()
+    }
+}
+
 /// Server state stored in the interpreter
 #[derive(Debug, Clone)]
 pub struct ServerState {
@@ -567,6 +658,7 @@ pub struct ServerState {
     pub shutdown_handlers: Vec<Value>, // Functions to call on server shutdown
     pub cors_config: Option<CorsConfig>, // Optional CORS configuration
     pub csp_config: Option<CspConfig>, // Optional CSP configuration
+    pub(crate) response_headers: ResponseHeaders,
     pub error_handler: Option<Value>, // Global error handler callback
     /// Per-route rate overrides keyed by (method, pattern) (#294).
     pub route_rates: HashMap<(String, String), crate::stdlib::rate_limit::RouteRate>,
@@ -669,6 +761,7 @@ impl ServerState {
             shutdown_handlers: Vec::new(),
             cors_config: None,
             csp_config: None,
+            response_headers: ResponseHeaders::default(),
             error_handler: None,
             route_rates: HashMap::new(),
         }
@@ -678,6 +771,7 @@ impl ServerState {
         self.routes.clear();
         self.route_rates.clear();
         self.route_index.clear();
+        self.response_headers = ResponseHeaders::default();
         self.static_dirs.clear();
         self.middleware.clear();
         self.shutdown_handlers.clear();
@@ -3581,14 +3675,44 @@ pub fn process_request(
     request: tiny_http::Request,
     params: HashMap<String, String>,
 ) -> Result<(Value, tiny_http::Request)> {
-    process_request_with_limit(request, params, get_security_config().max_body_size)
+    process_request_with_defaults(request, params, FixtureHeaders::default(), &[])
+}
+
+// Dropping a tiny_http request on an error sends a bare 500. Keep that status
+// but use the listener's defaults when configured, including on read failures.
+fn failed_request(
+    request: tiny_http::Request,
+    policy: FixtureHeaders,
+    defaults: &[tiny_http::Header],
+    error: IntentError,
+) -> IntentError {
+    if !defaults.is_empty() {
+        if let Err(send_error) =
+            emit_response(request, tiny_http::Response::empty(500), policy, defaults)
+        {
+            eprintln!("Error sending 500 response: {send_error}");
+        }
+    }
+    error
+}
+
+pub(crate) fn process_request_with_defaults(
+    mut request: tiny_http::Request,
+    params: HashMap<String, String>,
+    policy: FixtureHeaders,
+    defaults: &[tiny_http::Header],
+) -> Result<(Value, tiny_http::Request)> {
+    match process_request_with_limit(&mut request, params, get_security_config().max_body_size) {
+        Ok(value) => Ok((value, request)),
+        Err(error) => Err(failed_request(request, policy, defaults, error)),
+    }
 }
 
 fn process_request_with_limit(
-    mut request: tiny_http::Request,
+    request: &mut tiny_http::Request,
     params: HashMap<String, String>,
     max_size: usize,
-) -> Result<(Value, tiny_http::Request)> {
+) -> Result<Value> {
     // Check Content-Length header first for early rejection
     if let Some(content_length) = request
         .headers()
@@ -3633,9 +3757,7 @@ fn process_request_with_limit(
     let body_string = String::from_utf8_lossy(&body_bytes).to_string();
 
     // Create request value
-    let req_value = request_to_value(&request, params, body_string, body_bytes);
-
-    Ok((req_value, request))
+    Ok(request_to_value(request, params, body_string, body_bytes))
 }
 
 /// Send a response back to the client
@@ -3647,6 +3769,15 @@ pub fn send_response_with_options(
     request: tiny_http::Request,
     response: &Value,
     policy: FixtureHeaders,
+) -> Result<()> {
+    send_response_with_defaults(request, response, policy, &[])
+}
+
+pub(crate) fn send_response_with_defaults(
+    request: tiny_http::Request,
+    response: &Value,
+    policy: FixtureHeaders,
+    defaults: &[tiny_http::Header],
 ) -> Result<()> {
     let config = get_security_config();
 
@@ -3684,8 +3815,11 @@ pub fn send_response_with_options(
             (status, headers, body)
         }
         _ => {
-            return Err(IntentError::type_error(
-                "Response must be a map".to_string(),
+            return Err(failed_request(
+                request,
+                policy,
+                defaults,
+                IntentError::type_error("Response must be a map"),
             ))
         }
     };
@@ -3694,8 +3828,10 @@ pub fn send_response_with_options(
     if config.security_headers {
         let security_headers = get_default_security_headers();
         for (key, value) in security_headers {
-            // Case-insensitive check since HTTP headers are case-insensitive
-            let already_set = headers.keys().any(|k| k.eq_ignore_ascii_case(&key));
+            let already_set = headers.keys().any(|k| k.eq_ignore_ascii_case(&key))
+                || defaults
+                    .iter()
+                    .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case(&key));
             if !already_set {
                 headers.insert(key, value);
             }
@@ -3708,7 +3844,7 @@ pub fn send_response_with_options(
         let has_cache_control = headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("cache-control"));
-        if !has_cache_control {
+        if !has_cache_control && !defaults.iter().any(|h| h.field.equiv("Cache-Control")) {
             headers.insert(
                 "cache-control".to_string(),
                 Value::String("no-store".to_string()),
@@ -3716,8 +3852,14 @@ pub fn send_response_with_options(
         }
     }
 
-    // Build tiny_http response
-    let mut response_builder = tiny_http::Response::from_string(body).with_status_code(status);
+    // from_string synthesizes text/plain before listener defaults can run.
+    // Keep that fallback only when the listener has no Content-Type default.
+    let mut response_builder = if defaults.iter().any(|h| h.field.equiv("Content-Type")) {
+        tiny_http::Response::from_data(body.into_bytes())
+    } else {
+        tiny_http::Response::from_string(body)
+    }
+    .with_status_code(status);
 
     // Add headers (arrays emit multiple headers with same name, e.g., Set-Cookie)
     for (key, value) in headers {
@@ -3757,7 +3899,7 @@ pub fn send_response_with_options(
         }
     }
 
-    emit_response(request, response_builder, policy)
+    emit_response(request, response_builder, policy, defaults)
 }
 
 /// Create an error response
@@ -4046,16 +4188,33 @@ pub fn send_static_response_with_options(
     file_path: &str,
     policy: FixtureHeaders,
 ) -> Result<()> {
+    send_static_response_with_defaults(request, file_path, policy, &[])
+}
+
+pub(crate) fn send_static_response_with_defaults(
+    request: tiny_http::Request,
+    file_path: &str,
+    policy: FixtureHeaders,
+    defaults: &[tiny_http::Header],
+) -> Result<()> {
+    let path = std::path::Path::new(file_path);
+    if !path.is_file() {
+        let not_found = create_error_response(404, "File not found");
+        return send_response_with_defaults(request, &not_found, policy, defaults);
+    }
+    match static_response(&request, file_path) {
+        Ok(response) => emit_response(request, response, policy, defaults),
+        Err(error) => Err(failed_request(request, policy, defaults, error)),
+    }
+}
+
+fn static_response(
+    request: &tiny_http::Request,
+    file_path: &str,
+) -> Result<tiny_http::Response<std::io::Cursor<Vec<u8>>>> {
+    let path = std::path::Path::new(file_path);
     use std::fs::{self, File};
     use std::io::Read;
-
-    let path = std::path::Path::new(file_path);
-
-    // Check if file exists and is a file
-    if !path.exists() || !path.is_file() {
-        let not_found = create_error_response(404, "File not found");
-        return send_response_with_options(request, &not_found, policy);
-    }
 
     // Generate ETag from file metadata (size + mtime)
     let metadata = fs::metadata(path)
@@ -4094,7 +4253,7 @@ pub fn send_static_response_with_options(
                 .with_status_code(304)
                 .with_header(etag_header)
                 .with_header(cache_header);
-            return emit_response(request, response, policy);
+            return Ok(response);
         }
     }
 
@@ -4131,7 +4290,7 @@ pub fn send_static_response_with_options(
         .with_header(connection_close)
         .with_header(server_header);
 
-    emit_response(request, response, policy)
+    Ok(response)
 }
 
 /// Returns appropriate Cache-Control value based on file type (sync server).
@@ -4550,6 +4709,27 @@ mod tests {
 
         let result = state.find_route("GET", "/posts");
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn response_headers_merge_atomically_with_a_bounded_wire_size() {
+        let mut headers = ResponseHeaders::default();
+        let values = |size| {
+            Value::Map(HashMap::from([(
+                "x".into(),
+                Value::String("a".repeat(size)),
+            )]))
+        };
+        headers.register(&values(16 * 1024 - 5)).unwrap();
+        assert!(headers.register(&values(16 * 1024 - 4)).is_err());
+        assert!(headers
+            .register(&Value::Map(HashMap::from([(
+                "y".into(),
+                Value::String("b".into())
+            )])))
+            .is_err());
+        assert_eq!(headers.0.len(), 1);
+        assert_eq!(headers.0["x"].len(), 16 * 1024 - 5);
     }
 
     #[test]
@@ -5435,8 +5615,8 @@ mod tests {
     #[test]
     fn sync_body_reader_preserves_a_small_body_at_the_largest_valid_limit() {
         let req = tiny_http::TestRequest::new().with_body("ok");
-        let (value, _) =
-            process_request_with_limit(req.into(), HashMap::new(), usize::MAX).unwrap();
+        let value =
+            process_request_with_limit(&mut req.into(), HashMap::new(), usize::MAX).unwrap();
         let Value::Map(map) = value else {
             panic!("expected request map")
         };
@@ -5864,10 +6044,16 @@ impl<W: std::io::Write> std::io::Write for HeaderFilter<W> {
 }
 fn emit_response<R: std::io::Read>(
     request: tiny_http::Request,
-    response: tiny_http::Response<R>,
+    mut response: tiny_http::Response<R>,
     headers: FixtureHeaders,
+    defaults: &[tiny_http::Header],
 ) -> Result<()> {
     use std::io::Write;
+    for header in defaults {
+        if !response.headers().iter().any(|h| h.field == header.field) {
+            response.add_header(header.clone());
+        }
+    }
     let result = if !headers.suppress_server && !headers.suppress_cache_control {
         request.respond(response)
     } else {

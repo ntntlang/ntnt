@@ -2199,6 +2199,21 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
+    fn register_response_headers(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+        // Replay must not mutate a listener already serving requests. Like
+        // listen options, changed defaults take effect on the next start.
+        if interp.execution_mode == ExecutionMode::HotReload {
+            return Ok(Value::Unit);
+        }
+        if interp.task_interpreter || interp.setup_frozen || interp.listen_source.is_some() {
+            return Err(IntentError::runtime_error(
+                "response_headers(): register before listen()",
+            ));
+        }
+        interp.server_state.response_headers.register(&args[0])?;
+        Ok(Value::Unit)
+    }
+
     fn sa_enable_csp(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
         if args.is_empty() {
             // Default CSP
@@ -5308,6 +5323,30 @@ impl Interpreter {
                             .to_string(),
                     ))
                 },
+            },
+        );
+
+        // @ntnt response_headers
+        // @signature response_headers(headers: Map<String, String>) -> Unit
+        // Set default response headers for this listener before listen() or a server block.
+        // Explicit response headers win. Repeated calls replace names ignoring case;
+        // changes require a restart. Set-Cookie and transport headers are reserved.
+        // @param headers Header names mapped to ASCII strings without CR or LF (16 KiB total including names and separators).
+        // @returns Unit
+        // @error TypeError ~ "Invalid header" fix: "Use legal names and string values; do not set cookies or framing headers"
+        // @error RuntimeError ~ "Register before listen()" fix: "Move the call to application setup"
+        // @example response_headers(map { "X-Robots-Tag": "noindex" }) ~ "Keep staging assets out of search results"
+        // @example response_headers(map { "Permissions-Policy": "camera=()" }) ~ "Set a site policy"
+        // @see_also enable_csp, listen
+        // @since v0.6.8
+        self.environment.borrow_mut().define(
+            "response_headers".into(),
+            Value::ContextFunction {
+                name: "response_headers".into(),
+                arity: 1,
+                max_arity: 1,
+                requires: Some(RuntimeCapability::HttpConfig),
+                func: Interpreter::register_response_headers,
             },
         );
 
@@ -10460,6 +10499,7 @@ impl Interpreter {
         }
         println!();
 
+        let response_headers = self.server_state.response_headers.sync_headers();
         // Serving starts: setup-only calls (ws_endpoint) now fail, and a
         // reload only adds std/auth protection rules, as in the async server.
         self.setup_frozen = true;
@@ -10492,10 +10532,11 @@ impl Interpreter {
             // This runs on each request to pick up changes without restart
             self.check_and_reload_main_source();
             if self.main_source_reload_incomplete {
-                let _ = http_server::send_response_with_options(
+                let _ = http_server::send_response_with_defaults(
                     request,
                     &Self::incomplete_reload_response(),
                     options.headers,
+                    &response_headers,
                 );
                 continue;
             }
@@ -10529,13 +10570,17 @@ impl Interpreter {
                     let preflight_response =
                         cors_config.create_preflight_response(request_origin.as_deref());
                     // Process the request to get the http_request handle
-                    if let Ok((_, http_request)) =
-                        http_server::process_request(request, HashMap::new())
-                    {
-                        let _ = http_server::send_response_with_options(
+                    if let Ok((_, http_request)) = http_server::process_request_with_defaults(
+                        request,
+                        HashMap::new(),
+                        options.headers,
+                        &response_headers,
+                    ) {
+                        let _ = http_server::send_response_with_defaults(
                             http_request,
                             &preflight_response,
                             options.headers,
+                            &response_headers,
                         );
                     }
                     continue;
@@ -10558,7 +10603,12 @@ impl Interpreter {
                     param_name, expected, got
                 );
                 #[allow(clippy::single_match)]
-                match http_server::process_request(request, HashMap::new()) {
+                match http_server::process_request_with_defaults(
+                    request,
+                    HashMap::new(),
+                    options.headers,
+                    &response_headers,
+                ) {
                     Ok((_, http_request)) => {
                         let bad_request = http_server::create_error_response(400, &error_msg);
                         // Apply CORS headers if enabled
@@ -10575,10 +10625,11 @@ impl Interpreter {
                         } else {
                             bad_request
                         };
-                        let _ = http_server::send_response_with_options(
+                        let _ = http_server::send_response_with_defaults(
                             http_request,
                             &bad_request,
                             options.headers,
+                            &response_headers,
                         );
                     }
                     Err(_) => {}
@@ -10620,7 +10671,12 @@ impl Interpreter {
                 let _auth_dispatch = crate::stdlib::auth::RouteDispatch::enter(&handler);
 
                 // Process request to get request Value
-                match http_server::process_request(request, route_params) {
+                match http_server::process_request_with_defaults(
+                    request,
+                    route_params,
+                    options.headers,
+                    &response_headers,
+                ) {
                     Ok((mut req_value, http_request)) => {
                         // Run middleware chain and determine final response
                         let middleware_handlers: Vec<Value> =
@@ -10772,10 +10828,11 @@ impl Interpreter {
                         };
 
                         // Send the response (only once)
-                        if let Err(e) = http_server::send_response_with_options(
+                        if let Err(e) = http_server::send_response_with_defaults(
                             http_request,
                             &final_response,
                             options.headers,
+                            &response_headers,
                         ) {
                             eprintln!("Error sending response: {}", e);
                         }
@@ -10791,10 +10848,11 @@ impl Interpreter {
             if method == "GET" {
                 if let Some((file_path, _relative)) = self.server_state.find_static_file(&path) {
                     // Serve static file
-                    if let Err(e) = http_server::send_static_response_with_options(
+                    if let Err(e) = http_server::send_static_response_with_defaults(
                         request,
                         &file_path,
                         options.headers,
+                        &response_headers,
                     ) {
                         eprintln!("Error serving static file: {}", e);
                     }
@@ -10805,7 +10863,12 @@ impl Interpreter {
             // No matching route or static file - send 404
             let path_clone = path.clone();
             #[allow(clippy::single_match)]
-            match http_server::process_request(request, HashMap::new()) {
+            match http_server::process_request_with_defaults(
+                request,
+                HashMap::new(),
+                options.headers,
+                &response_headers,
+            ) {
                 Ok((_, http_request)) => {
                     let not_found = http_server::create_error_response(
                         404,
@@ -10833,10 +10896,11 @@ impl Interpreter {
                     } else {
                         not_found
                     };
-                    let _ = http_server::send_response_with_options(
+                    let _ = http_server::send_response_with_defaults(
                         http_request,
                         &not_found,
                         options.headers,
+                        &response_headers,
                     );
                 }
                 Err(_) => {}
@@ -10868,7 +10932,7 @@ impl Interpreter {
             create_channel, BridgeConfig, HandlerRequest, InterpreterHandle,
         };
         use crate::stdlib::http_server_async::{
-            start_server_with_bridge, AsyncServerConfig, AsyncServerState,
+            start_server_with_headers, AsyncServerConfig, AsyncServerState,
         };
         use std::sync::Arc;
         use std::thread;
@@ -11064,15 +11128,17 @@ impl Interpreter {
         // Note: We move interpreter_handle into the thread (not clone) so it's dropped
         // when the server shuts down, which closes the channel and signals the main loop to exit
         let routes_clone = async_routes.clone();
+        let defaults = self.server_state.response_headers.async_headers();
         let server_handle = thread::spawn(move || -> std::result::Result<(), String> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| format!("Failed to create runtime: {e}"))?;
-            rt.block_on(start_server_with_bridge(
+            rt.block_on(start_server_with_headers(
                 server_config,
                 interpreter_handle,
                 routes_clone,
+                defaults,
             ))
             .map_err(|e| e.to_string())
         });

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `response_headers(map)` for static listener-wide response defaults, including static assets and errors (#499).
 - Add `std/kv.close` and `with_store` for explicit and scoped release of SQLite and Redis/Valkey connections (#320).
 - `load_env` warns once when a `.env` file overrides the host's `NTNT_ENV`. The file's value still wins (#409).
 - Register `server { }` routes in the HTTP router for `ntnt test`, secondary workers and application reloads (#397).
