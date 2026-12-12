@@ -5339,6 +5339,8 @@ pub struct LiveCheckResult {
     pub actual: Option<String>,
 }
 
+pub const MIXED_HTTP_JOURNEY: &str = "Ordinary HTTP cases start the app outside Journey isolation. Use separate .intent files or convert the HTTP cases to journeys.";
+
 /// Whether the selected declarations need the existing HTTP application runner.
 /// Unresolved actions are reported by execution, not guessed to be HTTP.
 pub fn requires_http(intent: &IntentFile) -> bool {
@@ -6198,7 +6200,7 @@ pub fn find_intent_file(ntnt_path: &Path) -> Option<std::path::PathBuf> {
 /// A single finding from `ntnt intent lint`
 #[derive(Debug, Clone, Serialize)]
 pub struct IntentLintFinding {
-    /// One of: unresolved_term, unresolved_when, cycle, orphan_term
+    /// Diagnostic category, e.g. unresolved_term, cycle, mixed_http_journey.
     pub kind: String,
     /// Feature the finding belongs to (empty for glossary-wide findings)
     pub feature: String,
@@ -6239,6 +6241,16 @@ pub fn lint_intent_file(intent: &IntentFile) -> IntentLintReport {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut scenarios_checked = 0;
+    if intent.has_journeys() && requires_http(intent) {
+        errors.push(IntentLintFinding {
+            kind: "mixed_http_journey".into(),
+            feature: String::new(),
+            scenario: String::new(),
+            text: "Journey and ordinary HTTP cases".into(),
+            suggestions: vec![],
+            detail: MIXED_HTTP_JOURNEY.into(),
+        });
+    }
 
     for feature in &intent.features {
         for scenario in &feature.scenarios {

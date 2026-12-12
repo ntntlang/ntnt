@@ -4451,7 +4451,9 @@ fn run_intent_lint_command(input_path: &Path, json_output: bool) -> anyhow::Resu
         println!();
 
         for finding in &report.errors {
-            let location = if finding.feature.is_empty() {
+            let location = if finding.kind == "mixed_http_journey" {
+                "suite".to_string()
+            } else if finding.feature.is_empty() {
                 "glossary".to_string()
             } else {
                 format!("{} › {}", finding.feature, finding.scenario)
@@ -4581,6 +4583,8 @@ fn run_intent_check_command(
         }
     };
 
+    // Selecting an ordinary case must not opt a journey app into ambient startup.
+    let journey_file = intent_file.has_journeys();
     if let Some(name) = case {
         let matches = intent_file.case_count(name);
         if matches != 1 {
@@ -4609,6 +4613,19 @@ fn run_intent_check_command(
         for component in &mut intent_file.components {
             component.scenarios.retain(|scenario| scenario.name == name);
         }
+    }
+
+    let start_http = intent::requires_http(&intent_file);
+    if journey_file && start_http {
+        let reason = intent::MIXED_HTTP_JOURNEY;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::json!({"passed":false,"total_assertions":0,"selection_error":reason})
+            );
+            exit_with_runtime_cleanup(1);
+        }
+        anyhow::bail!("{reason}");
     }
 
     // Collect source annotations for display, not as execution evidence.
@@ -4645,7 +4662,7 @@ fn run_intent_check_command(
         None
     };
     // Native-only selections never start an application or bind a listener.
-    let mut app_process = if intent::requires_http(&intent_file) {
+    let mut app_process = if start_http {
         let ntnt_path = tnt_path_opt.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Selected HTTP cases require a paired .tnt application")
         })?;

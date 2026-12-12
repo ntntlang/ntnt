@@ -278,9 +278,15 @@ listen(0)"#;
     let data = report(fixture(&failing, ONE, &["--json"]), false);
     assert_eq!(data["passed_assertions"], 1);
     assert_eq!(journey(&data)["failure"], "teardown");
-    let suite = format!("{ONE}## Check logout\n GET /missing\n → status 200\n");
-    let data = report(fixture(app, &suite, &["--json"]), false);
-    assert_eq!(journey(&data)["steps"][1]["status"], 404);
+    for heading in [
+        "## Check logout",
+        "## Glossary checks",
+        "## Glossary [Technical Bindings]",
+    ] {
+        let suite = format!("{ONE}{heading}\n GET /missing\n → status 200\n");
+        let data = report(fixture(app, &suite, &["--json"]), false);
+        assert_eq!(journey(&data)["steps"][1]["status"], 404);
+    }
 }
 
 #[test]
@@ -364,4 +370,104 @@ fn wait_here() {{
     assert!(results.interrupted && !results.passed());
     assert_eq!(results.features[0].scenarios[0].status, "pass");
     assert_eq!(results.native_failures[0].observation.kind, "interrupted");
+}
+#[test]
+fn journey_files_never_launch_the_ordinary_http_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("mixed.intent");
+    let marker = dir.path().join("started");
+    let glossary =
+        "## Glossary\n\n| Term | Means |\n|------|-------|\n| checking health | GET /health |\n\n";
+    let ordinary = "  Scenario: Health\n    When checking health\n    → status: 200\n";
+    std::fs::write(&suite, format!("{glossary}{ONE}{ordinary}")).unwrap();
+    std::fs::write(
+        suite.with_extension("tnt"),
+        format!(
+            r#"import {{ write_file }} from "std/fs"
+import {{ get_env }} from "std/env"
+import {{ text }} from "std/http/server"
+write_file({}, "started")
+assert(unwrap(get_env("NTNT_JOURNEY_DB")) != "not-an-owned-database")
+get("/", fn(req) {{return text("ok")}})
+listen(0)"#,
+            serde_json::to_string(&marker).unwrap()
+        ),
+    )
+    .unwrap();
+    for args in [&["--json"][..], &["--json", "--case", "Health"]] {
+        let output = invoke(&suite, args);
+        assert!(!marker.exists(), "the paired app started before refusal");
+        let data = report(output, false);
+        assert_eq!(data["total_assertions"], 0);
+        assert!(data["selection_error"]
+            .as_str()
+            .unwrap()
+            .contains("separate"));
+    }
+    let lint = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(["intent", "lint", "--json"])
+        .arg(&suite)
+        .bounded_output();
+    assert!(!lint.status.success());
+    let diagnostics: Value = serde_json::from_slice(&lint.stdout).unwrap();
+    assert_eq!(diagnostics["errors"][0]["kind"], "mixed_http_journey");
+    assert!(!marker.exists());
+    for suffix in [
+        "  test:\n    - request: GET /health\n      assert:\n        - status: 200\n".to_owned(),
+        format!("Component: Service\n{ordinary}"),
+    ] {
+        std::fs::write(&suite, format!("{glossary}{ONE}{suffix}")).unwrap();
+        let output = invoke(&suite, &[]);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("separate"),
+            "{output:?}"
+        );
+        assert!(!marker.exists());
+    }
+    let data = report(invoke(&suite, &["--json", "--case", "Ready"]), true);
+    assert_eq!(data["passed_assertions"], 1);
+    assert!(marker.exists());
+}
+#[test]
+fn trailing_glossary_resolves_a_native_case_after_a_journey() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("mixed.intent");
+    std::fs::write(
+        &suite,
+        format!(
+            r#"{ONE}
+## Glossary
+
+| Term | Means |
+|------|-------|
+| checking a helper | call: value(), source: helper.tnt |
+
+Feature: Native
+  Scenario: Helper
+    When checking a helper
+    → result is 7
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        suite.with_extension("tnt"),
+        r#"import {text} from "std/http/server"
+get("/",fn(req){ return text("ready") })
+listen(0)"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("helper.tnt"), "fn value() { return 7 }").unwrap();
+    let data = report(invoke(&suite, &["--json"]), true);
+    assert_eq!(data["summary"]["passing_scenarios"], 2);
+    assert_eq!(data["passed_assertions"], 2);
+    let lint = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(["intent", "lint", "--json"])
+        .arg(&suite)
+        .bounded_output();
+    assert!(lint.status.success(), "{lint:?}");
+    let diagnostics: Value = serde_json::from_slice(&lint.stdout).unwrap();
+    assert_eq!(diagnostics["terms_checked"], 1);
+    assert_eq!(diagnostics["scenarios_checked"], 2);
 }

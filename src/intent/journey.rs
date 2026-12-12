@@ -204,7 +204,7 @@ impl Plan {
     pub(super) fn parse<'a>(
         name: &str,
         start: usize,
-        lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
+        lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)> + Clone>,
     ) -> Result<Self, IntentError> {
         if name.is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
             return Err(invalid(start, "expected a short case name"));
@@ -214,6 +214,24 @@ impl Plan {
         let mut bytes = 0;
         while let Some(&(index, raw)) = lines.peek() {
             let text = raw.trim();
+            // A Markdown comment such as "## Glossary checks" must not hide
+            // the next request. Hand back only a table or binding section.
+            if text.starts_with("## Glossary") {
+                let next = lines
+                    .clone()
+                    .skip(1)
+                    .map(|(_, line)| line.trim())
+                    .find(|line| !line.is_empty() && !line.starts_with("# "));
+                if next.is_some_and(|line| {
+                    if text.contains("[Technical Bindings]") {
+                        line.ends_with(':')
+                    } else {
+                        line.starts_with('|')
+                    }
+                }) {
+                    break;
+                }
+            }
             if text == "---"
                 || [
                     "Feature:",
