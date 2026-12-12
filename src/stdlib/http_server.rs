@@ -559,9 +559,10 @@ pub enum RouteMatchResult {
 /// A routes() call owns contiguous registrations, even when discovery
 /// yielded nothing. Keep its insertion point relative to application setup.
 #[derive(Debug, Clone)]
-struct FileRegistration {
-    routes: Range<usize>,
-    middleware: Range<usize>,
+pub(crate) struct FileRegistration {
+    pub directory: std::path::PathBuf,
+    pub routes: Range<usize>,
+    pub middleware: Range<usize>,
 }
 
 /// Server state stored in the interpreter
@@ -570,7 +571,7 @@ pub struct ServerState {
     pub routes: Vec<(Route, Value, RouteSource)>, // Routes with handlers and source info
     /// Route index for O(1) lookup by (method, segment_count) -> route indices
     route_index: HashMap<(String, usize), Vec<usize>>,
-    file_registrations: Vec<FileRegistration>,
+    pub(crate) file_registrations: Vec<FileRegistration>,
     pub static_dirs: Vec<StaticMount>,
     pub middleware: Vec<Value>, // Middleware functions to run before handlers
     pub hot_reload: bool,       // Whether hot-reload is enabled
@@ -921,50 +922,25 @@ impl ServerState {
         self.routes.push((route, handler, source));
     }
 
-    pub(crate) fn record_file_registration(
+    /// Replay only the application's own registrations between routes() calls.
+    /// File-backed handlers and middleware are rediscovered in the gaps.
+    pub(crate) fn restore_app_handlers(
         &mut self,
+        previous: &Self,
         routes: Range<usize>,
         middleware: Range<usize>,
     ) {
-        self.file_registrations
-            .push(FileRegistration { routes, middleware });
-    }
-
-    // The interpreter watches the last routes() directory. Rebuild its slice
-    // in place so earlier and later handlers keep their registration priority.
-    pub(crate) fn before_rediscovery(&mut self) -> bool {
-        let Some(batch) = self.file_registrations.pop() else {
-            return false;
-        };
-        self.middleware.truncate(batch.middleware.start);
-        self.routes.truncate(batch.routes.start);
-        self.route_index.retain(|_, indices| {
-            indices.retain(|&i| i < batch.routes.start);
-            !indices.is_empty()
-        });
-        self.route_rates.retain(|(method, pattern), _| {
-            self.routes
-                .iter()
-                .any(|(r, _, _)| &r.method == method && &r.pattern == pattern)
-        });
-        true
-    }
-
-    pub(crate) fn after_rediscovery(&mut self, previous: Self) {
-        let batch = previous
-            .file_registrations
-            .last()
-            .expect("rediscovery requires a routes() registration");
         self.middleware
-            .extend(previous.middleware.into_iter().skip(batch.middleware.end));
-        for (route, handler, source) in previous.routes.into_iter().skip(batch.routes.end) {
+            .extend_from_slice(&previous.middleware[middleware]);
+        for (route, handler, source) in &previous.routes[routes] {
             let key = (route.method.clone(), route.pattern.clone());
-            if let Some(&rate) = self.inline_rates.get(&key) {
+            if let Some(&rate) = previous.inline_rates.get(&key) {
+                self.inline_rates.insert(key.clone(), rate);
                 if !self.has_route(&route.method, &route.pattern) {
                     self.route_rates.insert(key, rate);
                 }
             }
-            self.push_route(route, handler, source);
+            self.push_route(route.clone(), handler.clone(), source.clone());
         }
     }
 
@@ -4687,21 +4663,18 @@ mod tests {
     #[test]
     fn rediscovery_restores_inline_rate_after_temporary_file_override() {
         let mut state = ServerState::new();
-        state.record_file_registration(0..0, 0..0);
         state.set_route_rate("GET", "/page", "3/minute").unwrap();
         state.add_route("GET", "/page", Value::String("app".into()));
         let rates = state.route_rates.clone();
         let previous = state.clone();
-        assert!(state.before_rediscovery());
+        state.clear_routes_and_middleware();
         state.add_route("GET", "/page", Value::String("file".into()));
-        state.record_file_registration(0..1, 0..0);
-        state.after_rediscovery(previous);
+        state.restore_app_handlers(&previous, 0..1, 0..0);
         assert_value_string(&state.find_route("GET", "/page").unwrap().0, "file");
         assert!(state.route_rates.is_empty());
         let previous = state.clone();
-        assert!(state.before_rediscovery());
-        state.record_file_registration(0..0, 0..0);
-        state.after_rediscovery(previous);
+        state.clear_routes_and_middleware();
+        state.restore_app_handlers(&previous, 1..2, 0..0);
         assert_value_string(&state.find_route("GET", "/page").unwrap().0, "app");
         assert_eq!(state.route_rates, rates);
     }

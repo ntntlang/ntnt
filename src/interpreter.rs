@@ -1336,8 +1336,6 @@ pub struct Interpreter {
     lib_injected_names: HashMap<String, std::collections::HashSet<String>>,
     /// Tracked middleware files for hot-reload (file_path -> mtime)
     middleware_files: HashMap<String, std::time::SystemTime>,
-    /// Routes directory path for hot-reload directory watching
-    routes_dir: Option<String>,
     /// Tracked routes directory mtimes for detecting new/deleted files (dir_path -> mtime)
     routes_dir_mtimes: HashMap<String, std::time::SystemTime>,
     /// Jobs directory path for hot-reload directory watching
@@ -1632,7 +1630,6 @@ impl Interpreter {
             libs_flat_files: std::collections::HashSet::new(),
             lib_injected_names: HashMap::new(),
             middleware_files: HashMap::new(),
-            routes_dir: None,
             routes_dir_mtimes: HashMap::new(),
             jobs_dir: None,
             jobs_dir_mtimes: HashMap::new(),
@@ -2884,7 +2881,6 @@ impl Interpreter {
         // Only a complete evaluation can publish routes and their middleware.
         self.main_source_reload_incomplete = true;
         self.server_state.clear();
-        self.routes_dir = None;
         self.routes_dir_mtimes.clear();
         self.middleware_files.clear();
         // Keep the previous callbacks for already-open connections if the reload fails.
@@ -3174,29 +3170,41 @@ impl Interpreter {
     }
 
     fn rediscover_file_routes(&mut self) -> bool {
-        let Some(dir) = self.routes_dir.clone() else {
-            return false;
-        };
-        let previous = self.server_state.clone();
-        if !self.server_state.before_rediscovery() {
+        if self.server_state.file_registrations.is_empty() {
             return false;
         }
+        let previous = self.server_state.clone();
+        self.server_state.clear_routes_and_middleware();
         let middleware = std::mem::take(&mut self.middleware_files);
+        let directories = std::mem::take(&mut self.routes_dir_mtimes);
         let libs = self.lib_modules.clone();
-        match self.load_file_based_routes(&dir) {
-            Ok(_) => {
-                self.server_state.after_rediscovery(previous);
-                println!("[hot-reload] Middleware and routes reloaded.");
-                true
-            }
-            Err(error) => {
+        // Rebuild every routes() call in order: several directories may
+        // share the same middleware, including short-circuiting handlers.
+        let (mut route, mut layer) = (0, 0);
+        for batch in &previous.file_registrations {
+            self.server_state.restore_app_handlers(
+                &previous,
+                route..batch.routes.start,
+                layer..batch.middleware.start,
+            );
+            if let Err(error) = self.load_routes_directory(&batch.directory) {
                 eprintln!("[hot-reload] Error re-discovering routes: {error}");
                 self.server_state = previous;
                 self.middleware_files = middleware;
+                self.routes_dir_mtimes = directories;
                 self.lib_modules = libs;
-                false
+                return false;
             }
+            route = batch.routes.end;
+            layer = batch.middleware.end;
         }
+        self.server_state.restore_app_handlers(
+            &previous,
+            route..previous.routes.len(),
+            layer..previous.middleware.len(),
+        );
+        println!("[hot-reload] Middleware and routes reloaded.");
+        true
     }
 
     /// Recursively collect mtimes for a directory and all its subdirectories.
@@ -3255,38 +3263,14 @@ impl Interpreter {
     /// If so, clear routes and re-discover them.
     /// Returns true if routes were reloaded.
     fn check_and_reload_routes_dir(&mut self) -> bool {
-        if !self.server_state.hot_reload || self.routes_dir.is_none() {
+        if !self.server_state.hot_reload || self.server_state.file_registrations.is_empty() {
             return false;
         }
-
-        // Check if any tracked directory has a new mtime
-        let mut changed = false;
-        for (dir_path, cached_mtime) in &self.routes_dir_mtimes {
-            if let Ok(metadata) = std::fs::metadata(dir_path) {
-                if let Ok(current_mtime) = metadata.modified() {
-                    if current_mtime > *cached_mtime {
-                        changed = true;
-                        break;
-                    }
-                }
-            }
+        let mut current = HashMap::new();
+        for batch in &self.server_state.file_registrations {
+            current.extend(Self::collect_dir_mtimes(&batch.directory));
         }
-
-        // Also check for new subdirectories by comparing current dir tree to tracked dirs
-        if !changed {
-            if let Some(routes_dir) = &self.routes_dir {
-                let current_mtimes = Self::collect_dir_mtimes(std::path::Path::new(routes_dir));
-                if current_mtimes.len() != self.routes_dir_mtimes.len() {
-                    changed = true;
-                }
-            }
-        }
-
-        if !changed {
-            return false;
-        }
-
-        self.rediscover_file_routes()
+        current != self.routes_dir_mtimes && self.rediscover_file_routes()
     }
 
     /// Check if the jobs directory has changed (new/deleted/modified files).
@@ -5628,8 +5612,6 @@ impl Interpreter {
     /// - lib/ directory as shared modules available in routes
     /// - middleware/ directory in alphabetical order
     fn load_file_based_routes(&mut self, dir_path: &str) -> Result<Value> {
-        use std::fs;
-
         // Resolve the directory path relative to the current .tnt file's location
         // This allows running `ntnt path/to/app.tnt` from any directory
         let base_dir = if std::path::Path::new(dir_path).is_relative() {
@@ -5649,6 +5631,11 @@ impl Interpreter {
             std::path::PathBuf::from(dir_path)
         };
 
+        self.load_routes_directory(&base_dir)
+    }
+
+    fn load_routes_directory(&mut self, base_dir: &std::path::Path) -> Result<Value> {
+        use std::fs;
         // Check for lib/ directory and load shared modules
         let lib_dir = base_dir
             .parent()
@@ -5742,7 +5729,7 @@ impl Interpreter {
         }
 
         // Scan routes directory recursively
-        let routes = self.discover_routes(&base_dir, &base_dir, &lib_modules)?;
+        let routes = self.discover_routes(base_dir, base_dir, &lib_modules)?;
 
         let route_start = self.server_state.route_count();
         // Register all discovered routes with source info for hot-reload
@@ -5784,13 +5771,15 @@ impl Interpreter {
             }
         }
 
-        self.server_state.record_file_registration(
-            route_start..self.server_state.route_count(),
-            middleware_start..self.server_state.middleware.len(),
-        );
-        // Track routes directory for hot-reload (detect new/deleted files)
-        self.routes_dir = Some(base_dir.to_string_lossy().to_string());
-        self.routes_dir_mtimes = Self::collect_dir_mtimes(&base_dir);
+        self.server_state
+            .file_registrations
+            .push(crate::stdlib::http_server::FileRegistration {
+                directory: base_dir.to_owned(),
+                routes: route_start..self.server_state.route_count(),
+                middleware: middleware_start..self.server_state.middleware.len(),
+            });
+        self.routes_dir_mtimes
+            .extend(Self::collect_dir_mtimes(base_dir));
 
         Ok(Value::Int(routes.len() as i64))
     }

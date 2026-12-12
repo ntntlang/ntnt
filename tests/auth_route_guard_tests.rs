@@ -930,6 +930,10 @@ fn rediscovery_keeps_server_block_routes_and_middleware() {
     let dir = server.dir.path();
     let routes = dir.join("routes");
     std::fs::create_dir(&routes).unwrap();
+    std::fs::create_dir(dir.join("other")).unwrap();
+    let other = dir.join("other/later.tnt");
+    let later = r#"export fn get(req) { return text("later-v1") }"#;
+    std::fs::write(&other, later).unwrap();
     std::fs::create_dir(dir.join("middleware")).unwrap();
     let middleware = dir.join("middleware/check.tnt");
     let check = r#"export fn middleware(req) {
@@ -941,6 +945,8 @@ fn rediscovery_keeps_server_block_routes_and_middleware() {
         &dir.join("fixture.tnt"),
         r#"
 routes("routes/")
+get("/between", fn(req) { return text("inline") })
+routes("other/")
 fn guard(req) {
     if req.path == "/guard" { return text("protected") }
     return req
@@ -969,17 +975,21 @@ server 0 {
     expect("/health", "ready");
     expect("/more", "added");
     expect("/guard", "protected");
+    edit_app(&other, &later.replace("later-v1", "later-v2"));
+    expect("/later", "later-v2");
     // A broken edit must not publish a table missing the last working guard.
     edit_app(&middleware, "export fn middleware(req) {");
     expect("/check", "file-v1");
     expect("/more", "added");
     edit_app(&middleware, &check.replace("file-v1", "file-v2"));
     expect("/check", "file-v2");
+    expect("/between", "inline");
     expect("/guard", "protected");
     expect("/more", "added");
     std::fs::remove_file(&page).unwrap();
     std::fs::remove_dir(&nested).unwrap();
     expect("/health", "ready");
+    expect("/later", "later-v2");
     assert_eq!(send(addr, "GET", "/more", &[]).status, 404);
 }
 
