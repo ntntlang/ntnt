@@ -1,0 +1,40 @@
+# ntnt intent check examples/session_journey/server.intent --case "Send a message"
+Feature: Private messages
+  id: feature.messages
+
+  Journey: Send a message
+    GET /login
+      → status 200
+      capture login_token from form login _csrf
+    POST /login
+      field email = "reader@example.test"
+      field password = "only-for-this-fixture"
+      field _csrf = $login_token
+      → status 302
+      → header "Location" equals "/inbox"
+    GET /inbox
+      → status 200
+      capture csrf from form compose _csrf
+    GET /inbox as visitor
+      → status 302
+      → header "Location" equals "/login"
+    POST /messages
+      field _csrf = $csrf
+      field message = "Tea + coffee & cake"
+      → status 200
+      capture message_id from json /id
+    GET /messages/{message_id}
+      → status 200
+      → body contains "Tea + coffee & cake"
+    POST /logout
+      field _csrf = $csrf
+      → status 302
+      → header "Location" equals "/login"
+    GET /inbox
+      → status 302
+      → header "Location" equals "/login"
+
+  Journey: New sessions cannot read the inbox
+    GET /inbox
+      → status 302
+      → header "Location" equals "/login"

@@ -1437,16 +1437,40 @@ pub(crate) fn run_native_test_child(
     request_path: &Path,
     response_path: &Path,
 ) -> std::result::Result<(), NativeChildError> {
+    run_fixture_child(executable, cwd, request_path, response_path, None)
+}
+
+pub(crate) struct JourneyControl<'a> {
+    pub database: &'a str,
+    pub stop: &'a dyn Fn(Duration) -> bool,
+}
+
+pub(crate) fn run_fixture_child(
+    executable: &Path,
+    cwd: &Path,
+    request_path: &Path,
+    response_path: &Path,
+    journey: Option<JourneyControl<'_>>,
+) -> std::result::Result<(), NativeChildError> {
+    let mut env = native_test_launch_env();
+    if let Some(control) = &journey {
+        env.insert("NTNT_JOURNEY_DB".into(), control.database.into());
+    }
     let options = ProcessOptions {
         cwd: Some(cwd.to_path_buf()),
         clear_env: true,
-        env: native_test_launch_env(),
+        env,
         timeout: Some(Duration::from_secs(30)),
         max_output_bytes: 512 * 1024, // one MiB total across the two captured streams
         ..ProcessOptions::run_defaults()
     };
     let arguments = vec![
-        "__native-test".to_string(),
+        if journey.is_some() {
+            "__intent-journey"
+        } else {
+            "__native-test"
+        }
+        .to_string(),
         request_path
             .to_str()
             .ok_or_else(|| "Native request path is not UTF-8".to_string())?
@@ -1458,7 +1482,19 @@ pub(crate) fn run_native_test_child(
     ];
     let process = spawn_process(executable, &arguments, options)?;
     let id = register_process(&process)?;
-    let result = monitor_process(&process, true);
+    let result = if let Some(control) = journey {
+        loop {
+            match monitor_process(&process, false) {
+                Ok(None) if (control.stop)(process.started_at.elapsed()) => {
+                    break Err("Fixture cancelled".to_string());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                result => break result,
+            }
+        }
+    } else {
+        monitor_process(&process, true)
+    };
     // The normal monitor already kills/reaps on timeout and output failure.
     // If OS observation itself failed, make a final cleanup attempt before
     // releasing the fixture owner; retain every failure as non-green.

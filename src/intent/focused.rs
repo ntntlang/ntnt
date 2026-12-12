@@ -232,7 +232,8 @@ impl LiveTestResults {
             }
             test.omit_native_data();
         }
-        if has_native {
+        if has_native || intent.has_journeys() {
+            // A focused journey must not publish unrelated native bindings.
             // A feature can also pull predicates from another component.
             self.glossary = None;
             for component in &mut self.components {

@@ -1133,8 +1133,7 @@
         btn.textContent = '⏳ Running...';
 
         try {
-          await fetchResults();
-          showToast('Tests completed', 'success');
+          if (await fetchResults()) showToast('Tests completed', 'success');
         } catch (err) {
           showToast('Test run failed: ' + err.message, 'error');
         } finally {
@@ -1147,12 +1146,24 @@
       async function fetchResults() {
         try {
           const response = await fetch('/run-tests');
+          if (response.status === 422) {
+            testResults = null;
+            document.getElementById('status-pill').className = 'status-pill failing';
+            document.getElementById('status-text').textContent = 'Unsupported journey';
+            document.getElementById('health-percent').textContent = '—';
+            for (const key of ['pass', 'fail', 'warn', 'skip']) {
+              document.getElementById(`health-${key}`).style.width = '0%';
+            }
+            document.getElementById('features-container').textContent = 'Run journeys with ntnt intent check.';
+            return;
+          }
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           const data = await response.json();
           testResults = data;
           renderResults(data);
           updateStats(data);
           updateGlossary(data.glossary);
+          return true;
         } catch (err) {
           console.error('Failed to fetch results:', err);
           document.getElementById('features-container').innerHTML = `

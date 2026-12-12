@@ -296,7 +296,7 @@ Feature: Messages API
 
 The `body` keyword in the Means column separates the path from the JSON body: `POST /path body {json}`.
 
-> **Tip:** For endpoints that require a body, design your handler to parse `req.body` as JSON. The intent checker sends the body as `Content-Type: application/json`.
+Single-request glossary actions send JSON. For form posts and session cookies use a [Journey](IAL_REFERENCE.md#session-journeys) inside a feature. Run `ntnt intent check examples/session_journey/server.intent --case "Send a message"` to see a login, protected write, independent readback and logout. The paired test app must explicitly use `NTNT_JOURNEY_DB` for disposable SQLite state. Use synthetic data in a trusted test fixture, never production credentials or storage.
 
 ### Built-in Assertion Terms
 

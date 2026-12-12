@@ -184,6 +184,15 @@ async fn app_status(State(state): State<Arc<StudioState>>) -> Json<AppStatus> {
 /// Run tests against the app server
 async fn run_tests(State(state): State<Arc<StudioState>>) -> Response {
     match intent::IntentFile::parse(&state.intent_path) {
+        Ok(intent_file) if intent_file.has_journeys() => {
+            // A journey can be added to the file after Studio started.
+            *state.cached_results.write().await = None;
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error":"Journeys require ntnt intent check"})),
+            )
+                .into_response()
+        }
         Ok(intent_file) => {
             // Collect all source files for annotation checking
             let project_dir = state

@@ -30,6 +30,7 @@
 
 mod fixture_http;
 mod focused;
+pub mod journey;
 use colored::*;
 pub use fixture_http::fixture_request;
 pub use focused::{NativeFailure, Observation};
@@ -2272,6 +2273,8 @@ pub struct Invariant {
 #[derive(Debug, Clone, Serialize)]
 pub struct Scenario {
     #[serde(skip)]
+    pub journey: Option<journey::Plan>,
+    #[serde(skip)]
     pub line: usize,
     /// Scenario name (e.g., "Successful login")
     pub name: String,
@@ -2330,7 +2333,7 @@ fn parse_header_assertion_text(text: &str) -> Option<Assertion> {
 }
 
 /// A single assertion within a test
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub enum Assertion {
     /// Check HTTP status code: `status: 200`
     Status(u16),
@@ -2932,6 +2935,13 @@ pub struct FeatureCoverage {
 }
 
 impl IntentFile {
+    pub fn has_journeys(&self) -> bool {
+        self.features
+            .iter()
+            .flat_map(|f| &f.scenarios)
+            .any(|s| s.journey.is_some())
+    }
+
     /// Parse an intent file from a path
     pub fn parse(path: &Path) -> Result<Self, IntentError> {
         let content = fs::read_to_string(path).map_err(|e| {
@@ -3018,8 +3028,35 @@ impl IntentFile {
         let mut current_binding_term: Option<(String, TechnicalBinding)> = None;
         let mut in_binding_assert_list = false;
 
-        for (index, line) in content.lines().enumerate() {
+        let mut lines = content.lines().enumerate().peekable();
+        while let Some((index, line)) = lines.next() {
             let trimmed = line.trim();
+            if let Some(name) = trimmed.strip_prefix("Journey:") {
+                let feature = current_feature
+                    .as_mut()
+                    .ok_or_else(|| journey::invalid(index + 1, "declare inside a Feature"))?;
+                if let Some(scenario) = current_scenario.take() {
+                    feature.scenarios.push(scenario);
+                }
+                if let Some(test) = current_test.take() {
+                    feature.tests.push(test);
+                }
+                let name = name.trim();
+                let plan = journey::Plan::parse(name, index + 1, &mut lines)?;
+                feature.scenarios.push(Scenario {
+                    line: index + 1,
+                    name: name.into(),
+                    journey: Some(plan),
+                    description: None,
+                    given_clause: None,
+                    when_clause: String::new(),
+                    outcomes: vec![],
+                    resolved_test: None,
+                    component_refs: vec![],
+                });
+                in_assertions = false;
+                continue;
+            }
 
             // Skip empty lines
             if trimmed.is_empty() {
@@ -3563,6 +3600,7 @@ impl IntentFile {
 
                     let name = trimmed.trim_start_matches("Scenario:").trim().to_string();
                     current_scenario = Some(Scenario {
+                        journey: None,
                         line: index + 1,
                         name,
                         description: None,
@@ -3655,6 +3693,7 @@ impl IntentFile {
 
                     let name = trimmed.trim_start_matches("Scenario:").trim().to_string();
                     current_scenario = Some(Scenario {
+                        journey: None,
                         line: index + 1,
                         name,
                         description: None,
@@ -3926,6 +3965,11 @@ pub fn run_intent_check_with_teardown(
     // Parse intent file
     let intent = IntentFile::parse(intent_path)?;
 
+    if intent.has_journeys() {
+        return Err(IntentError::runtime_error(
+            "Use ntnt intent check for isolated journeys",
+        ));
+    }
     // Read NTNT source
     let source = crate::source::SourceFile::read(ntnt_path)
         .map_err(|e| IntentError::runtime_error(format!("Failed to read NTNT file: {}", e)))?;
@@ -5083,6 +5127,8 @@ fn navigate_json_path<'a>(
 /// Results from running tests against a live server (for Intent Studio)
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveTestResults {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub native_failures: Vec<NativeFailure>,
     /// Overall execution success; unresolved/skipped/empty work is not success.
@@ -5108,7 +5154,8 @@ pub struct LiveTestResults {
 impl LiveTestResults {
     /// One success decision for human output, JSON consumers and CLI exit.
     pub fn passed(&self) -> bool {
-        self.total_assertions > 0
+        !self.interrupted
+            && self.total_assertions > 0
             && self.failed_assertions == 0
             && self.features.iter().all(|feature| {
                 feature.passed
@@ -5196,6 +5243,8 @@ pub struct LiveComponentResult {
 /// Result for a scenario in live testing (IAL format)
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveScenarioResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journey: Option<journey::Report>,
     pub name: String,
     /// Optional description explaining why this scenario exists
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5299,10 +5348,11 @@ pub fn requires_http(intent: &IntentFile) -> bool {
                 .flat_map(|f| &f.scenarios)
                 .chain(intent.components.iter().flat_map(|c| &c.scenarios))
                 .any(|scenario| {
-                    matches!(
-                        glossary.resolve_when_clause(&scenario.when_clause),
-                        Some(WhenAction::Http { .. })
-                    )
+                    scenario.journey.is_none()
+                        && matches!(
+                            glossary.resolve_when_clause(&scenario.when_clause),
+                            Some(WhenAction::Http { .. })
+                        )
                 })
         })
 }
@@ -5313,6 +5363,7 @@ fn unresolved_scenario(
     components: Vec<String>,
 ) -> LiveScenarioResult {
     LiveScenarioResult {
+        journey: None,
         name: scenario.name.clone(),
         description: scenario.description.clone(),
         given_clause: scenario.given_clause.clone(),
@@ -5343,6 +5394,19 @@ pub fn run_tests_with_native_runner(
     source_files: &[(String, String)],
     native_exe: Option<&Path>,
 ) -> LiveTestResults {
+    run_selected_tests(intent, port, source_files, native_exe, None)
+}
+
+/// Journeys need the selected local app and a supervised CLI child. Embedded
+/// runners without that context report them as unsupported, never as passed.
+pub fn run_selected_tests(
+    intent: &IntentFile,
+    port: u16,
+    source_files: &[(String, String)],
+    native_exe: Option<&Path>,
+    fixture: Option<&journey::Fixture>,
+) -> LiveTestResults {
+    let interrupted = || fixture.is_some_and(|f| (f.interrupted)());
     let mut native_failures = Vec::new();
     let mut feature_results = Vec::new();
     let mut total_assertions = 0;
@@ -5365,6 +5429,9 @@ pub fn run_tests_with_native_runner(
     }
 
     for feature in &intent.features {
+        if interrupted() {
+            break;
+        }
         let feature_id = feature.id.clone().unwrap_or_else(|| "unknown".to_string());
         let mut test_results = Vec::new();
         let mut scenario_results = Vec::new();
@@ -5379,8 +5446,24 @@ pub fn run_tests_with_native_runner(
         // Process scenarios FIRST (IAL format) - these are the primary tests now
         // Resolve each scenario to a TestCase using the glossary
         // Test data binding: one scenario may expand to multiple test cases
-        if let Some(ref glossary) = intent.glossary {
-            for scenario in &feature.scenarios {
+        for scenario in &feature.scenarios {
+            if interrupted() {
+                break;
+            }
+            if let Some(plan) = &scenario.journey {
+                let report = journey::run(plan, fixture);
+                for step in &report.steps {
+                    total_assertions += step.passed_assertions + step.failed_assertions;
+                    passed_assertions += step.passed_assertions;
+                    failed_assertions += step.failed_assertions;
+                }
+                let passed = report.passed();
+                feature_passed &= passed;
+                let mut result = unresolved_scenario(scenario, vec![], vec![]);
+                result.status = if passed { "pass" } else { "fail" }.into();
+                result.journey = Some(report);
+                scenario_results.push(result);
+            } else if let Some(ref glossary) = intent.glossary {
                 // Use resolve_scenario_with_test_data which handles test data expansion
                 if let Some((resolved_tests, unresolved_outcomes, component_refs, test_data_id)) =
                     glossary.resolve_scenario_with_test_data(
@@ -5403,6 +5486,9 @@ pub fn run_tests_with_native_runner(
                     // For test data scenarios, we may have multiple test cases
                     // Process each one
                     for (row_index, resolved_test) in resolved_tests.into_iter().enumerate() {
+                        if interrupted() {
+                            break;
+                        }
                         // First, check preconditions if any exist
                         let mut precondition_results = Vec::new();
                         let mut preconditions_passed = true;
@@ -5448,6 +5534,7 @@ pub fn run_tests_with_native_runner(
                         if skip_test {
                             // Add scenario result as skipped
                             scenario_results.push(LiveScenarioResult {
+                                journey: None,
                                 name: scenario.name.clone(),
                                 description: scenario.description.clone(),
                                 given_clause: scenario.given_clause.clone(),
@@ -5533,6 +5620,7 @@ pub fn run_tests_with_native_runner(
                             .clone()
                             .unwrap_or_else(|| scenario.name.clone());
                         scenario_results.push(LiveScenarioResult {
+                            journey: None,
                             name: scenario_display_name,
                             description: scenario.description.clone(),
                             given_clause: scenario.given_clause.clone(),
@@ -5547,6 +5635,7 @@ pub fn run_tests_with_native_runner(
                 } else {
                     // Could not resolve scenario - mark as pending
                     scenario_results.push(LiveScenarioResult {
+                        journey: None,
                         name: scenario.name.clone(),
                         description: scenario.description.clone(),
                         given_clause: scenario.given_clause.clone(),
@@ -5558,11 +5647,10 @@ pub fn run_tests_with_native_runner(
                         component_refs: vec![],
                     });
                 }
-            }
-        } else {
-            // No glossary - scenarios can't be resolved
-            for scenario in &feature.scenarios {
+            } else {
+                // No glossary - scenarios can't be resolved
                 scenario_results.push(LiveScenarioResult {
+                    journey: None,
                     name: scenario.name.clone(),
                     description: scenario.description.clone(),
                     given_clause: scenario.given_clause.clone(),
@@ -5578,6 +5666,9 @@ pub fn run_tests_with_native_runner(
 
         // Process test: blocks (run in addition to scenario tests)
         for test in &feature.tests {
+            if interrupted() {
+                break;
+            }
             let result = run_single_test_with_base_dir(test, port, base_path, native_exe);
             let mut assertion_results = Vec::new();
             let mut test_passed = result.passed;
@@ -5668,6 +5759,9 @@ pub fn run_tests_with_native_runner(
 
     if let Some(ref glossary_obj) = intent.glossary {
         for component in &intent.components {
+            if interrupted() {
+                break;
+            }
             // Definitions remain available to resolve selected outcomes, but an
             // unselected/documentation-only component is not passing execution.
             if component.scenarios.is_empty() {
@@ -5698,6 +5792,9 @@ pub fn run_tests_with_native_runner(
                     }
                     // For test data scenarios, process each test case
                     for (row_index, resolved_test) in resolved_tests.into_iter().enumerate() {
+                        if interrupted() {
+                            break;
+                        }
                         // Check preconditions
                         let mut precondition_results = Vec::new();
                         let mut preconditions_passed = true;
@@ -5796,6 +5893,7 @@ pub fn run_tests_with_native_runner(
                             .clone()
                             .unwrap_or_else(|| scenario.name.clone());
                         component_scenarios.push(LiveScenarioResult {
+                            journey: None,
                             name: scenario_display_name,
                             description: scenario.description.clone(),
                             given_clause: scenario.given_clause.clone(),
@@ -5892,6 +5990,7 @@ pub fn run_tests_with_native_runner(
     };
 
     let mut results = LiveTestResults {
+        interrupted: interrupted(),
         native_failures,
         passed: false,
         features: feature_results,
@@ -6141,6 +6240,9 @@ pub fn lint_intent_file(intent: &IntentFile) -> IntentLintReport {
     for feature in &intent.features {
         for scenario in &feature.scenarios {
             scenarios_checked += 1;
+            if scenario.journey.is_some() {
+                continue;
+            }
 
             // A scenario with no outcomes asserts nothing and passes
             // vacuously in intent check — usually a parse or authoring
@@ -7433,6 +7535,7 @@ Feature: Redirect
         }];
 
         let scenario = Scenario {
+            journey: None,
             line: 1,
             name: "Test slugify function".to_string(),
             description: None,
