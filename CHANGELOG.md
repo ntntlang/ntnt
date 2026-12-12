@@ -4,6 +4,7 @@
 
 - `load_env` warns once when a `.env` file overrides the host's `NTNT_ENV`. The file's value still wins (#409).
 - Register `server { }` routes in the HTTP router for `ntnt test`, secondary workers and application reloads (#397).
+- Keep short job-store contention quiet and warn when claims or recovery stay blocked for two seconds (#415).
 
 ## 0.6.7
 

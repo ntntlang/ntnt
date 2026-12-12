@@ -96,12 +96,17 @@ impl StorageFailure {
     }
 }
 
-pub(crate) fn is_contention_error(error: &IntentError) -> bool {
+/// The storage label carried by a retryable contention error, if any.
+pub(crate) fn contention_label(error: &IntentError) -> Option<&'static str> {
     let message = error.to_string();
-    message.contains("(local_busy)")
-        || message.contains("(migration_busy)")
-        || message.contains("(busy)")
-        || message.contains("(conflict)")
+    ["(local_busy)", "(migration_busy)", "(busy)", "(conflict)"]
+        .into_iter()
+        .find(|label| message.contains(label))
+        .map(|label| &label[1..label.len() - 1])
+}
+
+pub(crate) fn is_contention_error(error: &IntentError) -> bool {
+    contention_label(error).is_some()
 }
 
 static REDIS_TRANSACTION_CONFLICTS: std::sync::atomic::AtomicU64 =
