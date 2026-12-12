@@ -4,4 +4,6 @@ If the host sets `NTNT_ENV=production` but an app loads a `.env` that sets `NTNT
 
 Routes declared in a `server { }` block now reach their handlers under `ntnt test` and on secondary HTTP workers. Editing the application source in development rebuilds the block on the existing listener (#397).
 
+Workers no longer report a brief job-store lock conflict as a failure. After two seconds of contention, a throttled warning shows which operation is retrying, the band, the storage label and retry count. Storage failures still log immediately under the existing throttle. Retry timing is unchanged (#415).
+
 See [NTNT v0.6.7](v0.6.7.md) for the release announcement and upgrade guidance.

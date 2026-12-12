@@ -1954,8 +1954,70 @@ struct LogThrottle {
 }
 
 const WORKER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-static CLAIM_DEFERRED_LOG: Mutex<LogThrottle> = Mutex::new(LogThrottle::new());
-static RECOVERY_DEFERRED_LOG: Mutex<LogThrottle> = Mutex::new(LogThrottle::new());
+const WORKER_CONTENTION_VISIBLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+static CLAIM_DEFERRED_LOG: Mutex<DeferredLog> = Mutex::new(DeferredLog::new());
+// The recovery permit moves between workers. A successful recovery, not a
+// successful claim or a change of worker, ends this shared episode.
+static RECOVERY_DEFERRED_LOG: Mutex<(DeferredLog, Option<ContentionEpisode>)> =
+    Mutex::new((DeferredLog::new(), None));
+
+struct ContentionEpisode {
+    since: std::time::Instant,
+    retries: u64,
+}
+
+/// A busy warning must never suppress the first real storage error.
+struct DeferredLog {
+    contention: LogThrottle,
+    failure: LogThrottle,
+}
+
+impl DeferredLog {
+    const fn new() -> Self {
+        Self {
+            contention: LogThrottle::new(),
+            failure: LogThrottle::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        now: std::time::Instant,
+        kind: &str,
+        band: &str,
+        episode: &mut Option<ContentionEpisode>,
+        label: Option<&str>,
+        error: &IntentError,
+    ) -> Option<String> {
+        let (mut message, suppressed) = if let Some(label) = label {
+            let episode = episode.get_or_insert(ContentionEpisode {
+                since: now,
+                retries: 0,
+            });
+            episode.retries = episode.retries.saturating_add(1);
+            let elapsed = now.saturating_duration_since(episode.since);
+            if elapsed < WORKER_CONTENTION_VISIBLE_AFTER {
+                return None;
+            }
+            let suppressed = self.contention.admit(now, WORKER_LOG_INTERVAL)?;
+            let message = format!(
+                "[ntnt] job {kind} still deferred after {}ms of contention \
+                 (band={band} label={label} retries={}); still retrying",
+                elapsed.as_millis(),
+                episode.retries
+            );
+            (message, suppressed)
+        } else {
+            *episode = None;
+            let suppressed = self.failure.admit(now, WORKER_LOG_INTERVAL)?;
+            (format!("[ntnt] job {kind} deferred: {error}"), suppressed)
+        };
+        if suppressed > 0 {
+            message.push_str(&format!(" ({suppressed} similar suppressed)"));
+        }
+        Some(message)
+    }
+}
 
 impl LogThrottle {
     const fn new() -> Self {
@@ -1973,18 +2035,6 @@ impl LogThrottle {
         }
         self.next_at = Some(now + interval);
         Some(std::mem::take(&mut self.suppressed))
-    }
-}
-
-fn log_throttled(throttle: &Mutex<LogThrottle>, message: std::fmt::Arguments<'_>) {
-    let admitted = throttle
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .admit(std::time::Instant::now(), WORKER_LOG_INTERVAL);
-    match admitted {
-        Some(0) => eprintln!("{message}"),
-        Some(suppressed) => eprintln!("{message} ({suppressed} similar suppressed)"),
-        None => {}
     }
 }
 
@@ -2076,6 +2126,9 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
     let worker_id = format!("{}:{}", band.name, Uuid::new_v4());
     let mut next_private_retry = std::time::Instant::now() + WORKER_PRIVATE_RETRY_INTERVAL;
     let mut private_retry_attempt = 0_u64;
+    // Claim progress is per worker: another slot draining its queue does not
+    // mean this slot has acquired the store.
+    let mut claim_busy = None;
 
     loop {
         if is_current_task_cancelled() {
@@ -2115,6 +2168,10 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
         if let Some(recovery) = JOB_RUNTIME.begin_recovery(std::time::Instant::now()) {
             match kv::job_leases::recover(&kv_handle, 64) {
                 Ok(recovered) => {
+                    RECOVERY_DEFERRED_LOG
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .1 = None;
                     recovery.finish(std::time::Instant::now(), recovered.more_due);
                     if recovered.requeued + recovered.unknown > 0 {
                         eprintln!(
@@ -2124,12 +2181,19 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
                     }
                 }
                 Err(error) => {
-                    let contention = kv::conditional::is_contention_error(&error);
-                    recovery.finish(std::time::Instant::now(), contention);
-                    log_throttled(
-                        &RECOVERY_DEFERRED_LOG,
-                        format_args!("[ntnt] job recovery deferred: {error}"),
-                    );
+                    let label = kv::conditional::contention_label(&error);
+                    let now = std::time::Instant::now();
+                    let message = {
+                        let mut diagnostics = RECOVERY_DEFERRED_LOG
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let (log, episode) = &mut *diagnostics;
+                        log.record(now, "recovery", &band.name, episode, label, &error)
+                    };
+                    recovery.finish(now, label.is_some());
+                    if let Some(message) = message {
+                        eprintln!("{message}");
+                    }
                 }
             }
         }
@@ -2141,20 +2205,34 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
             &worker_id,
             policy.duration_ms,
         ) {
-            Ok(Some(claim)) => claim,
+            Ok(Some(claim)) => {
+                claim_busy = None;
+                claim
+            }
             Ok(None) => {
+                claim_busy = None;
                 if sleep_or_break(poll_duration.min(std::time::Duration::from_secs(5))) {
                     break;
                 }
                 continue;
             }
             Err(error) => {
-                let contention = kv::conditional::is_contention_error(&error);
-                log_throttled(
-                    &CLAIM_DEFERRED_LOG,
-                    format_args!("[ntnt] job claim deferred: {error}"),
-                );
-                let delay = if contention {
+                let label = kv::conditional::contention_label(&error);
+                let message = CLAIM_DEFERRED_LOG
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(
+                        std::time::Instant::now(),
+                        "claim",
+                        &band.name,
+                        &mut claim_busy,
+                        label,
+                        &error,
+                    );
+                if let Some(message) = message {
+                    eprintln!("{message}");
+                }
+                let delay = if label.is_some() {
                     std::time::Duration::from_millis(25)
                 } else {
                     poll_duration.min(std::time::Duration::from_secs(5))
@@ -6244,6 +6322,183 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(throttle.admit(start + interval * 2, interval), Some(1));
+    }
+
+    fn contention_error(label: &str) -> IntentError {
+        IntentError::runtime_error(format!("job state storage operation failed ({label})"))
+    }
+
+    /// Drives a `DeferredLog` at explicit synthetic offsets from a fixed base
+    /// instant, so episode timing is asserted without sleeping.
+    struct Probe {
+        episode: Option<ContentionEpisode>,
+        log: DeferredLog,
+        base: std::time::Instant,
+    }
+
+    impl Probe {
+        fn new() -> Self {
+            Probe {
+                episode: None,
+                log: DeferredLog::new(),
+                base: std::time::Instant::now(),
+            }
+        }
+
+        fn at(&mut self, millis: u64, kind: &str, error: &IntentError) -> Option<String> {
+            self.log.record(
+                self.base + std::time::Duration::from_millis(millis),
+                kind,
+                "default",
+                &mut self.episode,
+                kv::conditional::contention_label(error),
+                error,
+            )
+        }
+    }
+
+    #[test]
+    fn worker_deferred_contention_stays_quiet_until_it_persists() {
+        let mut probe = Probe::new();
+        let error = contention_error("local_busy");
+        assert_eq!(probe.at(0, "claim", &error), None);
+        assert_eq!(probe.at(1_999, "claim", &error), None);
+        let warning = probe.at(2_000, "claim", &error).unwrap();
+        assert!(
+            warning.contains("job claim still deferred after 2000ms of contention"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("band=default label=local_busy retries=3"),
+            "{warning}"
+        );
+        assert!(warning.contains("still retrying"), "{warning}");
+        assert!(!warning.contains("Runtime error") && !warning.contains("failed"));
+        // The warning itself is throttled while the episode continues.
+        assert_eq!(probe.at(2_100, "claim", &error), None);
+        let warning = probe.at(7_000, "claim", &error).unwrap();
+        assert!(warning.contains("after 7000ms"), "{warning}");
+        assert!(warning.contains("retries=5"), "{warning}");
+        assert!(warning.contains("(1 similar suppressed)"), "{warning}");
+    }
+
+    #[test]
+    fn worker_deferred_success_only_resets_its_own_episode() {
+        let mut probe = Probe::new();
+        let busy = contention_error("local_busy");
+        assert!(probe.at(0, "claim", &busy).is_none());
+        let mut other = None;
+        assert!(probe
+            .log
+            .record(
+                probe.base + std::time::Duration::from_secs(1),
+                "claim",
+                "other",
+                &mut other,
+                Some("local_busy"),
+                &busy
+            )
+            .is_none());
+        probe.episode = None;
+        assert!(probe.at(2_000, "claim", &busy).is_none());
+        let warning = probe
+            .log
+            .record(
+                probe.base + std::time::Duration::from_secs(3),
+                "claim",
+                "other",
+                &mut other,
+                Some("local_busy"),
+                &busy,
+            )
+            .unwrap();
+        assert!(warning.contains("band=other label=local_busy retries=2"));
+    }
+
+    #[test]
+    fn worker_deferred_non_contention_is_visible_after_contention_warning() {
+        let mut probe = Probe::new();
+        let contention = contention_error("local_busy");
+        let failure = IntentError::runtime_error("job state storage operation failed");
+        assert_eq!(probe.at(0, "claim", &contention), None);
+        assert!(probe.at(2_000, "claim", &contention).is_some());
+        let message = probe.at(2_100, "claim", &failure).unwrap();
+        assert!(
+            message.contains("job claim deferred: Runtime error"),
+            "{message}"
+        );
+        assert!(
+            message.contains("job state storage operation failed"),
+            "{message}"
+        );
+        // Non-contention failures keep their existing throttle.
+        assert_eq!(probe.at(2_200, "claim", &failure), None);
+        let message = probe.at(7_100, "claim", &failure).unwrap();
+        assert!(message.contains("(1 similar suppressed)"), "{message}");
+        // A non-contention failure ends the contention episode, so resumed
+        // contention must persist for the full window again.
+        assert_eq!(probe.at(7_200, "claim", &contention), None);
+        let warning = probe.at(9_200, "claim", &contention).unwrap();
+        assert!(warning.contains("after 2000ms"), "{warning}");
+        assert!(warning.contains("retries=2"), "{warning}");
+    }
+
+    #[test]
+    fn worker_deferred_contention_labels_cover_busy_and_conflict() {
+        for label in ["local_busy", "migration_busy", "busy", "conflict"] {
+            let error = contention_error(label);
+            assert!(kv::conditional::is_contention_error(&error), "{error}");
+            assert_eq!(kv::conditional::contention_label(&error), Some(label));
+        }
+        assert!(!kv::conditional::is_contention_error(
+            &IntentError::runtime_error("job state storage operation failed")
+        ));
+    }
+
+    #[test]
+    fn worker_deferred_real_sqlite_busy_is_quiet_then_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-deferred-busy.db");
+        let handle = kv::open_kv(path.to_str().unwrap()).unwrap();
+        // Hold a real write lock through the controlled point so both paths
+        // fail with the storage layer's own labelled contention.
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let claim_error = match kv::job_leases::claim(
+            &handle,
+            "jobs:pending:05:",
+            "jobs:pending:05:~",
+            "deferred-test",
+            60_000,
+        ) {
+            Ok(_) => panic!("claim unexpectedly succeeded under a held write lock"),
+            Err(error) => error,
+        };
+        let recovery_error = match kv::job_leases::recover(&handle, 1) {
+            Ok(_) => panic!("recovery unexpectedly succeeded under a held write lock"),
+            Err(error) => error,
+        };
+        for (kind, error) in [("claim", claim_error), ("recovery", recovery_error)] {
+            let mut probe = Probe::new();
+            assert_eq!(probe.at(0, kind, &error), None);
+            let warning = probe.at(2_000, kind, &error).unwrap();
+            assert!(
+                warning.contains(&format!("job {kind} still deferred")),
+                "{warning}"
+            );
+            assert!(warning.contains("label=busy retries=2"), "{warning}");
+        }
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(kv::job_leases::recover(&handle, 1).is_ok());
+        assert!(kv::job_leases::claim(
+            &handle,
+            "jobs:pending:05:",
+            "jobs:pending:05:~",
+            "deferred-test",
+            60_000
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
