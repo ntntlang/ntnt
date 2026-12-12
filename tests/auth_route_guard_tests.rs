@@ -635,6 +635,7 @@ server 0 {
     GET /posts/{id: Int} -> health
 }
 server 0 { GET /unreachable -> assert(false) }
+new_server()
 "#;
 
 // A public route makes partial setup observable without relying on any auth
@@ -1063,6 +1064,106 @@ server 0 {
 }
 
 #[test]
+fn discovery_reuses_unchanged_imports_and_refreshes_edited_helpers() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    std::fs::create_dir(dir.join("routes")).unwrap();
+    let helper = dir.join("helper.tnt");
+    let source = r#"get("/helper", fn(req) { text("initial") })
+export fn label() { text("initial") }"#;
+    std::fs::write(&helper, source).unwrap();
+    std::fs::write(
+        dir.join("routes/page.tnt"),
+        r#"
+import { label } from "../helper.tnt"
+export fn get(req) { return label() }
+"#,
+    )
+    .unwrap();
+    edit_app(
+        &dir.join("fixture.tnt"),
+        r#"routes("routes/")
+server 0 { GET /ready -> fn(req) { text("ok") } }"#,
+    );
+    assert!(send(addr, "GET", "/helper", &[]).body.contains("initial"));
+    std::fs::create_dir(dir.join("routes/extra")).unwrap();
+    assert_eq!(send(addr, "GET", "/helper", &[]).status, 200);
+    for version in ["second", "third"] {
+        edit_app(&helper, &source.replace("initial", version));
+        for path in ["/helper", "/page"] {
+            let reply = send(addr, "GET", path, &[]);
+            assert_eq!(reply.status, 200, "{reply}");
+            assert!(reply.body.contains(version), "{reply}");
+        }
+    }
+}
+
+#[test]
+fn discovery_only_library_edit_and_deletion_replace_the_setup() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    std::fs::create_dir(dir.join("routes")).unwrap();
+    std::fs::create_dir(dir.join("lib")).unwrap();
+    let library = dir.join("lib/setup.tnt");
+    let source = r#"get("/report", fn(req) { text("first") })"#;
+    std::fs::write(&library, source).unwrap();
+    edit_app(
+        &dir.join("fixture.tnt"),
+        r#"
+routes("routes/")
+fn health(req) { text("ready") }
+server 0 { GET /health -> health }
+"#,
+    );
+    assert!(send(addr, "GET", "/report", &[]).body.contains("first"));
+    edit_app(&library, &source.replace("first", "second"));
+    assert!(send(addr, "GET", "/report", &[]).body.contains("second"));
+    std::fs::remove_file(&library).unwrap();
+    assert_eq!(send(addr, "GET", "/health", &[]).status, 200);
+    assert_eq!(send(addr, "GET", "/report", &[]).status, 404);
+}
+
+#[test]
+fn middleware_discovery_keeps_invariants_and_rejects_resets() {
+    let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
+    let addr = server.ready();
+    let dir = server.dir.path();
+    std::fs::create_dir(dir.join("routes")).unwrap();
+    edit_app(
+        &dir.join("fixture.tnt"),
+        r#"
+struct Checked { own: Int }
+impl Checked { invariant self.own >= 0 }
+routes("routes/")
+fn health(req) { let c = Checked { own: 1 }; text("ready") }
+server 0 { GET /health -> health
+ GET /check -> health }
+"#,
+    );
+    assert_eq!(send(addr, "GET", "/health", &[]).status, 200);
+    std::fs::create_dir(dir.join("middleware")).unwrap();
+    let file = dir.join("middleware/guard.tnt");
+    let guard = r#"export fn middleware(req) { if req.path == "/check" { return text("guarded") } return req }"#;
+    std::fs::write(&file, guard).unwrap();
+    assert!(send(addr, "GET", "/check", &[]).body.contains("guarded"));
+    edit_app(
+        &file,
+        "struct Checked { own: Int }\nimpl Checked { invariant self.own > 100 }\nassert(false)",
+    );
+    assert_eq!(send(addr, "GET", "/health", &[]).status, 200);
+    edit_app(
+        &file,
+        "new_server()\nget(\"/wrong\", fn(req) { text(\"wrong\") })",
+    );
+    assert!(send(addr, "GET", "/check", &[]).body.contains("guarded"));
+    assert_eq!(send(addr, "GET", "/wrong", &[]).status, 404);
+    edit_app(&file, &guard.replace("guarded", "repaired"));
+    assert!(send(addr, "GET", "/check", &[]).body.contains("repaired"));
+}
+
+#[test]
 fn in_place_route_edit_replaces_module_registrations() {
     let mut server = fixture::Fixture::start(PUBLIC_RELOAD_APP, &["run"], &[("NTNT_WORKERS", "1")]);
     let addr = server.ready();
@@ -1098,6 +1199,13 @@ server 0 { GET /health -> health }
     edit_app(&page, r#"export fn get(req) { text("page-v3") }"#);
     assert!(send(addr, "GET", "/page", &[]).body.contains("page-v3"));
     assert_eq!(send(addr, "GET", "/renamed", &[]).status, 404);
+    // A previously export-only file can start registering routes on an edit.
+    edit_app(&page, source);
+    assert!(send(addr, "GET", "/page", &[]).body.contains("page-v1"));
+    assert_eq!(send(addr, "GET", "/side", &[]).status, 200);
+    edit_app(&page, r#"export fn get(req) { text("page-v4") }"#);
+    std::fs::create_dir(dir.join("routes/new")).unwrap();
+    assert_eq!(send(addr, "GET", "/side", &[]).status, 404);
     assert_eq!(send(addr, "GET", "/health", &[]).status, 200);
 }
 

@@ -83,7 +83,8 @@ fn route_reload_records_changed_input_despite_temporary_import_tracking() {
     edit(&route, "fn get(req) { 2 }");
     let (handler, _) = interpreter
         .reload_route_handler(route.to_str().unwrap(), "GET")
-        .unwrap();
+        .unwrap()
+        .expect("a handler-only edit should not require rediscovery");
     let value = interpreter
         .call_function(handler, vec![Value::Map(HashMap::new())])
         .unwrap();

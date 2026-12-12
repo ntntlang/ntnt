@@ -44,7 +44,7 @@ post("/upload", fn(req) {
         client_ip: "127.0.0.1".into(),
         protocol: "http".into(),
     };
-    let response = interpreter.process_request(request, false);
+    let response = interpreter.process_request(request);
     assert_eq!(response.status, 200, "{}", response.body);
     let raw: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(response.body, format!("{raw}/00ff/11ff"));

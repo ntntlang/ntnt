@@ -342,6 +342,15 @@ impl AsyncServerState {
         dirs.clear();
     }
 
+    /// Acquire both table locks before changing either. Existing readers see
+    /// the previous registrations until a complete replacement is ready.
+    pub(crate) async fn publish(&self, replacement: Self) {
+        let mut routes = self.routes.write().await;
+        let mut dirs = self.static_dirs.write().await;
+        *routes = replacement.routes.into_inner();
+        *dirs = replacement.static_dirs.into_inner();
+    }
+
     /// Clear all state (routes and static dirs) for hot-reload
     pub async fn clear(&self) {
         self.clear_routes().await;
@@ -2231,6 +2240,34 @@ mod tests {
             state.find_route("GET", "/x/abc/y").await.unwrap().0,
             "broad"
         );
+    }
+
+    #[tokio::test]
+    async fn publishing_routes_never_exposes_a_cleared_table() {
+        let live = AsyncServerState::new();
+        live.register_route("GET", "/stable", "old").await;
+        let replacement = AsyncServerState::new();
+        replacement.register_route("GET", "/stable", "new").await;
+        replacement.register_static_dir("/files", "new-files").await;
+
+        // Stop publication at the static-table lock. A reader may still see
+        // the old table or be excluded, but must not see a partial table.
+        let held = live.static_dirs.read().await;
+        let publish = live.publish(replacement);
+        tokio::pin!(publish);
+        assert!(std::future::Future::poll(
+            publish.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop())
+        )
+        .is_pending());
+        if let Ok(routes) = live.routes.try_read() {
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].handler_name, "old");
+        }
+        drop(held);
+        publish.await;
+        assert_eq!(live.find_route("GET", "/stable").await.unwrap().0, "new");
+        assert_eq!(live.static_dir_count().await, 1);
     }
 
     #[tokio::test]

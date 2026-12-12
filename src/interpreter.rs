@@ -1305,6 +1305,7 @@ pub struct Interpreter {
     // Available only while rebuilding routes: a cached library needs its
     // original handlers, not another evaluation of its top-level code.
     rediscovery_source: Option<Rc<crate::stdlib::http_server::ServerState>>,
+    discovering_routes: bool,
     /// Test mode: if Some, contains (port, max_requests, shutdown_flag)
     test_mode: Option<(u16, usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Told the test server's address once it listens (`ntnt test`).
@@ -1616,6 +1617,7 @@ impl Interpreter {
             current_file: None,
             server_state: crate::stdlib::http_server::ServerState::new(),
             rediscovery_source: None,
+            discovering_routes: false,
             test_mode: None,
             test_server_listening: None,
             main_source_file: None,
@@ -2096,6 +2098,11 @@ impl Interpreter {
     }
 
     fn sa_new_server(interp: &mut Interpreter, _args: &[Expression]) -> Result<Value> {
+        if interp.discovering_routes {
+            return Err(IntentError::runtime_error(
+                "new_server() cannot reset the server during route discovery",
+            ));
+        }
         interp.server_state.clear();
         let mut server = HashMap::new();
         server.insert("_type".to_string(), Value::String("Server".to_string()));
@@ -2975,6 +2982,8 @@ impl Interpreter {
 
         let tracked_set: HashSet<String> = self.lib_module_files.keys().cloned().collect();
 
+        // Discovery-owned modules are loaded by their routes() registration.
+        // Flat libs() imports still use the ordinary export refresh below.
         let mut new_files: Vec<String> = current_set.difference(&tracked_set).cloned().collect();
         let mut deleted_files: Vec<String> =
             tracked_set.difference(&current_set).cloned().collect();
@@ -2992,6 +3001,16 @@ impl Interpreter {
             }
         }
 
+        let outside_discovery = |path: &String| {
+            !self.discovery_files.contains_key(path)
+                || self.is_flat_lib_file(std::path::Path::new(path))
+        };
+        deleted_files.retain(outside_discovery);
+        changed_files.retain(outside_discovery);
+        new_files.retain(|path| {
+            self.server_state.file_registrations.is_empty()
+                || self.is_flat_lib_file(std::path::Path::new(path))
+        });
         if new_files.is_empty() && deleted_files.is_empty() && changed_files.is_empty() {
             return false;
         }
@@ -3160,9 +3179,22 @@ impl Interpreter {
         let directories = std::mem::take(&mut self.routes_dir_mtimes);
         let libs = self.lib_modules.clone();
         let modules = self.loaded_modules.clone();
+        let invariants = self.struct_invariants.clone();
         let lib_files = self.lib_module_files.clone();
         let lib_dirs = self.libs_directories.clone();
         let imports = self.imported_files.clone();
+        // Invalidate before rebuilding, not in the library scanner: running a
+        // changed module against the old table appends a second, stale winner.
+        for (path, cached) in &watched {
+            let file = std::path::Path::new(path);
+            if file.metadata().and_then(|m| m.modified()).ok().as_ref() != Some(cached) {
+                self.loaded_modules.remove(path);
+                if self.lib_module_files.remove(path).is_some() {
+                    self.lib_modules
+                        .remove(&self.lib_module_name_for_path(file));
+                }
+            }
+        }
         self.server_state.clear_routes_and_middleware();
         self.rediscovery_source = Some(Rc::clone(&previous));
         let result = self.replay_registrations(
@@ -3179,6 +3211,7 @@ impl Interpreter {
             self.routes_dir_mtimes = directories;
             self.lib_modules = libs;
             self.loaded_modules = modules;
+            self.struct_invariants = invariants;
             self.lib_module_files = lib_files;
             self.libs_directories = lib_dirs;
             self.imported_files = imports;
@@ -3220,6 +3253,28 @@ impl Interpreter {
         self.server_state
             .restore_app_handlers(previous, route..routes.end, layer..middleware.end);
         Ok(())
+    }
+
+    fn discovery_mtimes(base: &std::path::Path) -> HashMap<String, std::time::SystemTime> {
+        let mut watched = Self::collect_dir_mtimes(base);
+        if let Some(parent) = base.parent() {
+            let lib_dir = parent.join("lib");
+            if lib_dir.is_dir() {
+                watched.extend(Self::collect_dir_mtimes(&lib_dir));
+            }
+            let dir = parent.join("middleware");
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "tnt") {
+                        if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                            watched.insert(path.to_string_lossy().into_owned(), mtime);
+                        }
+                    }
+                }
+            }
+        }
+        watched
     }
 
     /// Recursively collect mtimes for a directory and all its subdirectories.
@@ -3294,7 +3349,7 @@ impl Interpreter {
         let mut current = HashMap::new();
         let mut pending: Vec<_> = self.server_state.file_registrations.iter().collect();
         while let Some(batch) = pending.pop() {
-            current.extend(Self::collect_dir_mtimes(&batch.directory));
+            current.extend(Self::discovery_mtimes(&batch.directory));
             pending.extend(&batch.nested);
         }
         current != self.routes_dir_mtimes && self.rediscover_file_routes()
@@ -5426,6 +5481,20 @@ impl Interpreter {
             return self.import_std_module(items, source, alias, wildcard);
         }
 
+        // During discovery even a cache hit must restore setup at the import site.
+        if self.discovering_routes {
+            let mut path = self.resolve_import_path(source, source_file);
+            if path.extension().is_none() {
+                path.set_extension("tnt");
+            }
+            let path = Self::canonicalize_path(&path);
+            let key = path.to_string_lossy().into_owned();
+            let module = self.load_route_library(&path, &key)?;
+            if let Some(&mtime) = self.discovery_files.get(&key) {
+                self.imported_files.insert(key.clone(), mtime);
+            }
+            return self.bind_imports(items, &module, &key, alias, wildcard);
+        }
         // Check if it's already loaded
         if let Some(module) = self.loaded_modules.get(source).cloned() {
             #[cfg(test)]
@@ -5666,6 +5735,9 @@ impl Interpreter {
         path: &std::path::Path,
         key: &str,
     ) -> Result<HashMap<String, Value>> {
+        if !self.is_flat_lib_file(path) {
+            self.watch_discovery_file(path)?;
+        }
         let route = self.server_state.route_count();
         let layer = self.server_state.middleware.len();
         let start = self.server_state.file_registrations.len();
@@ -5716,6 +5788,13 @@ impl Interpreter {
     }
 
     fn load_routes_directory(&mut self, base_dir: &std::path::Path) -> Result<Value> {
+        let nested = std::mem::replace(&mut self.discovering_routes, true);
+        let result = self.discover_directory(base_dir);
+        self.discovering_routes = nested;
+        result
+    }
+
+    fn discover_directory(&mut self, base_dir: &std::path::Path) -> Result<Value> {
         use std::fs;
         let route_start = self.server_state.route_count();
         let middleware_start = self.server_state.middleware.len();
@@ -5781,7 +5860,6 @@ impl Interpreter {
                 .filter(|p| p.extension().is_some_and(|ext| ext == "tnt"))
             {
                 // Never publish a partial chain when a middleware edit fails to load.
-                self.watch_discovery_file(&path)?;
                 let exports = self.load_module_exports(&path)?;
                 if let Some(handler) = exports.get("middleware").or_else(|| exports.get("handler"))
                 {
@@ -5853,7 +5931,7 @@ impl Interpreter {
                 middleware: middleware_start..self.server_state.middleware.len(),
             });
         self.routes_dir_mtimes
-            .extend(Self::collect_dir_mtimes(base_dir));
+            .extend(Self::discovery_mtimes(base_dir));
 
         Ok(Value::Int(routes.len() as i64))
     }
@@ -6089,13 +6167,47 @@ impl Interpreter {
         Ok(routes)
     }
 
+    // A new top-level call or file import can install routes and middleware.
+    // Decide before evaluation so setup runs once, at its discovery position.
+    fn refresh_route_for_request(&mut self, method: &str, path: &str, libs_changed: bool) -> bool {
+        if !self.server_state.hot_reload || self.server_state.file_registrations.is_empty() {
+            return false;
+        }
+        let Some((_, _, index)) = self.server_state.find_route(method, path) else {
+            return false;
+        };
+        let Some(file) = self
+            .server_state
+            .file_handler_to_reload(index, libs_changed)
+            .filter(|file| !self.discovery_files.contains_key(*file))
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let method = self.server_state.routes[index].0.method.clone();
+        match self.reload_route_handler(&file, &method) {
+            Ok(Some((handler, imports))) => {
+                self.server_state
+                    .update_route_handler(index, handler, imports);
+                println!("[hot-reload] Reloaded: {file}");
+                self.code_generation = crate::stdlib::websocket::code_reloaded();
+                false
+            }
+            Ok(None) => self.rediscover_file_routes(),
+            Err(error) => {
+                eprintln!("[hot-reload] Error reloading {file}: {error}");
+                false
+            }
+        }
+    }
+
     /// Reload a single route handler from a file (for hot-reload)
-    /// Returns: (handler, imported_files)
+    /// None requests a full discovery without executing the setup twice.
     fn reload_route_handler(
         &mut self,
         file_path: &str,
         method: &str,
-    ) -> Result<(Value, HashMap<String, std::time::SystemTime>)> {
+    ) -> Result<Option<ReloadedHandler>> {
         let path = std::path::Path::new(file_path);
 
         // Read and parse the file
@@ -6107,6 +6219,25 @@ impl Interpreter {
             .parse()
             .inspect_err(|error| self.trace_parse_error(error, source_file.path()))?;
         let ast = parsed_source.program();
+
+        fn declaration_only(stmt: &Statement) -> bool {
+            match stmt {
+                Statement::Located { stmt, .. } => declaration_only(stmt),
+                Statement::Export { statement, .. } => {
+                    statement.as_deref().is_none_or(declaration_only)
+                }
+                Statement::Function { .. } => true,
+                Statement::Import { source, .. } => source.starts_with("std/"),
+                Statement::Let {
+                    value: Some(Expression::String(_)),
+                    ..
+                } => true,
+                _ => false,
+            }
+        }
+        if !ast.statements.iter().all(declaration_only) {
+            return Ok(None);
+        }
 
         // Create a fresh environment and save import state
         let previous_env = Rc::clone(&self.environment);
@@ -6194,7 +6325,7 @@ impl Interpreter {
             ))
         })?;
 
-        Ok((handler, route_imports))
+        Ok(Some((handler, route_imports)))
     }
 
     /// Convert a file path to a URL pattern
@@ -6357,6 +6488,14 @@ impl Interpreter {
             let evaluated = self.eval_statement(stmt);
             cycles::collect(false);
             result = evaluated?;
+            // The serving process blocks at the listener. Main-source replay
+            // must not run later statements that could reset the rebuilt app.
+            if self.execution_mode == ExecutionMode::HotReload
+                && self.main_source_reload_incomplete
+                && self.listen_source.is_some()
+            {
+                break;
+            }
             // Unwrap return values at top level
             if let Value::Return(v) = result {
                 return Ok(*v);
@@ -10516,7 +10655,6 @@ impl Interpreter {
 
             // Refresh file routes and middleware before dispatch.
             let rebuilt = self.check_and_reload_routes_dir(lib_modules_changed);
-            let lib_modules_changed = lib_modules_changed && !rebuilt;
 
             // Hot-reload check: if jobs directory changed (new/deleted/modified job files)
             self.check_and_reload_jobs_dir();
@@ -10524,6 +10662,9 @@ impl Interpreter {
             let method = request.method().to_string();
             let url = request.url().to_string();
             let path = url.split('?').next().unwrap_or(&url).to_string();
+            if !rebuilt {
+                self.refresh_route_for_request(&method, &path, lib_modules_changed);
+            }
 
             // Get request Origin header for CORS
             let request_origin = request
@@ -10596,35 +10737,11 @@ impl Interpreter {
             }
 
             if let crate::stdlib::http_server::RouteMatchResult::Matched {
-                mut handler,
+                handler,
                 params: route_params,
                 route_index,
             } = route_result
             {
-                // Hot-reload check: if file, its imports, or lib modules changed, reload the handler
-                if let Some(file_path) = self
-                    .server_state
-                    .file_handler_to_reload(route_index, lib_modules_changed)
-                    .filter(|path| !self.discovery_files.contains_key(*path))
-                    .map(str::to_owned)
-                {
-                    // Re-parse and reload the handler
-                    match self.reload_route_handler(&file_path, &method) {
-                        Ok((new_handler, new_imports)) => {
-                            self.server_state.update_route_handler(
-                                route_index,
-                                new_handler.clone(),
-                                new_imports,
-                            );
-                            handler = new_handler;
-                            println!("[hot-reload] Reloaded: {}", file_path);
-                        }
-                        Err(e) => {
-                            eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
-                        }
-                    }
-                }
-
                 // The auth guard exempts std/auth's public routes by the
                 // handler selected here; it applies to middleware and the handler.
                 let _auth_dispatch = crate::stdlib::auth::RouteDispatch::enter(&handler);
@@ -10917,8 +11034,7 @@ impl Interpreter {
             async_routes: &AsyncServerState,
             rt: &tokio::runtime::Runtime,
         ) {
-            // Clear existing async routes
-            async_routes.clear_blocking(rt);
+            let replacement = AsyncServerState::new();
 
             // Copy routes
             for (route, _handler, _source) in &server_state.routes {
@@ -10926,7 +11042,7 @@ impl Interpreter {
                     .route_rates
                     .get(&(route.method.clone(), route.pattern.clone()))
                     .copied();
-                async_routes.register_route_with_rate_blocking(
+                replacement.register_route_with_rate_blocking(
                     rt,
                     &route.method,
                     &route.pattern,
@@ -10937,13 +11053,14 @@ impl Interpreter {
 
             // Copy static directories
             for mount in &server_state.static_dirs {
-                async_routes.register_static_dir_blocking(
+                replacement.register_static_dir_blocking(
                     rt,
                     &mount.prefix,
                     &mount.directory,
                     mount.extensions.clone(),
                 );
             }
+            rt.block_on(async_routes.publish(replacement));
         }
 
         // Create the async runtime for route registration and hot-reload sync
@@ -11142,8 +11259,13 @@ impl Interpreter {
                     let lib_modules_changed = self.check_and_reload_lib_modules();
 
                     // Refresh file routes and middleware before dispatch.
-                    let rebuilt = self.check_and_reload_routes_dir(lib_modules_changed);
-                    if rebuilt {
+                    if self.check_and_reload_routes_dir(lib_modules_changed)
+                        || self.refresh_route_for_request(
+                            &request.method,
+                            &request.path,
+                            lib_modules_changed,
+                        )
+                    {
                         sync_routes_to_async(&self.server_state, &async_routes, &sync_rt);
                         reloaded = true;
                     }
@@ -11158,8 +11280,7 @@ impl Interpreter {
                     }
 
                     // Process the request and send response
-                    let bridge_response =
-                        self.process_request(request, lib_modules_changed && !rebuilt);
+                    let bridge_response = self.process_request(request);
                     let _ = reply_tx.send(bridge_response);
                 }
                 ServeWork::Closed => {
@@ -11241,9 +11362,8 @@ impl Interpreter {
     fn process_request(
         &mut self,
         request: crate::stdlib::http_bridge::BridgeRequest,
-        lib_modules_changed: bool,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
-        let mut response = self.serve_request(request, lib_modules_changed);
+        let mut response = self.serve_request(request);
         if let Some(ws) = response.ws.as_mut() {
             ws.set_generation(self.code_generation);
         }
@@ -11254,7 +11374,6 @@ impl Interpreter {
     fn serve_request(
         &mut self,
         request: crate::stdlib::http_bridge::BridgeRequest,
-        lib_modules_changed: bool,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
         use crate::stdlib::http_bridge::BridgeResponse;
 
@@ -11304,37 +11423,11 @@ impl Interpreter {
         }
 
         if let crate::stdlib::http_server::RouteMatchResult::Matched {
-            mut handler,
+            handler,
             params: route_params,
             route_index,
         } = route_result
         {
-            // Hot-reload check: if route file, its imports, or lib modules changed, reload the handler
-            if let Some(file_path) = self
-                .server_state
-                .file_handler_to_reload(route_index, lib_modules_changed)
-                .filter(|path| !self.discovery_files.contains_key(*path))
-                .map(str::to_owned)
-            {
-                match self.reload_route_handler(&file_path, &method) {
-                    Ok((new_handler, new_imports)) => {
-                        self.server_state.update_route_handler(
-                            route_index,
-                            new_handler.clone(),
-                            new_imports,
-                        );
-                        handler = new_handler;
-                        println!("[hot-reload] Reloaded: {}", file_path);
-                        // Editing a route file in place does not change
-                        // its directory, so the serve loop did not see it.
-                        self.code_generation = crate::stdlib::websocket::code_reloaded();
-                    }
-                    Err(e) => {
-                        eprintln!("[hot-reload] Error reloading {}: {}", file_path, e);
-                    }
-                }
-            }
-
             // Merge route params with request params
             let mut full_request = request;
             for (k, v) in route_params {
@@ -11663,7 +11756,7 @@ impl Interpreter {
             ) {
                 ServeWork::Http(handler_request) => {
                     let HandlerRequest { request, reply_tx } = *handler_request;
-                    let bridge_response = interpreter.process_request(request, false);
+                    let bridge_response = interpreter.process_request(request);
                     let _ = reply_tx.send(bridge_response);
                 }
                 ServeWork::Callback(job, _slot) => interpreter.run_ws_callback(job),
@@ -12760,6 +12853,8 @@ mod source_provenance_tests;
 
 #[cfg(test)]
 mod frame_restore_tests;
+
+type ReloadedHandler = (Value, HashMap<String, std::time::SystemTime>);
 
 /// (method, pattern, handler, file, imports, per-route rate) from discovery.
 type DiscoveredRoute = (
