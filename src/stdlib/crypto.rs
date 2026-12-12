@@ -315,6 +315,41 @@ pub fn init() -> HashMap<String, Value> {
         },
     );
 
+    // @ntnt sha256_file
+    // @module std/crypto
+    // @signature sha256_file(path: String) -> Result<String, String>
+    // Compute the SHA-256 of a file by streaming its raw bytes.
+    // @param path Path to a regular file.
+    // @returns Ok with the 64 lowercase hex digits, or Err if the file cannot be opened or read.
+    // @see_also sha256, sha256_bytes
+    // @since v0.6.8
+    // @tags #filesystem
+    // @example sha256_file("empty.bin") => Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") ~ "Hash an empty file"
+    // @error TypeError ~ "sha256_file() requires a string path" fix: "Pass a String path to a regular file"
+    module.insert(
+        "sha256_file".into(),
+        Value::NativeFunction {
+            name: "sha256_file".into(),
+            arity: 1,
+            max_arity: 1,
+            requires: None,
+            func: |args| {
+                let Value::String(path) = &args[0] else {
+                    return Err(IntentError::type_error(
+                        "sha256_file() requires a string path",
+                    ));
+                };
+                let mut hash = Sha256::new();
+                let result = super::fs::open_regular(path)
+                    .and_then(|(mut file, _)| std::io::copy(&mut file, &mut hash));
+                Ok(match result {
+                    Ok(_) => Value::ok(Value::String(hex::encode(hash.finalize()))),
+                    Err(error) => Value::err(Value::String(error.to_string())),
+                })
+            },
+        },
+    );
+
     // @ntnt sha256_bytes
     // @module std/crypto
     // @signature sha256_bytes(data: String | Array<Int>) -> Array<Int>

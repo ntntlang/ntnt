@@ -4,6 +4,7 @@ use crate::error::IntentError;
 use crate::interpreter::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
 #[path = "fs_owned.rs"]
 pub mod owned;
 
@@ -254,28 +255,32 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt read_bytes
     // @module std/fs
-    // @signature read_bytes(path: String) -> Result<Array<Int>, String>
-    // Read the entire contents of a file as raw bytes.
+    // @signature read_bytes(path: String, options?: Map<String, Any>) -> Result<Array<Int>, String>
+    // Read a file as raw bytes, or seek directly to a byte range.
     //
     // Opens the file at the given path and returns its contents as an array of
     // integers (0-255), one per byte. Useful for binary files that are not valid
-    // UTF-8.
+    // UTF-8. Without options the entire file is read. With options the result
+    // stops at length or EOF, whichever comes first. Starting at or beyond
+    // EOF, or requesting zero bytes, returns Ok([]).
     // @param path The filesystem path to the file to read.
+    // @param options Optional map with required length and zero-based offset (default 0), both non-negative Int byte counts.
     // @returns Result<Array<Int>, String> Ok with array of byte values, or Err with error message.
     // @see_also read_file, write_file, file_size
     // @since v0.1.0
     // @tags #filesystem
     // @example read_bytes("data.bin") => Ok([72, 101, 108, 108, 111]) ~ "Read binary file as byte array"
+    // @example read_bytes("data.bin", map { "offset": 1, "length": 2 }) => Ok([101, 108]) ~ "Read two bytes starting at the second byte"
     // @error TypeError ~ "read_bytes() requires a string path" fix: "Pass a String argument"
     module.insert(
         "read_bytes".to_string(),
         Value::NativeFunction {
             name: "read_bytes".to_string(),
             arity: 1,
-            max_arity: 1,
+            max_arity: 2,
             requires: None,
             func: |args| match &args[0] {
-                Value::String(path) => match fs::read(path) {
+                Value::String(path) => match read_bytes(path, args.get(1)) {
                     Ok(bytes) => Ok(Value::ok(Value::byte_array(bytes))),
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 },
@@ -703,29 +708,33 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt copy
     // @module std/fs
-    // @signature copy(from: String, to: String) -> Result<Int, String>
+    // @signature copy(from: String, to: String, options?: Map<String, Any>) -> Result<Int, String>
     // Copy a file to a new location, returning the number of bytes copied.
     //
     // Copies the file at `from` to the path `to`. If the destination file
     // already exists it is overwritten. The source must be a regular file.
-    // On success the Result contains the number of bytes written.
+    // With append enabled, stream the source onto the end of the destination,
+    // creating it if missing. Appending a file to itself fails, even through
+    // a link. An I/O failure can leave a partial append.
     // @param from The filesystem path of the source file.
     // @param to The filesystem path for the destination copy.
+    // @param options Optional map with append Bool (default false).
     // @returns Result<Int, String> Ok with byte count copied, or Err with error message.
     // @see_also rename, write_file, read_file
     // @since v0.1.0
     // @tags #filesystem
     // @example copy("src.txt", "dst.txt") => Ok(1024) ~ "Copy file and get byte count"
+    // @example copy("part.bin", "whole.bin", map { "append": true }) => Ok(1024) ~ "Append a part and return its byte count"
     // @error TypeError ~ "copy() requires two string paths" fix: "Pass two String arguments"
     module.insert(
         "copy".to_string(),
         Value::NativeFunction {
             name: "copy".to_string(),
             arity: 2,
-            max_arity: 2,
+            max_arity: 3,
             requires: None,
             func: |args| match (&args[0], &args[1]) {
-                (Value::String(from), Value::String(to)) => match fs::copy(from, to) {
+                (Value::String(from), Value::String(to)) => match copy(from, to, args.get(2)) {
                     Ok(bytes) => Ok(Value::ok(Value::Int(bytes as i64))),
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 },
@@ -1065,6 +1074,94 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     module
+}
+
+/// Open a regular file and get the length from the same handle used for I/O.
+pub(crate) fn open_regular(path: &str) -> io::Result<(fs::File, u64)> {
+    open_regular_with(path, fs::File::options().read(true))
+}
+
+fn open_regular_with(path: &str, options: &mut fs::OpenOptions) -> io::Result<(fs::File, u64)> {
+    #[cfg(unix)]
+    {
+        // Don't block opening a FIFO before we can check the file type.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok((file, metadata.len()))
+}
+
+fn read_bytes(path: &str, options: Option<&Value>) -> io::Result<Vec<u8>> {
+    let Some(options) = options else {
+        return fs::read(path);
+    };
+    let Value::Map(options) = options else {
+        return Err(io::Error::other("read_bytes() options must be a Map"));
+    };
+    let mut offset = 0;
+    let mut length = None;
+    for (key, value) in options {
+        match (key.as_str(), value) {
+            ("offset", Value::Int(n)) if *n >= 0 => offset = *n as u64,
+            ("length", Value::Int(n)) if *n >= 0 => length = Some(*n as u64),
+            _ => {
+                return Err(io::Error::other(
+                    "read_bytes() expects non-negative Int offset and length",
+                ))
+            }
+        }
+    }
+    let length = length.ok_or_else(|| io::Error::other("read_bytes() range requires length"))?;
+    let (mut file, size) = open_regular(path)?;
+    let mut bytes = Vec::new();
+    if length > 0 && offset < size {
+        file.seek(SeekFrom::Start(offset))?;
+        file.take(length).read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+fn copy(from: &str, to: &str, options: Option<&Value>) -> io::Result<u64> {
+    let mut append = false;
+    if let Some(options) = options {
+        let Value::Map(options) = options else {
+            return Err(io::Error::other("copy() options must be a Map"));
+        };
+        for (key, value) in options {
+            match (key.as_str(), value) {
+                ("append", Value::Bool(value)) => append = *value,
+                _ => return Err(io::Error::other("copy() expects append Bool")),
+            }
+        }
+    }
+    if !append {
+        return fs::copy(from, to);
+    }
+
+    let (file, size) = open_regular(from)?;
+    let mut source = same_file::Handle::from_file(file)?;
+    let (target, _) = open_regular_with(to, fs::File::options().create(true).append(true))?;
+    let mut destination = same_file::Handle::from_file(target)?;
+    if source == destination {
+        return Err(io::Error::other("cannot append a file to itself"));
+    }
+    // Bound the transfer even if another writer keeps growing the source.
+    let copied = io::copy(
+        &mut source.as_file_mut().take(size),
+        destination.as_file_mut(),
+    )?;
+    if copied != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "copy() source was truncated",
+        ));
+    }
+    Ok(copied)
 }
 
 const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;

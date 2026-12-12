@@ -5311,6 +5311,7 @@ import { base64_decode_bytes, base64url_encode_bytes, base64url_decode_bytes } f
 | [`random_hex`](#random_hex) | Generates n random bytes as hex string (2n chars). |
 | [`sha256`](#sha256) | SHA-256 hash as hex string. Accepts text or checked integer bytes in 0..255. |
 | [`sha256_bytes`](#sha256_bytes) | SHA-256 hash as byte array. Returns array of 32 integers (0-255). |
+| [`sha256_file`](#sha256_file) | Compute the SHA-256 of a file by streaming its raw bytes. |
 | [`sha384`](#sha384) | SHA-384 lowercase hex of exact UTF-8 or checked raw bytes. |
 | [`sha384_bytes`](#sha384_bytes) | SHA-384 as 48 raw digest bytes for SRI. |
 | [`sha512`](#sha512) | SHA-512 lowercase hex of UTF-8 text or checked integer bytes in 0..255. |
@@ -5982,6 +5983,36 @@ sha256_bytes("hello")[0]  // => 44  // First byte of SHA-256 hash of 'hello'
 
 ---
 
+#### `sha256_file`
+
+```ntnt
+sha256_file(path: String) -> Result<String, String>
+```
+
+Compute the SHA-256 of a file by streaming its raw bytes.
+
+**Parameters:**
+
+- `path` — Path to a regular file.
+
+**Returns:** Ok with the 64 lowercase hex digits, or Err if the file cannot be opened or read.
+
+**Examples:**
+
+```ntnt
+sha256_file("empty.bin")  // => Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")  // Hash an empty file
+```
+
+**Errors:**
+
+- **TypeError**: sha256_file() requires a string path — *Fix: Pass a String path to a regular file*
+
+**See also:** `sha256`, `sha256_bytes`
+
+*Since v0.6.8*
+
+---
+
 #### `sha384`
 
 ```ntnt
@@ -6586,7 +6617,7 @@ import { write_file_atomic, temp_file, temp_dir } from "std/fs"
 | [`mkdir`](#mkdir) | Create a single directory. |
 | [`mkdir_all`](#mkdir_all) | Create a directory and all missing parent directories. |
 | [`mkdir_private`](#mkdir_private) | Unix single directory creation, default mode 448 restricted by umask; existing entries fail. |
-| [`read_bytes`](#read_bytes) | Read the entire contents of a file as raw bytes. |
+| [`read_bytes`](#read_bytes) | Read a file as raw bytes, or seek directly to a byte range. |
 | [`read_file`](#read_file) | Read the entire contents of a file as a UTF-8 string. |
 | [`read_link`](#read_link) | Return the exact symlink target without canonicalization. Non-UTF8 targets and non-symlinks return Err. |
 | [`readdir`](#readdir) | List the entries of a directory. |
@@ -6718,17 +6749,18 @@ chown("local-data", 1000, 1000)  // Inspect Result before continuing
 #### `copy`
 
 ```ntnt
-copy(from: String, to: String) -> Result<Int, String>
+copy(from: String, to: String, options?: Map<String, Any>) -> Result<Int, String>
 ```
 
 Copy a file to a new location, returning the number of bytes copied.
 
-Copies the file at `from` to the path `to`. If the destination file already exists it is overwritten. The source must be a regular file. On success the Result contains the number of bytes written.
+Copies the file at `from` to the path `to`. If the destination file already exists it is overwritten. The source must be a regular file. With append enabled, stream the source onto the end of the destination, creating it if missing. Appending a file to itself fails, even through a link. An I/O failure can leave a partial append.
 
 **Parameters:**
 
 - `from` — The filesystem path of the source file.
 - `to` — The filesystem path for the destination copy.
+- `options` — Optional map with append Bool (default false).
 
 **Returns:** Result<Int, String> Ok with byte count copied, or Err with error message.
 
@@ -6736,6 +6768,7 @@ Copies the file at `from` to the path `to`. If the destination file already exis
 
 ```ntnt
 copy("src.txt", "dst.txt")  // => Ok(1024)  // Copy file and get byte count
+copy("part.bin", "whole.bin", map { "append": true })  // => Ok(1024)  // Append a part and return its byte count
 ```
 
 **Errors:**
@@ -7046,16 +7079,17 @@ mkdir_private("local-data")  // Inspect Result before continuing
 #### `read_bytes`
 
 ```ntnt
-read_bytes(path: String) -> Result<Array<Int>, String>
+read_bytes(path: String, options?: Map<String, Any>) -> Result<Array<Int>, String>
 ```
 
-Read the entire contents of a file as raw bytes.
+Read a file as raw bytes, or seek directly to a byte range.
 
-Opens the file at the given path and returns its contents as an array of integers (0-255), one per byte. Useful for binary files that are not valid UTF-8.
+Opens the file at the given path and returns its contents as an array of integers (0-255), one per byte. Useful for binary files that are not valid UTF-8. Without options the entire file is read. With options the result stops at length or EOF, whichever comes first. Starting at or beyond EOF, or requesting zero bytes, returns Ok([]).
 
 **Parameters:**
 
 - `path` — The filesystem path to the file to read.
+- `options` — Optional map with required length and zero-based offset (default 0), both non-negative Int byte counts.
 
 **Returns:** Result<Array<Int>, String> Ok with array of byte values, or Err with error message.
 
@@ -7063,6 +7097,7 @@ Opens the file at the given path and returns its contents as an array of integer
 
 ```ntnt
 read_bytes("data.bin")  // => Ok([72, 101, 108, 108, 111])  // Read binary file as byte array
+read_bytes("data.bin", map { "offset": 1, "length": 2 })  // => Ok([101, 108])  // Read two bytes starting at the second byte
 ```
 
 **Errors:**
@@ -7686,7 +7721,7 @@ cache_fetch(cache_obj: Map, url_or_options: String | Map) -> Result<Response, St
 
 Fetch a URL using a cache, returning a cached response if available.
 
-Checks the cache for a response matching the URL and redirect policy/hop limit. Redirect mode, aliases, hop limit and follow/error timeout are validated on cache hits. Secret-bearing request options are rejected because cache keys do not include credentials. On a cache miss, performs the HTTP request via fetch(), stores the successful response in the cache, and returns it. This is the internal function backing cache.fetch() method calls.
+Checks the cache for a response matching the URL and redirect policy/hop limit. Redirect mode, aliases, hop limit and follow/error timeout are validated on cache hits. Secret-bearing request options are rejected because cache keys do not include credentials. Use fetch() directly for body_file uploads. Cache keys do not include file contents. On a cache miss, performs the HTTP request via fetch(), stores the successful response in the cache, and returns it. This is the internal function backing cache.fetch() method calls.
 
 **Parameters:**
 
@@ -7722,7 +7757,7 @@ download(url_or_options: String | Map, file_path: String, file_options?: Map) ->
 
 Stream an HTTP response to a file and promote it atomically.
 
-A String performs the legacy GET behavior, including parent creation, overwrite, and preservation of Unix regular-file permissions when replacing a destination. A request Map accepts the same request fields and safety rules as fetch(). Its safe file defaults reject overwrite and missing parents. file_options can set overwrite and create_parent. Failed requests leave an existing destination unchanged. Both forms follow redirects by default with the same modes as fetch(). Follow/error streamed bytes are bounded by NTNT_MAX_RESPONSE_SIZE. HTTP status errors never echo response bodies. Explicit manual retains legacy transfer budgets and cancellation. Failures before promotion preserve the destination and remove the temporary file. Promotion is the commit point; committed no-overwrite cleanup failure returns Ok with cleanup_warning and temporary_path.
+A String performs the legacy GET behavior, including parent creation, overwrite, and preservation of Unix regular-file permissions when replacing a destination. A request Map accepts the same request fields and safety rules as fetch() except body_file. Its safe file defaults reject overwrite and missing parents. file_options can set overwrite and create_parent. Failed requests leave an existing destination unchanged. Both forms follow redirects by default with the same modes as fetch(). Follow/error streamed bytes are bounded by NTNT_MAX_RESPONSE_SIZE. HTTP status errors never echo response bodies. Explicit manual retains legacy transfer budgets and cancellation. Failures before promotion preserve the destination and remove the temporary file. Promotion is the commit point; committed no-overwrite cleanup failure returns Ok with cleanup_warning and temporary_path. sha256 is the lowercase hex SHA-256 of the bytes written, computed during transfer.
 
 **Parameters:**
 
@@ -7730,12 +7765,12 @@ A String performs the legacy GET behavior, including parent creation, overwrite,
 - `file_path` — The local file path to save the downloaded content
 - `file_options` — Optional Map with overwrite and create_parent Bool fields
 
-**Returns:** Result<Map{status: Int, path: String, size: Int, bytes_written: Int, headers: Map}, String>
+**Returns:** Result<Map{status: Int, path: String, size: Int, bytes_written: Int, sha256: String, headers: Map}, String>
 
 **Examples:**
 
 ```ntnt
-download("https://example.com/file.zip", "./file.zip")  // => Ok({status: 200, path: "./file.zip", size: 1024, bytes_written: 1024})  // Legacy GET download
+download("https://example.com/file.zip", "./file.zip")  // => Ok({status: 200, path: "./file.zip", size: 1024, bytes_written: 1024, sha256: "...", ...})  // Legacy GET download
 download(map { "url": "https://example.com/audio", "method": "POST", "json": map { "text": "Hello" } }, "./take.wav", map { "create_parent": true })  // => Ok({status: 200, path: "./take.wav", ...})  // Binary POST download
 ```
 
@@ -7760,7 +7795,7 @@ fetch(url_or_options: String | Map, options?: Map) -> Result<Response, String>
 
 Make an HTTP request to a URL.
 
-Accepts one or two arguments: - One argument: a URL string for a simple GET request, or an options map   with full control over method, headers, body, authentication, cookies, and timeout. - Two arguments: a URL string and an options map. The URL is merged into   the options map automatically. Options map keys: url, method, headers, body, json, form, auth, cookies, timeout, redirect, follow_redirects, max_redirects. Redirect defaults to "follow". "manual" returns the actual response; "error" rejects 301/302/303/307/308 even without Location. follow_redirects:true/false aliases follow/manual; conflicting options fail before contact or cache lookup. max_redirects defaults to 5 (1..10). Follow validates and pins every protected hop without proxies. Follow/error reject URL userinfo, controls, and explicit Host. Follow also rejects HTTPS downgrades, cycles, and malformed/multiple/oversized Location; missing Location is terminal. Origins compare scheme, normalized hostname and effective port. Same-origin credentials (including Secret values) survive. Origin changes permanently strip auth/cookies and caller headers except non-Secret Accept, Accept-Language, User-Agent. Response cookies are never forwarded. Cross-origin body replay fails before contact. POST 301/302 and non-GET/HEAD 303 become GET, clearing bodies and entity headers. Follow/error use one timeout budget (default 30 seconds); zero expires before contact. Blocking system DNS and filesystem operations cannot be interrupted by this budget. Text honors Content-Type charset and BOM, replacing malformed sequences. Received bytes and decoded UTF-8 are each capped by NTNT_MAX_RESPONSE_SIZE (default 50 MiB). Explicit manual preserves legacy timeout/size behavior. HTTP 4xx/5xx remain Ok responses. Cycle identity includes normalized URL and method, allowing same-URL POST-to-GET redirects. Secret values are accepted in headers, cookies, basic-auth fields, raw bodies, JSON leaves, and form values. Every remaining Secret requires HTTPS on each hop; APP_ENV=development permits same-origin loopback HTTP redirects through the existing independent SSRF gate and direct connection. Removed values never return on A->B->A. A denied next request does not undo an earlier request that may have been processed.
+Accepts one or two arguments: - One argument: a URL string for a simple GET request, or an options map   with full control over method, headers, body, authentication, cookies, and timeout. - Two arguments: a URL string and an options map. The URL is merged into   the options map automatically. Options map keys: url, method, headers, body, body_file, json, form, auth, cookies, timeout, redirect, follow_redirects, max_redirects. Redirect defaults to "follow". "manual" returns the actual response; "error" rejects 301/302/303/307/308 even without Location. follow_redirects:true/false aliases follow/manual; conflicting options fail before contact or cache lookup. max_redirects defaults to 5 (1..10). Follow validates and pins every protected hop without proxies. Follow/error reject URL userinfo, controls, and explicit Host. Follow also rejects HTTPS downgrades, cycles, and malformed/multiple/oversized Location; missing Location is terminal. Origins compare scheme, normalized hostname and effective port. Same-origin credentials (including Secret values) survive. Origin changes permanently strip auth/cookies and caller headers except non-Secret Accept, Accept-Language, User-Agent. Response cookies are never forwarded. Cross-origin body replay fails before contact. POST 301/302 and non-GET/HEAD 303 become GET, clearing bodies and entity headers. body_file takes a regular file path and streams its bytes with Content-Length. Relative paths resolve from the calling script. Keep the file unchanged until fetch returns. Omit body, json, form, Content-Length and Transfer-Encoding. A redirect that would resend the file fails even on the same origin. Follow/error use one timeout budget (default 30 seconds); zero expires before contact. Blocking system DNS and filesystem operations cannot be interrupted by this budget. Text honors Content-Type charset and BOM, replacing malformed sequences. Received bytes and decoded UTF-8 are each capped by NTNT_MAX_RESPONSE_SIZE (default 50 MiB). Explicit manual preserves legacy timeout/size behavior. HTTP 4xx/5xx remain Ok responses. Cycle identity includes normalized URL and method, allowing same-URL POST-to-GET redirects. Secret values are accepted in headers, cookies, basic-auth fields, raw bodies, JSON leaves, and form values. Every remaining Secret requires HTTPS on each hop; APP_ENV=development permits same-origin loopback HTTP redirects through the existing independent SSRF gate and direct connection. Removed values never return on A->B->A. A denied next request does not undo an earlier request that may have been processed.
 
 **Parameters:**
 
@@ -7773,6 +7808,7 @@ Accepts one or two arguments: - One argument: a URL string for a simple GET requ
 
 ```ntnt
 fetch("https://api.example.com/data")  // => Ok({status: 200, body: "...", ...})  // Simple GET request
+fetch("https://example.com/object", map { "method": "PUT", "body_file": "whole.bin" })  // Stream a binary file with its length
 // POST with JSON body (1-arg form)
 let opts = map {
   "url": "https://api.example.com",
