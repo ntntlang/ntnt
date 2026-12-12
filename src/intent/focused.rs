@@ -55,6 +55,7 @@ impl Observation {
             NativeChildError::Cleanup(_) => {
                 Self::new("cleanup", "Native fixture or child cleanup failed")
             }
+            NativeChildError::Interrupted => Self::new("interrupted", "Native test interrupted"),
             NativeChildError::Timeout => Self::new("execution", "Native test child timed out"),
             NativeChildError::Execution(_) => {
                 Self::new("execution", "Native child could not complete")
@@ -232,7 +233,8 @@ impl LiveTestResults {
             }
             test.omit_native_data();
         }
-        if has_native {
+        if has_native || intent.has_journeys() {
+            // A focused journey must not publish unrelated native bindings.
             // A feature can also pull predicates from another component.
             self.glossary = None;
             for component in &mut self.components {

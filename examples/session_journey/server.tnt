@@ -1,0 +1,73 @@
+// Synthetic fixture only. The runner supplies a new database and loopback listener.
+import { get_env } from "std/env"
+import { connect, execute, query } from "std/db/sqlite"
+import { uuid, random_hex } from "std/crypto"
+import { enable_auth, bootstrap_local_user, verify_local_password, sign_in_session, current_user, csrf_field, verify_csrf, auth_logout } from "std/auth"
+import { html, json, text, status, redirect, parse_form, get_cookie, with_cookie } from "std/http/server"
+
+let db_path = get_env("NTNT_JOURNEY_DB") ?? ""
+if db_path == "" { unwrap(Err("Run this fixture with ntnt intent check examples/session_journey/server.intent")) }
+enable_auth([], map {
+    "session_store": "sqlite:#{db_path}",
+    "session_secret": random_hex(32),
+    "cookie_secure": false,
+    "logout_url": "/login"
+})
+unwrap(bootstrap_local_user("reader@example.test", "only-for-this-fixture"))
+let db = unwrap(connect(db_path))
+unwrap(execute(db, "CREATE TABLE messages (id TEXT PRIMARY KEY, message TEXT NOT NULL)", []))
+
+fn login_form(req) {
+    let token = random_hex(32)
+    let page = html("<form id='login' method='post' action='/login'><input type='hidden' name='_csrf' value='#{token}'><input name='email'><input type='password' name='password'></form>")
+    let challenge = with_cookie(page, "login_csrf", token, map { "http_only": true, "secure": false })
+    return with_cookie(challenge, "login_flow", "local", map { "http_only": true, "secure": false })
+}
+
+fn login(req) {
+    let form = parse_form(req)
+    let token = get_cookie(req, "login_csrf") ?? ""
+    if token == "" || token != (form["_csrf"] ?? "") || (get_cookie(req, "login_flow") ?? "") != "local" {
+        return status(403, "Invalid login form")
+    }
+    let user = verify_local_password(form["email"] ?? "", form["password"] ?? "") otherwise { return status(401, "Not signed in") }
+    return sign_in_session(redirect("/inbox"), req, map { "subject_id": user["subject_id"], "email": user["email"] })
+}
+
+fn inbox(req) {
+    if is_none(current_user(req)) { return redirect("/login") }
+    let field_html = csrf_field(req)
+    return html("<form id='compose' method='post' action='/messages'>#{field_html}<input name='message'></form>")
+}
+
+// @implements: feature.messages
+fn create_message(req) {
+    if is_none(current_user(req)) { return redirect("/login") }
+    let form = parse_form(req)
+    if !verify_csrf(req, form["_csrf"] ?? "") { return status(403, "Invalid form") }
+    let id = uuid()
+    let message = form["message"] ?? ""
+    unwrap(execute(db, "INSERT INTO messages VALUES (?, ?)", [id, message]))
+    return json(map { "id": id })
+}
+
+fn read_message(req) {
+    if is_none(current_user(req)) { return redirect("/login") }
+    let rows = unwrap(query(db, "SELECT message FROM messages WHERE id = ?", [req.params.id]))
+    if len(rows) == 0 { return status(404, "Not found") }
+    return text(rows[0]["message"])
+}
+
+fn logout(req) {
+    let form = parse_form(req)
+    if !verify_csrf(req, form["_csrf"] ?? "") { return status(403, "Invalid form") }
+    return auth_logout(req)
+}
+
+get("/login", login_form)
+post("/login", login)
+get("/inbox", inbox)
+post("/messages", create_message)
+get("/messages/{id}", read_message)
+post("/logout", logout)
+listen(0, map { "fixture": true })
