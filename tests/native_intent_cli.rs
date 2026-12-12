@@ -346,6 +346,20 @@ fn native_failure_does_not_publish_bindings_or_runtime_data() {
 }
 
 #[test]
+fn native_type_mismatch_identifies_the_rejected_predicate() {
+    let output = check(
+        "fn sample() { return 42 }",
+        "result is 42\n    → body contains \"ok\"",
+        true,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let failure = &report["native_failures"][0];
+    assert_eq!(failure["kind"], "predicate", "{report}");
+    assert_eq!(failure["step"], 2, "{report}");
+}
+
+#[test]
 fn component_and_legacy_native_reports_omit_private_data() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -381,6 +395,13 @@ fn component_and_legacy_native_reports_omit_private_data() {
         for arg in ["--json", "-vv"] {
             let output = run_suite(&suite, &[arg]);
             assert_eq!(output.status.code(), Some(1));
+            if legacy {
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    text.contains("Native result did not satisfy the predicate"),
+                    "{text}"
+                );
+            }
             if arg == "--json" {
                 let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                 assert!(

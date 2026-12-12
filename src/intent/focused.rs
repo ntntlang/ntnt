@@ -194,15 +194,11 @@ impl LiveTestResults {
     // The legacy verbose and JSON views also contain expanded rows, raw call
     // bindings and assertion messages. Sanitize the shared CLI result once.
     pub(super) fn omit_native_data(&mut self, intent: &IntentFile) {
-        let mut has_native = false;
-        for feature in &mut self.features {
-            for test in &mut feature.tests {
-                if test.method == "FUNCTION_CALL" {
-                    has_native = true;
-                    test.omit_native_data();
-                }
-            }
-        }
+        let mut has_native = self
+            .features
+            .iter()
+            .flat_map(|f| &f.tests)
+            .any(|test| test.method == "FUNCTION_CALL");
         for scenario in self
             .features
             .iter_mut()
@@ -247,7 +243,7 @@ impl LiveTestResults {
 }
 
 impl LiveTestResult {
-    fn omit_native_data(&mut self) {
+    pub(super) fn omit_native_data(&mut self) {
         self.path = "native".into();
         for assertion in self.assertions.iter_mut().chain(&mut self.preconditions) {
             if !(assertion.passed && assertion.assertion_text == "native assertions pass") {

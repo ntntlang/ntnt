@@ -4536,10 +4536,13 @@ fn run_function_call_test(
                 | Assertion::PropertyIdempotent
         ) && !matches!(result, NativeValue::String(_))
         {
-            return make_error(Observation::new(
-                "predicate",
-                "This native predicate requires a String result",
-            ));
+            return make_error(Observation {
+                step: Some(index + 1),
+                ..Observation::new(
+                    "predicate",
+                    "This native predicate requires a String result",
+                )
+            });
         }
         let (passed, actual, message) = match assertion {
             Assertion::BodyContains(expected) => {
@@ -5667,14 +5670,26 @@ pub fn run_tests_with_native_runner(
                 });
             }
 
-            test_results.push(LiveTestResult {
+            let mut legacy = LiveTestResult {
                 method: test.method.clone(),
                 path: test.path.clone(),
                 passed: test_passed,
                 assertions: assertion_results,
                 preconditions: vec![],
                 scenario_name: test.scenario_name.clone(),
-            });
+            };
+            if native_exe.is_some() && test.method == "FUNCTION_CALL" {
+                legacy.omit_native_data();
+                // Legacy blocks have no selectable scenario. Keep only the static
+                // observation reason, never the original assertion message.
+                if let (Some(failure), Some(first)) = (
+                    result.native_failure,
+                    legacy.assertions.iter_mut().find(|a| !a.passed),
+                ) {
+                    first.message = Some(failure.reason.into());
+                }
+            }
+            test_results.push(legacy);
         }
 
         feature_passed &= (!test_results.is_empty() || !scenario_results.is_empty())
