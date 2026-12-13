@@ -1138,6 +1138,12 @@ fn read_bytes(path: &str, options: Option<&Value>) -> io::Result<Vec<u8>> {
     let length = length.ok_or_else(|| io::Error::other("read_bytes() range requires length"))?;
     let (mut file, size) = open_regular(path)?;
     let mut bytes = Vec::new();
+    // Windows may accept a very large seek but fail the subsequent read
+    // with ERROR_INVALID_PARAMETER rather than signaling EOF.
+    #[cfg(windows)]
+    if offset >= size {
+        return Ok(bytes);
+    }
     if length > 0 {
         // Virtual files may report zero length. Try the read; some filesystems
         // reject seeks beyond their maximum offset rather than returning EOF.

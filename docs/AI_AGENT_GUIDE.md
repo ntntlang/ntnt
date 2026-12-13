@@ -3820,8 +3820,9 @@ operations stream the file. In a task, `sha256_file`, `fetch` with `body_file`,
 `copy` with options and ranged `read_bytes` inherit the spawning script's directory.
 Older task calls such as two-argument `copy` and whole-file `read_bytes` keep their
 working-directory semantics. Use absolute paths when combining both styles in a task.
-Imports keep their own rules. Keep files unchanged
-while hashing: the hash checks for cancellation and a one-hour timeout between reads.
+Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
+one-hour caller deadline and supports task cancellation. A blocked OS call can
+outlive the caller and occupies one of 32 reader slots until it returns.
 
 Keep the file unchanged while `fetch` sends it. NTNT sets `Content-Length`.
 Omit `Transfer-Encoding` and the other body options (`body`, `json`, `form`).
