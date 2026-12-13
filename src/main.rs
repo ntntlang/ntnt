@@ -1511,7 +1511,10 @@ fn run_file_with_workers(
     let source = source_file.text();
     let mut interpreter = Interpreter::new();
     if let Some(path) = intent_ready {
-        interpreter.set_intent_port_report(fs::File::create_new(path)?);
+        let report = fs::File::create_new(&path).map_err(|e| {
+            anyhow::anyhow!("Cannot create Intent port report {}: {e}", path.display())
+        })?;
+        interpreter.set_intent_port_report(report);
     }
 
     // Set the current file path for imports and hot-reload
