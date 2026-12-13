@@ -4054,7 +4054,7 @@ The built-in rate limiter runs first. Middleware and the handler run after the f
 
 In a route file, export `body` or `max_body` for every method, or use a suffix like `body_put` and `max_body_put` for one method. Method settings take precedence independently. Only `"file"` enables file storage. Other values of `body` and `body_put` remain application data. Check suffix spelling because unknown methods such as `max_body_pots` are ordinary exports too. A recognized `max_body` setting must be valid. Inline option maps reject invalid `body` and `max_body` values.
 
-In development, worker 0 checks for route changes before reading an upload and runs its middleware and handler. If the route or its body policy changes during the upload, you may get a 503 and need to retry. Restart production listeners after changes.
+In development, worker 0 normally checks for route changes before reading an upload and runs its middleware and handler. While it runs application code, other workers can serve concurrent requests using the published policy, including a POST back to the same listener. A stale worker refuses the upload with 503. If the route or its body policy changes during the upload, you may get a 503 and need to retry. Restart production listeners after changes.
 
 ```ntnt
 // routes/check.tnt

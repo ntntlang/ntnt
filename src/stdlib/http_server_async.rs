@@ -1287,32 +1287,16 @@ pub(super) fn cache_control_for(file_path: &str) -> &'static str {
     }
 }
 
-// Empty requests to ordinary routes can run on any worker. File uploads,
-// including zero-byte uploads, need their policy before body conversion.
-#[derive(Clone, Copy)]
-struct RefreshBeforeBody;
-
-fn reload_at_dispatch(req: &Request<Body>) -> bool {
-    req.extensions().get::<RefreshBeforeBody>().is_none()
-}
-
-async fn needs_body_refresh(
+// Empty reads and WebSocket upgrades stay on the shared queue unless the
+// published route needs a file. Even empty writes can create a body file.
+fn needs_body_refresh(
     empty: bool,
     method: &axum::http::Method,
-    path: &str,
-    routes: &AsyncServerState,
+    route: Option<&RouteMatch>,
 ) -> bool {
-    if !empty {
-        return true;
-    }
-    if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
-        return false;
-    }
-    // A newly added upload route isn't in the published registry yet.
-    routes
-        .find_route_with_rate(method.as_str(), path)
-        .await
-        .is_none_or(|route| route.body.file)
+    !empty
+        || !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        || route.is_some_and(|r| r.body.file)
 }
 
 /// Dispatch a dynamic route or a development miss.
@@ -1334,7 +1318,11 @@ async fn dispatch_dynamic(
     let prepared = (!state.is_production).then(|| PreparedRoute {
         id,
         body,
-        reload_at_dispatch: reload_at_dispatch(&req),
+        refresh: req
+            .extensions()
+            .get::<super::http_bridge::RouteRefresh>()
+            .copied()
+            .unwrap_or_default(),
     });
     let request = axum_to_bridge_request(req, params, peer_addr, body);
     let mut response = match request.await {
@@ -1522,93 +1510,114 @@ pub(crate) async fn dispatch_request(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    // Development reloads can add a route or change an existing upload's
-    // policy. Wait for the interpreter to publish both before reading any body.
     use axum::body::HttpBody as _;
     let mut req = req;
-    if !state.is_production
-        && needs_body_refresh(req.body().is_end_stream(), &method, &path, &state.routes).await
-    {
-        req.extensions_mut().insert(RefreshBeforeBody);
-        if let Err(e) = state
+    let mut route_match = state
+        .routes
+        .find_route_with_rate(method.as_str(), &path)
+        .await;
+    let mut refresh = !state.is_production
+        && needs_body_refresh(req.body().is_end_stream(), &method, route_match.as_ref());
+    let mut rate_headers = None;
+    // Check the published bucket before scheduling interpreter work. Rematch
+    // after reload, but never debit an unchanged bucket twice.
+    loop {
+        if let (Some(matched), Some(limiter)) = (route_match.as_ref(), state.interpreter.limiter())
+        {
+            if crate::stdlib::client_ip::no_trusted_proxies()
+                && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
+            {
+                crate::stdlib::client_ip::warn_private_peer_once(peer_addr.ip());
+            }
+            let client = crate::stdlib::client_ip::config().resolve(peer_addr.ip(), |name| {
+                req.headers()
+                    .get_all(name)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect()
+            });
+            let route = matched.rate.map(|r| (&*matched.route_id, r));
+            if let Some(decision) = limiter.check_route(method.as_str(), &path, client, route) {
+                if !decision.allowed {
+                    if decision.first_trip {
+                        eprintln!(
+                            "[WARN] rate_limit: {} {} limited for client {} (retry after {}s)",
+                            method, path, client, decision.retry_after_secs
+                        );
+                    }
+                    let accept_json = req
+                        .headers()
+                        .get("accept")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.contains("application/json"))
+                        .unwrap_or(false);
+                    let mut response = too_many_requests_response(&decision, accept_json, csp_ref);
+                    if method == axum::http::Method::HEAD {
+                        *response.body_mut() = Body::empty();
+                    }
+                    return response;
+                }
+                if limiter.config.headers_on_allowed {
+                    rate_headers = Some(decision);
+                }
+            }
+        }
+        if !refresh {
+            break;
+        }
+        refresh = false;
+        let dynamic = match state
             .interpreter
             .refresh_routes(method.as_str(), &path)
             .await
         {
-            return error_response(
-                500,
-                &e.to_string(),
-                method.as_str(),
-                &path,
-                "",
-                false,
-                csp_ref,
-            );
+            Ok(Some(mode)) => mode,
+            Ok(None) => {
+                let message = "Application setup failed during hot reload. Check the server log and fix the source.";
+                return error_response(503, message, method.as_str(), &path, "", false, csp_ref);
+            }
+            Err(e) => {
+                return error_response(
+                    500,
+                    &e.to_string(),
+                    method.as_str(),
+                    &path,
+                    "",
+                    false,
+                    csp_ref,
+                )
+            }
+        };
+        req.extensions_mut().insert(dynamic);
+        let previous = route_match;
+        route_match = state
+            .routes
+            .find_route_with_rate(method.as_str(), &path)
+            .await;
+        let Some(current) = &route_match else { break };
+        if let Some(prior) = previous {
+            if prior.rate == current.rate
+                && (current.rate.is_none() || prior.route_id == current.route_id)
+            {
+                break;
+            }
+            if prior.route_id == current.route_id && state.interpreter.limiter().is_some() {
+                return error_response(
+                    503,
+                    "Route rate changed. Retry the request.",
+                    method.as_str(),
+                    &path,
+                    "",
+                    false,
+                    csp_ref,
+                );
+            }
         }
+        rate_headers = None;
     }
-
-    // First, check for dynamic route match
-    let route_match = state
-        .routes
-        .find_route_with_rate(method.as_str(), &path)
-        .await;
-
     match route_match {
         Some(matched) => {
-            // Built-in rate limit (#294): off unless NTNT_RATE_LIMIT=on. Runs
-            // before the body is read or middleware and handlers run.
-            if let Some(limiter) = state.interpreter.limiter() {
-                if crate::stdlib::client_ip::no_trusted_proxies()
-                    && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
-                {
-                    crate::stdlib::client_ip::warn_private_peer_once(peer_addr.ip());
-                }
-                let client = crate::stdlib::client_ip::config().resolve(peer_addr.ip(), |name| {
-                    req.headers()
-                        .get_all(name)
-                        .iter()
-                        .filter_map(|v| v.to_str().ok())
-                        .collect()
-                });
-                let route = matched.rate.map(|r| (&*matched.route_id, r));
-                if let Some(decision) = limiter.check_route(method.as_str(), &path, client, route) {
-                    if !decision.allowed {
-                        if decision.first_trip {
-                            eprintln!(
-                                "[WARN] rate_limit: {} {} limited for client {} (retry after {}s)",
-                                method, path, client, decision.retry_after_secs
-                            );
-                        }
-                        let accept_json = req
-                            .headers()
-                            .get("accept")
-                            .and_then(|v| v.to_str().ok())
-                            .map(|v| v.contains("application/json"))
-                            .unwrap_or(false);
-                        let mut response =
-                            too_many_requests_response(&decision, accept_json, csp_ref);
-                        if method == axum::http::Method::HEAD {
-                            *response.body_mut() = Body::empty();
-                        }
-                        return response;
-                    }
-                    if limiter.config.headers_on_allowed {
-                        let mut response = dispatch_dynamic(
-                            &state,
-                            req,
-                            Some(matched),
-                            peer_addr,
-                            &method,
-                            &path,
-                            csp_ref,
-                        )
-                        .await;
-                        add_rate_headers(&mut response, &decision);
-                        return response;
-                    }
-                }
-            }
-            dispatch_dynamic(
+            let mut response = dispatch_dynamic(
                 &state,
                 req,
                 Some(matched),
@@ -1617,7 +1626,11 @@ pub(crate) async fn dispatch_request(
                 &path,
                 csp_ref,
             )
-            .await
+            .await;
+            if let Some(decision) = rate_headers {
+                add_rate_headers(&mut response, &decision);
+            }
+            response
         }
         None => {
             // No dynamic route - check static files (GET and HEAD)

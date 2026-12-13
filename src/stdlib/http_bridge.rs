@@ -34,6 +34,7 @@
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -272,10 +273,18 @@ pub struct HandlerRequest {
     pub reply_tx: oneshot::Sender<BridgeResponse>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RouteRefresh {
+    #[default]
+    AtDispatch,
+    BeforeBody,
+    Published,
+}
+
 /// The route whose policy was used to read a development request. Another
 /// request may have reloaded the server while this one's body was streaming.
 pub(crate) struct PreparedRoute {
-    pub reload_at_dispatch: bool,
+    pub refresh: RouteRefresh,
     pub id: Option<Arc<str>>,
     pub body: super::http_server::RouteBody,
 }
@@ -284,7 +293,7 @@ pub(crate) enum WorkerRequest {
     Refresh {
         method: String,
         path: String,
-        ready: oneshot::Sender<()>,
+        ready: oneshot::Sender<bool>,
     },
     Handle(Box<HandlerRequest>, Option<PreparedRoute>),
 }
@@ -295,6 +304,7 @@ enum Channel {
     Workers {
         shared: flume::Sender<WorkerRequest>,
         primary: flume::Sender<WorkerRequest>,
+        serving: Arc<AtomicBool>,
     },
 }
 
@@ -323,6 +333,7 @@ impl InterpreterHandle {
     pub(crate) fn for_workers(
         shared: flume::Sender<WorkerRequest>,
         primary: Option<flume::Sender<WorkerRequest>>,
+        serving: Arc<AtomicBool>,
         test: bool,
     ) -> Result<Self> {
         let budget = if test {
@@ -333,6 +344,7 @@ impl InterpreterHandle {
         Ok(Self {
             tx: Channel::Workers {
                 primary: primary.unwrap_or_else(|| shared.clone()),
+                serving,
                 shared,
             },
             budget,
@@ -340,10 +352,23 @@ impl InterpreterHandle {
     }
 
     /// No HTTP request is sent until routing and body conversion are complete.
-    pub(crate) async fn refresh_routes(&self, method: &str, path: &str) -> Result<()> {
-        let Channel::Workers { primary, .. } = &self.tx else {
-            return Ok(());
+    pub(crate) async fn refresh_routes(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Result<Option<RouteRefresh>> {
+        let Channel::Workers {
+            primary, serving, ..
+        } = &self.tx
+        else {
+            return Ok(Some(RouteRefresh::BeforeBody));
         };
+        // A handler can be waiting for a POST to this same listener. While
+        // worker 0 runs application code, use its last published policy;
+        // the receiving worker still verifies the route and limit at dispatch.
+        if serving.load(Ordering::Acquire) {
+            return Ok(Some(RouteRefresh::Published));
+        }
         let (ready, wait) = oneshot::channel();
         primary
             .send_async(WorkerRequest::Refresh {
@@ -354,6 +379,7 @@ impl InterpreterHandle {
             .await
             .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
         wait.await
+            .map(|usable| usable.then_some(RouteRefresh::BeforeBody))
             .map_err(|_| IntentError::runtime_error("Interpreter did not respond"))
     }
 
@@ -382,10 +408,15 @@ impl InterpreterHandle {
 
         match &self.tx {
             Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),
-            Channel::Workers { shared, primary } => {
-                // Only worker 0 can reload. Dispatch on the same interpreter
-                // that refreshed the policy before the upload was read.
-                let tx = if route.as_ref().is_some_and(|r| !r.reload_at_dispatch) {
+            Channel::Workers {
+                shared, primary, ..
+            } => {
+                // Keep the routing decision made before body intake even
+                // if worker 0 became busy while the upload streamed.
+                let tx = if route
+                    .as_ref()
+                    .is_some_and(|r| r.refresh == RouteRefresh::BeforeBody)
+                {
                     primary
                 } else {
                     shared

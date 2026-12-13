@@ -108,14 +108,61 @@ fn route_reload_records_changed_input_despite_temporary_import_tracking() {
     execute(&mut interpreter, &main);
     interpreter.source_snapshot().unwrap();
     edit(&route, "fn get(req) { 2 }");
-    let (handler, _, _) = interpreter
+    let read_mtime = std::fs::metadata(&route).unwrap().modified().unwrap();
+    let (handler, imports, _) = interpreter
         .reload_route_handler(route.to_str().unwrap(), "GET")
         .unwrap();
+    edit(&route, "fn get(req) { 3 }");
+    interpreter.server_state.hot_reload = true;
+    interpreter
+        .server_state
+        .update_route_handler_at(0, handler.clone(), imports, Some(read_mtime));
+    assert!(interpreter.server_state.needs_reload(0));
     let value = interpreter
         .call_function(handler, vec![Value::Map(HashMap::new())])
         .unwrap();
     assert!(matches!(value, Value::Int(2)));
     assert_mixed(&interpreter, "index.tnt");
+}
+
+#[tokio::test]
+async fn incomplete_reload_refuses_upload_before_polling_body() {
+    use crate::stdlib::http_bridge::InterpreterHandle;
+    use crate::stdlib::http_server_async::{dispatch_request, AppState, AsyncServerState};
+    use axum::{
+        body::Body,
+        extract::{ConnectInfo, State},
+        http::Request,
+    };
+    use std::sync::Arc;
+    let routes = Arc::new(AsyncServerState::new());
+    let (tx, rx) = flume::bounded(1);
+    let state = AppState {
+        interpreter: Arc::new(
+            InterpreterHandle::for_workers(tx, None, Default::default(), true).unwrap(),
+        ),
+        routes: routes.clone(),
+        is_production: false,
+        csp_header: None,
+    };
+    let mut interpreter = Interpreter::new();
+    interpreter.main_source_reload_incomplete = true;
+    let body = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<std::result::Result<String, std::io::Error>>> {
+            panic!("read body after failed replay")
+        },
+    ));
+    let request = dispatch_request(
+        ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+        State(state),
+        Request::post("/upload").body(body).unwrap(),
+    );
+    let worker = async {
+        let work = rx.recv_async().await.unwrap();
+        interpreter.handle_http_work(work, Some(&routes), None);
+    };
+    let (result, ()) = tokio::join!(request, worker);
+    assert_eq!(result.status(), 503);
 }
 
 #[tokio::test]
@@ -154,29 +201,38 @@ async fn upload_cannot_cross_a_body_policy_reload() {
     let (shared, shared_rx) = flume::bounded(4);
     let (primary, rx) = flume::bounded(4);
     let state = AppState {
-        interpreter: Arc::new(InterpreterHandle::for_workers(shared, Some(primary), true).unwrap()),
+        interpreter: Arc::new(
+            InterpreterHandle::for_workers(shared, Some(primary), Default::default(), true)
+                .unwrap(),
+        ),
         routes: routes.clone(),
         is_production: false,
         csp_header: None,
     };
     let worker = async {
         while let Ok(work) = rx.recv_async().await {
-            interpreter.handle_http_work(work, Some(&routes));
+            interpreter.handle_http_work(work, Some(&routes), None);
         }
     };
     // Force the stale interpreter to win every race for the shared queue.
     let secondary = async {
-        for method in ["POST", "GET"] {
-            let work = shared_rx.recv_async().await.unwrap();
-            assert!(matches!(&work,WorkerRequest::Handle(req,_) if req.request.method==method));
-            stale.handle_http_work(work, None);
-        }
+        let work = shared_rx.recv_async().await.unwrap();
+        assert!(matches!(&work,WorkerRequest::Handle(req,_) if req.request.method=="GET"));
+        stale.handle_http_work(work, None, None);
         assert!(
             shared_rx.recv_async().await.is_err(),
             "unexpected shared work"
         );
     };
     let requests = async move {
+        let index = dir.join("index.tnt");
+        edit(
+            &index,
+            r#"
+export let body_post="file"
+export fn post(req) {return text(str(req.body_file["size"]))}
+export fn get(req) {return text("ready")}"#,
+        );
         let response = dispatch_request(
             ConnectInfo("127.0.0.1:1234".parse().unwrap()),
             State(state.clone()),
@@ -184,6 +240,12 @@ async fn upload_cannot_cross_a_body_policy_reload() {
         )
         .await;
         assert_eq!(response.status(), 200);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap(),
+            "0"
+        );
         // Create a route after startup. A new directory guarantees detection
         // even if the parent directory's timestamp has coarse resolution.
         fs::create_dir(dir.join("parts")).unwrap();
@@ -243,6 +305,35 @@ export fn post(req) { return text(req.body) }
         };
         let (response, ()) = tokio::join!(upload, change);
         assert_eq!(response.status(), 503);
+
+        let read_file = dir.join("download.tnt");
+        fs::create_dir(dir.join("another")).unwrap();
+        let source = r#"export let body_get="file"
+        export fn get(req){return text(str(req.body_file["size"]))}"#;
+        fs::write(&read_file, source).unwrap();
+        let _ = post(Body::empty()).await;
+        for verb in ["HEAD", "GET"] {
+            edit(&read_file, source);
+            let response = dispatch_request(
+                ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                State(state.clone()),
+                Request::builder()
+                    .method(verb)
+                    .uri("/download")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            if verb == "GET" {
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 64)
+                        .await
+                        .unwrap(),
+                    "0"
+                );
+            }
+        }
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         tokio::join!(worker, requests, secondary);
