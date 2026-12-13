@@ -112,20 +112,49 @@ fn failed_capture_and_bad_csrf_stop_the_journey() {
 
 #[test]
 fn fresh_client_and_next_case_do_not_inherit_login_or_sqlite() {
-    // Keep the first client logged in. CREATE TABLE (without IF NOT EXISTS)
-    // would fail on the second launch if the database were shared.
-    let suite = format!(
-        "{}  Journey: New sessions{}",
-        SUITE.split_once("    POST /logout").unwrap().0,
-        SUITE.split_once("  Journey: New sessions").unwrap().1
-    );
-    let data = report(fixture(APP, &suite, &["--json"]), true);
+    // Exercise session persistence without paying for password provisioning on
+    // each launch. Reusing the DB fails CREATE TABLE; reusing the jar sends
+    // the first session's cookie even if a fresh store would reject it.
+    let app = r#"
+import { get_env } from "std/env"
+import { connect, execute } from "std/db/sqlite"
+import { enable_auth, sign_in_session, current_user } from "std/auth"
+import { get_cookie, text, status } from "std/http/server"
+let path = unwrap(get_env("NTNT_JOURNEY_DB"))
+let db = unwrap(connect(path))
+unwrap(execute(db, "CREATE TABLE fixture (id INTEGER PRIMARY KEY)", []))
+enable_auth([], map {
+    "session_store": "sqlite:#{path}",
+    "session_secret": "synthetic-session-isolation-test-key",
+    "cookie_secure": false
+})
+post("/start", fn(req) {
+    return sign_in_session(text("started"), req, map { "subject_id": "reader", "email": "reader@example.test" })
+})
+get("/session", fn(req) {
+    if is_none(get_cookie(req, "ntnt_session")) { return status(401, "no cookie") }
+    if is_none(current_user(req)) { return status(403, "stale cookie") }
+    return text("signed in")
+})
+listen(0)
+"#;
+    let suite = r#"Feature: Isolation
+  Journey: Keep the default client signed in
+    POST /start
+      → status 200
+    GET /session
+      → status 200
+    GET /session as visitor
+      → status 401
+    GET /session
+      → status 200
+  Journey: A fresh app and client
+    GET /session
+      → status 401
+"#;
+    let data = report(fixture(app, suite, &["--json"]), true);
     assert_eq!(data["summary"]["passing_scenarios"], 2);
-    assert_eq!(journey(&data)["steps"][3]["status"], 302);
-    assert_eq!(
-        data["features"][0]["scenarios"][1]["journey"]["steps"][0]["status"],
-        302
-    );
+    assert_eq!(data["passed_assertions"], 5);
 }
 
 #[test]
@@ -292,8 +321,20 @@ listen(0)"#;
 
 #[test]
 fn repeated_cookie_fields_are_checked_individually() {
-    let plan=ONE.replace("GET /","GET /login")+" → header \"Set-Cookie\" contains \"login_csrf=\"\n → header \"set-cookie\" contains \"login_flow=\"\n";
-    let data = report(fixture(APP, &plan, &["--json"]), true);
+    let app = r#"
+import { text, with_cookie } from "std/http/server"
+get("/", fn(req) {
+    let page = with_cookie(text("ready"), "login_csrf", "one")
+    return with_cookie(page, "login_flow", "two")
+})
+listen(0)
+"#;
+    let plan = format!(
+        r#"{ONE}      → header "Set-Cookie" contains "login_csrf="
+      → header "set-cookie" contains "login_flow="
+"#
+    );
+    let data = report(fixture(app, &plan, &["--json"]), true);
     assert_eq!(data["passed_assertions"], 3);
 }
 

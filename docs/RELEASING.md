@@ -37,6 +37,24 @@ When release preparation changes `docs/AI_AGENT_GUIDE.md`, rebuild the binary an
 Check the generated `.agents/skills/ntnt/SKILL.md` for the new guidance: the CLI
 embeds the guide, so validating the Markdown alone does not test what agents receive.
 
+## Check the release binary against an application
+
+Before tagging, run the optimized candidate from the repository root against
+both the whole session fixture and one named case:
+
+```sh
+target/release/ntnt intent check examples/session_journey/server.intent --json
+target/release/ntnt intent check examples/session_journey/server.intent --case "Send a message"
+```
+
+Check the exit status, overall `passed` in JSON and nonzero assertion counts.
+The named case must read the message back, not just accept the POST. The CLI
+owns the disposable SQLite path. Do not supply a deployed app’s configuration.
+For HTTP or storage changes, also run a representative app in an isolated copy
+with fresh data on both the previous published binary and the candidate. Record
+intentional differences in the upgrade guidance. Do not replace a running
+service as part of the release check.
+
 ## Unix installer
 
 `install.sh` downloads release binaries for Linux x86-64, Linux ARMv7 hard-float
@@ -169,7 +187,7 @@ Requires Python 3.11+ and PyYAML 6.0.3 (install in a virtualenv if needed):
 
 ```sh
 python3 -m unittest discover -s tests/release -v
-bash -n install.sh scripts/release/*.sh
+(for script in install.sh scripts/release/*.sh; do bash -n "$script" || exit 1; done)
 ```
 
 These use mock download/uname commands and temporary homes, local fixture
