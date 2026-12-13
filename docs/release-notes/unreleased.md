@@ -1,5 +1,7 @@
 # Unreleased
 
+Return `send_file(path, options?)` from a handler to stream a file from disk with single byte ranges, HEAD, Last-Modified and weak ETag revalidation on Unix. Downloads default to private caching and are never gzipped. File errors use `private, no-store` (#526).
+
 HTTP routes can set their own `max_body` and stream binary requests to a private temporary file with `body: "file"`. Read the path, byte count and SHA-256 from `req.body_file` and use `rename()` to keep the upload (#526).
 
 `ntnt test` now exercises the same HTTP stack as `ntnt run`, with one interpreter worker and a loopback listener. In `ntnt test`, oversized requests now return 413 instead of a generic 500, and an unhandled `requires` failure returns 500 rather than 400. Both match the existing live server. Tests now use explicit static paths such as `/assets/index.html` instead of assuming a directory index, and `req.id` is server-generated; read the inbound `x-request-id` from `req.headers`. Rate limiting applies when enabled. Buffered requests decode HTTP framing and fail on truncated responses. Live streams and upgrades still require `ntnt run`. Rust embedders using the removed `tiny_http` adapters should use the async bridge or the test harness (#304).

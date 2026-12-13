@@ -181,6 +181,8 @@ pub struct BridgeResponse {
     /// WebSocket accepted by this response. Only a description: the async
     /// side upgrades the connection if this response is sent and succeeds.
     pub ws: Option<crate::stdlib::websocket::WsSpec>,
+    /// A path and validated response options. Only the async sender opens it.
+    pub file: Option<Arc<super::http_server::FileSpec>>,
 }
 
 impl BridgeResponse {
@@ -233,6 +235,10 @@ impl BridgeResponse {
                     body,
                     sse: crate::stdlib::realtime::spec_from_response(map),
                     ws,
+                    file: match map.get("_send_file") {
+                        Some(Value::FileResponse(spec)) => Some(Arc::clone(spec)),
+                        _ => None,
+                    },
                 }
             }
             _ => BridgeResponse {
@@ -241,6 +247,7 @@ impl BridgeResponse {
                 body: "Handler did not return a valid response".to_string(),
                 sse: None,
                 ws: None,
+                file: None,
             },
         }
     }
@@ -256,6 +263,7 @@ impl BridgeResponse {
             body: message.to_string(),
             sse: None,
             ws: None,
+            file: None,
         }
     }
 
@@ -668,6 +676,7 @@ mod tests {
                     body: format!("Echo: {}", req.request.path),
                     sse: None,
                     ws: None,
+                    file: None,
                 };
                 let _ = req.reply_tx.send(response);
             }

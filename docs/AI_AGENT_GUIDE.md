@@ -1020,6 +1020,7 @@ All response builders are imported from `std/http/server`:
 | `json(data, status?)` | JSON response (default 200) | `json(map { "ok": true })` |
 | `html(content, status?)` | HTML response | `html("<h1>Hello</h1>")` |
 | `text(content, status?)` | Plain text response | `text("OK")` |
+| `send_file(path, options?)` | Stream a file from disk | `send_file("files/archive.zip")` |
 | `redirect(url, status?)` | Redirect (default 302) | `redirect("/login")` |
 | `status(code, body)` | Custom status with body | `status(404, "Not found")` |
 | `not_found(body?)` | 404 response | `not_found("Page not found")` |
@@ -1040,6 +1041,32 @@ fn custom_handler(req) {
     )
 }
 ```
+
+### Serving a file from a handler
+
+Use `send_file` when a route needs to choose a file or check access before serving it. Choose a trusted path on the server. Passing a request parameter directly to `send_file` can expose files outside the intended directory.
+
+```ntnt
+import { send_file } from "std/http/server"
+
+get("/report", fn(req: Request) {
+    return send_file("reports/latest.pdf", map {
+        "content_type": "application/pdf",
+        "download_name": "Résumé.pdf",
+        "max_age": 60
+    })
+})
+```
+
+Paths resolve relative to the server script, just like `std/fs`. Absolute paths also work. The handler returns a description. Both `ntnt run` and `ntnt test` open the file when sending the response, so a file removed before then gets a 404.
+
+The default type is `application/octet-stream`. Set `download_name` to a filename without directory separators or control characters to request an attachment. The server sends a UTF-8 filename and an ASCII fallback. Caching defaults to `private, no-cache`. Set `max_age` to a non-negative integer to allow private caching for that many seconds.
+
+Every file type supports a single GET byte range (206, or 416 past the end). HEAD returns the full length without a body. The server sends `X-Content-Type-Options: nosniff` and never gzips a file response. File errors, including 404 and 416, use `private, no-store` even with a public `response_headers` default.
+
+On Unix, clients can revalidate with `If-None-Match` using a weak ETag derived from the open file's device, inode, change time, size and modification time. Publish updates by renaming a new file over the old one. In-place edits can escape detection if all those values stay the same. The server omits the ETag when file identity or change time is unavailable, including on non-Unix platforms.
+
+`Last-Modified` reports the file timestamp when available. A handler can serve different files at the same URL, so `send_file` does not return 304 on `If-Modified-Since` alone. A weak ETag cannot verify byte-for-byte identity. A GET with `Range` and `If-Range` falls back to the full file.
 
 ### HTTP Client (`std/http`)
 

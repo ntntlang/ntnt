@@ -4966,6 +4966,10 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             ], Type::Any, variadic);
         }
         "std/http/server" => {
+            sig!("send_file", ["path" => Type::String, "options" => Type::Map {
+                key_type: Box::new(Type::String),
+                value_type: Box::new(Type::Any),
+            }], Type::Named("Response".to_string()), required(1));
             sig!("json", ["data" => Type::Any], Type::Named("Response".to_string()), variadic);
             sig!("html", ["content" => Type::String], Type::Named("Response".to_string()), variadic);
             sig!("text", ["content" => Type::String], Type::Named("Response".to_string()));

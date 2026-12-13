@@ -16,6 +16,7 @@
 //!
 //! - High-concurrency via Tokio async runtime
 //! - Static file serving with caching headers
+//! - Handler-selected file downloads with byte ranges and no compression
 //! - Request timeouts
 //! - Gzip compression
 //! - Graceful shutdown
@@ -55,7 +56,7 @@ use tower_http::{
 };
 
 use super::http_server::{
-    get_default_security_headers, get_mime_type, CorsConfig, CspConfig, RouteBody,
+    get_default_security_headers, get_mime_type, CorsConfig, CspConfig, FileSpec, RouteBody,
 };
 
 /// Explicit CSP, like a handler header, takes precedence over listener defaults.
@@ -96,7 +97,7 @@ fn apply_runtime_defaults(response: &mut Response<Body>) {
     }
 
     // Cache-Control for dynamic responses (independent of security headers toggle)
-    // Static files set their own Cache-Control in serve_static_file().
+    // File responses set their own Cache-Control in serve_file().
     let headers = response.headers_mut();
     if !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(
@@ -814,10 +815,10 @@ async fn axum_to_bridge_request(
 }
 
 /// Convert BridgeResponse to Axum response
-fn bridge_to_axum_response(
+async fn bridge_to_axum_response(
     resp: BridgeResponse,
     csp_header: Option<(&str, &str)>,
-    is_head: bool,
+    request: &FileRequest,
     upgrade: Option<PendingUpgrade>,
 ) -> Response<Body> {
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -833,9 +834,48 @@ fn bridge_to_axum_response(
         // The stream opens only for a successful, final, non-HEAD response.
         // Denials, redirects and errors from middleware/handlers carry no
         // stream description, so they never subscribe.
-        if status.is_success() && !is_head {
+        if status.is_success() && !request.is_head {
             return sse_to_axum_response(spec, resp.headers, status, csp_header);
         }
+    }
+    if let Some(spec) = resp.file.as_deref().filter(|_| status == StatusCode::OK) {
+        let mut response = serve_file(FileSource::Handler(spec), request).await;
+        // Even text downloads must retain their exact byte representation.
+        response.extensions_mut().insert(Uncompressed::Download);
+        let headers = response.headers_mut();
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            header::HeaderValue::from_static("nosniff"),
+        );
+        for (key, value) in resp.headers {
+            let Ok(name) = header::HeaderName::try_from(key) else {
+                continue;
+            };
+            // Preserve cookies and middleware headers, never stale framing or
+            // representation metadata (including on a 304, 404 or 416).
+            if matches!(
+                name.as_str(),
+                "content-type"
+                    | "content-length"
+                    | "content-range"
+                    | "content-encoding"
+                    | "content-disposition"
+                    | "transfer-encoding"
+                    | "accept-ranges"
+                    | "etag"
+                    | "last-modified"
+                    | "cache-control"
+                    | "x-content-type-options"
+                    | "server"
+            ) {
+                continue;
+            }
+            if let Ok(value) = header::HeaderValue::from_str(&value) {
+                headers.append(name, value);
+            }
+        }
+        apply_csp(&mut response, csp_header);
+        return response;
     }
 
     let mut response = Response::builder().status(status);
@@ -908,9 +948,12 @@ const WS_FIXED_HEADERS: [&str; 9] = [
     "transfer-encoding",
 ];
 
-/// Keep finite WebSocket refusals uncompressed so their byte length survives.
+/// Preserve the exact bytes and framing of downloads and WebSocket refusals.
 #[derive(Clone, Copy)]
-struct FixedWsRefusal;
+enum Uncompressed {
+    Download,
+    WsRefusal,
+}
 
 /// A refused handshake: plain text, no upgrade, no connection opened.
 fn ws_refusal(
@@ -930,7 +973,7 @@ fn ws_refusal(
         builder = builder.header("retry-after", "5");
     }
     let mut resp = builder.body(Body::from(message)).expect("static response");
-    resp.extensions_mut().insert(FixedWsRefusal);
+    resp.extensions_mut().insert(Uncompressed::WsRefusal);
     apply_csp(&mut resp, csp);
     resp
 }
@@ -1085,7 +1128,73 @@ fn sse_to_axum_response(
     resp
 }
 
-/// A static file request's `Range` header resolved against the file size
+/// Keep just the file conditions across the interpreter call, which consumes
+/// the request. A HEAD describes the whole file, even if it has a Range.
+#[derive(Default)]
+struct FileRequest {
+    is_head: bool,
+    if_none_match: Vec<header::HeaderValue>,
+    range: Option<header::HeaderValue>,
+    if_range: Option<header::HeaderValue>,
+}
+
+impl FileRequest {
+    fn from_request(req: &Request<Body>) -> Self {
+        use axum::http::Method;
+        let is_head = req.method() == Method::HEAD;
+        if !is_head && req.method() != Method::GET {
+            return Self::default();
+        }
+        let headers = req.headers();
+        let mut ranges = headers.get_all(header::RANGE).iter();
+        let range = match (ranges.next(), ranges.next()) {
+            (Some(value), None) if !is_head => Some(value.clone()),
+            _ => None,
+        };
+        Self {
+            is_head,
+            if_none_match: headers
+                .get_all(header::IF_NONE_MATCH)
+                .iter()
+                .cloned()
+                .collect(),
+            range,
+            if_range: headers.get(header::IF_RANGE).cloned(),
+        }
+    }
+
+    fn not_modified(&self, etag: Option<&str>) -> bool {
+        // If-None-Match uses weak comparison. A wildcard only requires
+        // that the selected file exists, even without an ETag.
+        fn opaque(tag: &str) -> &str {
+            tag.strip_prefix("W/").unwrap_or(tag)
+        }
+        if let [value] = self.if_none_match.as_slice() {
+            if value.to_str().is_ok_and(|v| v.trim() == "*") {
+                return true;
+            }
+        }
+        let Some(current) = etag.map(opaque) else {
+            return false;
+        };
+        // Entity tags can contain commas; only split outside the quotes.
+        self.if_none_match.iter().any(|value| {
+            let Ok(tags) = value.to_str() else {
+                return false;
+            };
+            let mut quoted = false;
+            tags.split(|ch| {
+                if ch == '"' {
+                    quoted = !quoted;
+                }
+                ch == ',' && !quoted
+            })
+            .any(|tag| opaque(tag.trim()) == current)
+        })
+    }
+}
+
+/// A file request's `Range` header resolved against the file size
 /// (RFC 9110 §14). Only a single range is served; anything else gets the
 /// whole file, which is always a valid answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -1149,29 +1258,74 @@ fn resolve_byte_range(range: Option<&str>, size: u64) -> ByteRange {
     }
 }
 
-/// Serve a static file with proper headers. `range` and `if_range` are the
-/// request's `Range` and `If-Range` headers; pass them for GET only.
-async fn serve_static_file(
-    file_path: &str,
-    if_none_match: Option<&str>,
-    range: Option<&str>,
-    if_range: Option<&str>,
-    csp_header: Option<(&str, &str)>,
-) -> Response<Body> {
+enum FileSource<'a> {
+    Static(&'a str),
+    Handler(&'a FileSpec),
+}
+
+// A handler can select unrelated files at one URL. Include the opened
+// file's identity and change time even when size and mtime are preserved.
+// Hash the metadata to keep host identifiers opaque. This is not a digest
+// of the bytes: timestamp granularity limits detection of in-place edits.
+#[cfg(unix)]
+fn download_etag(metadata: &std::fs::Metadata) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    if metadata.ino() == 0 || metadata.ctime() == 0 {
+        return None;
+    }
+    let key = format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec()
+    );
+    Some(format!("W/\"{:x}\"", Sha256::digest(key)))
+}
+
+#[cfg(not(unix))]
+fn download_etag(_: &std::fs::Metadata) -> Option<String> {
+    None
+}
+
+/// Both static mounts and send_file use one descriptor for validators,
+/// seeking and bounded streaming. Only the response body retains it.
+async fn serve_file(source: FileSource<'_>, request: &FileRequest) -> Response<Body> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     use tokio_util::io::ReaderStream;
 
-    // Open once and take size and mtime from that handle, so the ETag, the
-    // lengths and the bytes describe one file even if a deploy renames
-    // another file over the path mid-request.
+    let (file_path, mime_type, cache_control, ranges) = match source {
+        FileSource::Static(path) => {
+            let mime = get_mime_type(path);
+            // Only media is exempt from compression on static mounts.
+            let ranges = mime.starts_with("video/") || mime.starts_with("audio/");
+            (path, mime, cache_control_for(path), ranges)
+        }
+        FileSource::Handler(spec) => (
+            spec.path.as_str(),
+            spec.content_type.as_str(),
+            spec.cache_control.as_str(),
+            true,
+        ),
+    };
     let opened = async {
-        let file = tokio::fs::File::open(file_path).await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        // A FIFO must not tie up a blocking worker waiting for a writer.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        let file = options.open(file_path).await?;
         let metadata = file.metadata().await?;
         Ok::<_, std::io::Error>((file, metadata))
     };
     let (mut file, metadata) = match opened.await {
-        Ok(opened) => opened,
-        Err(_) => {
+        Ok(opened) if opened.1.is_file() => opened,
+        _ => {
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header("content-type", "text/plain")
@@ -1180,62 +1334,70 @@ async fn serve_static_file(
         }
     };
 
-    // Generate ETag from file size + modification time
-    let etag = if let Ok(mtime) = metadata.modified() {
-        let duration = mtime
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        format!(
-            "\"{}_{}_{}\"",
-            metadata.len(),
-            duration.as_secs(),
-            duration.subsec_nanos()
-        )
-    } else {
-        format!("\"size-{}\"", metadata.len())
+    let etag = match source {
+        FileSource::Handler(_) => download_etag(&metadata),
+        FileSource::Static(_) => Some(if let Ok(mtime) = metadata.modified() {
+            let duration = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            format!(
+                "\"{}_{}_{}\"",
+                metadata.len(),
+                duration.as_secs(),
+                duration.subsec_nanos()
+            )
+        } else {
+            format!("\"size-{}\"", metadata.len())
+        }),
     };
 
-    // Check If-None-Match — return 304 if ETag matches
-    if let Some(client_etag) = if_none_match {
-        if client_etag == etag || client_etag == "*" {
-            let mut resp = Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header("etag", &etag)
-                .header("cache-control", cache_control_for(file_path))
-                .header("server", "ntnt-async")
-                .body(Body::empty())
-                .unwrap();
-            apply_csp(&mut resp, csp_header);
-            return resp;
+    let mut builder = Response::builder()
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(header::SERVER, "ntnt-async");
+    if let Some(tag) = &etag {
+        builder = builder.header(header::ETAG, tag);
+    }
+    if let FileSource::Handler(spec) = source {
+        // Report the file's mtime, but don't use a date alone to validate
+        // the handler's selection: different files can have the same mtime.
+        if let Ok(modified) = metadata.modified() {
+            let date = chrono::DateTime::<chrono::Utc>::from(modified);
+            builder = builder.header(
+                header::LAST_MODIFIED,
+                date.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+            );
+        }
+        if let Some(disposition) = &spec.disposition {
+            builder = builder.header(header::CONTENT_DISPOSITION, disposition);
         }
     }
+    if request.not_modified(etag.as_deref()) {
+        return builder
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap();
+    }
 
-    let mime_type = get_mime_type(file_path);
-    // Ranges are served for video and audio only. The compression layer never
-    // encodes them, so a range always counts bytes of the file its ETag names;
-    // a gzip-encoded text response carries the same ETag as the plain file.
-    let ranges = mime_type.starts_with("video/") || mime_type.starts_with("audio/");
-    // If-Range keeps the range only while the file still has the ETag the
-    // client saw; a date or another tag gets the whole file (RFC 9110 §13.1.5).
-    let range = match if_range {
+    // If-Range requires strong comparison. Handler downloads never have
+    // a strong validator, so any If-Range requests the whole file.
+    let range = match &request.if_range {
         _ if !ranges => None,
-        Some(validator) if validator.trim() != etag => None,
-        _ => range,
+        Some(_) if matches!(source, FileSource::Handler(_)) => None,
+        Some(validator) if validator.to_str().map(str::trim).ok() != etag.as_deref() => None,
+        _ => request.range.as_ref().and_then(|v| v.to_str().ok()),
     };
     let file_size = metadata.len();
     let (status, start, len) = match resolve_byte_range(range, file_size) {
         ByteRange::Whole => (StatusCode::OK, 0, file_size),
         ByteRange::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
         ByteRange::Unsatisfiable => {
-            let mut resp = Response::builder()
+            return Response::builder()
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header("content-range", format!("bytes */{file_size}"))
                 .header("content-type", "text/plain; charset=utf-8")
                 .header("server", "ntnt-async")
                 .body(Body::from("Range Not Satisfiable"))
                 .unwrap();
-            apply_csp(&mut resp, csp_header);
-            return resp;
         }
     };
 
@@ -1245,16 +1407,13 @@ async fn serve_static_file(
             .body(Body::from("Failed to read file"))
             .unwrap()
     };
-    let mut resp = if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         failed()
     } else {
-        let mut builder = Response::builder()
+        builder = builder
             .status(status)
             .header("content-type", mime_type)
-            .header("content-length", len)
-            .header("etag", &etag)
-            .header("cache-control", cache_control_for(file_path))
-            .header("server", "ntnt-async");
+            .header("content-length", len);
         if ranges {
             builder = builder.header("accept-ranges", "bytes");
         }
@@ -1266,12 +1425,13 @@ async fn serve_static_file(
         }
         // Stream instead of loading the file into memory (~8KB buffer); `take`
         // holds the body to the Content-Length sent even if the file grows.
-        builder
-            .body(Body::from_stream(ReaderStream::new(file.take(len))))
-            .unwrap_or_else(|_| failed())
-    };
-    apply_csp(&mut resp, csp_header);
-    resp
+        let body = if request.is_head {
+            Body::empty()
+        } else {
+            Body::from_stream(ReaderStream::new(file.take(len)))
+        };
+        builder.body(body).unwrap_or_else(|_| failed())
+    }
 }
 
 /// Returns appropriate Cache-Control header based on file type.
@@ -1311,6 +1471,7 @@ async fn dispatch_dynamic(
 ) -> Response<Body> {
     // Hold any WebSocket upgrade before conversion consumes the request.
     let (req, upgrade) = take_ws_upgrade(req).await;
+    let file_request = FileRequest::from_request(&req);
     let (handler_name, params, id, body) = match matched {
         Some(m) => (m.handler_name, m.params, Some(m.route_id), m.body),
         None => Default::default(),
@@ -1327,12 +1488,22 @@ async fn dispatch_dynamic(
     let request = axum_to_bridge_request(req, params, peer_addr, body);
     let mut response = match request.await {
         Ok(bridge_req) => match state.interpreter.call_prepared(bridge_req, prepared).await {
-            Ok(response) => bridge_to_axum_response(
-                response,
-                csp_ref,
-                *method == axum::http::Method::HEAD,
-                upgrade,
-            ),
+            Ok(response) => {
+                let download = response.file.is_some();
+                let mut reply =
+                    bridge_to_axum_response(response, csp_ref, &file_request, upgrade).await;
+                // Cover both middleware denials retaining the file spec and
+                // errors from the sender before listener defaults are merged.
+                if download
+                    && (reply.status().is_client_error() || reply.status().is_server_error())
+                {
+                    reply.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        header::HeaderValue::from_static("private, no-store"),
+                    );
+                }
+                reply
+            }
             Err(e) => {
                 let error_msg = format!("{}", e);
                 // Structured error log — always printed regardless of mode
@@ -1503,13 +1674,6 @@ pub(crate) async fn dispatch_request(
         .as_ref()
         .map(|(n, v)| (n.as_str(), v.as_str()));
 
-    // Extract If-None-Match header for ETag/conditional request support (static files)
-    let if_none_match = req
-        .headers()
-        .get("if-none-match")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
     use axum::body::HttpBody as _;
     let mut req = req;
     let mut route_match = state
@@ -1634,29 +1798,12 @@ pub(crate) async fn dispatch_request(
         }
         None => {
             // No dynamic route - check static files (GET and HEAD)
+            let file_request = FileRequest::from_request(&req);
             if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
                 if let Some((file_path, _prefix)) = state.routes.find_static_file(&path).await {
-                    // Ranges are defined for GET only (RFC 9110 §14.2); HEAD
-                    // describes the whole file.
-                    let (range, if_range) = if method == axum::http::Method::GET {
-                        let header = |name: &str| {
-                            req.headers()
-                                .get(name)
-                                .and_then(|v| v.to_str().ok())
-                                .map(str::to_owned)
-                        };
-                        (header("range"), header("if-range"))
-                    } else {
-                        (None, None)
-                    };
-                    let mut response = serve_static_file(
-                        &file_path,
-                        if_none_match.as_deref(),
-                        range.as_deref(),
-                        if_range.as_deref(),
-                        csp_ref,
-                    )
-                    .await;
+                    let mut response =
+                        serve_file(FileSource::Static(&file_path), &file_request).await;
+                    apply_csp(&mut response, csp_ref);
 
                     // HEAD responses: preserve status + headers, strip body (RFC 9110 §9.3.2)
                     if method == axum::http::Method::HEAD {
@@ -2066,7 +2213,7 @@ fn build_app(
                     .and(NotForContentType::const_new("audio/"))
                     .and(
                         |_, _, _: &axum::http::HeaderMap, extensions: &axum::http::Extensions| {
-                            extensions.get::<FixedWsRefusal>().is_none()
+                            extensions.get::<Uncompressed>().is_none()
                         },
                     ),
             ),
@@ -2089,7 +2236,14 @@ fn build_app(
     app = app.layer(axum::middleware::map_response(
         move |mut response: Response<Body>| {
             if let Some(defaults) = &defaults {
+                let download = matches!(
+                    response.extensions().get::<Uncompressed>(),
+                    Some(Uncompressed::Download)
+                );
                 for (name, value) in defaults.iter() {
+                    if download && matches!(*name, header::ETAG | header::LAST_MODIFIED) {
+                        continue;
+                    }
                     if !response.headers().contains_key(name) {
                         response.headers_mut().insert(name.clone(), value.clone());
                     }
@@ -2305,6 +2459,9 @@ pub fn create_error_response(status: i64, message: &str) -> Value {
     response.insert("body".to_string(), Value::String(message.to_string()));
     Value::Map(response)
 }
+
+#[cfg(test)]
+mod send_file_tests;
 
 #[cfg(test)]
 mod tests {

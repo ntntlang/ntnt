@@ -48,6 +48,7 @@ fn response(status: u16, headers: &[(&str, &str)], ws: Option<WsSpec>) -> Bridge
             .collect(),
         body: "http body".into(),
         sse: None,
+        file: None,
         ws,
     }
 }
