@@ -539,6 +539,10 @@ pub(crate) fn install_callbacks(tx: CallbackSender) {
 }
 
 fn callbacks() -> Option<CallbackSender> {
+    #[cfg(test)]
+    if let Ok(tx) = tests::JOBS.try_with(Clone::clone) {
+        return Some(tx);
+    }
     CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -1531,6 +1535,7 @@ async fn drain(socket: &mut impl Socket, limit: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     /// Stand-in socket: messages the test sends arrive as client input, and
     /// every write completes at once and is recorded.
@@ -1578,12 +1583,101 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    tokio::task_local! {
+        pub(super) static JOBS: CallbackSender;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_close_never_overlaps_a_callback_that_outlived_its_deadline() {
+        let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
+        for peer_closes in [false, true] {
+            let (input, incoming) = mpsc::unbounded_channel();
+            let (outgoing, mut output) = mpsc::unbounded_channel();
+            let (tx, jobs) = callback_channel();
+            let (permit, shutdown, max_event) =
+                crate::stdlib::realtime::admit_connection().unwrap();
+            let deadline = Duration::from_secs(1);
+            let spec = WsSpec {
+                handler: Handler::Endpoint("slow".into()),
+                has_close: true,
+                callback_deadline: deadline,
+                ..WsSpec::echo(OriginPolicy::default())
+            };
+            // Scope this owner's queue without replacing the process-wide worker pool.
+            let mut owner = Box::pin(JOBS.scope(
+                tx,
+                run(
+                    FakeSocket { incoming, outgoing },
+                    spec,
+                    permit,
+                    OwnerGuard::new(),
+                    shutdown,
+                    effective_max_message(max_event),
+                ),
+            ));
+
+            // Drive the owner directly. Holding the worker's Reply keeps the
+            // callback running even after the owner stops waiting for it.
+            input.send(Message::Text("work".into())).unwrap();
+            assert!(owner.as_mut().now_or_never().is_none());
+            let message = jobs.try_recv().expect("message callback not dispatched");
+            assert!(
+                matches!(message.event, CallbackEvent::Message(WsData::Text(ref s)) if s == "work")
+            );
+            tokio::time::advance(deadline / 2).await;
+            assert!(owner.as_mut().now_or_never().is_none());
+            assert!(output.is_empty());
+            assert!(!message.is_stale());
+
+            if peer_closes {
+                input.send(Message::Close(None)).unwrap();
+                drop(input);
+                assert!(
+                    owner.as_mut().now_or_never().is_none(),
+                    "peer close skipped the pending reply"
+                );
+                assert!(output.is_closed(), "owner has not finished the peer close");
+                assert!(
+                    jobs.is_empty(),
+                    "on_close dispatched before message completion"
+                );
+                assert!(!message.is_stale());
+                message.reply.send(Ok("null".into()));
+                assert!(owner.as_mut().now_or_never().is_none());
+                let close = jobs
+                    .try_recv()
+                    .expect("on_close not dispatched after reply");
+                assert!(matches!(
+                    close.event,
+                    CallbackEvent::Close { code: 1000, .. }
+                ));
+                close.reply.send(Ok("null".into()));
+                assert!(owner.as_mut().now_or_never().is_some());
+            } else {
+                tokio::time::advance(deadline).await;
+                assert!(owner.as_mut().now_or_never().is_none());
+                let frame = output.try_recv().expect("missing timeout close frame");
+                assert!(
+                    matches!(frame, Message::Close(Some(ref f)) if f.code == 1011 && f.reason == "callback timed out"),
+                    "{frame:?}"
+                );
+                assert!(message.is_stale());
+                drop(input);
+                let finished = owner.as_mut().now_or_never();
+                assert!(jobs.is_empty(), "on_close overlapped the overdue callback");
+                assert!(finished.is_some(), "owner waited for an overdue callback");
+                message.reply.send(Ok("null".into()));
+            }
+            drop(owner);
+            assert!(jobs.is_disconnected() && jobs.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn client_input_is_served_before_a_ready_broadcast_backlog() {
         // A broadcast backlog and a client message become ready together. The
         // owner must read the client first (the same branch reads pongs), so
         // a busy broadcast cannot delay pongs into a false pong timeout.
-        // Single-threaded runtime: the owner only runs when this test awaits.
         let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
         let mut options = HashMap::new();
         options.insert("capacity".to_string(), Value::Int(1024));
@@ -1600,7 +1694,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (permit, shutdown, max_event) = crate::stdlib::realtime::admit_connection().unwrap();
         let spec = WsSpec::echo(OriginPolicy::default()).with_source(bus.clone());
-        let owner = tokio::spawn(run(
+        let owner = run(
             FakeSocket {
                 incoming: in_rx,
                 outgoing: out_tx,
@@ -1610,33 +1704,21 @@ mod tests {
             OwnerGuard::new(),
             shutdown,
             effective_max_message(max_event),
-        ));
-        // Let the owner subscribe and park with nothing ready.
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
+        );
+        tokio::pin!(owner);
+        // Establish the subscription, then queue both inputs before polling again.
+        assert!(owner.as_mut().now_or_never().is_none());
+        assert_eq!(crate::stdlib::realtime::subscribers(&bus), 1);
         let value = Value::Broadcast(bus);
         for n in 0..200 {
             crate::stdlib::realtime::publish_value(&[value.clone(), Value::Int(n)]).unwrap();
         }
         in_tx.send(Message::Text("client".into())).unwrap();
-        let mut position = None;
-        for i in 0..=200 {
-            let message = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
-                .await
-                .expect("owner stopped writing")
-                .expect("owner ended");
-            if message == Message::Text("client".into()) {
-                position = Some(i);
-                break;
-            }
-        }
-        assert!(
-            position.is_some_and(|p| p < 2),
-            "client echo written at position {position:?}, behind the broadcast backlog"
-        );
+        assert!(owner.as_mut().now_or_never().is_none());
+        assert_eq!(out_rx.try_recv().unwrap(), Message::Text("client".into()));
+        assert_eq!(out_rx.try_recv().unwrap(), Message::Text("0".into()));
         drop(in_tx);
-        owner.await.unwrap();
+        owner.await;
     }
 
     #[test]
@@ -1847,15 +1929,30 @@ mod tests {
 
     #[tokio::test]
     async fn owner_wait_returns_when_the_last_owner_ends() {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
         let guard = OwnerGuard::new();
-        let waiter = tokio::spawn(wait_for_owners());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!waiter.is_finished(), "returned with an owner still live");
+        let waiter = wait_for_owners();
+        tokio::pin!(waiter);
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
         drop(guard);
-        tokio::time::timeout(Duration::from_secs(2), waiter)
-            .await
-            .expect("owner wait did not wake")
-            .unwrap();
+        assert!(
+            wakes.0.load(Ordering::Relaxed) > 0,
+            "last owner did not wake waiter"
+        );
+        assert!(waiter.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]
