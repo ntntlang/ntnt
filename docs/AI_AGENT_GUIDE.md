@@ -3791,6 +3791,44 @@ copy("a.txt", "b.txt")?
 let size = file_size("data.db")?
 ```
 
+### Assemble and upload a large file
+
+Start with a fresh destination. Each append returns the number of bytes added.
+The first append publishes a new file only after success. A later append can
+leave an existing file partially written; restart the assembly before retrying.
+
+```ntnt
+import { copy, read_bytes } from "std/fs"
+import { sha256_file } from "std/crypto"
+import { fetch } from "std/http"
+
+for part in ["part-1", "part-2"] {
+    copy(part, "whole.bin", map { "append": true })?
+}
+let prefix = read_bytes("whole.bin", map { "offset": 0, "length": 16 })?
+let digest = sha256_file("whole.bin")?
+let response = fetch("https://example.com/object", map {
+    "method": "PUT",
+    "body_file": "whole.bin",
+    "timeout": 600
+})?
+```
+
+The range starts at a zero-based byte offset (default 0) and returns up to
+`length` bytes. Omitting the options map reads the whole file. The other
+operations stream the file. In a task, `sha256_file`, `fetch` with `body_file`,
+`copy` with options and ranged `read_bytes` inherit the spawning script's directory.
+Older task calls such as two-argument `copy` and whole-file `read_bytes` keep their
+working-directory semantics. Use absolute paths when combining both styles in a task.
+Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
+one-hour caller deadline and supports task cancellation. A blocked OS call can
+outlive the caller and occupies one of 32 reader slots until it returns.
+
+Keep the file unchanged while `fetch` sends it. NTNT sets `Content-Length`.
+Omit `Transfer-Encoding` and the other body options (`body`, `json`, `form`).
+Redirects can switch to a bodyless GET, but replaying the file fails even on
+the same origin.
+
 ---
 
 ## Math (`std/math`)
@@ -4576,7 +4614,7 @@ SSE; use a real `ntnt run` process to test streaming behavior.
 
 ## Streaming HTTP Downloads
 
-`download` accepts the same request map as `fetch` and writes response bytes to a sibling temporary file before atomic promotion. Request-map downloads do not overwrite or create parents unless explicitly enabled.
+`download` accepts the same request map as `fetch` except for `body_file` and writes response bytes to a sibling temporary file before atomic promotion. The success map includes `sha256`, the lowercase hex digest computed as the bytes were written. Request-map downloads do not overwrite or create parents unless explicitly enabled.
 
 ```ntnt
 import { download } from "std/http"

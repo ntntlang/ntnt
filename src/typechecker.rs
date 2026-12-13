@@ -4886,6 +4886,7 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("access", ["path" => Type::String, "mode" => Type::String], Type::Generic { name: "Result".into(), args: vec![Type::Bool, Type::String] });
 
             sig!("read_file", ["path" => Type::String], Type::String);
+            sig!("read_bytes", ["path" => Type::String, "options" => Type::Map { key_type: Box::new(Type::String), value_type: Box::new(Type::Any) }], Type::Generic { name: "Result".into(), args: vec![Type::Array(Box::new(Type::Int)), Type::String] }, required(1));
             sig!("write_file", ["path" => Type::String, "content" => Type::String], Type::Unit);
             sig!("exists", ["path" => Type::String], Type::Bool);
             sig!("is_file", ["path" => Type::String], Type::Bool);
@@ -4893,7 +4894,7 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("mkdir", ["path" => Type::String], Type::Unit);
             sig!("readdir", ["path" => Type::String], Type::Array(Box::new(Type::String)));
             sig!("remove", ["path" => Type::String], Type::Unit);
-            sig!("copy", ["src" => Type::String, "dst" => Type::String], Type::Unit);
+            sig!("copy", ["src" => Type::String, "dst" => Type::String, "options" => Type::Map { key_type: Box::new(Type::String), value_type: Box::new(Type::Any) }], Type::Generic { name: "Result".into(), args: vec![Type::Int, Type::String] }, required(2));
             sig!("rename", ["src" => Type::String, "dst" => Type::String], Type::Unit);
             sig!("file_stat", ["path" => Type::String], Type::Generic { name: "Result".to_string(), args: vec![Type::Map { key_type: Box::new(Type::String), value_type: Box::new(Type::Any) }, Type::String] });
         }
@@ -5741,6 +5742,7 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
         }
         "std/crypto" => {
             sig!("sha256", ["data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::String);
+            sig!("sha256_file", ["path" => Type::String], Type::Generic { name: "Result".into(), args: vec![Type::String, Type::String] });
             sig!("sha512", ["data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::String);
             sig!("sha512_bytes", ["data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::Array(Box::new(Type::Int)));
             sig!("hmac_sha256", ["key" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))]), "data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::String);
@@ -6469,6 +6471,26 @@ mod tests {
             "#,
         );
         assert!(errs.is_empty(), "unexpected diagnostics: {errs:?}");
+    }
+
+    #[test]
+    fn large_file_helper_signatures_check_options_and_results() {
+        let errors = check_errors(
+            r#"
+            import { copy, read_bytes } from "std/fs"
+            import { sha256_file } from "std/crypto"
+            let n: Result<Int, String> = copy("part", "out", map { "append": true })
+            let bytes: Result<Array<Int>, String> = read_bytes("out", map { "length": 2 })
+            let hash: Result<String, String> = sha256_file("out")
+            copy("part", "out", true)
+            read_bytes("out", 2)
+            sha256_file(2)
+            "#,
+        );
+        assert_eq!(errors.len(), 3, "unexpected diagnostics: {errors:?}");
+        assert!(errors[0].message.contains("expected Map"));
+        assert!(errors[1].message.contains("expected Map"));
+        assert!(errors[2].message.contains("expected String"));
     }
 
     #[test]

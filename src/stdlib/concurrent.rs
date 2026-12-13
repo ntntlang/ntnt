@@ -426,16 +426,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-thread_local! {
-    /// Struct invariants of the interpreter that is currently calling a task
-    /// entry point (spawn, after, schedule, parallel, race). Set only for the
-    /// duration of that native call, so it can never outlive the interpreter.
-    static STRUCT_INVARIANTS: std::cell::RefCell<HashMap<String, Vec<crate::ast::Expression>>> =
-        std::cell::RefCell::new(HashMap::new());
+#[derive(Clone, Default)]
+struct TaskContext {
+    invariants: HashMap<String, Vec<crate::ast::Expression>>,
+    script: Option<String>,
 }
 
-/// Native functions that start tasks and therefore need the caller's
-/// struct invariants.
+thread_local! {
+    static TASK_CONTEXT: std::cell::RefCell<TaskContext> = std::cell::RefCell::default();
+}
+
+/// Native functions whose children inherit the caller's task context.
 pub(crate) fn starts_tasks(fn_name: &str) -> bool {
     matches!(
         fn_name,
@@ -443,28 +444,25 @@ pub(crate) fn starts_tasks(fn_name: &str) -> bool {
     )
 }
 
-/// Run `f` (a task-starting native call) with the calling interpreter's
-/// struct invariants visible to task capture, restoring the previous value
-/// afterwards, including on unwind.
-pub(crate) fn with_struct_invariants<T>(
+/// Expose the caller's context only while capturing tasks, including on unwind.
+pub(crate) fn with_task_context<T>(
     invariants: &HashMap<String, Vec<crate::ast::Expression>>,
+    script: Option<&str>,
     f: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(Option<HashMap<String, Vec<crate::ast::Expression>>>);
+    struct Restore(TaskContext);
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some(previous) = self.0.take() {
-                STRUCT_INVARIANTS.with(|cell| *cell.borrow_mut() = previous);
-            }
+            TASK_CONTEXT.with(|cell| cell.replace(std::mem::take(&mut self.0)));
         }
     }
-    let previous = STRUCT_INVARIANTS.with(|cell| cell.replace(invariants.clone()));
-    let _restore = Restore(Some(previous));
+    let _restore = Restore(TASK_CONTEXT.with(|cell| {
+        cell.replace(TaskContext {
+            invariants: invariants.clone(),
+            script: script.map(str::to_owned),
+        })
+    }));
     f()
-}
-
-fn current_struct_invariants() -> HashMap<String, Vec<crate::ast::Expression>> {
-    STRUCT_INVARIANTS.with(|cell| cell.borrow().clone())
 }
 
 /// Check if the current thread's task has been cancelled.
@@ -1518,9 +1516,7 @@ struct CapturedBindings {
 struct TaskCapture {
     scopes: Vec<CapturedScope>,
     body_scope: usize,
-    /// Struct invariants, so values built in the task are checked as they
-    /// would be outside it.
-    struct_invariants: HashMap<String, Vec<crate::ast::Expression>>,
+    context: TaskContext,
 }
 
 /// One source scope, copied. `parent` indexes `TaskCapture::scopes`; the
@@ -2100,7 +2096,7 @@ fn validate_and_capture(caller: &str, handler: &Value) -> Result<(TaskCapture, c
                 TaskCapture {
                     scopes: builder.scopes,
                     body_scope,
-                    struct_invariants: current_struct_invariants(),
+                    context: TASK_CONTEXT.with(|cell| cell.borrow().clone()),
                 },
                 body.clone(),
             ))
@@ -2584,7 +2580,10 @@ fn run_task_body(
     Vec<std::rc::Weak<std::cell::RefCell<crate::interpreter::Environment>>>,
 ) {
     let mut interp = crate::interpreter::Interpreter::new();
-    interp.set_struct_invariants(capture.struct_invariants.clone());
+    interp.set_task_context(
+        capture.context.invariants.clone(),
+        capture.context.script.clone(),
+    );
     let scopes = TaskScopeCleanup(rebuild_scopes(&mut interp, capture));
     let global = interp.snapshot_env();
     interp.restore_env(std::rc::Rc::clone(&scopes.0[capture.body_scope]));
@@ -4731,7 +4730,10 @@ mod tests {
             matches!(result, Value::String(ref s) if s.contains("value: -1")),
             "{result:?}"
         );
-        assert!(current_struct_invariants().is_empty());
+        TASK_CONTEXT.with(|cell| {
+            assert!(cell.borrow().invariants.is_empty());
+            assert!(cell.borrow().script.is_none());
+        });
     }
 
     #[test]

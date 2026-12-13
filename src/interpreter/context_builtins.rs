@@ -311,6 +311,8 @@ fn plain(module: &str, name: &str) -> PlainFn {
         let mut table = HashMap::new();
         for (module, exports) in [
             ("std/fs", crate::stdlib::fs::init()),
+            ("std/crypto", crate::stdlib::crypto::init()),
+            ("std/http", crate::stdlib::http::init()),
             ("std/collections", crate::stdlib::collections::init()),
         ] {
             for (name, value) in exports {
@@ -368,26 +370,58 @@ pub(crate) fn magic_link_flow(interp: &mut Interpreter, args: &[Value]) -> Resul
 }
 
 /// Resolve the listed string path arguments relative to the calling script,
-/// then call the plain std/fs implementation.
-fn fs_call(
+/// then call the plain implementation.
+fn path_call(
     interp: &mut Interpreter,
+    module: &str,
     name: &str,
     path_args: &[usize],
     args: &[Value],
 ) -> Result<Value> {
+    // Legacy task operations deliberately use CWD (#296). Only the new
+    // file APIs inherit the spawning script when a task has no current file.
+    let script = match (name, args.len()) {
+        ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3) => interp.resource_script(),
+        _ => interp.current_file.as_deref(),
+    };
     let mut resolved = args.to_vec();
     for &i in path_args {
         if let Some(Value::String(path)) = args.get(i) {
-            resolved[i] = Value::String(interp.resolve_path_relative_to_script(path));
+            resolved[i] = Value::String(Interpreter::resolve_file_path(script, path.as_ref()));
         }
     }
-    plain("std/fs", name)(&resolved)
+    plain(module, name)(&resolved)
+}
+
+fn sha256_file(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    path_call(interp, "std/crypto", "sha256_file", &[0], args)
+}
+
+fn fetch(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    let fetch = plain("std/http", "fetch");
+    // Both fetch(options) and fetch(url, options) put the options last.
+    if let Some(Value::Map(options)) = args.last() {
+        if let Some(Value::String(path)) = options.get("body_file") {
+            let mut resolved = args.to_vec();
+            if let Some(Value::Map(options)) = resolved.last_mut() {
+                options.insert(
+                    "body_file".into(),
+                    Value::String(Interpreter::resolve_file_path(
+                        interp.resource_script(),
+                        path.as_ref(),
+                    )),
+                );
+            }
+            return fetch(&resolved);
+        }
+    }
+    fetch(args)
 }
 
 macro_rules! fs_wrappers {
     ($($fn_name:ident => $name:literal [$($idx:literal),*]),* $(,)?) => {
         $(fn $fn_name(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
-            fs_call(interp, $name, &[$($idx),*], args)
+            path_call(interp, "std/fs", $name, &[$($idx),*], args)
         })*
         const FS_WRAPPERS: &[(&str, ContextFn)] = &[$(($name, $fn_name)),*];
     };
@@ -456,6 +490,8 @@ pub(crate) fn install_module_overrides(modules: &mut HashMap<String, HashMap<Str
     for (name, func) in FS_WRAPPERS {
         wrap("std/fs", name, *func);
     }
+    wrap("std/crypto", "sha256_file", sha256_file);
+    wrap("std/http", "fetch", fetch);
     wrap("std/kv", "with_store", with_store);
     wrap("std/collections", "sort", sort);
     wrap("std/collections", "sort_by", sort_by);

@@ -315,6 +315,48 @@ pub fn init() -> HashMap<String, Value> {
         },
     );
 
+    // @ntnt sha256_file
+    // @module std/crypto
+    // @signature sha256_file(path: String) -> Result<String, String>
+    // Compute the SHA-256 of a file by streaming its raw bytes through EOF.
+    // Keep the file unchanged while hashing. The caller can cancel and waits
+    // at most one hour, even if the OS blocks a read. Up to 32 concurrent
+    // readers are admitted. A stalled reader retains its slot until I/O returns.
+    // @param path Path to a regular file.
+    // @returns Ok with the 64 lowercase hex digits, or Err on I/O failure, cancellation, timeout or saturation.
+    // @see_also sha256, sha256_bytes
+    // @since v0.6.8
+    // @tags #filesystem
+    // @example sha256_file("empty.bin") => Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") ~ "Hash an empty file"
+    // @example let digest = sha256_file("archive.zip")? ~ "Propagate a missing or unreadable file error"
+    // @error TypeError ~ "sha256_file() requires a string path" fix: "Pass a String path to a regular file"
+    module.insert(
+        "sha256_file".into(),
+        Value::NativeFunction {
+            name: "sha256_file".into(),
+            arity: 1,
+            max_arity: 1,
+            requires: None,
+            func: |args| {
+                let Value::String(path) = &args[0] else {
+                    return Err(IntentError::type_error(
+                        "sha256_file() requires a string path",
+                    ));
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+                let path = path.clone();
+                let result = hash_with_deadline(
+                    move || super::fs::open_regular(&path).map(|(file, _)| file),
+                    deadline,
+                );
+                Ok(match result {
+                    Ok(digest) => Value::ok(Value::String(digest)),
+                    Err(error) => Value::err(Value::String(error.to_string())),
+                })
+            },
+        },
+    );
+
     // @ntnt sha256_bytes
     // @module std/crypto
     // @signature sha256_bytes(data: String | Array<Int>) -> Array<Int>
@@ -1232,9 +1274,109 @@ fn verify_hmac(args: &[Value]) -> Result<bool, String> {
     Ok(mac.verify_slice(&expected).is_ok())
 }
 
+// A filesystem call can outlast cancellation. Keep the permit with the
+// reader, not the waiting interpreter, so abandoned calls stay bounded.
+fn hash_with_deadline<R: std::io::Read>(
+    open: impl FnOnce() -> std::io::Result<R> + Send + 'static,
+    deadline: std::time::Instant,
+) -> std::io::Result<String> {
+    use std::io;
+    use std::time::{Duration, Instant};
+    static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let check = || {
+        if super::concurrent::is_current_task_cancelled() {
+            return Err(io::Error::other("Task cancelled"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(remaining)
+    };
+    check()?;
+    let permit = READERS
+        .try_acquire()
+        .map_err(|_| io::Error::other("sha256_file() reader limit reached"))?;
+    let (tx, rx) = flume::bounded(1);
+    std::thread::Builder::new()
+        .name("ntnt-file-hash".into())
+        .spawn(move || {
+            let result = open().and_then(|mut reader| {
+                // Hash through EOF: virtual files can report a length unrelated
+                // to their readable contents.
+                let mut hash = Sha256::new();
+                let mut buf = [0u8; 32 * 1024];
+                while !tx.is_disconnected() && Instant::now() < deadline {
+                    match reader.read(&mut buf) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                        Ok(0) => return Ok(hex::encode(hash.finalize())),
+                        Ok(n) => hash.update(&buf[..n]),
+                    }
+                }
+                Err(io::ErrorKind::TimedOut.into())
+            });
+            drop(permit);
+            let _ = tx.send(result);
+        })?;
+    loop {
+        let remaining = check()?;
+        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(result) => {
+                check()?;
+                return result;
+            }
+            Err(flume::RecvTimeoutError::Timeout) => continue,
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("sha256_file() reader stopped"))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_file_hash_checks_timeout_and_cancellation() {
+        use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+        use std::time::Instant;
+        let deadline = Instant::now() + std::time::Duration::from_secs(3600);
+        assert_eq!(
+            hash_with_deadline(|| Ok(std::io::empty()), Instant::now())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        let token = std::sync::Arc::new(CancelToken::new());
+        token.cancel();
+        let previous = CURRENT_CANCEL_TOKEN.with(|cell| cell.replace(Some(token)));
+        let result = hash_with_deadline(|| Ok(std::io::empty()), deadline);
+        CURRENT_CANCEL_TOKEN.with(|cell| cell.replace(previous));
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn large_file_hash_cancellation_does_not_join_blocked_io() {
+        use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+        use std::time::{Duration, Instant};
+        let token = std::sync::Arc::new(CancelToken::new());
+        let previous = CURRENT_CANCEL_TOKEN.with(|cell| cell.replace(Some(token.clone())));
+        let (release, held) = flume::bounded::<()>(1);
+        let result = hash_with_deadline(
+            move || {
+                token.cancel();
+                held.recv_timeout(Duration::from_secs(30))
+                    .expect("caller waited for blocked I/O");
+                Ok(std::io::empty())
+            },
+            Instant::now() + Duration::from_secs(60),
+        );
+        CURRENT_CANCEL_TOKEN.with(|cell| cell.replace(previous));
+        release.send(()).unwrap();
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
 
     fn call(module: &HashMap<String, Value>, name: &str, args: Vec<Value>) -> Value {
         match module.get(name).unwrap() {

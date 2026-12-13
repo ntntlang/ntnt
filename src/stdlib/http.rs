@@ -16,6 +16,7 @@
 //! - `method`: HTTP method (GET, POST, PUT, DELETE, PATCH, HEAD)
 //! - `headers`: Map of headers
 //! - `body`: Raw body string
+//! - `body_file`: Stream a file with its Content-Length (fetch only)
 //! - `json`: JSON body (auto-serializes and sets Content-Type)
 //! - `form`: Form data (URL-encoded)
 //! - `auth`: Map with `user` and `pass` for Basic auth
@@ -32,6 +33,7 @@ use crate::interpreter::Value;
 use crate::stdlib::json::intent_value_to_json_expose;
 use base64::Engine;
 use reqwest::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -531,6 +533,11 @@ fn cached_response_to_value(resp: &CachedResponse) -> Value {
 }
 
 fn cache_fetch(cache_id: u64, url: &str, opts: Option<&HashMap<String, Value>>) -> Result<Value> {
+    if opts.is_some_and(|options| options.contains_key("body_file")) {
+        return Err(IntentError::type_error(
+            "cache_fetch() cannot cache body_file requests, use fetch() directly",
+        ));
+    }
     if opts.is_some_and(|options| options.values().any(Value::contains_secret)) {
         return Err(IntentError::type_error(
             "cache_fetch() cannot cache responses for secret-bearing requests; use fetch() directly"
@@ -931,6 +938,60 @@ struct PreparedHttpRequest {
     request: reqwest::blocking::RequestBuilder,
 }
 
+/// A sized request must neither send appended bytes nor silently end early.
+struct FileBody<R>(std::io::Take<R>);
+
+impl<R: Read> Read for FileBody<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = loop {
+            if crate::stdlib::concurrent::is_current_task_cancelled() {
+                return Err(std::io::Error::other("Task cancelled"));
+            }
+            match self.0.read(buffer) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        if n == 0 && self.0.limit() != 0 && !buffer.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "body_file was truncated",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn body_file_path(opts: &HashMap<String, Value>) -> Result<Option<&str>> {
+    let Some(path) = opts.get("body_file") else {
+        return Ok(None);
+    };
+    let Value::String(path) = path else {
+        return Err(IntentError::type_error(
+            "fetch() body_file must be a String path",
+        ));
+    };
+    if ["body", "json", "form"]
+        .iter()
+        .any(|key| opts.contains_key(*key))
+    {
+        return Err(IntentError::type_error(
+            "fetch() body_file conflicts with body, json or form",
+        ));
+    }
+    if let Some(Value::Map(headers)) = opts.get("headers") {
+        if headers.keys().any(|key| {
+            key.eq_ignore_ascii_case("content-length")
+                || key.eq_ignore_ascii_case("transfer-encoding")
+        }) {
+            return Err(IntentError::type_error(
+                "fetch() body_file sets its own length. Omit Content-Length and Transfer-Encoding",
+            ));
+        }
+    }
+    Ok(Some(path))
+}
+
 fn prepare_http_request(
     opts: &HashMap<String, Value>,
     app_env: Option<&str>,
@@ -949,6 +1010,7 @@ fn prepare_http_request(
         }
     };
 
+    let body_file = body_file_path(opts)?;
     let contains_secret = opts.values().any(Value::contains_secret);
     let direct_loopback_http = validate_secret_transport(&url, contains_secret, app_env)?;
     let target = match validated_http_target(&url) {
@@ -1074,6 +1136,14 @@ fn prepare_http_request(
         None => {}
     }
 
+    if let Some(path) = body_file {
+        let (file, length) = match super::fs::open_sized(path) {
+            Ok(file) => file,
+            Err(error) => return Ok(Err(format!("Failed to open body_file: {error}"))),
+        };
+        let body = FileBody(file.take(length));
+        request = request.body(reqwest::blocking::Body::sized(body, length));
+    }
     Ok(Ok(PreparedHttpRequest { request }))
 }
 
@@ -1226,7 +1296,7 @@ fn redirect_options(
         || (matches!(status, 301 | 302) && method == "POST");
     if to_get {
         opts.insert("method".into(), Value::String("GET".into()));
-        for key in ["body", "json", "form"] {
+        for key in ["body", "json", "form", "body_file"] {
             opts.remove(key);
         }
         if let Some(Value::Map(headers)) = opts.get_mut("headers") {
@@ -1239,6 +1309,9 @@ fn redirect_options(
                     )
             });
         }
+    }
+    if opts.contains_key("body_file") {
+        return Err("Redirect would replay a body_file request body".into());
     }
     if origin_changed {
         if ["body", "json", "form"]
@@ -1326,6 +1399,9 @@ fn send_http_request(
         let response = match request.send() {
             Ok(response) => response,
             Err(error) => {
+                if effective.contains_key("body_file") {
+                    check_http_cancellation()?;
+                }
                 return Ok(Err(format!(
                     "HTTP request failed: {}. A request may have been processed",
                     if error.is_builder() {
@@ -1333,7 +1409,7 @@ fn send_http_request(
                     } else {
                         error.without_url().to_string()
                     }
-                )))
+                )));
             }
         };
         // The legacy consumer owns cancellation after receiving its response
@@ -1689,6 +1765,11 @@ fn http_download(
     file_path: &str,
     file_options: DownloadOptions,
 ) -> Result<Value> {
+    if request_options.contains_key("body_file") {
+        return Err(IntentError::type_error(
+            "body_file is only supported by fetch()",
+        ));
+    }
     let path = Path::new(file_path);
     if path.exists() && !file_options.overwrite {
         return Ok(Value::err(Value::String(format!(
@@ -1718,6 +1799,15 @@ fn http_download(
         Ok(chain) => chain,
         Err(error) => return Ok(Value::err(Value::String(error))),
     };
+    save_download(chain, file_path, file_options)
+}
+
+fn save_download(
+    chain: HttpResponse,
+    file_path: &str,
+    file_options: DownloadOptions,
+) -> Result<Value> {
+    let path = Path::new(file_path);
     let policy = chain.policy;
     let mut response = chain.response;
     let status = response.status().as_u16();
@@ -1742,6 +1832,7 @@ fn http_download(
         }
     };
 
+    let mut hash = Sha256::new();
     let transfer = (|| -> Result<std::result::Result<i64, String>> {
         let mut buffer = [0_u8; 64 * 1024];
         let mut bytes_written = 0_i64;
@@ -1766,6 +1857,7 @@ fn http_download(
             if let Err(error) = temporary.write_all(&buffer[..read]) {
                 return Ok(Err(format!("Failed to write file: {error}")));
             }
+            hash.update(&buffer[..read]);
             bytes_written += read as i64;
         }
         if policy.bounded() && policy.expired()? {
@@ -1823,6 +1915,7 @@ fn http_download(
         ("path".to_string(), Value::String(file_path.to_string())),
         ("size".to_string(), Value::Int(bytes_written)),
         ("bytes_written".to_string(), Value::Int(bytes_written)),
+        ("sha256".into(), Value::String(hex::encode(hash.finalize()))),
         ("headers".to_string(), response_headers_value(&headers)),
     ]);
     if let Some(warning) = cleanup_warning {
@@ -1960,7 +2053,7 @@ pub fn init() -> HashMap<String, Value> {
     //   with full control over method, headers, body, authentication, cookies, and timeout.
     // - Two arguments: a URL string and an options map. The URL is merged into
     //   the options map automatically.
-    // Options map keys: url, method, headers, body, json, form, auth, cookies, timeout,
+    // Options map keys: url, method, headers, body, body_file, json, form, auth, cookies, timeout,
     // redirect, follow_redirects, max_redirects. Redirect defaults to "follow".
     // "manual" returns the actual response; "error" rejects 301/302/303/307/308 even
     // without Location. follow_redirects:true/false aliases follow/manual; conflicting
@@ -1973,6 +2066,10 @@ pub fn init() -> HashMap<String, Value> {
     // auth/cookies and caller headers except non-Secret Accept, Accept-Language, User-Agent.
     // Response cookies are never forwarded. Cross-origin body replay fails before contact.
     // POST 301/302 and non-GET/HEAD 303 become GET, clearing bodies and entity headers.
+    // body_file takes a regular file path and streams its bytes with Content-Length.
+    // Relative paths resolve from the calling script. Keep the file unchanged until
+    // fetch returns. Omit body, json, form, Content-Length and Transfer-Encoding.
+    // A redirect that would resend the file fails even on the same origin.
     // Follow/error use one timeout budget (default 30 seconds); zero expires before contact.
     // Blocking system DNS and filesystem operations cannot be interrupted by this budget.
     // Text honors Content-Type charset and BOM, replacing malformed sequences. Received
@@ -1991,6 +2088,7 @@ pub fn init() -> HashMap<String, Value> {
     // @since v0.1.0
     // @tags #network
     // @example fetch("https://api.example.com/data") => Ok({status: 200, body: "...", ...}) ~ "Simple GET request"
+    // @example fetch("https://example.com/object", map { "method": "PUT", "body_file": "whole.bin" }) ~ "Stream a binary file with its length"
     // @example ~ "POST with JSON body (1-arg form)"
     //   let opts = map {
     //     "url": "https://api.example.com",
@@ -2053,7 +2151,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // A String performs the legacy GET behavior, including parent creation, overwrite,
     // and preservation of Unix regular-file permissions when replacing a destination.
-    // A request Map accepts the same request fields and safety rules as fetch(). Its safe
+    // A request Map accepts the same request fields and safety rules as fetch() except body_file. Its safe
     // file defaults reject overwrite and missing parents. file_options can set overwrite
     // and create_parent. Failed requests leave an existing destination unchanged.
     // Both forms follow redirects by default with the same modes as fetch(). Follow/error
@@ -2061,14 +2159,15 @@ pub fn init() -> HashMap<String, Value> {
     // response bodies. Explicit manual retains legacy transfer budgets and cancellation. Failures before promotion preserve
     // the destination and remove the temporary file. Promotion is the commit point;
     // committed no-overwrite cleanup failure returns Ok with cleanup_warning and temporary_path.
+    // sha256 is the lowercase hex SHA-256 of the bytes written, computed during transfer.
     // @param url_or_options A URL String for GET or a fetch-compatible request Map
     // @param file_path The local file path to save the downloaded content
     // @param file_options Optional Map with overwrite and create_parent Bool fields
-    // @returns Result<Map{status: Int, path: String, size: Int, bytes_written: Int, headers: Map}, String>
+    // @returns Result<Map{status: Int, path: String, size: Int, bytes_written: Int, sha256: String, headers: Map}, String>
     // @see_also fetch
     // @since v0.1.0
     // @tags #network
-    // @example download("https://example.com/file.zip", "./file.zip") => Ok({status: 200, path: "./file.zip", size: 1024, bytes_written: 1024}) ~ "Legacy GET download"
+    // @example download("https://example.com/file.zip", "./file.zip") => Ok({status: 200, path: "./file.zip", size: 1024, bytes_written: 1024, sha256: "...", ...}) ~ "Legacy GET download"
     // @example download(map { "url": "https://example.com/audio", "method": "POST", "json": map { "text": "Hello" } }, "./take.wav", map { "create_parent": true }) => Ok({status: 200, path: "./take.wav", ...}) ~ "Binary POST download"
     // @error TypeError ~ "download() requires a URL String or request Map" fix: "Pass a URL String or fetch-compatible request Map"
     // @error RuntimeError ~ "Failed to create directory: ..." fix: "Ensure the parent directory path is valid and writable"
@@ -2138,6 +2237,7 @@ pub fn init() -> HashMap<String, Value> {
     // Checks the cache for a response matching the URL and redirect policy/hop limit.
     // Redirect mode, aliases, hop limit and follow/error timeout are validated on cache hits.
     // Secret-bearing request options are rejected because cache keys do not include credentials.
+    // Use fetch() directly for body_file uploads. Cache keys do not include file contents.
     // On a cache miss, performs the HTTP request via fetch(), stores the
     // successful response in the cache, and returns it. This is the internal
     // function backing cache.fetch() method calls.
@@ -3468,6 +3568,250 @@ mod tests {
     }
 
     #[test]
+    fn file_download_hashes_exact_committed_bytes() {
+        if run_http_environment_case("file_download_hashes_exact_committed_bytes") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("object");
+        for bytes in [vec![], [0, 0xff, 0x80, 1].repeat(40_001)] {
+            let chain = HttpResponse {
+                response: axum::http::Response::new(bytes.clone()).into(),
+                policy: RedirectPolicy::parse(&HashMap::new()).unwrap(),
+                hops: 0,
+            };
+            let options = DownloadOptions {
+                overwrite: true,
+                create_parent: false,
+            };
+            let info = result_map(save_download(chain, path.to_str().unwrap(), options).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                info["sha256"].to_string(),
+                hex::encode(Sha256::digest(&bytes))
+            );
+            assert_eq!(info["bytes_written"].to_string(), bytes.len().to_string());
+        }
+    }
+
+    #[test]
+    fn file_body_preparation_streams_only_the_original_length() {
+        if run_http_environment_case("file_body_preparation_streams_only_the_original_length") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source");
+        let opts = HashMap::from([
+            ("url".into(), Value::String("http://127.0.0.1/".into())),
+            ("method".into(), Value::String("PUT".into())),
+            (
+                "body_file".into(),
+                Value::String(path.to_string_lossy().into_owned()),
+            ),
+        ]);
+        assert!(
+            matches!(prepare_http_request(&opts, None, false).unwrap(), Err(message) if message.contains("body_file") && message.contains("source"))
+        );
+        for bytes in [vec![], [0, 0xff, 0x80, 1].repeat(40_001)] {
+            std::fs::write(&path, &bytes).unwrap();
+            let prepared = prepare_http_request(&opts, None, false).unwrap().unwrap();
+            let mut request = prepared.request.build().unwrap();
+            let body = request.body_mut().as_mut().unwrap();
+            assert!(
+                body.as_bytes().is_none(),
+                "a file upload must stay streamed"
+            );
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"extra")
+                .unwrap();
+            assert_eq!(body.buffer().unwrap(), bytes);
+        }
+        let prepared = prepare_http_request(&opts, None, false).unwrap().unwrap();
+        std::fs::write(path, []).unwrap();
+        let mut request = prepared.request.build().unwrap();
+        assert!(request.body_mut().as_mut().unwrap().buffer().is_err());
+    }
+
+    #[test]
+    fn file_body_retries_an_interrupted_read_without_replaying_bytes() {
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                b"part".as_slice().read(buf)
+            }
+        }
+        let mut body = FileBody(InterruptOnce(true).take(4));
+        let mut bytes = [0; 8];
+        assert_eq!(body.read(&mut bytes).unwrap(), 4);
+        assert_eq!(&bytes[..4], b"part");
+        assert_eq!(body.read(&mut bytes).unwrap(), 0);
+    }
+
+    #[test]
+    fn file_body_checks_for_cancellation_between_reads() {
+        use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("part");
+        std::fs::write(&path, b"ab").unwrap();
+        let mut body = FileBody(std::fs::File::open(path).unwrap().take(2));
+        assert_eq!(body.read(&mut [0]).unwrap(), 1);
+        let token = Arc::new(CancelToken::new());
+        token.cancel();
+        let previous = CURRENT_CANCEL_TOKEN.with(|current| current.replace(Some(token)));
+        let result = body.read(&mut [0]);
+        CURRENT_CANCEL_TOKEN.with(|current| current.replace(previous));
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn file_body_rejects_ambiguous_options_before_opening_a_file() {
+        let opts = HashMap::from([
+            ("url".into(), Value::String("http://127.0.0.1/".into())),
+            ("body_file".into(), Value::String("missing".into())),
+        ]);
+        for key in ["body", "form", "json", "body_file"] {
+            let mut invalid = opts.clone();
+            invalid.insert(key.into(), Value::Int(1));
+            assert!(http_fetch(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("body_file"));
+        }
+        for key in ["cOntent-Length", "TRANSFER-encoding"] {
+            let mut invalid = opts.clone();
+            invalid.insert(
+                "headers".into(),
+                Value::Map(HashMap::from([(key.into(), Value::String("1".into()))])),
+            );
+            assert!(http_fetch(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("body_file"));
+        }
+        assert!(cache_fetch(0, "http://127.0.0.1/", Some(&opts)).is_err());
+        assert!(download_from_args(&[Value::Map(opts), Value::String("unused".into())]).is_err());
+    }
+
+    #[test]
+    fn file_body_redirects_drop_the_body_or_refuse_replay() {
+        for changed in [false, true] {
+            for (method, status, converts) in [
+                ("PUT", 301, false),
+                ("PUT", 302, false),
+                ("PUT", 307, false),
+                ("POST", 308, false),
+                ("GET", 303, false),
+                ("HEAD", 303, false),
+                ("PUT", 303, true),
+                ("POST", 301, true),
+                ("POST", 302, true),
+            ] {
+                let mut opts = HashMap::from([
+                    ("method".into(), Value::String(method.into())),
+                    ("body_file".into(), Value::String("source".into())),
+                    (
+                        "headers".into(),
+                        Value::Map(HashMap::from([(
+                            "Content-Type".into(),
+                            Value::String("application/octet-stream".into()),
+                        )])),
+                    ),
+                ]);
+                let result = redirect_options(&mut opts, status, changed);
+                if converts {
+                    result.unwrap();
+                    assert_eq!(opts["method"].to_string(), "GET");
+                    assert!(!opts.contains_key("body_file"));
+                    assert!(matches!(&opts["headers"], Value::Map(headers) if headers.is_empty()));
+                } else {
+                    assert!(result.unwrap_err().contains("replay"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_body_task_upload_uses_script_path() {
+        if run_http_environment_case("file_body_task_upload_uses_script_path") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("upload.part"), b"script contents").unwrap();
+        let script = dir.path().join("upload.tnt");
+        std::fs::write(&script,r#"
+import { fetch } from "std/http"
+import { spawn, await_task } from "std/concurrent"
+let task = spawn(fn() { unwrap(fetch(map { "url": target, "method": "PUT", "body_file": "upload.part" }))["status"] })
+unwrap(await_task(task))
+"#).unwrap();
+        let fixture = ChainFixture::new(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        });
+        let mut interp = crate::interpreter::Interpreter::new();
+        interp.define_global("target".into(), Value::String(fixture.url.clone()));
+        let source = crate::source::SourceFile::read(script).unwrap();
+        let result = interp.eval_source(&source.parse().unwrap());
+        let requests = fixture.finish();
+        assert!(matches!(result, Ok(Value::Int(200))), "{result:?}");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].ends_with("\r\n\r\nscript contents"));
+    }
+
+    #[test]
+    fn file_body_loopback_refuses_replay_and_follows_bodyless_get() {
+        if run_http_environment_case("file_body_loopback_refuses_replay_and_follows_bodyless_get") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("part"), b"a\0bc").unwrap();
+        let script = dir.path().join("upload.tnt");
+        std::fs::write(
+            &script,
+            r#"
+import { fetch } from "std/http"
+fetch(target, map { "method": "PUT", "body_file": "part" })
+"#,
+        )
+        .unwrap();
+        let file = crate::source::SourceFile::read(script).unwrap();
+        let parsed = file.parse().unwrap();
+        for status in [307, 308, 303] {
+            let fixture = ChainFixture::new(move |n, _| {
+                if n == 0 {
+                    redirect_response(status, "/final")
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                }
+            });
+            let mut interpreter = crate::interpreter::Interpreter::new();
+            interpreter.define_global("target".into(), Value::String(fixture.url.clone()));
+            let result = interpreter.eval_source(&parsed).unwrap();
+            let requests = fixture.finish();
+            assert!(requests[0].starts_with("PUT /start "));
+            assert!(requests[0]
+                .to_lowercase()
+                .contains("\r\ncontent-length: 4\r\n"));
+            assert!(!requests[0].to_lowercase().contains("transfer-encoding:"));
+            assert!(requests[0].ends_with("\r\n\r\na\0bc"));
+            if status == 303 {
+                assert_eq!(response_status(result), 200);
+                assert_eq!(requests.len(), 2);
+                assert!(requests[1].starts_with("GET /final "));
+                assert!(requests[1].ends_with("\r\n\r\n"));
+            } else {
+                assert!(result_error(result).contains("replay"));
+                assert_eq!(requests.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn safe_redirect_same_url_method_changes_and_cycle_inverses() {
         for status in [301, 302, 303] {
             let fixture = ChainFixture::new(move |n, _| {
@@ -4628,6 +4972,10 @@ mod tests {
         assert!(matches!(result.get("status"), Some(Value::Int(200))));
         assert!(matches!(result.get("size"), Some(Value::Int(11))));
         assert!(matches!(result.get("bytes_written"), Some(Value::Int(11))));
+        assert_eq!(
+            result["sha256"].to_string(),
+            hex::encode(Sha256::digest(&expected))
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 

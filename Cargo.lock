@@ -2178,6 +2178,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
  "rustyline",
+ "same-file",
  "scraper",
  "serde",
  "serde_json",

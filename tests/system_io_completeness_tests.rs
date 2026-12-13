@@ -334,6 +334,180 @@ fn map(entries: &[(&str, Value)]) -> Value {
 fn path(p: &std::path::Path) -> Value {
     string(p.to_str().unwrap())
 }
+
+#[test]
+fn large_file_helpers_assemble_and_check_binary_parts_relative_to_script() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let first = [0, 255, 128, 7].repeat(40_000);
+    let last = [0, 254, 1];
+    std::fs::write(root.path().join("first"), &first).unwrap();
+    std::fs::write(root.path().join("last"), last).unwrap();
+    std::fs::write(root.path().join("empty"), []).unwrap();
+    let script = root.path().join("assemble.tnt");
+    std::fs::write(
+        &script,
+        r#"
+import { copy, read_bytes } from "std/fs"
+import { sha256_file, sha256, hex_encode } from "std/crypto"
+let append = map { "append": true }
+assert(unwrap(copy("first", "whole", append)) == 160000)
+assert(unwrap(copy("empty", "whole", append)) == 0)
+assert(unwrap(copy("last", "whole", append)) == 3)
+assert(hex_encode(unwrap(read_bytes("whole", map { "offset": 159999, "length": 6 }))) == "0700fe01")
+assert(hex_encode(unwrap(read_bytes("whole", map { "length": 2 }))) == "00ff")
+assert(hex_encode(unwrap(read_bytes("last"))) == "00fe01")
+assert(unwrap(sha256_file("empty")) == sha256(""))
+assert(is_err(sha256_file("missing")))
+assert(is_err(copy("missing", "whole", append)))
+assert(unwrap(copy("first", "out")) == 160000)
+assert(unwrap(copy("last", "out", map { "append": false })) == 3)
+unwrap(sha256_file("whole"))
+"#,
+    )
+    .unwrap();
+    let file = ntnt::source::SourceFile::read(script).unwrap();
+    let hash = ntnt::interpreter::Interpreter::new()
+        .eval_source(&file.parse().unwrap())
+        .unwrap();
+    let expected = [first.as_slice(), &last].concat();
+    assert_eq!(hash.to_string(), hex::encode(Sha256::digest(&expected)));
+    assert_eq!(std::fs::read(root.path().join("whole")).unwrap(), expected);
+    assert_eq!(std::fs::read(root.path().join("out")).unwrap(), last);
+}
+
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+
+#[test]
+fn large_file_tasks_use_the_script_directory_not_a_cwd_decoy() {
+    use bounded_output::BoundedOutput;
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(app.join("part"), b"script").unwrap();
+    std::fs::write(dir.path().join("part"), b"cwd").unwrap();
+    let script = app.join("main.tnt");
+    std::fs::write(
+        &script,
+        r#"
+import { sha256, sha256_file } from "std/crypto"
+import { spawn, await_task, parallel } from "std/concurrent"
+import { copy, read_bytes } from "std/fs"
+let expected = sha256("script")
+let task = spawn(fn() { unwrap(sha256_file("part")) })
+assert(unwrap(await_task(task)) == expected)
+let nested = spawn(fn() { unwrap(await_task(spawn(fn() { unwrap(sha256_file("part")) }))) })
+assert(unwrap(await_task(nested)) == expected)
+let lengths = parallel([fn() { unwrap(copy("part", "assembled", map { "append": true })) }])
+let first = spawn(fn() { unwrap(read_bytes("part", map { "length": 1 }))[0] })
+assert(unwrap(await_task(first)) == 115)
+let legacy = spawn(fn() { unwrap(read_bytes("part"))[0] })
+assert(unwrap(await_task(legacy)) == 99)
+"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(dir.path())
+        .arg("run")
+        .arg(script)
+        .bounded_output();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(app.join("assembled")).unwrap(), b"script");
+    assert!(!dir.path().join("assembled").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_file_range_reads_zero_metadata_length_files() {
+    let file = "/proc/self/cmdline";
+    let expected = std::fs::read(file).unwrap();
+    let first = expected[0];
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        ok(call("crypto", "sha256_file", &[string(file)]).unwrap()).to_string(),
+        hex::encode(Sha256::digest(&expected))
+    );
+    let bytes = ok(call(
+        "fs",
+        "read_bytes",
+        &[string(file), map(&[("length", Value::Int(1))])],
+    )
+    .unwrap());
+    assert_eq!(bytes.as_packed_bytes().unwrap(), &[first]);
+    let root = tempfile::tempdir().unwrap();
+    let to = root.path().join("new-file");
+    let result = call(
+        "fs",
+        "copy",
+        &[
+            string(file),
+            path(&to),
+            map(&[("append", Value::Bool(true))]),
+        ],
+    )
+    .unwrap();
+    assert!(is_err(result));
+    assert!(!to.exists());
+}
+
+#[test]
+fn large_file_append_rejects_aliases_and_bad_options_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let dest = root.path().join("dest");
+    let link = root.path().join("link");
+    std::fs::write(&source, b"part").unwrap();
+    std::fs::write(&dest, b"original").unwrap();
+    std::fs::hard_link(&source, &link).unwrap();
+    let copy = |to: &std::path::Path, options| {
+        call("fs", "copy", &[path(&source), path(to), options]).unwrap()
+    };
+    for to in [&source, &link] {
+        assert!(is_err(copy(to, map(&[("append", Value::Bool(true))]))));
+    }
+    for invalid in [
+        Value::Bool(true),
+        map(&[("append", string("true"))]),
+        map(&[("apend", Value::Bool(true))]),
+    ] {
+        assert!(is_err(copy(&dest, invalid)));
+    }
+    assert_eq!(std::fs::read(source).unwrap(), b"part");
+    assert_eq!(std::fs::read(dest).unwrap(), b"original");
+}
+
+#[test]
+fn large_file_ranges_handle_eof_and_validate_byte_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("data");
+    std::fs::write(&file, [0, 255, 1]).unwrap();
+    let read = |opts| call("fs", "read_bytes", &[path(&file), opts]).unwrap();
+    let range = |offset, length| {
+        map(&[
+            ("offset", Value::Int(offset)),
+            ("length", Value::Int(length)),
+        ])
+    };
+    for opts in [range(0, 0), range(3, 1), range(i64::MAX, 2)] {
+        assert_eq!(ok(read(opts)).as_packed_bytes().unwrap(), &[] as &[u8]);
+    }
+    assert_eq!(
+        ok(read(range(1, i64::MAX))).as_packed_bytes().unwrap(),
+        &[255, 1]
+    );
+    for invalid in [
+        range(-1, 2),
+        range(1, -1),
+        Value::Int(2),
+        map(&[("offset", Value::Int(0))]),
+        map(&[("length", Value::Float(1.0))]),
+        map(&[("length", Value::Int(1)), ("start", Value::Int(2))]),
+    ] {
+        assert!(is_err(read(invalid)));
+    }
+}
+
 fn atomic_options() -> Value {
     map(&[("sync", Value::Bool(cfg!(unix)))])
 }
