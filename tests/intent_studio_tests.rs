@@ -426,7 +426,7 @@ fn test_intent_check_json_flag() {
         "check",
         "tests/fixtures/simple_server/server.tnt",
         "--port",
-        "18096",
+        "0",
         "--json",
     ]);
 
@@ -456,7 +456,7 @@ fn test_intent_check_actually_passes() {
         "check",
         "tests/fixtures/simple_server/server.tnt",
         "--port",
-        "18091",
+        "0",
     ]);
     let output = format!("{}{}", stdout, stderr);
 
@@ -475,12 +475,14 @@ fn test_intent_check_actually_passes() {
 
 #[test]
 fn test_intent_check_fails_on_bad_assertions() {
-    let temp_dir = std::env::temp_dir();
+    let temp_dir = tempfile::tempdir().unwrap();
     let test_tnt = temp_dir
+        .path()
         .join("test_fail_check.tnt")
         .to_string_lossy()
         .to_string();
     let test_intent = temp_dir
+        .path()
         .join("test_fail_check.intent")
         .to_string_lossy()
         .to_string();
@@ -530,10 +532,11 @@ Feature: Bad Test
     )
     .unwrap();
 
-    let (stdout, stderr, code) = run_ntnt(&["intent", "check", &test_tnt, "--port", "18092"]);
-
-    fs::remove_file(&test_tnt).ok();
-    fs::remove_file(&test_intent).ok();
+    let (stdout, stderr, code) = run_ntnt(&["intent", "check", &test_tnt, "--port", "0"]);
+    assert!(
+        stdout.contains("Assertions: 1 passed, 1 failed"),
+        "{stdout} {stderr}"
+    );
 
     let output = format!("{}{}", stdout, stderr);
 

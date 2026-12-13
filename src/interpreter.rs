@@ -1392,6 +1392,7 @@ pub struct Interpreter {
     test_mode: Option<(u16, crate::stdlib::http_server_async::TestShutdown)>,
     /// Told the test server's address once it listens (`ntnt test`).
     test_server_listening: Option<std::sync::mpsc::Sender<Option<std::net::SocketAddr>>>,
+    intent_port_report: Option<std::fs::File>,
     /// Main source file path for hot-reload (single-file apps)
     main_source_file: Option<String>,
     /// Main source file last modification time
@@ -1704,6 +1705,7 @@ impl Interpreter {
             server_state: crate::stdlib::http_server::ServerState::new(),
             test_mode: None,
             test_server_listening: None,
+            intent_port_report: None,
             main_source_file: None,
             main_source_mtime: None,
             main_source_reload_incomplete: false,
@@ -1776,6 +1778,13 @@ impl Interpreter {
         listening: std::sync::mpsc::Sender<Option<std::net::SocketAddr>>,
     ) {
         self.test_server_listening = Some(listening);
+    }
+
+    /// Run the ordinary Intent app on ephemeral loopback, without enabling
+    /// buffered test mode. Report the bound port as two network-order bytes.
+    #[doc(hidden)]
+    pub fn set_intent_port_report(&mut self, report: std::fs::File) {
+        self.intent_port_report = Some(report);
     }
 
     /// Run one in-process HTTP fixture. The client receives only the address
@@ -10557,7 +10566,12 @@ impl Interpreter {
             ));
         }
 
-        let addr = options.address(port, self.test_mode.as_ref().map(|(port, _)| *port))?;
+        let override_port = if self.intent_port_report.is_some() {
+            Some(0)
+        } else {
+            self.test_mode.as_ref().map(|(port, _)| *port)
+        };
+        let addr = options.address(port, override_port)?;
         let test = self.test_mode.as_ref().map(|(_, stop)| {
             crate::stdlib::http_server_async::TestListener {
                 shutdown: stop.clone(),
@@ -10725,6 +10739,7 @@ impl Interpreter {
         // when the server shuts down, which closes the channel and signals the main loop to exit
         let routes_clone = async_routes.clone();
         let defaults = self.server_state.response_headers.async_headers();
+        let intent_port_report = self.intent_port_report.take();
         let server_handle = thread::spawn(move || -> std::result::Result<(), String> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -10736,6 +10751,7 @@ impl Interpreter {
                 routes_clone,
                 defaults,
                 test,
+                intent_port_report,
             ))
             .map_err(|e| e.to_string())
         });

@@ -2070,7 +2070,15 @@ pub async fn start_server_with_bridge(
     interpreter_handle: SharedHandle,
     routes: Arc<AsyncServerState>,
 ) -> Result<()> {
-    start_server_with_headers(config, interpreter_handle, routes, Default::default(), None).await
+    start_server_with_headers(
+        config,
+        interpreter_handle,
+        routes,
+        Default::default(),
+        None,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn start_server_with_headers(
@@ -2079,6 +2087,7 @@ pub(crate) async fn start_server_with_headers(
     routes: Arc<AsyncServerState>,
     defaults: axum::http::HeaderMap,
     test: Option<TestListener>,
+    intent_port_report: Option<std::fs::File>,
 ) -> Result<()> {
     let addr = SocketAddr::new(
         config
@@ -2109,6 +2118,12 @@ pub(crate) async fn start_server_with_headers(
         startup
             .send(())
             .map_err(|_| IntentError::runtime_error("HTTP startup receiver closed"))?;
+    }
+    if let Some(mut report) = intent_port_report {
+        use std::io::Write;
+        report
+            .write_all(&addr.port().to_be_bytes())
+            .map_err(|e| IntentError::runtime_error(format!("Cannot report HTTP port: {e}")))?;
     }
     if let Some(test) = test {
         if let Some(listening) = test.listening {
