@@ -163,6 +163,16 @@ impl Body<'_> {
         let tokens: Vec<_> = stream.into_iter().collect();
         for (i, t) in tokens.iter().enumerate() {
             let TokenTree::Group(group) = t else { continue };
+            // A select! arm can be ordinary Rust even when the surrounding
+            // macro isn't. Visit a parsed block once with its own bindings.
+            if group.delimiter() == Delimiter::Brace
+                && !matches!(tokens[..i].last(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+            {
+                if let Ok(block) = syn::parse2::<syn::Block>(t.clone().into()) {
+                    self.visit_block(&block);
+                    continue;
+                }
+            }
             self.macro_tokens(group.stream());
             let (name, assertion, prefix) = match &tokens[..i] {
                 [.., TokenTree::Ident(n), TokenTree::Punct(mark)] if mark.as_char() == '!' => {
@@ -226,15 +236,27 @@ impl<'ast> Visit<'ast> for Body<'_> {
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
         self.bindings.bind(&c.ident.to_string(), &c.expr);
     }
+    fn visit_expr_assign(&mut self, expr: &'ast syn::ExprAssign) {
+        visit::visit_expr_assign(self, expr);
+        if let Expr::Path(p) = &*expr.left {
+            if let Some(name) = p.path.get_ident() {
+                self.bindings.bind(&name.to_string(), &expr.right);
+            }
+        }
+    }
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
         let is_now = |expr: &Expr| {
             let Expr::Call(call) = expr else { return false };
             let Expr::Path(path) = call.func.as_ref() else {
                 return false;
             };
-            let mut path = path.path.segments.iter().rev();
-            path.next().is_some_and(|s| s.ident == "now")
-                && path.next().is_some_and(|s| s.ident == "Instant")
+            let mut segments = path.path.segments.iter().rev();
+            let instant = segments.next().is_some_and(|s| s.ident == "now")
+                && segments.next().is_some_and(|s| s.ident == "Instant");
+            let virtual_time = self.paused
+                && segments.next().is_some_and(|s| s.ident == "time")
+                && segments.next().is_some_and(|s| s.ident == "tokio");
+            instant && !virtual_time
         };
         if matches!(expr.op, syn::BinOp::Add(_)) && is_now(&expr.left) {
             if let Some(s) = self
@@ -281,8 +303,14 @@ fn module_path(scope: &str, child: &Path, attrs: &[Attribute]) -> PathBuf {
                 ..
             }) = &n.value
             {
-                let file = Path::new(scope.split("::").next().unwrap());
-                return file.parent().unwrap().join(s.value());
+                // At file scope #[path] is relative to the containing file;
+                // inside inline modules it follows their module directory.
+                let base = if scope.contains("::") {
+                    child
+                } else {
+                    Path::new(scope)
+                };
+                return base.parent().unwrap().join(s.value());
             }
         }
     }
@@ -366,6 +394,20 @@ impl Scan {
                 };
             match item {
                 Item::Fn(f) => check(f.sig.ident.to_string(), &f.attrs, &f.block, test),
+                Item::Trait(tr) => {
+                    for it in &tr.items {
+                        if let syn::TraitItem::Fn(f) = it {
+                            if let Some(block) = &f.default {
+                                check(
+                                    format!("{}::{}", tr.ident, f.sig.ident),
+                                    &f.attrs,
+                                    block,
+                                    test || test_only(&tr.attrs),
+                                );
+                            }
+                        }
+                    }
+                }
                 Item::Impl(imp) => {
                     for it in &imp.items {
                         if let syn::ImplItem::Fn(f) = it {
@@ -539,4 +581,87 @@ fn one_allowance_never_exempts_the_rest_of_a_file() {
     );
     assert_eq!(compare(added, allowed).len(), 2);
     assert_eq!(compare(Sites::new(), allowed).len(), 1);
+}
+
+#[test]
+fn select_branches_track_their_own_bindings() {
+    let sites = findings(
+        "tests/a.rs",
+        r#"
+        async fn run() {
+            let budget = Duration::from_secs(60);
+            tokio::select! {
+                _ = f() => {
+                    let budget = Duration::from_millis(77);
+                    rx.recv_timeout(budget);
+                    let took = started.elapsed();
+                    assert!(took < budget);
+                }
+            }
+            rx.recv_timeout(budget);
+        }
+    "#,
+    );
+    assert_eq!(sites.values().flatten().count(), 2, "{sites:?}");
+}
+
+#[test]
+fn mutable_budgets_follow_assignments() {
+    let sites = findings(
+        "tests/a.rs",
+        r#"
+        fn probe() {
+            let mut budget = Duration::from_secs(60);
+            rx.recv_timeout(budget);
+            budget = Duration::from_secs(1);
+            rx.recv_timeout(budget);
+            budget = Duration::from_secs(60);
+            rx.recv_timeout(budget);
+        }
+    "#,
+    );
+    assert_eq!(sites.values().flatten().copied().collect::<Vec<_>>(), [6]);
+}
+
+#[test]
+fn paused_tokio_deadlines_do_not_exempt_wall_time() {
+    let sites = findings(
+        "tests/a.rs",
+        r#"
+        #[tokio::test(start_paused = true)] async fn probe() {
+            let virtual_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let real_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    "#,
+    );
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    assert!(sites.contains_key("tests/a.rs::probe | deadline 2s"));
+}
+
+#[test]
+fn default_trait_methods_are_helpers() {
+    let sites = findings(
+        "tests/a.rs",
+        "trait Fixture { fn wait(&self) { std::thread::sleep(delay); } }",
+    );
+    assert_eq!(sites.len(), 1);
+}
+
+#[test]
+fn path_attributes_are_relative_to_the_declaring_module() {
+    let item: syn::ItemMod = syn::parse_str(r#"#[path = "helper.rs"] mod other;"#).unwrap();
+    let child = Path::new("src/example/checks/other");
+    assert_eq!(
+        module_path("src/example.rs::checks", child, &item.attrs),
+        Path::new("src/example/checks/helper.rs")
+    );
+    assert_eq!(
+        module_path(
+            "src/example.rs",
+            Path::new("src/example/other"),
+            &item.attrs
+        ),
+        Path::new("src/helper.rs")
+    );
 }
