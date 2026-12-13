@@ -71,7 +71,7 @@ impl Default for SecurityConfig {
 ///
 /// A size too large to count is not a size: the multiplication would wrap in
 /// a release build and turn an absurd value into a small limit, or into zero.
-fn parse_size(s: &str) -> Option<usize> {
+pub(crate) fn parse_size(s: &str) -> Option<usize> {
     let s = s.trim().to_uppercase();
     let scaled = |num: &str, unit: usize| num.trim().parse::<usize>().ok()?.checked_mul(unit);
     if let Some(num) = s.strip_suffix("GB") {
@@ -211,12 +211,20 @@ pub enum RouteSegment {
     },
 }
 
+/// Request body policy fixed at registration. An absent limit inherits the server default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RouteBody {
+    pub file: bool,
+    pub max_body: Option<usize>,
+}
+
 /// A compiled route with its pattern parsed into segments
 #[derive(Debug, Clone)]
 pub struct Route {
     pub method: String,
     pub pattern: String,
     pub segments: Vec<RouteSegment>,
+    pub body: RouteBody,
 }
 
 /// Information about a route's source file for hot-reload
@@ -934,12 +942,32 @@ impl ServerState {
         file_path: Option<String>,
         imported_files: HashMap<String, SystemTime>,
     ) {
+        self.add_route_with_body(
+            method,
+            pattern,
+            handler,
+            file_path,
+            imported_files,
+            RouteBody::default(),
+        );
+    }
+
+    pub(crate) fn add_route_with_body(
+        &mut self,
+        method: &str,
+        pattern: &str,
+        handler: Value,
+        file_path: Option<String>,
+        imported_files: HashMap<String, SystemTime>,
+        body: RouteBody,
+    ) {
         let segments = parse_route_pattern(pattern);
         let segment_count = segments.len();
         let route = Route {
             method: method.to_string(),
             pattern: pattern.to_string(),
             segments,
+            body,
         };
 
         // Get file mtime if path provided
@@ -1084,14 +1112,23 @@ impl ServerState {
         new_handler: Value,
         new_imported_files: HashMap<String, SystemTime>,
     ) {
+        let mtime = self
+            .get_route_source(route_index)
+            .and_then(|source| source.file_path.as_ref())
+            .and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok());
+        self.update_route_handler_at(route_index, new_handler, new_imported_files, mtime);
+    }
+
+    pub(crate) fn update_route_handler_at(
+        &mut self,
+        route_index: usize,
+        new_handler: Value,
+        new_imported_files: HashMap<String, SystemTime>,
+        mtime: Option<SystemTime>,
+    ) {
         if let Some((_, handler, source)) = self.routes.get_mut(route_index) {
             *handler = new_handler;
-            // Update mtime
-            if let Some(file_path) = &source.file_path {
-                source.mtime = std::fs::metadata(file_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-            }
+            source.mtime = mtime;
             // Update imported files
             source.imported_files = new_imported_files;
         }
@@ -2818,9 +2855,9 @@ pub fn init() -> HashMap<String, Value> {
     // `content_type` (String), `size` (Int), `data_bytes` (Array<Int>), and
     // `data` (String - best-effort text compatibility field).
     //
-    // Binary file data is parsed from raw request bytes when available. Runtime
-    // Request maps populate `body_bytes` for multipart/form-data requests and use
-    // an empty array for other content types to avoid unnecessary memory overhead.
+    // Buffered multipart/form-data requests populate `body_bytes` with the raw bytes.
+    // Other content types leave this array empty. With `body: "file"`, the entire
+    // multipart envelope goes to disk and is unavailable to this parser.
     // Use `save_upload()` to write `data_bytes` directly to disk without UTF-8 loss.
     // @param req The Request map with Content-Type header and body/body_bytes.
     // @returns Ok(Map) with field names as keys, or Err(String) on parse failure.
@@ -3890,6 +3927,7 @@ mod tests {
     #[test]
     fn test_match_route_static_exact() {
         let route = Route {
+            body: RouteBody::default(),
             method: "GET".to_string(),
             pattern: "/users".to_string(),
             segments: parse_route_pattern("/users"),
@@ -3902,6 +3940,7 @@ mod tests {
     #[test]
     fn test_match_route_static_no_match() {
         let route = Route {
+            body: RouteBody::default(),
             method: "GET".to_string(),
             pattern: "/users".to_string(),
             segments: parse_route_pattern("/users"),
@@ -3913,6 +3952,7 @@ mod tests {
     #[test]
     fn test_match_route_with_param() {
         let route = Route {
+            body: RouteBody::default(),
             method: "GET".to_string(),
             pattern: "/users/{id}".to_string(),
             segments: parse_route_pattern("/users/{id}"),
@@ -3926,6 +3966,7 @@ mod tests {
     #[test]
     fn test_match_route_with_multiple_params() {
         let route = Route {
+            body: RouteBody::default(),
             method: "GET".to_string(),
             pattern: "/users/{user_id}/posts/{post_id}".to_string(),
             segments: parse_route_pattern("/users/{user_id}/posts/{post_id}"),
@@ -3940,6 +3981,7 @@ mod tests {
     #[test]
     fn test_match_route_wrong_segment_count() {
         let route = Route {
+            body: RouteBody::default(),
             method: "GET".to_string(),
             pattern: "/users/{id}".to_string(),
             segments: parse_route_pattern("/users/{id}"),
@@ -3956,6 +3998,7 @@ mod tests {
     #[test]
     fn test_match_route_root() {
         let route = Route {
+            body: RouteBody::default(),
             method: "GET".to_string(),
             pattern: "/".to_string(),
             segments: parse_route_pattern("/"),

@@ -34,10 +34,20 @@
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// A serializable HTTP request that can be sent across thread boundaries
+/// A completed upload. Dropping the last reference removes the original
+/// temporary path. A file moved by the handler survives at its new name.
+#[derive(Debug)]
+pub struct BodyFile {
+    pub path: tempfile::TempPath,
+    pub size: i64,
+    pub sha256: String,
+}
+
+/// An HTTP request that can be sent across thread boundaries
 #[derive(Debug, Clone)]
 pub struct BridgeRequest {
     /// HTTP method (GET, POST, etc.)
@@ -58,6 +68,8 @@ pub struct BridgeRequest {
     pub body: String,
     /// Raw request body bytes for binary-safe handlers such as multipart uploads
     pub body_bytes: Vec<u8>,
+    /// Present only on routes with `body: "file"`.
+    pub body_file: Option<Arc<BodyFile>>,
     /// Unique request ID
     pub id: String,
     /// Client IP address after application/proxy header handling
@@ -98,6 +110,19 @@ impl BridgeRequest {
         map.insert("url".to_string(), Value::String(self.url));
         map.insert("query".to_string(), Value::String(self.query));
         map.insert("body".to_string(), Value::String(self.body));
+        if let Some(file) = self.body_file {
+            map.insert(
+                "body_file".into(),
+                Value::Map(HashMap::from([
+                    (
+                        "path".into(),
+                        Value::String(file.path.to_string_lossy().into_owned()),
+                    ),
+                    ("size".into(), Value::Int(file.size)),
+                    ("sha256".into(), Value::String(file.sha256.clone())),
+                ])),
+            );
+        }
         let exposed_body_bytes = if is_multipart_request(&self.headers) {
             Value::byte_array(self.body_bytes)
         } else {
@@ -248,10 +273,45 @@ pub struct HandlerRequest {
     pub reply_tx: oneshot::Sender<BridgeResponse>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RouteRefresh {
+    #[default]
+    AtDispatch,
+    BeforeBody,
+    Published,
+}
+
+/// The route whose policy was used to read a development request. Another
+/// request may have reloaded the server while this one's body was streaming.
+pub(crate) struct PreparedRoute {
+    pub refresh: RouteRefresh,
+    pub id: Option<Arc<str>>,
+    pub body: super::http_server::RouteBody,
+}
+
+pub(crate) enum WorkerRequest {
+    Refresh {
+        method: String,
+        path: String,
+        ready: oneshot::Sender<bool>,
+    },
+    Handle(Box<HandlerRequest>, Option<PreparedRoute>),
+}
+
+#[derive(Clone)]
+enum Channel {
+    Direct(flume::Sender<HandlerRequest>),
+    Workers {
+        shared: flume::Sender<WorkerRequest>,
+        primary: flume::Sender<WorkerRequest>,
+        serving: Arc<AtomicBool>,
+    },
+}
+
 /// Handle to send requests to the interpreter worker pool
 #[derive(Clone)]
 pub struct InterpreterHandle {
-    tx: flume::Sender<HandlerRequest>,
+    tx: Channel,
     budget: Budget,
 }
 
@@ -265,14 +325,62 @@ impl InterpreterHandle {
     /// Create a new handle with the given sender
     pub fn new(tx: flume::Sender<HandlerRequest>) -> Self {
         InterpreterHandle {
-            tx,
+            tx: Channel::Direct(tx),
             budget: Budget::Process,
         }
     }
 
-    pub(crate) fn for_test(tx: flume::Sender<HandlerRequest>) -> Result<Self> {
-        let budget = Budget::Fixture(super::rate_limit::from_env()?.map(Arc::new));
-        Ok(Self { tx, budget })
+    pub(crate) fn for_workers(
+        shared: flume::Sender<WorkerRequest>,
+        primary: Option<flume::Sender<WorkerRequest>>,
+        serving: Arc<AtomicBool>,
+        test: bool,
+    ) -> Result<Self> {
+        let budget = if test {
+            Budget::Fixture(super::rate_limit::from_env()?.map(Arc::new))
+        } else {
+            Budget::Process
+        };
+        Ok(Self {
+            tx: Channel::Workers {
+                primary: primary.unwrap_or_else(|| shared.clone()),
+                serving,
+                shared,
+            },
+            budget,
+        })
+    }
+
+    /// No HTTP request is sent until routing and body conversion are complete.
+    pub(crate) async fn refresh_routes(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Result<Option<RouteRefresh>> {
+        let Channel::Workers {
+            primary, serving, ..
+        } = &self.tx
+        else {
+            return Ok(Some(RouteRefresh::BeforeBody));
+        };
+        // A handler can be waiting for a POST to this same listener. While
+        // worker 0 runs application code, use its last published policy;
+        // the receiving worker still verifies the route and limit at dispatch.
+        if serving.load(Ordering::Acquire) {
+            return Ok(Some(RouteRefresh::Published));
+        }
+        let (ready, wait) = oneshot::channel();
+        primary
+            .send_async(WorkerRequest::Refresh {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                ready,
+            })
+            .await
+            .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
+        wait.await
+            .map(|usable| usable.then_some(RouteRefresh::BeforeBody))
+            .map_err(|_| IntentError::runtime_error("Interpreter did not respond"))
     }
 
     pub(crate) fn limiter(&self) -> Option<&super::rate_limit::Limiter> {
@@ -284,16 +392,41 @@ impl InterpreterHandle {
 
     /// Send a request to the interpreter and wait for response
     pub async fn call(&self, request: BridgeRequest) -> Result<BridgeResponse> {
+        self.call_prepared(request, None).await
+    }
+
+    pub(crate) async fn call_prepared(
+        &self,
+        request: BridgeRequest,
+        route: Option<PreparedRoute>,
+    ) -> Result<BridgeResponse> {
         let (reply_tx, reply_rx) = oneshot::channel();
         #[cfg(test)]
         let path = request.path.clone();
 
         let handler_request = HandlerRequest { request, reply_tx };
 
-        self.tx
-            .send_async(handler_request)
-            .await
-            .map_err(|_| IntentError::runtime_error("Interpreter channel closed".to_string()))?;
+        match &self.tx {
+            Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),
+            Channel::Workers {
+                shared, primary, ..
+            } => {
+                // Keep the routing decision made before body intake even
+                // if worker 0 became busy while the upload streamed.
+                let tx = if route
+                    .as_ref()
+                    .is_some_and(|r| r.refresh == RouteRefresh::BeforeBody)
+                {
+                    primary
+                } else {
+                    shared
+                };
+                tx.send_async(WorkerRequest::Handle(Box::new(handler_request), route))
+                    .await
+                    .map_err(|_| ())
+            }
+        }
+        .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
         #[cfg(test)]
         trace_queued(&path);
 
@@ -358,6 +491,7 @@ mod tests {
                 .collect(),
             body: "{}".to_string(),
             body_bytes: vec![1, 2, 3],
+            body_file: None,
             id: "req-json".to_string(),
             ip: "203.0.113.99".to_string(),
             peer_ip: "127.0.0.1".to_string(),
@@ -366,6 +500,7 @@ mod tests {
         };
 
         let value = req.to_value();
+        assert!(matches!(&value, Value::Map(map) if !map.contains_key("body_file")));
         match value {
             Value::Map(map) => match map.get("body_bytes") {
                 Some(Value::Array(bytes)) => assert!(bytes.is_empty()),
@@ -415,6 +550,7 @@ mod tests {
                 .collect(),
             body: "".to_string(),
             body_bytes: Vec::new(),
+            body_file: None,
             id: "req-123".to_string(),
             ip: "203.0.113.99".to_string(),
             peer_ip: "127.0.0.1".to_string(),
@@ -548,6 +684,7 @@ mod tests {
             headers: HashMap::new(),
             body: "".to_string(),
             body_bytes: Vec::new(),
+            body_file: None,
             id: "1".to_string(),
             ip: "203.0.113.99".to_string(),
             peer_ip: "127.0.0.1".to_string(),

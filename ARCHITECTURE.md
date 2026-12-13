@@ -283,6 +283,7 @@ The HTTP server uses a bridge pattern to connect async Axum handlers to the sync
 - `http_server.rs` — Response builders (`json()`, `html()`, `redirect()`, `set_cookie()`, etc.)
 
 **Server features:**
+- Both HTTP modes apply rate limits before reading the body. The matched route sets the byte limit and can stream to a private temporary file. The bridge keeps the file alive through middleware and handler execution, even if the HTTP caller disconnects.
 - Hot-reload (enabled by default, disabled with `NTNT_ENV=production`)
 - `enable_cors()` / `enable_csp()` — Security middleware
 - `enable_auth()` — Full OAuth 2.0 / OIDC integration

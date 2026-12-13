@@ -4644,6 +4644,13 @@ impl TypeContext {
                 ("query".to_string(), Type::String),
                 ("body".to_string(), Type::String),
                 ("body_bytes".to_string(), Type::Array(Box::new(Type::Int))),
+                (
+                    "body_file".to_string(),
+                    Type::Map {
+                        key_type: Box::new(Type::String),
+                        value_type: Box::new(Type::Any),
+                    },
+                ),
                 ("id".to_string(), Type::String),
                 ("ip".to_string(), Type::String),
                 ("peer_ip".to_string(), Type::String),
@@ -7133,6 +7140,7 @@ mod tests {
                 let params = req.params
                 let headers = req.headers
                 let qp = req.query_params
+                let upload = req.body_file
             }
             "#,
         );

@@ -54,7 +54,7 @@ These functions are available everywhere without importing.
 | [`clamp(x: Int \| Float, min_val: Int \| Float, max_val: Int \| Float)`](#clamp) | Constrains a value between a minimum and maximum. |
 | [`compile(path: String)`](#compile) | Pre-compile a template file for repeated rendering. |
 | [`count(arr: Array \| String, predicate_or_substr: Function \| String)`](#count) | Count array elements matching a predicate, or substring occurrences in a string. |
-| [`delete(pattern: String, handler: Function)`](#delete) | Registers a DELETE route handler. |
+| [`delete(pattern: String, handler: Function, options?: Map<String, Any>)`](#delete) | Registers a DELETE route handler. |
 | [`enable_cors(options?: Map)`](#enable_cors) | Enable CORS (Cross-Origin Resource Sharing) for the HTTP server. |
 | [`enable_csp(options?: Map \| Bool)`](#enable_csp) | Enable Content-Security-Policy headers for the HTTP server. |
 | [`filter(arr: Array, predicate: Function)`](#filter) | Return the elements for which the predicate is truthy. |
@@ -62,7 +62,7 @@ These functions are available everywhere without importing.
 | [`flat_map(arr: Array, fn: Function)`](#flat_map) | Apply a function to each element and flatten the results into a single array. |
 | [`float(x: Int \| Float \| String)`](#float) | Converts a value to float without throwing on parse failure. |
 | [`floor(x: Int \| Float)`](#floor) | Rounds down to the nearest integer. |
-| [`get(pattern: String, handler: Function)`](#get) | Registers a GET route handler. |
+| [`get(pattern: String, handler: Function, options?: Map<String, Any>)`](#get) | Registers a GET route handler. |
 | [`int(x: Int \| Float \| String \| Bool)`](#int) | Converts a value to integer without throwing on parse failure. |
 | [`int_or(value: Any, fallback: Int)`](#int_or) | Converts a value to an integer, returning a local fallback on failure. |
 | [`is_array(val: Any)`](#is_array) | Returns true if the value is an Array. |
@@ -83,12 +83,12 @@ These functions are available everywhere without importing.
 | [`min(a: Int \| Float, b: Int \| Float)`](#min) | Returns the smaller of two numbers. |
 | [`new_server()`](#new_server) | Resets the server, clearing all registered routes. |
 | [`on_shutdown(handler: Function)`](#on_shutdown) | Register a function to run when the server shuts down. |
-| [`patch(pattern: String, handler: Function)`](#patch) | Registers a PATCH route handler. |
-| [`post(pattern: String, handler: Function)`](#post) | Registers a POST route handler. |
+| [`patch(pattern: String, handler: Function, options?: Map<String, Any>)`](#patch) | Registers a PATCH route handler. |
+| [`post(pattern: String, handler: Function, options?: Map<String, Any>)`](#post) | Registers a POST route handler. |
 | [`pow(base: Int \| Float, exp: Int \| Float)`](#pow) | Raises base to the power of exponent. |
 | [`print(value: Any)`](#print) | Prints values to stdout, one per line. |
 | [`push(arr: Array, item: Any)`](#push) | Appends an item to an array, returns a new array. |
-| [`put(pattern: String, handler: Function)`](#put) | Registers a PUT route handler. |
+| [`put(pattern: String, handler: Function, options?: Map<String, Any>)`](#put) | Registers a PUT route handler. |
 | [`reduce(arr: Array, initial: Any, fn: Function)`](#reduce) | Reduce an array to a single value by applying a function cumulatively. |
 | [`render(compiled: Map, data: Map)`](#render) | Render a pre-compiled template with data. |
 | [`response_headers(headers: Map<String, String>)`](#response_headers) | Set default response headers for this listener before listen() or a server block. Explicit response headers win. Repeated calls replace names ignoring case; changes require a restart. Set-Cookie and transport headers are reserved. |
@@ -413,7 +413,7 @@ count([1, 2, 3], fn(x) { x > 1 })  // => 2  // Count matching elements
 #### `delete`
 
 ```ntnt
-delete(pattern: String, handler: Function) -> Unit
+delete(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
 ```
 
 Registers a DELETE route handler.
@@ -424,12 +424,17 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
 
 **Examples:**
 
 ```ntnt
 delete("/users/{id}", fn(req) { return json(map { "deleted": true }) })  // => Unit  // Register user deletion route
 ```
+
+**Errors:**
+
+- **TypeError**: Invalid route options — *Fix: Use the string file for body and a byte count or size such as 64MB for max_body*
 
 **See also:** `get`, `post`, `put`, `patch`, `listen`
 
@@ -638,7 +643,7 @@ floor(-2.1)  // => -3  // Floor rounds toward negative infinity
 #### `get`
 
 ```ntnt
-get(pattern: String, handler: Function) -> Unit
+get(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
 ```
 
 Registers a GET route handler.
@@ -649,12 +654,17 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
 
 **Examples:**
 
 ```ntnt
 get("/health", fn(req) { return json(map { "ok": true }) })  // => Unit  // Register health check route
 ```
+
+**Errors:**
+
+- **TypeError**: Invalid route options — *Fix: Use the string file for body and a byte count or size such as 64MB for max_body*
 
 **See also:** `post`, `put`, `delete`, `patch`, `listen`
 
@@ -1264,7 +1274,7 @@ on_shutdown(fn() { close(db) })  // Close database on shutdown
 #### `patch`
 
 ```ntnt
-patch(pattern: String, handler: Function) -> Unit
+patch(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
 ```
 
 Registers a PATCH route handler.
@@ -1275,12 +1285,17 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
 
 **Examples:**
 
 ```ntnt
 patch("/users/{id}", fn(req) { return json(map { "patched": true }) })  // => Unit  // Register partial update route
 ```
+
+**Errors:**
+
+- **TypeError**: Invalid route options — *Fix: Use the string file for body and a byte count or size such as 64MB for max_body*
 
 **See also:** `get`, `post`, `put`, `delete`, `listen`
 
@@ -1291,7 +1306,7 @@ patch("/users/{id}", fn(req) { return json(map { "patched": true }) })  // => Un
 #### `post`
 
 ```ntnt
-post(pattern: String, handler: Function) -> Unit
+post(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
 ```
 
 Registers a POST route handler.
@@ -1302,12 +1317,18 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users")
 - `handler` — A function(req: Request) -> Response
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
 
 **Examples:**
 
 ```ntnt
 post("/users", fn(req) { return json(map { "created": true }) })  // => Unit  // Register user creation route
+post("/notes", fn(req) { return text(req.body) }, map { "max_body": "4KB" })  // => Unit  // Limit a buffered body
 ```
+
+**Errors:**
+
+- **TypeError**: Invalid route options — *Fix: Use the string file for body and a byte count or size such as 64MB for max_body*
 
 **See also:** `get`, `put`, `delete`, `patch`, `listen`
 
@@ -1410,23 +1431,31 @@ push([1, 2], 3)  // => [1, 2, 3]  // Append to array
 #### `put`
 
 ```ntnt
-put(pattern: String, handler: Function) -> Unit
+put(pattern: String, handler: Function, options?: Map<String, Any>) -> Unit
 ```
 
 Registers a PUT route handler.
 
 The pattern can include path parameters using {param} syntax. The handler function receives a Request and must return a Response.
 
+With `body: "file"`, the server writes the raw bytes to `NTNT_UPLOAD_DIR` (the system temp directory by default) and computes SHA-256 as they arrive. Middleware and the handler receive `req.body_file` with `path`, `size` in bytes and lowercase hex `sha256`. Both `req.body` and `req.body_bytes` are empty. Use `rename` from `std/fs` on the same filesystem to keep the upload. The server removes the temporary path after the handler returns. Route files opt in with `export let body = "file"` or `export let body_put = "file"`. Other values remain application exports. Set limits with `max_body` or `max_body_put`.
+
 **Parameters:**
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty).
 
 **Examples:**
 
 ```ntnt
 put("/users/{id}", fn(req) { return json(map { "updated": true }) })  // => Unit  // Register user update route
+put("/check", fn(req) { return json(map { "sha256": req.body_file["sha256"] }) }, map { "body": "file", "max_body": "64MB" })  // => Unit  // Hash a binary upload and discard it
 ```
+
+**Errors:**
+
+- **TypeError**: Invalid route options — *Fix: Use the string file for body and a byte count or size such as 64MB for max_body*
 
 **See also:** `get`, `post`, `delete`, `patch`, `listen`
 
@@ -8276,7 +8305,7 @@ Parse a multipart/form-data request body.
 
 Extracts fields and files from a multipart request. Text fields are returned as String values. File fields are returned as Maps with: `filename` (String), `content_type` (String), `size` (Int), `data_bytes` (Array<Int>), and `data` (String - best-effort text compatibility field).
 
-Binary file data is parsed from raw request bytes when available. Runtime Request maps populate `body_bytes` for multipart/form-data requests and use an empty array for other content types to avoid unnecessary memory overhead. Use `save_upload()` to write `data_bytes` directly to disk without UTF-8 loss.
+Buffered multipart/form-data requests populate `body_bytes` with the raw bytes. Other content types leave this array empty. With `body: "file"`, the entire multipart envelope goes to disk and is unavailable to this parser. Use `save_upload()` to write `data_bytes` directly to disk without UTF-8 loss.
 
 **Parameters:**
 

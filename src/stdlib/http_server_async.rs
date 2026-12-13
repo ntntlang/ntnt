@@ -28,7 +28,9 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
-use crate::stdlib::http_bridge::{BridgeRequest, BridgeResponse, SharedHandle};
+use crate::stdlib::http_bridge::{
+    BodyFile, BridgeRequest, BridgeResponse, PreparedRoute, SharedHandle,
+};
 use axum::{
     body::Body,
     extract::{ConnectInfo, State},
@@ -52,7 +54,9 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use super::http_server::{get_default_security_headers, get_mime_type, CorsConfig, CspConfig};
+use super::http_server::{
+    get_default_security_headers, get_mime_type, CorsConfig, CspConfig, RouteBody,
+};
 
 /// Explicit CSP, like a handler header, takes precedence over listener defaults.
 fn apply_csp(response: &mut Response<Body>, csp_header: Option<(&str, &str)>) {
@@ -124,6 +128,7 @@ pub struct RouteInfo {
     pub handler_name: String,
     /// Per-route rate override (#294).
     pub rate: Option<crate::stdlib::rate_limit::RouteRate>,
+    pub body: RouteBody,
     /// "METHOD /pattern", built once at registration.
     pub route_id: Arc<str>,
 }
@@ -134,6 +139,7 @@ impl RouteInfo {
         pattern: &str,
         handler_name: &str,
         rate: Option<crate::stdlib::rate_limit::RouteRate>,
+        body: RouteBody,
     ) -> Self {
         Self {
             route: Route {
@@ -143,6 +149,7 @@ impl RouteInfo {
             },
             handler_name: handler_name.to_owned(),
             rate,
+            body,
             route_id: Arc::from(format!("{method} {pattern}")),
         }
     }
@@ -156,6 +163,7 @@ pub struct RouteMatch {
     /// "METHOD /pattern": the per-route limiter key (shared, not copied).
     pub route_id: Arc<str>,
     pub rate: Option<crate::stdlib::rate_limit::RouteRate>,
+    pub body: RouteBody,
 }
 
 /// Static directory configuration
@@ -195,7 +203,7 @@ impl AsyncServerState {
                     .route_rates
                     .get(&(route.method.clone(), route.pattern.clone()))
                     .copied();
-                RouteInfo::new(&route.method, &route.pattern, "handler", rate)
+                RouteInfo::new(&route.method, &route.pattern, "handler", rate, route.body)
             })
             .collect();
         let mounts = state
@@ -234,7 +242,7 @@ impl AsyncServerState {
         handler_name: &str,
         rate: Option<crate::stdlib::rate_limit::RouteRate>,
     ) {
-        let info = RouteInfo::new(method, pattern, handler_name, rate);
+        let info = RouteInfo::new(method, pattern, handler_name, rate, RouteBody::default());
         self.routes.write().await.push(info);
     }
 
@@ -279,6 +287,7 @@ impl AsyncServerState {
                 params,
                 route_id: Arc::clone(&info.route_id),
                 rate: info.rate,
+                body: info.body,
             })
         };
         for info in routes.iter() {
@@ -505,7 +514,7 @@ pub struct AppState {
     pub csp_header: Option<(String, String)>,
 }
 
-/// A request body over the configured limit (`NTNT_MAX_BODY_SIZE`).
+/// A request body over the route or server limit.
 #[derive(Debug, PartialEq)]
 struct BodyTooLarge {
     limit: usize,
@@ -518,6 +527,7 @@ struct BodyTooLarge {
 enum BodyReadError {
     TooLarge(BodyTooLarge),
     Failed(IntentError),
+    Storage(std::io::Error),
 }
 
 /// Read a request body, refusing one over `limit` bytes.
@@ -528,9 +538,9 @@ enum BodyReadError {
 /// discarded. A larger one is refused where it stands: unread if its length
 /// was declared, otherwise once twice the limit has been read.
 ///
-/// `expects_continue` says the client sent `Expect: 100-continue`: it is
-/// waiting for the answer before it sends the body, so a declared length over
-/// the limit is refused unread, and hyper never sends the `100 Continue`.
+/// `refuse_immediately` skips that drain for explicit route limits and for
+/// clients waiting on `Expect: 100-continue` with a declared length. Hyper
+/// will not send `100 Continue` when the body is never polled.
 ///
 /// Memory follows the data received. A body that arrives in pieces is
 /// gathered into one buffer, so what is held depends on the body's size and
@@ -539,12 +549,16 @@ enum BodyReadError {
 async fn read_limited_body(
     body: Body,
     limit: usize,
-    expects_continue: bool,
+    refuse_immediately: bool,
 ) -> std::result::Result<axum::body::Bytes, BodyReadError> {
     use axum::body::HttpBody as _;
     use futures_util::StreamExt as _;
 
-    let max_read = (limit as u64).saturating_mul(2);
+    let max_read = if refuse_immediately {
+        limit as u64
+    } else {
+        (limit as u64).saturating_mul(2)
+    };
     // hyper reports a Content-Length as the body's exact size, so the lower
     // bound is the declared length. A chunked body reports none.
     let declared = body.size_hint().lower();
@@ -554,7 +568,7 @@ async fn read_limited_body(
             limit,
             declared: Some(declared),
         };
-        if declared > max_read || expects_continue {
+        if declared > max_read {
             return Err(BodyReadError::TooLarge(too_large));
         }
         refused = Some(too_large);
@@ -609,12 +623,97 @@ async fn read_limited_body(
     }
 }
 
+/// Create the private file on the blocking pool. The TempPath travels with
+/// the request, so cancellation at any await also cleans up partial files.
+async fn spool_body_to_file(
+    body: Body,
+    limit: usize,
+) -> std::result::Result<BodyFile, BodyReadError> {
+    use axum::body::HttpBody as _;
+
+    // Refuse before creating a file or polling the body (100 Continue).
+    let declared = body.size_hint().lower();
+    if declared > limit as u64 {
+        return Err(BodyReadError::TooLarge(BodyTooLarge {
+            limit,
+            declared: Some(declared),
+        }));
+    }
+    let upload = tokio::task::spawn_blocking(|| {
+        let dir = std::env::var_os("NTNT_UPLOAD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        // NamedTempFile uses exclusive creation and mode 0600 on Unix.
+        tempfile::Builder::new()
+            .prefix("ntnt-upload-")
+            .rand_bytes(16)
+            .tempfile_in(dir)
+    })
+    .await
+    .map_err(|e| BodyReadError::Storage(std::io::Error::other(e)))?
+    .map_err(BodyReadError::Storage)?;
+    if upload.path().to_str().is_none() {
+        return Err(BodyReadError::Storage(std::io::Error::other(
+            "Upload path is not UTF-8",
+        )));
+    }
+    write_upload(body, limit, upload).await
+}
+
+async fn write_upload(
+    body: Body,
+    limit: usize,
+    upload: tempfile::NamedTempFile,
+) -> std::result::Result<BodyFile, BodyReadError> {
+    use futures_util::StreamExt as _;
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt as _;
+
+    let (file, path) = upload.into_parts();
+    let mut writer =
+        tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
+    let mut hash = Sha256::new();
+    let mut size = 0usize;
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| {
+            BodyReadError::Failed(IntentError::runtime_error(format!(
+                "Failed to read body: {e}"
+            )))
+        })?;
+        if chunk.len() > limit - size {
+            return Err(BodyReadError::TooLarge(BodyTooLarge {
+                limit,
+                declared: None,
+            }));
+        }
+        writer
+            .write_all(&chunk)
+            .await
+            .map_err(BodyReadError::Storage)?;
+        hash.update(&chunk);
+        size += chunk.len();
+    }
+    // Tokio can report the last write error only on flush. Close before
+    // dispatch so even platforms with restrictive rename rules can move it.
+    writer.flush().await.map_err(BodyReadError::Storage)?;
+    drop(writer);
+    Ok(BodyFile {
+        path,
+        size: i64::try_from(size).map_err(|_| {
+            BodyReadError::Storage(std::io::Error::other("Upload size exceeds NTNT Int"))
+        })?,
+        sha256: hex::encode(hash.finalize()),
+    })
+}
+
 /// Convert Axum request to BridgeRequest. The body is read up to the
 /// configured maximum body size.
 async fn axum_to_bridge_request(
     req: Request<Body>,
     params: HashMap<String, String>,
     peer_addr: SocketAddr,
+    options: RouteBody,
 ) -> std::result::Result<BridgeRequest, BodyReadError> {
     let method = req.method().to_string();
     let uri = req.uri();
@@ -658,15 +757,25 @@ async fn axum_to_bridge_request(
             .collect()
     });
 
-    // Read body
-    let max_body_size = super::http_server::get_security_config().max_body_size;
-    let expects_continue = req
-        .headers()
-        .get(axum::http::header::EXPECT)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().eq_ignore_ascii_case("100-continue"))
-        .unwrap_or(false);
-    let body_bytes = read_limited_body(req.into_body(), max_body_size, expects_continue).await?;
+    let limit = options
+        .max_body
+        .unwrap_or_else(|| super::http_server::get_security_config().max_body_size);
+    let (body_bytes, body_file) = if options.file {
+        let upload = spool_body_to_file(req.into_body(), limit).await?;
+        (axum::body::Bytes::new(), Some(Arc::new(upload)))
+    } else {
+        let refuse_immediately = options.max_body.is_some()
+            || (req.headers().contains_key(header::CONTENT_LENGTH)
+                && req
+                    .headers()
+                    .get(header::EXPECT)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue")));
+        (
+            read_limited_body(req.into_body(), limit, refuse_immediately).await?,
+            None,
+        )
+    };
     let is_multipart = headers
         .get("content-type")
         .map(|content_type| {
@@ -695,6 +804,7 @@ async fn axum_to_bridge_request(
         headers,
         body,
         body_bytes: raw_body_bytes,
+        body_file,
         id: uuid::Uuid::new_v4().to_string(),
         ip: client_ip.unwrap_or_else(|| peer_addr.ip().to_string()),
         peer_ip: peer_addr.ip().to_string(),
@@ -1177,24 +1287,46 @@ pub(super) fn cache_control_for(file_path: &str) -> &'static str {
     }
 }
 
-/// Main request handler - catches all requests and forwards to interpreter
-/// Dynamic-route dispatch: bridge conversion, interpreter call, HEAD stripping.
-#[allow(clippy::too_many_arguments)]
+// Empty reads and WebSocket upgrades stay on the shared queue unless the
+// published route needs a file. Even empty writes can create a body file.
+fn needs_body_refresh(
+    empty: bool,
+    method: &axum::http::Method,
+    route: Option<&RouteMatch>,
+) -> bool {
+    !empty
+        || !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        || route.is_some_and(|r| r.body.file)
+}
+
+/// Dispatch a dynamic route or a development miss.
 async fn dispatch_dynamic(
     state: &AppState,
     req: Request<Body>,
-    params: HashMap<String, String>,
+    matched: Option<RouteMatch>,
     peer_addr: SocketAddr,
     method: &axum::http::Method,
     path: &str,
-    handler_name: &str,
     csp_ref: Option<(&str, &str)>,
 ) -> Response<Body> {
     // Hold any WebSocket upgrade before conversion consumes the request.
     let (req, upgrade) = take_ws_upgrade(req).await;
-    // Convert request and send to interpreter
-    let mut response = match axum_to_bridge_request(req, params, peer_addr).await {
-        Ok(bridge_req) => match state.interpreter.call(bridge_req).await {
+    let (handler_name, params, id, body) = match matched {
+        Some(m) => (m.handler_name, m.params, Some(m.route_id), m.body),
+        None => Default::default(),
+    };
+    let prepared = (!state.is_production).then(|| PreparedRoute {
+        id,
+        body,
+        refresh: req
+            .extensions()
+            .get::<super::http_bridge::RouteRefresh>()
+            .copied()
+            .unwrap_or_default(),
+    });
+    let request = axum_to_bridge_request(req, params, peer_addr, body);
+    let mut response = match request.await {
+        Ok(bridge_req) => match state.interpreter.call_prepared(bridge_req, prepared).await {
             Ok(response) => bridge_to_axum_response(
                 response,
                 csp_ref,
@@ -1213,31 +1345,20 @@ async fn dispatch_dynamic(
                     &error_msg,
                     method.as_ref(),
                     path,
-                    handler_name,
+                    &handler_name,
                     state.is_production,
                     csp_ref,
                 )
             }
         },
-        Err(BodyReadError::TooLarge(too_large)) => {
-            body_too_large_response(&too_large, method.as_ref(), path, csp_ref)
-        }
-        Err(BodyReadError::Failed(e)) => {
-            let error_msg = format!("{}", e);
-            eprintln!(
-                "[ERROR] {} {} | request parse | {}",
-                method, path, error_msg
-            );
-            error_response(
-                400,
-                &error_msg,
-                method.as_ref(),
-                path,
-                "",
-                state.is_production,
-                csp_ref,
-            )
-        }
+        Err(error) => body_error_response(
+            error,
+            body,
+            method.as_ref(),
+            path,
+            state.is_production,
+            csp_ref,
+        ),
     };
 
     // HEAD responses: preserve status + headers, strip body (RFC 9110 §9.3.2)
@@ -1294,11 +1415,31 @@ fn too_many_requests_response(
     response
 }
 
-/// 413 for a body over `NTNT_MAX_BODY_SIZE`, as JSON. The refusal is logged
+fn body_error_response(
+    error: BodyReadError,
+    options: RouteBody,
+    method: &str,
+    path: &str,
+    production: bool,
+    csp: Option<(&str, &str)>,
+) -> Response<Body> {
+    let (status, message) = match error {
+        BodyReadError::TooLarge(e) => {
+            return body_too_large_response(&e, options, method, path, csp)
+        }
+        BodyReadError::Failed(e) => (400, e.to_string()),
+        BodyReadError::Storage(e) => (500, format!("Failed to store upload: {e}")),
+    };
+    eprintln!("[ERROR] {method} {path} | request parse | {message}");
+    error_response(status, &message, method, path, "", production, csp)
+}
+
+/// 413 for a body over the effective limit, as JSON. The refusal is logged
 /// with the setting's name: the request never reaches the application, so
 /// this line is the only trace of it.
 fn body_too_large_response(
     too_large: &BodyTooLarge,
+    options: RouteBody,
     method: &str,
     path: &str,
     csp: Option<(&str, &str)>,
@@ -1313,10 +1454,12 @@ fn body_too_large_response(
             too_large.limit
         ),
     };
-    eprintln!(
-        "[WARN] {} {} | {}. Configure with NTNT_MAX_BODY_SIZE environment variable.",
-        method, path, message
-    );
+    let setting = if options.max_body.is_some() {
+        "the max_body route option"
+    } else {
+        "NTNT_MAX_BODY_SIZE environment variable"
+    };
+    eprintln!("[WARN] {method} {path} | {message}. Configure with {setting}.");
     let body = serde_json::json!({
         "error": "payload_too_large",
         "message": message,
@@ -1346,7 +1489,7 @@ async fn handle_request(
     response
 }
 
-async fn dispatch_request(
+pub(crate) async fn dispatch_request(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     req: Request<Body>,
@@ -1367,84 +1510,127 @@ async fn dispatch_request(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    // First, check for dynamic route match
-    let route_match = state
+    use axum::body::HttpBody as _;
+    let mut req = req;
+    let mut route_match = state
         .routes
         .find_route_with_rate(method.as_str(), &path)
         .await;
-
-    match route_match {
-        Some(RouteMatch {
-            handler_name,
-            params,
-            route_id,
-            rate,
-        }) => {
-            // Built-in rate limit (#294): off unless NTNT_RATE_LIMIT=on. Runs
-            // before the body is read or the interpreter is involved.
-            if let Some(limiter) = state.interpreter.limiter() {
-                if crate::stdlib::client_ip::no_trusted_proxies()
-                    && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
-                {
-                    crate::stdlib::client_ip::warn_private_peer_once(peer_addr.ip());
+    let mut refresh = !state.is_production
+        && needs_body_refresh(req.body().is_end_stream(), &method, route_match.as_ref());
+    let mut rate_headers = None;
+    // Check the published bucket before scheduling interpreter work. Rematch
+    // after reload, but never debit an unchanged bucket twice.
+    loop {
+        if let (Some(matched), Some(limiter)) = (route_match.as_ref(), state.interpreter.limiter())
+        {
+            if crate::stdlib::client_ip::no_trusted_proxies()
+                && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
+            {
+                crate::stdlib::client_ip::warn_private_peer_once(peer_addr.ip());
+            }
+            let client = crate::stdlib::client_ip::config().resolve(peer_addr.ip(), |name| {
+                req.headers()
+                    .get_all(name)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect()
+            });
+            let route = matched.rate.map(|r| (&*matched.route_id, r));
+            if let Some(decision) = limiter.check_route(method.as_str(), &path, client, route) {
+                if !decision.allowed {
+                    if decision.first_trip {
+                        eprintln!(
+                            "[WARN] rate_limit: {} {} limited for client {} (retry after {}s)",
+                            method, path, client, decision.retry_after_secs
+                        );
+                    }
+                    let accept_json = req
+                        .headers()
+                        .get("accept")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.contains("application/json"))
+                        .unwrap_or(false);
+                    let mut response = too_many_requests_response(&decision, accept_json, csp_ref);
+                    if method == axum::http::Method::HEAD {
+                        *response.body_mut() = Body::empty();
+                    }
+                    return response;
                 }
-                let client = crate::stdlib::client_ip::config().resolve(peer_addr.ip(), |name| {
-                    req.headers()
-                        .get_all(name)
-                        .iter()
-                        .filter_map(|v| v.to_str().ok())
-                        .collect()
-                });
-                let route = rate.map(|r| (&*route_id, r));
-                if let Some(decision) = limiter.check_route(method.as_str(), &path, client, route) {
-                    if !decision.allowed {
-                        if decision.first_trip {
-                            eprintln!(
-                                "[WARN] rate_limit: {} {} limited for client {} (retry after {}s)",
-                                method, path, client, decision.retry_after_secs
-                            );
-                        }
-                        let accept_json = req
-                            .headers()
-                            .get("accept")
-                            .and_then(|v| v.to_str().ok())
-                            .map(|v| v.contains("application/json"))
-                            .unwrap_or(false);
-                        let mut response =
-                            too_many_requests_response(&decision, accept_json, csp_ref);
-                        if method == axum::http::Method::HEAD {
-                            *response.body_mut() = Body::empty();
-                        }
-                        return response;
-                    }
-                    if limiter.config.headers_on_allowed {
-                        let mut response = dispatch_dynamic(
-                            &state,
-                            req,
-                            params,
-                            peer_addr,
-                            &method,
-                            &path,
-                            &handler_name,
-                            csp_ref,
-                        )
-                        .await;
-                        add_rate_headers(&mut response, &decision);
-                        return response;
-                    }
+                if limiter.config.headers_on_allowed {
+                    rate_headers = Some(decision);
                 }
             }
-            dispatch_dynamic(
+        }
+        if !refresh {
+            break;
+        }
+        refresh = false;
+        let dynamic = match state
+            .interpreter
+            .refresh_routes(method.as_str(), &path)
+            .await
+        {
+            Ok(Some(mode)) => mode,
+            Ok(None) => {
+                let message = "Application setup failed during hot reload. Check the server log and fix the source.";
+                return error_response(503, message, method.as_str(), &path, "", false, csp_ref);
+            }
+            Err(e) => {
+                return error_response(
+                    500,
+                    &e.to_string(),
+                    method.as_str(),
+                    &path,
+                    "",
+                    false,
+                    csp_ref,
+                )
+            }
+        };
+        req.extensions_mut().insert(dynamic);
+        let previous = route_match;
+        route_match = state
+            .routes
+            .find_route_with_rate(method.as_str(), &path)
+            .await;
+        let Some(current) = &route_match else { break };
+        if let Some(prior) = previous {
+            if prior.rate == current.rate
+                && (current.rate.is_none() || prior.route_id == current.route_id)
+            {
+                break;
+            }
+            if prior.route_id == current.route_id && state.interpreter.limiter().is_some() {
+                return error_response(
+                    503,
+                    "Route rate changed. Retry the request.",
+                    method.as_str(),
+                    &path,
+                    "",
+                    false,
+                    csp_ref,
+                );
+            }
+        }
+        rate_headers = None;
+    }
+    match route_match {
+        Some(matched) => {
+            let mut response = dispatch_dynamic(
                 &state,
                 req,
-                params,
+                Some(matched),
                 peer_addr,
                 &method,
                 &path,
-                &handler_name,
                 csp_ref,
             )
-            .await
+            .await;
+            if let Some(decision) = rate_headers {
+                add_rate_headers(&mut response, &decision);
+            }
+            response
         }
         None => {
             // No dynamic route - check static files (GET and HEAD)
@@ -1493,61 +1679,9 @@ async fn dispatch_request(
                 );
             }
 
-            // In development, the interpreter owns hot-reload checks. A request for a newly
-            // added file-based route may miss this async route index until the interpreter
-            // gets a chance to rescan routes/. Forward the would-be 404 once so hot-reload
-            // can run before deciding the route is really missing.
-            let mut response = match axum_to_bridge_request(req, HashMap::new(), peer_addr).await {
-                Ok(bridge_req) => match state.interpreter.call(bridge_req).await {
-                    Ok(response) => bridge_to_axum_response(
-                        response,
-                        csp_ref,
-                        method == axum::http::Method::HEAD,
-                        None,
-                    ),
-                    Err(e) => {
-                        let error_msg = format!("{}", e);
-                        eprintln!(
-                            "[ERROR] {} {} | fallback route refresh | {}",
-                            method, path, error_msg
-                        );
-                        error_response(
-                            500,
-                            &error_msg,
-                            method.as_ref(),
-                            &path,
-                            "",
-                            state.is_production,
-                            csp_ref,
-                        )
-                    }
-                },
-                Err(BodyReadError::TooLarge(too_large)) => {
-                    body_too_large_response(&too_large, method.as_ref(), &path, csp_ref)
-                }
-                Err(BodyReadError::Failed(e)) => {
-                    let error_msg = format!("{}", e);
-                    eprintln!(
-                        "[ERROR] {} {} | fallback request parse | {}",
-                        method, path, error_msg
-                    );
-                    error_response(
-                        400,
-                        &error_msg,
-                        method.as_ref(),
-                        &path,
-                        "",
-                        state.is_production,
-                        csp_ref,
-                    )
-                }
-            };
-
-            if method == axum::http::Method::HEAD {
-                *response.body_mut() = Body::empty();
-            }
-
-            response
+            // A genuine development miss still enforces the server limit and
+            // goes through the interpreter for CORS and the normal 404.
+            dispatch_dynamic(&state, req, None, peer_addr, &method, &path, csp_ref).await
         }
     }
 }
@@ -2187,9 +2321,10 @@ mod tests {
             .unwrap();
         let peer_addr: SocketAddr = "198.51.100.7:43210".parse().unwrap();
 
-        let bridge = axum_to_bridge_request(request, HashMap::new(), peer_addr)
-            .await
-            .unwrap();
+        let bridge =
+            axum_to_bridge_request(request, HashMap::new(), peer_addr, RouteBody::default())
+                .await
+                .unwrap();
 
         assert_eq!(bridge.ip, "203.0.113.99");
         assert_eq!(bridge.peer_ip, "198.51.100.7");
@@ -2567,6 +2702,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_keeps_binary_bytes_until_the_owner_drops() {
+        use sha2::{Digest, Sha256};
+        let upload = tempfile::NamedTempFile::new().unwrap();
+        let path = upload.path().to_path_buf();
+        let chunks: [std::io::Result<&[u8]>; 2] = [Ok(b"\xff"), Ok(b"\x00ab")];
+        let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let file = write_upload(body, 4, upload).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xff\x00ab");
+        assert_eq!(file.size, 4);
+        assert_eq!(file.sha256, hex::encode(Sha256::digest(b"\xff\x00ab")));
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn upload_cancellation_and_final_write_failure_remove_the_file() {
+        // A tiny write fits in the buffer. A read-only handle makes the
+        // eventual flush fail deterministically without filling the disk.
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let original = path.to_path_buf();
+        let read_only = std::fs::File::open(&path).unwrap();
+        let upload = tempfile::NamedTempFile::from_parts(read_only, path);
+        let result = write_upload(Body::from("data"), 4, upload).await;
+        assert!(matches!(result, Err(BodyReadError::Storage(_))));
+        assert!(!original.exists());
+
+        let upload = tempfile::NamedTempFile::new().unwrap();
+        let path = upload.path().to_path_buf();
+        let pending = futures_util::stream::pending::<std::io::Result<bytes::Bytes>>();
+        tokio::select! {
+            biased;
+            _ = write_upload(Body::from_stream(pending), 4, upload) => panic!("unexpected EOF"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn upload_refusals_do_not_poll_past_the_limit() {
+        for declared in [Some(9), None] {
+            let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let body = Body::new(TestBody {
+                chunks: vec![Ok("12345678"), Ok("9"), Ok("never taken")].into(),
+                declared,
+                taken: taken.clone(),
+            });
+            let result = spool_body_to_file(body, 8).await;
+            assert!(
+                matches!(result, Err(BodyReadError::TooLarge(e)) if e == BodyTooLarge { limit: 8, declared })
+            );
+            assert_eq!(
+                taken.load(std::sync::atomic::Ordering::SeqCst),
+                if declared.is_some() { 0 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_body_up_to_the_limit_is_read_whole() {
         let (declared, _) = read_with_limit_8(Some(8), vec![Ok("1234"), Ok("5678")]).await;
         assert_eq!(&declared.unwrap()[..], b"12345678");
@@ -2694,7 +2887,8 @@ mod tests {
             (None, "Request body too large: exceeds limit of 8 bytes"),
         ] {
             let too_large = BodyTooLarge { limit: 8, declared };
-            let response = body_too_large_response(&too_large, "POST", "/upload", None);
+            let response =
+                body_too_large_response(&too_large, RouteBody::default(), "POST", "/upload", None);
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(response.headers()["content-type"], "application/json");
             assert_eq!(response.headers()["connection"], "close");

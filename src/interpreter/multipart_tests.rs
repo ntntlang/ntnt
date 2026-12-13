@@ -38,13 +38,14 @@ post("/upload", fn(req) {
         .into(),
         body: String::from_utf8_lossy(bytes).into_owned(),
         body_bytes: bytes.to_vec(),
+        body_file: None,
         id: "upload".into(),
         ip: "127.0.0.1".into(),
         peer_ip: "127.0.0.1".into(),
         client_ip: "127.0.0.1".into(),
         protocol: "http".into(),
     };
-    let response = interpreter.process_request(request, false);
+    let response = interpreter.process_request(request, None);
     assert_eq!(response.status, 200, "{}", response.body);
     let raw: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(response.body, format!("{raw}/00ff/11ff"));
