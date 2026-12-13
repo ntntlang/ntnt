@@ -254,6 +254,10 @@ pub fn read(args: &[Value]) -> R<Value> {
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
+                #[cfg(test)]
+                if let Some(on_pending) = tests::ON_PENDING_READ.take() {
+                    on_pending();
+                }
                 retry(end)?
             }
             Err(e) => return Err(io_error(e)),
@@ -738,44 +742,38 @@ mod tests {
         close(&[listener]).unwrap();
         assert_eq!(LIVE.load(Ordering::Acquire), 0);
     }
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+    thread_local! {
+        pub(super) static ON_PENDING_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     #[test]
     fn independent_socket_progress_during_pending_read() {
         let _serial = TEST_LOCK.lock().unwrap();
-        let listener = listen(&[Value::Int(0)]).unwrap();
-        let state = owner(&listener).unwrap().lock().unwrap();
-        let Some(Open {
-            socket: Socket::Listener(l),
-            ..
-        }) = state.as_ref()
-        else {
-            panic!()
-        };
-        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        drop(state);
-        let stream = accept(std::slice::from_ref(&listener)).unwrap();
+        let (stream, _silent_peer) = pair();
         let arc = stream_owner(&stream).unwrap().clone();
         std::thread::scope(|scope| {
+            let (pending, observed) = std::sync::mpsc::channel();
+            let (resume, released) = std::sync::mpsc::channel();
             let worker = scope.spawn(move || {
+                // Hold the first empty read across both checks, even if its deadline passes.
+                ON_PENDING_READ.set(Some(Box::new(move || {
+                    pending.send(()).unwrap();
+                    released.recv_timeout(HANG_GUARD).unwrap();
+                })));
                 read(&[Value::TcpStream(arc), Value::Int(1), Value::Int(100)]).unwrap_err()
             });
-            let end = Instant::now() + Duration::from_millis(50);
-            loop {
-                if stream_owner(&stream).unwrap().lock().is_err() {
-                    break;
-                }
-                assert!(Instant::now() < end, "read never acquired owner");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            observed.recv_timeout(HANG_GUARD).unwrap();
             let other = listen(&[Value::Int(0)]).unwrap();
             close(&[other]).unwrap();
             assert!(close(std::slice::from_ref(&stream))
                 .unwrap_err()
                 .starts_with("busy:"));
+            resume.send(()).unwrap();
             assert!(worker.join().unwrap().starts_with("timeout:"));
         });
-        drop(client);
         close(&[stream]).unwrap();
-        close(&[listener]).unwrap();
     }
     #[test]
     fn buffer_budget_and_owner_busy_are_bounded() {
