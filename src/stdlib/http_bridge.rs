@@ -300,7 +300,10 @@ pub(crate) enum WorkerRequest {
 #[derive(Clone)]
 enum Channel {
     Direct(flume::Sender<HandlerRequest>),
-    Workers(flume::Sender<WorkerRequest>),
+    Workers {
+        shared: flume::Sender<WorkerRequest>,
+        primary: flume::Sender<WorkerRequest>,
+    },
 }
 
 /// Handle to send requests to the interpreter worker pool
@@ -325,31 +328,39 @@ impl InterpreterHandle {
         }
     }
 
-    pub(crate) fn for_workers(tx: flume::Sender<WorkerRequest>, test: bool) -> Result<Self> {
+    pub(crate) fn for_workers(
+        shared: flume::Sender<WorkerRequest>,
+        primary: Option<flume::Sender<WorkerRequest>>,
+        test: bool,
+    ) -> Result<Self> {
         let budget = if test {
             Budget::Fixture(super::rate_limit::from_env()?.map(Arc::new))
         } else {
             Budget::Process
         };
         Ok(Self {
-            tx: Channel::Workers(tx),
+            tx: Channel::Workers {
+                primary: primary.unwrap_or_else(|| shared.clone()),
+                shared,
+            },
             budget,
         })
     }
 
     /// No HTTP request is sent until routing and body conversion are complete.
     pub(crate) async fn refresh_routes(&self, method: &str, path: &str) -> Result<()> {
-        let Channel::Workers(tx) = &self.tx else {
+        let Channel::Workers { primary, .. } = &self.tx else {
             return Ok(());
         };
         let (ready, wait) = oneshot::channel();
-        tx.send_async(WorkerRequest::Refresh {
-            method: method.to_owned(),
-            path: path.to_owned(),
-            ready,
-        })
-        .await
-        .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
+        primary
+            .send_async(WorkerRequest::Refresh {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                ready,
+            })
+            .await
+            .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
         wait.await
             .map_err(|_| IntentError::runtime_error("Interpreter did not respond"))
     }
@@ -379,10 +390,18 @@ impl InterpreterHandle {
 
         match &self.tx {
             Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),
-            Channel::Workers(tx) => tx
-                .send_async(WorkerRequest::Handle(Box::new(handler_request), route))
-                .await
-                .map_err(|_| ()),
+            Channel::Workers { shared, primary } => {
+                // Only worker 0 can reload. Dispatch on the same interpreter
+                // that refreshed the policy before the upload was read.
+                let tx = if route.as_ref().is_some_and(|r| !r.reload_at_dispatch) {
+                    primary
+                } else {
+                    shared
+                };
+                tx.send_async(WorkerRequest::Handle(Box::new(handler_request), route))
+                    .await
+                    .map_err(|_| ())
+            }
         }
         .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;
         #[cfg(test)]

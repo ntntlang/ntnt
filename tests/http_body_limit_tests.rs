@@ -416,18 +416,40 @@ export fn put(req: Request) { return text(req.body) }
 
 #[test]
 fn development_reload_applies_body_policy_to_the_first_request() {
+    check_development_reload(1);
+}
+
+#[test]
+fn development_reload_with_two_workers_uses_the_reloaded_handler() {
+    check_development_reload(2);
+}
+
+fn check_development_reload(workers: usize) {
     use std::fs;
     use std::time::Duration;
 
     let mut server = Fixture::start_with_command(
         r#"
 routes("routes")
+print("routes loaded")
 listen(0, map { "fixture": true, "readiness": "json" })
 "#,
-        &[("NTNT_MAX_BODY_SIZE", "4B"), ("NTNT_WORKERS", "1")],
+        &[
+            ("NTNT_MAX_BODY_SIZE", "4B"),
+            ("NTNT_WORKERS", &workers.to_string()),
+        ],
         |file| {
             let root = file.parent().unwrap();
             fs::create_dir(root.join("routes")).unwrap();
+            fs::create_dir(root.join("middleware")).unwrap();
+            fs::write(
+                root.join("middleware/check.tnt"),
+                r#"export fn middleware(req) {
+                    print("middleware #{req.path}")
+                    return req
+                }"#,
+            )
+            .unwrap();
             fs::write(
                 root.join("routes/index.tnt"),
                 r#"export fn get(req) { text("ready") }"#,
@@ -439,9 +461,12 @@ listen(0, map { "fixture": true, "readiness": "json" })
         },
     );
     let addr = server.ready();
+    // Buffered listeners can announce readiness before secondary workers
+    // discover routes. Ensure every interpreter loaded the original tree.
+    wait_until(|| server.stdout().matches("routes loaded").count() == workers);
     // Each new subdirectory changes the directory count, even on filesystems
     // where creation doesn't advance the parent mtime.
-    for (name, body) in [("small", &b"abc"[..]), ("large", &b"abcdefgh"[..])] {
+    for (name, body) in [("large", &b"abcdefgh"[..]), ("small", &b"abc"[..])] {
         let dir = server.dir.path().join("routes").join(name);
         fs::create_dir(&dir).unwrap();
         let file = dir.join("[id].tnt");
@@ -484,8 +509,15 @@ export fn post(req) { return text(req.body) }
             .unwrap();
         assert_refused(&post(addr, &path, b"abc"), 2, Some(3));
         assert_echoed(&post(addr, &path, b"ok"), b"ok");
+        assert_eq!(
+            server
+                .stdout()
+                .matches(&format!("middleware {path}"))
+                .count(),
+            2
+        );
     }
-    assert_eq!(handled(&server), [3, 8]);
+    assert_eq!(handled(&server), [8, 3]);
 }
 
 fn put(addr: SocketAddr, path: &str, body: &[u8]) -> Reply {

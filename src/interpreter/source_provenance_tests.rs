@@ -132,26 +132,28 @@ async fn upload_cannot_cross_a_body_policy_reload() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("routes");
     fs::create_dir(&dir).unwrap();
-    let file = dir.join("upload.tnt");
     fs::write(
-        &file,
-        r#"
-export let body_post = "file"
-export let max_body_post = 8
-export fn post(req) { return text("old handler") }
-"#,
+        dir.join("index.tnt"),
+        r#"export fn get(req) { return text("ready") }"#,
     )
     .unwrap();
-    let mut interpreter = Interpreter::new();
-    interpreter.set_test_mode(0, 0, Default::default());
-    interpreter
-        .load_file_based_routes(dir.to_str().unwrap())
-        .unwrap();
+    let load = || {
+        let mut interpreter = Interpreter::new();
+        interpreter.set_test_mode(0, 0, Default::default());
+        interpreter
+            .load_file_based_routes(dir.to_str().unwrap())
+            .unwrap();
+        interpreter
+    };
+    let mut interpreter = load();
+    let mut stale = load();
+    stale.server_state.hot_reload = false;
     let routes = Arc::new(AsyncServerState::new());
     routes.replace_from(&interpreter.server_state);
-    let (tx, rx) = flume::bounded(4);
+    let (shared, shared_rx) = flume::bounded(4);
+    let (primary, rx) = flume::bounded(4);
     let state = AppState {
-        interpreter: Arc::new(InterpreterHandle::for_workers(tx, true).unwrap()),
+        interpreter: Arc::new(InterpreterHandle::for_workers(shared, Some(primary), true).unwrap()),
         routes: routes.clone(),
         is_production: false,
         csp_header: None,
@@ -161,14 +163,48 @@ export fn post(req) { return text("old handler") }
             interpreter.handle_http_work(work, Some(&routes));
         }
     };
+    // Force the stale interpreter to win every race for the shared queue.
+    let secondary = async {
+        let work = shared_rx.recv_async().await.unwrap();
+        assert!(matches!(&work, WorkerRequest::Handle(req, _) if req.request.method == "GET"));
+        stale.handle_http_work(work, None);
+        assert!(
+            shared_rx.recv_async().await.is_err(),
+            "unexpected shared work"
+        );
+    };
     let requests = async move {
+        // Create a route after startup. A new directory guarantees detection
+        // even if the parent directory's timestamp has coarse resolution.
+        fs::create_dir(dir.join("parts")).unwrap();
+        let file = dir.join("parts/upload.tnt");
+        fs::write(
+            &file,
+            r#"
+export let body_post = "file"
+export let max_body_post = "8B"
+export fn post(req) {
+    let size = req.body_file["size"]
+    return text("size #{size}")
+}
+"#,
+        )
+        .unwrap();
         let post = |body| {
             dispatch_request(
                 ConnectInfo("127.0.0.1:1234".parse().unwrap()),
                 State(state.clone()),
-                Request::post("/upload").body(body).unwrap(),
+                Request::post("/parts/upload").body(body).unwrap(),
             )
         };
+        let response = post(Body::from("abcdefgh")).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap(),
+            "size 8"
+        );
         // Pause after routing, before any bytes arrive.
         let (send, wait) = tokio::sync::oneshot::channel::<&'static str>();
         let (started, reading) = tokio::sync::oneshot::channel();
@@ -178,6 +214,13 @@ export fn post(req) { return text("old handler") }
         })));
         let change = async {
             reading.await.unwrap();
+            let read = dispatch_request(
+                ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                State(state.clone()),
+                Request::get("/").body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(read.status(), 200);
             edit(
                 &file,
                 r#"
@@ -191,5 +234,9 @@ export fn post(req) { return text(req.body) }
         let (response, ()) = tokio::join!(upload, change);
         assert_eq!(response.status(), 503);
     };
-    tokio::join!(worker, requests);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(worker, requests, secondary);
+    })
+    .await
+    .expect("upload or interpreter shutdown stalled");
 }

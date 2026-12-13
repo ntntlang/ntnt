@@ -4079,7 +4079,9 @@ Send the original bytes as the request body. The server writes them to a private
 
 The built-in rate limiter runs first. Middleware and the handler run after the file is complete. Returning without moving it discards the upload. Aborted uploads and storage failures skip middleware and the handler and remove partial files. An oversized body gets 413. With `Content-Length` and `Expect: 100-continue`, the client can get that refusal before sending any data. Allow enough time in `NTNT_TIMEOUT` for the upload.
 
-In a route file, export `body` or `max_body` for every method, or use a suffix like `body_put` and `max_body_put` for one method. Method settings take precedence independently. Restart after changing these options.
+In a route file, export `body` or `max_body` for every method, or use a suffix like `body_put` and `max_body_put` for one method. Method settings take precedence independently. Only `"file"` enables file storage. Other values of `body` and `body_put` remain application data. Check suffix spelling because unknown methods such as `max_body_pots` are ordinary exports too. A recognized `max_body` setting must be valid. Inline option maps reject invalid `body` and `max_body` values.
+
+In development, worker 0 checks for route changes before reading an upload and runs its middleware and handler. If the route or its body policy changes during the upload, you may get a 503 and need to retry. Restart production listeners after changes.
 
 ```ntnt
 // routes/check.tnt

@@ -864,23 +864,29 @@ enum Either<A, B> {
 type EitherNext<A, B> =
     Either<std::result::Result<A, flume::RecvError>, std::result::Result<B, flume::RecvError>>;
 
-/// Block until a message arrives on either channel, preferring `left`.
-fn recv_either<A, B>(left: &flume::Receiver<A>, right: &flume::Receiver<B>) -> EitherNext<A, B> {
-    block_on(either_next(left, right))
+/// Block until a message arrives, preferring primary-only work, then `left`.
+fn recv_either<A, B>(
+    primary: Option<&flume::Receiver<A>>,
+    left: &flume::Receiver<A>,
+    right: &flume::Receiver<B>,
+) -> EitherNext<A, B> {
+    block_on(either_next(primary, left, right))
 }
 
-/// The next message on either channel, preferring `left`.
+/// The primary's optional private queue is another source of left-hand work.
+/// Both HTTP senders belong to the same listener and close together.
 ///
 /// Workers must not wait with `flume::Selector` (clippy.toml forbids it). A
 /// woken selector handles one signal per wakeup: when the message it was woken
 /// for has already been taken by another worker, it parks again without
 /// registering anew, and any other signal it received is stranded. A request
 /// then waits for some later, unrelated message, and that worker never wakes
-/// again. Here every wakeup registers a fresh pair of flume async receives,
+/// again. Here every wakeup registers a fresh set of flume async receives,
 /// each of which checks its queue and registers in one step, and drops the
-/// previous pair. Polling a woken receive again would instead register it once
+/// previous set. Polling a woken receive again would instead register it once
 /// more on every wakeup.
 fn either_next<'a, A: 'a, B: 'a>(
+    primary: Option<&'a flume::Receiver<A>>,
     left: &'a flume::Receiver<A>,
     right: &'a flume::Receiver<B>,
 ) -> impl std::future::Future<Output = EitherNext<A, B>> + 'a {
@@ -889,6 +895,12 @@ fn either_next<'a, A: 'a, B: 'a>(
     use std::task::Poll;
     let mut registered = None;
     std::future::poll_fn(move |cx| {
+        let mut primary_next = primary.map(flume::Receiver::recv_async);
+        if let Some(next) = &mut primary_next {
+            if let Poll::Ready(message) = Pin::new(next).poll(cx) {
+                return Poll::Ready(Either::Left(message));
+            }
+        }
         let mut left_next = left.recv_async();
         if let Poll::Ready(message) = Pin::new(&mut left_next).poll(cx) {
             return Poll::Ready(Either::Left(message));
@@ -897,9 +909,9 @@ fn either_next<'a, A: 'a, B: 'a>(
         if let Poll::Ready(message) = Pin::new(&mut right_next).poll(cx) {
             return Poll::Ready(Either::Right(message));
         }
-        // Stay registered while parked. Dropping the previous pair removes its
+        // Stay registered while parked. Dropping the previous set removes its
         // registrations, and one that was woken passes its wakeup on.
-        drop(registered.replace((left_next, right_next)));
+        drop(registered.replace((primary_next, left_next, right_next)));
         Poll::Pending
     })
 }
@@ -930,15 +942,25 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 /// least once every `HTTP_PER_CALLBACK` requests so neither starves.
 fn next_serve_work(
     http: &flume::Receiver<WorkerRequest>,
+    primary: Option<&flume::Receiver<WorkerRequest>>,
     callbacks: Option<&crate::stdlib::websocket::CallbackReceiver>,
     http_in_row: &mut usize,
 ) -> ServeWork {
     use crate::stdlib::websocket::{claimed_slot, slot_tokens, try_callback_slot};
-    let Some(callbacks) = callbacks else {
-        return match http.recv() {
+    let receive_http = || {
+        let message = match primary {
+            Some(queue) => match recv_either(None, queue, http) {
+                Either::Left(message) | Either::Right(message) => message,
+            },
+            None => http.recv(),
+        };
+        match message {
             Ok(request) => ServeWork::Http(request),
             Err(_) => ServeWork::Closed,
-        };
+        }
+    };
+    let Some(callbacks) = callbacks else {
+        return receive_http();
     };
     loop {
         // Without a callback slot, wait for HTTP or for a slot to be returned.
@@ -946,7 +968,7 @@ fn next_serve_work(
         // wakes this one instead of leaving queued callbacks unserved.
         let slot = match try_callback_slot() {
             Some(slot) => slot,
-            None => match recv_either(http, slot_tokens()) {
+            None => match recv_either(primary, http, slot_tokens()) {
                 Either::Left(Ok(request)) => {
                     *http_in_row += 1;
                     return ServeWork::Http(request);
@@ -963,7 +985,7 @@ fn next_serve_work(
         let job = match job {
             Some(job) => job,
             None => {
-                match http.try_recv() {
+                match primary.unwrap_or(http).try_recv() {
                     Ok(request) => {
                         *http_in_row += 1;
                         return ServeWork::Http(request);
@@ -971,7 +993,7 @@ fn next_serve_work(
                     Err(flume::TryRecvError::Disconnected) => return ServeWork::Closed,
                     Err(flume::TryRecvError::Empty) => {}
                 }
-                match recv_either(http, callbacks) {
+                match recv_either(primary, http, callbacks) {
                     // Taking HTTP returns the slot (dropped here), waking a waiting worker.
                     Either::Left(Ok(request)) => {
                         *http_in_row += 1;
@@ -982,10 +1004,7 @@ fn next_serve_work(
                     // The callback queue never closes before HTTP; fall back to HTTP.
                     Either::Right(Err(_)) => {
                         drop(slot);
-                        return match http.recv() {
-                            Ok(request) => ServeWork::Http(request),
-                            Err(_) => ServeWork::Closed,
-                        };
+                        return receive_http();
                     }
                 }
             }
@@ -1052,7 +1071,7 @@ mod serve_wait_tests {
             let worker = {
                 let callback_rx = callback_rx.clone();
                 std::thread::spawn(move || {
-                    let work = next_serve_work(&http_rx, Some(&callback_rx), &mut 0);
+                    let work = next_serve_work(&http_rx, None, Some(&callback_rx), &mut 0);
                     let _ = done_tx.send(matches!(work, ServeWork::Http(_)));
                 })
             };
@@ -1088,12 +1107,13 @@ mod serve_wait_tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
+        let (primary_tx, primary_rx) = flume::unbounded::<u32>();
         let (http_tx, http_rx) = flume::unbounded::<u32>();
         let (slot_tx, slot_rx) = flume::unbounded::<()>();
         let wakes = Arc::new(CountWakes(AtomicUsize::new(0)));
         let waker = Waker::from(wakes.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut next = std::pin::pin!(either_next(&http_rx, &slot_rx));
+        let mut next = std::pin::pin!(either_next(Some(&primary_rx), &http_rx, &slot_rx));
         assert!(next.as_mut().poll(&mut cx).is_pending());
         http_tx.send(1).unwrap();
         assert_eq!(http_rx.try_recv(), Ok(1));
@@ -1104,11 +1124,21 @@ mod serve_wait_tests {
             assert!(next.as_mut().poll(&mut cx).is_pending());
         }
         wakes.0.store(0, Ordering::SeqCst);
+        drop(primary_tx);
+        assert_eq!(
+            wakes.0.swap(0, Ordering::SeqCst),
+            1,
+            "primary registrations"
+        );
         drop(http_tx);
         assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "HTTP registrations");
         wakes.0.store(0, Ordering::SeqCst);
         drop(slot_tx);
         assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "slot registrations");
+        assert!(matches!(
+            next.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(super::Either::Left(Err(_)))
+        ));
     }
 }
 
@@ -4793,7 +4823,8 @@ impl Interpreter {
         // and lowercase hex `sha256`. Both `req.body` and `req.body_bytes` are empty.
         // Use `rename` from `std/fs` on the same filesystem to keep the upload.
         // The server removes the temporary path after the handler returns.
-        // File-based routes can export `body` and `max_body` or `body_put` and `max_body_put`.
+        // Route files opt in with `export let body = "file"` or `export let body_put = "file"`.
+        // Other values remain application exports. Set limits with `max_body` or `max_body_put`.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
         // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty).
@@ -10534,7 +10565,19 @@ impl Interpreter {
         if test.is_none() {
             crate::stdlib::rate_limit::init_from_env()?;
         }
-        let interpreter_handle = Arc::new(InterpreterHandle::for_workers(tx, test.is_some())?);
+        // Secondary interpreters never reload. Give only worker 0 the
+        // receiver for development requests that refresh before reading.
+        let (primary_tx, primary_rx) = if !is_production && num_workers > 1 {
+            let (tx, rx) = flume::bounded(config.channel_buffer);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let interpreter_handle = Arc::new(InterpreterHandle::for_workers(
+            tx,
+            primary_tx,
+            test.is_some(),
+        )?);
         if let Some(limiter) = interpreter_handle.limiter() {
             eprintln!("[INFO] rate_limit: on ({})", limiter.config.summary());
             if std::env::var("NTNT_TRUSTED_PROXIES")
@@ -10682,7 +10725,12 @@ impl Interpreter {
         let mut http_in_row = 0;
         loop {
             // Block waiting for requests or WebSocket callbacks
-            match next_serve_work(&rx, callback_rx.as_ref(), &mut http_in_row) {
+            match next_serve_work(
+                &rx,
+                primary_rx.as_ref(),
+                callback_rx.as_ref(),
+                &mut http_in_row,
+            ) {
                 ServeWork::Callback(job, _slot) => self.run_ws_callback(job),
                 ServeWork::Http(handler_request) => {
                     self.handle_http_work(handler_request, Some(&async_routes));
@@ -11267,6 +11315,7 @@ impl Interpreter {
                 interpreter.code_generation == crate::stdlib::websocket::code_generation();
             match next_serve_work(
                 &rx,
+                None,
                 callbacks.as_ref().filter(|_| current),
                 &mut http_in_row,
             ) {
@@ -12406,11 +12455,25 @@ impl RouteOptions {
 }
 
 /// Only explicit exports declare options, including destructuring and `export { body }`.
-fn exported_route_option_names(ast: &Program) -> std::collections::BTreeSet<String> {
-    let is_option = |n: &str| {
-        ROUTE_OPTIONS
-            .iter()
-            .any(|key| n == *key || n.strip_prefix(key).is_some_and(|s| s.starts_with('_')))
+fn exported_route_option_names(
+    ast: &Program,
+    values: &HashMap<String, Value>,
+) -> std::collections::BTreeSet<String> {
+    let is_option = |name: &str| {
+        // Keep rate's existing diagnostics for misspelled method suffixes.
+        // Body options share a namespace with ordinary application exports.
+        if name == "rate" || name.starts_with("rate_") {
+            return true;
+        }
+        let key = match name.rsplit_once('_') {
+            Some((key, method)) if ROUTE_METHODS.contains(&method) => key,
+            _ => name,
+        };
+        match key {
+            "body" => matches!(values.get(name), Some(Value::String(mode)) if mode == "file"),
+            "max_body" => true,
+            _ => false,
+        }
     };
     fn unwrap(stmt: &Statement) -> &Statement {
         match stmt {
@@ -12481,7 +12544,7 @@ fn route_option_exports(
     values: &HashMap<String, Value>,
     file: &str,
 ) -> Result<HashMap<&'static str, RouteOptions>> {
-    let mut names = exported_route_option_names(ast);
+    let mut names = exported_route_option_names(ast, values);
     let mut defaults = RouteOptions::default();
     for key in ROUTE_OPTIONS {
         if names.remove(key) {
@@ -12557,10 +12620,37 @@ mod route_option_export_tests {
     #[test]
     fn destructured_exports_are_route_declarations() {
         let ast = parse("export let { rate } = map { \"rate\": \"2/minute\" }\n");
-        assert!(exported_route_option_names(&ast).contains("rate"));
+        assert!(exported_route_option_names(&ast, &HashMap::new()).contains("rate"));
         let ast = parse("export let [rate_get, body] = [\"1/minute\", \"file\"]\n");
-        let names = exported_route_option_names(&ast);
+        let values = HashMap::from([("body".into(), Value::String("file".into()))]);
+        let names = exported_route_option_names(&ast, &values);
         assert!(names.contains("rate_get") && names.contains("body"));
+    }
+
+    #[test]
+    fn ordinary_body_exports_do_not_configure_file_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.tnt"),
+            r#"
+            export let body_title = "hello"
+            export let body = "hello"
+            export let body_post = 5
+            export let body_title_post = "file"
+            export let body_fetch = "file"
+            export let max_body_fetch = 5
+            export let max_body_title_post = "hello"
+            export fn post(req) { return text(body_title) }
+            "#,
+        )
+        .unwrap();
+        let mut interpreter = Interpreter::new();
+        interpreter
+            .load_file_based_routes(dir.path().to_str().unwrap())
+            .unwrap();
+        let routes = &interpreter.server_state.routes;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].0.body, Default::default());
     }
 
     #[test]
@@ -12569,12 +12659,9 @@ mod route_option_export_tests {
             ("rate", Value::String("lots".into())),
             ("rate", Value::Int(5)),
             ("rate_fetch", Value::String("1/minute".into())),
-            ("body", Value::String("disk".into())),
-            ("body_fetch", Value::String("file".into())),
             ("max_body", Value::Int(-1)),
             ("max_body", Value::String("18446744073709551615GB".into())),
             ("max_body_get", Value::String("1.5MB".into())),
-            ("max_body_fetch", Value::Int(5)),
         ] {
             let ast = parse(&format!("export let {key} = 5\nexport let rate_post = \"2/minute\"\nexport let max_body_post = 10\n"));
             let values = HashMap::from([
@@ -12602,7 +12689,12 @@ mod route_option_export_tests {
     #[test]
     fn invalid_inline_options_leave_no_partial_registration() {
         let mut interpreter = Interpreter::new();
-        for option in [r#""body": true"#, r#""max_body": -1"#, r#""unknown": 5"#] {
+        for option in [
+            r#""body": true"#,
+            r#""body": "disk""#,
+            r#""max_body": -1"#,
+            r#""unknown": 5"#,
+        ] {
             let src = format!(
                 r#"post("/bad", fn(req: Request) {{ return req }}, map {{ "rate": "off", {option} }})"#
             );
