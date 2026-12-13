@@ -90,15 +90,23 @@ pub struct CancelToken {
 struct CancelState {
     cancelled: bool,
     deadline: Option<Instant>,
+    #[cfg(test)]
+    test_now: Option<Instant>,
 }
 
 impl CancelState {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+
     /// Latch expiry so no subsequent renewal can revive this token.
     fn observe_cancellation(&mut self, parent_cancelled: bool) -> bool {
-        self.cancelled |= parent_cancelled
-            || self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline);
+        self.cancelled |=
+            parent_cancelled || self.deadline.is_some_and(|deadline| self.now() >= deadline);
         self.cancelled
     }
 }
@@ -115,6 +123,8 @@ impl CancelToken {
             inner: Mutex::new(CancelState {
                 cancelled: false,
                 deadline: None,
+                #[cfg(test)]
+                test_now: None,
             }),
             condvar: Condvar::new(),
             parent: None,
@@ -131,10 +141,18 @@ impl CancelToken {
             inner: Mutex::new(CancelState {
                 cancelled: false,
                 deadline: Some(deadline),
+                #[cfg(test)]
+                test_now: None,
             }),
             condvar: Condvar::new(),
             parent,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_now(&self, now: Instant) {
+        self.inner.lock().unwrap().test_now = Some(now);
+        self.condvar.notify_all();
     }
 
     /// Replace a live child's deadline and wake waiters to recalculate it.
@@ -148,7 +166,7 @@ impl CancelToken {
         };
         if state.observe_cancellation(parent_cancelled)
             || state.deadline.is_none()
-            || deadline <= Instant::now()
+            || deadline <= state.now()
         {
             return false;
         }
@@ -204,7 +222,7 @@ impl CancelToken {
             if remaining.is_zero() {
                 return false;
             }
-            let mut wait = remaining.min(deadline.saturating_duration_since(Instant::now()));
+            let mut wait = remaining.min(deadline.saturating_duration_since(guard.now()));
             if self.parent.is_some() {
                 wait = wait.min(Duration::from_millis(50));
             }
