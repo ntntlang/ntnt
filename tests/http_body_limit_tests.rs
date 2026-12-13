@@ -415,6 +415,35 @@ export fn put(req: Request) { return text(req.body) }
 "#;
 
 #[test]
+fn development_handler_can_post_to_a_spare_worker() {
+    // An upload takes the reload worker. That handler stays occupied until
+    // the other worker has served the nested request, even under a pause.
+    let mut server = Fixture::start(
+        r#"
+import { fetch } from "std/http"
+import { text } from "std/http/server"
+post("/echo",fn(req){return text(req.body)})
+post("/outer",fn(req){
+    let reply=unwrap(fetch(req.body,map {"method":"POST", "body":"nested", "timeout":15}))
+    return text(reply["body"])
+})
+listen(0,map {"fixture":true,"readiness":"json"})
+"#,
+        &["run"],
+        &[
+            ("NTNT_WORKERS", "2"),
+            ("NTNT_ALLOW_PRIVATE_IPS", "true"),
+            ("NO_PROXY", "127.0.0.1"),
+            ("NTNT_TIMEOUT", "86400"),
+        ],
+    );
+    let addr = server.ready();
+    let result = post(addr, "/outer", format!("http://{addr}/echo").as_bytes());
+    assert_eq!(result.status, 200, "{}", server.stderr());
+    assert_eq!(result.body, b"nested");
+}
+
+#[test]
 fn development_reload_applies_body_policy_to_the_first_request() {
     check_development_reload(1);
 }
@@ -441,6 +470,7 @@ listen(0, map { "fixture": true, "readiness": "json" })
         |file| {
             let root = file.parent().unwrap();
             fs::create_dir(root.join("routes")).unwrap();
+            fs::create_dir(root.join("incoming")).unwrap();
             fs::create_dir(root.join("middleware")).unwrap();
             fs::write(
                 root.join("middleware/check.tnt"),
@@ -456,7 +486,11 @@ listen(0, map { "fixture": true, "readiness": "json" })
             )
             .unwrap();
             let mut command = Command::new(env!("CARGO_BIN_EXE_ntnt"));
-            command.arg("run").arg(file).current_dir(root);
+            command
+                .arg("run")
+                .arg(file)
+                .current_dir(root)
+                .env("NTNT_UPLOAD_DIR", root.join("incoming"));
             command
         },
     );

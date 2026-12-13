@@ -1112,14 +1112,23 @@ impl ServerState {
         new_handler: Value,
         new_imported_files: HashMap<String, SystemTime>,
     ) {
+        let mtime = self
+            .get_route_source(route_index)
+            .and_then(|source| source.file_path.as_ref())
+            .and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok());
+        self.update_route_handler_at(route_index, new_handler, new_imported_files, mtime);
+    }
+
+    pub(crate) fn update_route_handler_at(
+        &mut self,
+        route_index: usize,
+        new_handler: Value,
+        new_imported_files: HashMap<String, SystemTime>,
+        mtime: Option<SystemTime>,
+    ) {
         if let Some((_, handler, source)) = self.routes.get_mut(route_index) {
             *handler = new_handler;
-            // Update mtime
-            if let Some(file_path) = &source.file_path {
-                source.mtime = std::fs::metadata(file_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-            }
+            source.mtime = mtime;
             // Update imported files
             source.imported_files = new_imported_files;
         }

@@ -301,7 +301,7 @@ Convention-based routing from directory structure
 
 ### Handler Functions
 
-Export functions named after HTTP methods. Use `export let body = "file"` and `export let max_body = "64MB"` for the whole file. Append a supported lowercase method for an individual handler, as in `body_put` or `max_body_post`. Only the exact value `"file"` opts in. Other body values and unrecognized suffixes such as `body_title` remain ordinary exports. Invalid limits on recognized names fail registration. In development, worker 0 checks for route changes before reading uploads and runs their handlers. Restart production listeners after changes.
+Export functions named after HTTP methods. Use `export let body = "file"` and `export let max_body = "64MB"` for the whole file. Append a supported lowercase method for an individual handler, as in `body_put` or `max_body_post`. Only the exact value `"file"` opts in. Other body values and unrecognized suffixes such as `body_title` remain ordinary exports. Invalid limits on recognized names fail registration. In development, worker 0 normally refreshes upload policies before intake. While it runs application code, spare workers use the published policy and refuse stale uploads. Restart production listeners after changes.
 
 **Supported methods:** `get`, `post`, `put`, `delete`, `patch`, `head`, `options`
 

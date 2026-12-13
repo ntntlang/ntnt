@@ -3054,12 +3054,8 @@ impl Interpreter {
         let result = match self.replay_http_setup(&parsed_source) {
             Ok(_) => {
                 self.main_source_reload_incomplete = false;
-                // Update main file mtime
-                self.main_source_mtime = Some(
-                    std::fs::metadata(&file_path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(current_mtime),
-                );
+                // A save during replay must remain visible to the next request.
+                self.main_source_mtime = Some(current_mtime);
                 let import_count = self.imported_files.len();
                 println!(
                     "[hot-reload] Reload complete. {} routes, {} imports tracked.",
@@ -10610,9 +10606,11 @@ impl Interpreter {
         } else {
             (None, None)
         };
+        let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let interpreter_handle = Arc::new(InterpreterHandle::for_workers(
             tx,
             primary_tx,
+            serving.clone(),
             test.is_some(),
         )?);
         if let Some(limiter) = interpreter_handle.limiter() {
@@ -10768,9 +10766,21 @@ impl Interpreter {
                 callback_rx.as_ref(),
                 &mut http_in_row,
             ) {
-                ServeWork::Callback(job, _slot) => self.run_ws_callback(job),
+                ServeWork::Callback(job, _slot) => {
+                    if primary_rx.is_some() {
+                        serving.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    self.run_ws_callback(job);
+                    if primary_rx.is_some() {
+                        serving.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
                 ServeWork::Http(handler_request) => {
-                    self.handle_http_work(handler_request, Some(&async_routes));
+                    self.handle_http_work(
+                        handler_request,
+                        Some(&async_routes),
+                        primary_rx.as_ref().map(|_| serving.as_ref()),
+                    );
                 }
                 ServeWork::Closed => {
                     // Channel closed, server shutting down
@@ -10848,6 +10858,7 @@ impl Interpreter {
         &mut self,
         work: WorkerRequest,
         routes: Option<&crate::stdlib::http_server_async::AsyncServerState>,
+        serving: Option<&std::sync::atomic::AtomicBool>,
     ) {
         match work {
             WorkerRequest::Refresh {
@@ -10858,11 +10869,13 @@ impl Interpreter {
                 if let Some(routes) = routes {
                     self.refresh_http_routes(&method, &path, routes);
                 }
-                let _ = ready.send(());
+                let _ = ready.send(!self.main_source_reload_incomplete);
             }
             WorkerRequest::Handle(request, prepared) => {
                 if let Some(routes) = routes {
-                    if prepared.as_ref().is_some_and(|p| p.reload_at_dispatch) {
+                    if prepared.as_ref().is_some_and(|p| {
+                        p.refresh == crate::stdlib::http_bridge::RouteRefresh::AtDispatch
+                    }) {
                         self.refresh_http_routes(
                             &request.request.method,
                             &request.request.path,
@@ -10870,13 +10883,29 @@ impl Interpreter {
                         );
                     }
                 }
-                let response = if self.main_source_reload_incomplete {
+                if let Some(flag) = serving {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let stale = routes.is_none()
+                    && prepared.as_ref().is_some_and(|p| {
+                        p.refresh == crate::stdlib::http_bridge::RouteRefresh::Published
+                    })
+                    && self.code_generation != crate::stdlib::websocket::code_generation();
+                let response = if stale {
+                    crate::stdlib::http_bridge::BridgeResponse::error(
+                        503,
+                        "Worker has not reloaded. Retry the request.",
+                    )
+                } else if self.main_source_reload_incomplete {
                     crate::stdlib::http_bridge::BridgeResponse::from_value(
                         &Self::incomplete_reload_response(),
                     )
                 } else {
                     self.process_request(request.request, prepared)
                 };
+                if let Some(flag) = serving {
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                }
                 let _ = request.reply_tx.send(response);
             }
         }
@@ -10904,10 +10933,15 @@ impl Interpreter {
                 if let Some(file) = source.file_path.clone() {
                     // HEAD can have matched a GET handler.
                     let method = route.method.clone();
+                    // Never stamp an earlier evaluation with a later save's mtime.
+                    let read_mtime = std::fs::metadata(&file)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .or(source.mtime);
                     match self.reload_route_handler(&file, &method) {
                         Ok((handler, imports, body)) => {
                             self.server_state
-                                .update_route_handler(index, handler, imports);
+                                .update_route_handler_at(index, handler, imports, read_mtime);
                             self.server_state.routes[index].0.body = body;
                             reloaded = true;
                             println!("[hot-reload] Reloaded: {file}");
@@ -11015,8 +11049,10 @@ impl Interpreter {
                 let route = &self.server_state.routes[route_index].0;
                 // An empty read may discover a new text route at dispatch.
                 // A changed file mode still requires a new conversion.
-                let empty_read =
-                    prepared.reload_at_dispatch && !prepared.body.file && !route.body.file;
+                let empty_read = prepared.refresh
+                    == crate::stdlib::http_bridge::RouteRefresh::AtDispatch
+                    && !prepared.body.file
+                    && !route.body.file;
                 if !empty_read
                     && (prepared.body != route.body
                         || prepared.id.as_deref().and_then(|id| id.split_once(' '))
@@ -11357,7 +11393,7 @@ impl Interpreter {
                 &mut http_in_row,
             ) {
                 ServeWork::Http(handler_request) => {
-                    interpreter.handle_http_work(handler_request, None);
+                    interpreter.handle_http_work(handler_request, None, None);
                 }
                 ServeWork::Callback(job, _slot) => interpreter.run_ws_callback(job),
                 ServeWork::Closed => return WorkerExit::Shutdown, // Channel closed
@@ -17140,7 +17176,7 @@ get("/file", fn(req: Request) {
         let mut test = Interpreter::new();
         test.set_test_mode(0, 1, Default::default());
         test.eval_source(&source.parse().unwrap()).unwrap();
-        test.handle_http_work(rx.try_recv().unwrap(), None);
+        test.handle_http_work(rx.try_recv().unwrap(), None, None);
         let test_reply = client.try_recv().unwrap();
 
         let mut worker = enqueue_worker_get(&tx, "/file");
