@@ -187,7 +187,7 @@ Requires Python 3.11+ and PyYAML 6.0.3 (install in a virtualenv if needed):
 
 ```sh
 python3 -m unittest discover -s tests/release -v
-for script in install.sh scripts/release/*.sh; do bash -n "$script" || exit 1; done
+(for script in install.sh scripts/release/*.sh; do bash -n "$script" || exit 1; done)
 ```
 
 These use mock download/uname commands and temporary homes, local fixture
