@@ -1082,6 +1082,18 @@ pub(crate) fn open_regular(path: &str) -> io::Result<(fs::File, u64)> {
     open_regular_with(path, fs::File::options().read(true))
 }
 
+/// A zero-length virtual file may yield bytes. Never advertise an empty
+/// upload or publish an empty append when its length cannot be trusted.
+pub(crate) fn open_sized(path: &str) -> io::Result<(fs::File, u64)> {
+    let (mut file, size) = open_regular(path)?;
+    if size == 0 && io::copy(&mut file.by_ref().take(1), &mut io::sink())? != 0 {
+        return Err(io::Error::other(format!(
+            "unknown or changing length: {path:?}"
+        )));
+    }
+    Ok((file, size))
+}
+
 fn open_regular_with(path: &str, options: &mut fs::OpenOptions) -> io::Result<(fs::File, u64)> {
     #[cfg(unix)]
     {
@@ -1161,7 +1173,7 @@ fn copy(from: &str, to: &str, options: Option<&Value>) -> io::Result<u64> {
         return fs::copy(from, to);
     }
 
-    let (file, size) = open_regular(from)?;
+    let (file, size) = open_sized(from)?;
     append_part(file, size, to)
 }
 

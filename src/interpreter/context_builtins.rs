@@ -387,7 +387,7 @@ fn path_call(
     let mut resolved = args.to_vec();
     for &i in path_args {
         if let Some(Value::String(path)) = args.get(i) {
-            resolved[i] = Value::String(Interpreter::resolve_file_path(script, path));
+            resolved[i] = Value::String(Interpreter::resolve_file_path(script, path.as_ref()));
         }
     }
     plain(module, name)(&resolved)
@@ -408,7 +408,7 @@ fn fetch(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
                     "body_file".into(),
                     Value::String(Interpreter::resolve_file_path(
                         interp.resource_script(),
-                        path,
+                        path.as_ref(),
                     )),
                 );
             }

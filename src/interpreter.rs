@@ -2791,15 +2791,14 @@ impl Interpreter {
     /// If the path is absolute, return it as-is
     /// If relative, resolve it relative to the .tnt file's directory (not cwd)
     fn resolve_path_relative_to_script(&self, path: &str) -> String {
-        Self::resolve_file_path(self.current_file.as_deref(), path)
+        let path_obj = std::path::Path::new(path);
+        Self::resolve_file_path(self.current_file.as_deref(), path_obj)
     }
 
-    fn resolve_file_path(script: Option<&str>, path: &str) -> String {
-        let path_obj = std::path::Path::new(path);
-
+    fn resolve_file_path(script: Option<&str>, path_obj: &std::path::Path) -> String {
         // If already absolute, return as-is
         if path_obj.is_absolute() {
-            return path.to_string();
+            return path_obj.to_string_lossy().into_owned();
         }
 
         // Resolve relative to current script's directory
@@ -2807,11 +2806,11 @@ impl Interpreter {
             let script_dir = std::path::Path::new(current_file)
                 .parent()
                 .unwrap_or(std::path::Path::new("."));
-            return script_dir.join(path).to_string_lossy().to_string();
+            return script_dir.join(path_obj).to_string_lossy().to_string();
         }
 
         // Fallback: return path as-is (will resolve relative to cwd)
-        path.to_string()
+        path_obj.to_string_lossy().into_owned()
     }
 
     /// Define a variable in the current environment.

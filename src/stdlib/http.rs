@@ -1137,7 +1137,7 @@ fn prepare_http_request(
     }
 
     if let Some(path) = body_file {
-        let (file, length) = match super::fs::open_regular(path) {
+        let (file, length) = match super::fs::open_sized(path) {
             Ok(file) => file,
             Err(error) => return Ok(Err(format!("Failed to open body_file: {error}"))),
         };

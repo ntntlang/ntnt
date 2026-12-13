@@ -429,6 +429,20 @@ fn large_file_range_reads_zero_metadata_length_files() {
     )
     .unwrap());
     assert_eq!(bytes.as_packed_bytes().unwrap(), &[first]);
+    let root = tempfile::tempdir().unwrap();
+    let to = root.path().join("new-file");
+    let result = call(
+        "fs",
+        "copy",
+        &[
+            string(file),
+            path(&to),
+            map(&[("append", Value::Bool(true))]),
+        ],
+    )
+    .unwrap();
+    assert!(is_err(result));
+    assert!(!to.exists());
 }
 
 #[test]
