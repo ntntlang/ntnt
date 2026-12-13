@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+No changes recorded since 0.6.8.
+
+## 0.6.8
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.8.md).
+
+- Stream binary uploads to private temporary files with per-route limits, handle large files with bounded memory and stream private downloads with `send_file` (#526).
 - Run `ntnt test` and Rust Intent HTTP checks on the production Axum server, including rate limiting and request body limits. Remove the `tiny_http` server and its Rust adapters (#304).
 - Check literal `enable_auth` configuration in `ntnt lint` and point to invalid options before startup (#225).
 - Check ordered login, form submission, readback and logout with isolated `Journey:` cases in `ntnt intent check` (#226).
