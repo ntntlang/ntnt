@@ -362,7 +362,7 @@ id = "Server-generated request ID. Read a caller-supplied X-Request-ID separatel
 port = "8080 (convention, set in listen() call)"
 timeout = "30 seconds (override with NTNT_TIMEOUT or --timeout)"
 max_body_size = "10MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)"
-send_file = "`application/octet-stream`, `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. File responses support single byte ranges and are never gzipped."
+send_file = "`application/octet-stream`, `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. File errors use `private, no-store`. Downloads support single byte ranges and weak ETag revalidation on Unix. `If-Range` falls back to the full file. Downloads are never gzipped."
 
 # =============================================================================
 # FILE-BASED ROUTING

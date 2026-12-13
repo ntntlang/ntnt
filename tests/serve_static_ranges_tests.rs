@@ -36,6 +36,9 @@ fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) ->
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (name, value) in headers {
@@ -72,6 +75,12 @@ fn send_file_streams_binary_ranges_in_run_and_test() {
     const APP: &str = r#"
 import { send_file } from "std/http/server"
 import { remove } from "std/fs"
+response_headers(map {
+    "Cache-Control": "public, max-age=86400",
+    "ETag": "\"default\"",
+    "Last-Modified": "Sun, 13 Sep 2020 12:26:40 GMT",
+    "X-Default": "applied"
+})
 get("/file", fn(req: Request) { return send_file("data.bin") })
 get("/download", fn(req: Request) {
     return send_file("data.bin", map {
@@ -103,10 +112,15 @@ listen(0, map { "fixture": true, "readiness": "json" })
         assert_eq!(whole.header("cache-control"), Some("private, no-cache"));
         assert_eq!(whole.header("x-content-type-options"), Some("nosniff"));
         assert_eq!(whole.body, data);
-        let etag = whole.header("etag").unwrap();
-        let date = whole.header("last-modified").unwrap();
+        let etag = whole.header("etag");
+        #[cfg(unix)]
+        assert!(etag.unwrap().starts_with("W/\""));
+        #[cfg(not(unix))]
+        assert_eq!(etag, None);
+        let modified = whole.header("last-modified").unwrap();
+        assert_ne!(modified, "Sun, 13 Sep 2020 12:26:40 GMT");
         let range = ("Range", "bytes=150000-150010");
-        let part = send(addr, "GET", "/download", &[gzip, range, ("If-Range", etag)]);
+        let part = send(addr, "GET", "/download", &[gzip, range]);
         assert_eq!(part.status, 206);
         assert_eq!(
             part.header("content-range"),
@@ -124,15 +138,39 @@ listen(0, map { "fixture": true, "readiness": "json" })
         assert_eq!(head.status, 200);
         assert_eq!(head.header("accept-ranges"), Some("bytes"));
         assert_eq!(head.header("content-length"), Some("200000"));
-        assert_eq!(head.header("last-modified"), Some(date));
-        assert_eq!(head.header("etag"), Some(etag));
+        assert_eq!(head.header("last-modified"), Some(modified));
+        assert_eq!(head.header("etag"), etag);
         assert!(head.body.is_empty());
-        let cached = send(addr, "GET", "/file", &[range, ("If-None-Match", etag)]);
+        let cached = send(
+            addr,
+            "GET",
+            "/file",
+            &[range, ("If-None-Match", etag.unwrap_or("*"))],
+        );
         assert_eq!(cached.status, 304);
+        assert_eq!(cached.header("cache-control"), Some("private, no-cache"));
+        assert_eq!(cached.header("etag"), etag);
         assert!(cached.body.is_empty());
+        let resume = send(
+            addr,
+            "GET",
+            "/file",
+            &[range, ("If-Range", etag.unwrap_or("\"default\""))],
+        );
+        assert_eq!(resume.status, 200);
+        assert_eq!(resume.body, data);
+        let past = send(addr, "GET", "/download", &[("Range", "bytes=200000-")]);
+        assert_eq!(past.status, 416);
+        assert_eq!(past.header("content-range"), Some("bytes */200000"));
         let gone = send(addr, "GET", "/gone", &[gzip]);
         assert_eq!(gone.status, 404);
-        assert_eq!(gone.header("x-content-type-options"), Some("nosniff"));
+        for error in [gone, past] {
+            assert_eq!(error.header("x-default"), Some("applied"));
+            assert_eq!(error.header("cache-control"), Some("private, no-store"));
+            assert_eq!(error.header("x-content-type-options"), Some("nosniff"));
+            assert_eq!(error.header("etag"), None);
+            assert_eq!(error.header("last-modified"), None);
+        }
     };
 
     // Both listeners start outside the script directory.

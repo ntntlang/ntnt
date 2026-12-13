@@ -8452,7 +8452,7 @@ send_file(path: String, options?: Map) -> Response
 
 Stream a file from disk after the handler returns. The server opens the file only when sending the response and returns 404 if it is gone.
 
-Supports HEAD, single byte ranges, ETag and Last-Modified. The server never gzips the file and always sends `X-Content-Type-Options: nosniff`. The default cache policy is `private, no-cache`. Setting `max_age` keeps the response private and allows caching for that many seconds.
+Supports HEAD and single GET byte ranges. On Unix, a weak ETag based on file identity and timestamps supports If-None-Match. Publish changes by atomic replacement to avoid missing rapid in-place edits. Last-Modified reports the file timestamp when available but cannot validate a handler’s choice of file. If-Range always falls back to the full file. The server never gzips the file and sends `X-Content-Type-Options: nosniff`. The default cache policy is `private, no-cache`. Setting `max_age` keeps the response private and allows caching for that many seconds. File errors use `private, no-store`.
 
 **Parameters:**
 

@@ -841,7 +841,7 @@ async fn bridge_to_axum_response(
     if let Some(spec) = resp.file.as_deref().filter(|_| status == StatusCode::OK) {
         let mut response = serve_file(FileSource::Handler(spec), request).await;
         // Even text downloads must retain their exact byte representation.
-        response.extensions_mut().insert(Uncompressed);
+        response.extensions_mut().insert(Uncompressed::Download);
         let headers = response.headers_mut();
         headers.insert(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -950,7 +950,10 @@ const WS_FIXED_HEADERS: [&str; 9] = [
 
 /// Preserve the exact bytes and framing of downloads and WebSocket refusals.
 #[derive(Clone, Copy)]
-struct Uncompressed;
+enum Uncompressed {
+    Download,
+    WsRefusal,
+}
 
 /// A refused handshake: plain text, no upgrade, no connection opened.
 fn ws_refusal(
@@ -970,7 +973,7 @@ fn ws_refusal(
         builder = builder.header("retry-after", "5");
     }
     let mut resp = builder.body(Body::from(message)).expect("static response");
-    resp.extensions_mut().insert(Uncompressed);
+    resp.extensions_mut().insert(Uncompressed::WsRefusal);
     apply_csp(&mut resp, csp);
     resp
 }
@@ -1131,7 +1134,6 @@ fn sse_to_axum_response(
 struct FileRequest {
     is_head: bool,
     if_none_match: Option<header::HeaderValue>,
-    if_modified_since: Option<header::HeaderValue>,
     range: Option<header::HeaderValue>,
     if_range: Option<header::HeaderValue>,
 }
@@ -1152,29 +1154,25 @@ impl FileRequest {
         Self {
             is_head,
             if_none_match: headers.get(header::IF_NONE_MATCH).cloned(),
-            if_modified_since: headers.get(header::IF_MODIFIED_SINCE).cloned(),
             range,
             if_range: headers.get(header::IF_RANGE).cloned(),
         }
     }
 
-    fn not_modified(&self, etag: &str, modified: Option<chrono::DateTime<chrono::Utc>>) -> bool {
-        // If-None-Match takes precedence even when it does not match.
-        if let Some(tags) = &self.if_none_match {
-            return tags.to_str().is_ok_and(|tags| {
-                tags.split(',').any(|tag| {
-                    let tag = tag.trim();
-                    tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag
-                })
-            });
+    fn not_modified(&self, etag: Option<&str>) -> bool {
+        // If-None-Match uses weak comparison. A wildcard only requires
+        // that the selected file exists, even without an ETag.
+        fn opaque(tag: &str) -> &str {
+            tag.strip_prefix("W/").unwrap_or(tag)
         }
-        // HTTP dates have second precision.
-        let Some(date) = modified else { return false };
-        self.if_modified_since
+        self.if_none_match
             .as_ref()
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
-            .is_some_and(|since| date.timestamp() <= since.timestamp())
+            .is_some_and(|tags| {
+                tags.split(',').map(str::trim).any(|tag| {
+                    tag == "*" || etag.is_some_and(|current| opaque(tag) == opaque(current))
+                })
+            })
     }
 }
 
@@ -1247,6 +1245,36 @@ enum FileSource<'a> {
     Handler(&'a FileSpec),
 }
 
+// A handler can select unrelated files at one URL. Include the opened
+// file's identity and change time even when size and mtime are preserved.
+// Hash the metadata to keep host identifiers opaque. This is not a digest
+// of the bytes: timestamp granularity limits detection of in-place edits.
+#[cfg(unix)]
+fn download_etag(metadata: &std::fs::Metadata) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    if metadata.ino() == 0 || metadata.ctime() == 0 {
+        return None;
+    }
+    let key = format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec()
+    );
+    Some(format!("W/\"{:x}\"", Sha256::digest(key)))
+}
+
+#[cfg(not(unix))]
+fn download_etag(_: &std::fs::Metadata) -> Option<String> {
+    None
+}
+
 /// Both static mounts and send_file use one descriptor for validators,
 /// seeking and bounded streaming. Only the response body retains it.
 async fn serve_file(source: FileSource<'_>, request: &FileRequest) -> Response<Body> {
@@ -1288,30 +1316,34 @@ async fn serve_file(source: FileSource<'_>, request: &FileRequest) -> Response<B
         }
     };
 
-    // Generate ETag from file size + modification time
-    let modified = metadata.modified().ok();
-    let etag = if let Some(mtime) = modified {
-        let duration = mtime
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        format!(
-            "\"{}_{}_{}\"",
-            metadata.len(),
-            duration.as_secs(),
-            duration.subsec_nanos()
-        )
-    } else {
-        format!("\"size-{}\"", metadata.len())
+    let etag = match source {
+        FileSource::Handler(_) => download_etag(&metadata),
+        FileSource::Static(_) => Some(if let Ok(mtime) = metadata.modified() {
+            let duration = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            format!(
+                "\"{}_{}_{}\"",
+                metadata.len(),
+                duration.as_secs(),
+                duration.subsec_nanos()
+            )
+        } else {
+            format!("\"size-{}\"", metadata.len())
+        }),
     };
 
     let mut builder = Response::builder()
-        .header(header::ETAG, &etag)
         .header(header::CACHE_CONTROL, cache_control)
         .header(header::SERVER, "ntnt-async");
-    let mut last_modified = None;
+    if let Some(tag) = &etag {
+        builder = builder.header(header::ETAG, tag);
+    }
     if let FileSource::Handler(spec) = source {
-        last_modified = modified.map(chrono::DateTime::<chrono::Utc>::from);
-        if let Some(date) = last_modified {
+        // Report the file's mtime, but don't use a date alone to validate
+        // the handler's selection: different files can have the same mtime.
+        if let Ok(modified) = metadata.modified() {
+            let date = chrono::DateTime::<chrono::Utc>::from(modified);
             builder = builder.header(
                 header::LAST_MODIFIED,
                 date.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
@@ -1321,18 +1353,19 @@ async fn serve_file(source: FileSource<'_>, request: &FileRequest) -> Response<B
             builder = builder.header(header::CONTENT_DISPOSITION, disposition);
         }
     }
-    if request.not_modified(&etag, last_modified) {
+    if request.not_modified(etag.as_deref()) {
         return builder
             .status(StatusCode::NOT_MODIFIED)
             .body(Body::empty())
             .unwrap();
     }
 
-    // If-Range keeps the range only while the file still has the ETag the
-    // client saw; a date or another tag gets the whole file (RFC 9110 §13.1.5).
+    // If-Range requires strong comparison. Handler downloads never have
+    // a strong validator, so any If-Range requests the whole file.
     let range = match &request.if_range {
         _ if !ranges => None,
-        Some(validator) if validator.to_str().map(str::trim).ok() != Some(&etag) => None,
+        Some(_) if matches!(source, FileSource::Handler(_)) => None,
+        Some(validator) if validator.to_str().map(str::trim).ok() != etag.as_deref() => None,
         _ => request.range.as_ref().and_then(|v| v.to_str().ok()),
     };
     let file_size = metadata.len();
@@ -1433,7 +1466,20 @@ async fn dispatch_dynamic(
     let mut response = match request.await {
         Ok(bridge_req) => match state.interpreter.call_prepared(bridge_req, prepared).await {
             Ok(response) => {
-                bridge_to_axum_response(response, csp_ref, &file_request, upgrade).await
+                let download = response.file.is_some();
+                let mut reply =
+                    bridge_to_axum_response(response, csp_ref, &file_request, upgrade).await;
+                // Cover both middleware denials retaining the file spec and
+                // errors from the sender before listener defaults are merged.
+                if download
+                    && (reply.status().is_client_error() || reply.status().is_server_error())
+                {
+                    reply.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        header::HeaderValue::from_static("private, no-store"),
+                    );
+                }
+                reply
             }
             Err(e) => {
                 let error_msg = format!("{}", e);
@@ -2137,7 +2183,14 @@ fn build_app(
     app = app.layer(axum::middleware::map_response(
         move |mut response: Response<Body>| {
             if let Some(defaults) = &defaults {
+                let download = matches!(
+                    response.extensions().get::<Uncompressed>(),
+                    Some(Uncompressed::Download)
+                );
                 for (name, value) in defaults.iter() {
+                    if download && matches!(*name, header::ETAG | header::LAST_MODIFIED) {
+                        continue;
+                    }
                     if !response.headers().contains_key(name) {
                         response.headers_mut().insert(name.clone(), value.clone());
                     }

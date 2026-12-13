@@ -1062,7 +1062,11 @@ Paths resolve relative to the server script, just like `std/fs`. Absolute paths 
 
 The default type is `application/octet-stream`. Set `download_name` to a filename without directory separators or control characters to request an attachment. The server sends a UTF-8 filename and an ASCII fallback. Caching defaults to `private, no-cache`. Set `max_age` to a non-negative integer to allow private caching for that many seconds.
 
-Every file type supports a single GET byte range (206, or 416 past the end). HEAD returns the full length without a body. Clients can revalidate with ETag or Last-Modified. The server always sends `X-Content-Type-Options: nosniff` and never gzips a file response.
+Every file type supports a single GET byte range (206, or 416 past the end). HEAD returns the full length without a body. The server sends `X-Content-Type-Options: nosniff` and never gzips a file response. File errors, including 404 and 416, use `private, no-store` even with a public `response_headers` default.
+
+On Unix, clients can revalidate with `If-None-Match` using a weak ETag derived from the open file's device, inode, change time, size and modification time. Publish updates by renaming a new file over the old one. In-place edits can escape detection if all those values stay the same. The server omits the ETag when file identity or change time is unavailable, including on non-Unix platforms.
+
+`Last-Modified` reports the file timestamp when available. A handler can serve different files at the same URL, so `send_file` does not return 304 on `If-Modified-Since` alone. A weak ETag cannot verify byte-for-byte identity. A GET with `Range` and `If-Range` falls back to the full file.
 
 ### HTTP Client (`std/http`)
 

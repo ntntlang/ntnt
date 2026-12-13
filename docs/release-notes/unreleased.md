@@ -1,6 +1,6 @@
 # Unreleased
 
-Return `send_file(path, options?)` from a handler to stream a file from disk with single byte ranges, HEAD, ETag and Last-Modified. Downloads default to private caching with revalidation and are never gzipped (#526).
+Return `send_file(path, options?)` from a handler to stream a file from disk with single byte ranges, HEAD, Last-Modified and weak ETag revalidation on Unix. Downloads default to private caching and are never gzipped. File errors use `private, no-store` (#526).
 
 HTTP routes can set their own `max_body` and stream binary requests to a private temporary file with `body: "file"`. Read the path, byte count and SHA-256 from `req.body_file` and use `rename()` to keep the upload (#526).
 
