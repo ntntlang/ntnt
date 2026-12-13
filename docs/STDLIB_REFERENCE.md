@@ -1438,7 +1438,7 @@ Registers a PUT route handler.
 
 The pattern can include path parameters using {param} syntax. The handler function receives a Request and must return a Response.
 
-With `body: "file"`, the server writes the raw bytes to `NTNT_UPLOAD_DIR` (the system temp directory by default) and computes SHA-256 as they arrive. Middleware and the handler receive `req.body_file` with `path`, `size` in bytes and lowercase hex `sha256`. Both `req.body` and `req.body_bytes` are empty. Use `rename` from `std/fs` on the same filesystem to keep the upload. The server removes the temporary path after the handler returns. File-based routes can export `body` and `max_body` or `body_put` and `max_body_put`.
+With `body: "file"`, the server writes the raw bytes to `NTNT_UPLOAD_DIR` (the system temp directory by default) and computes SHA-256 as they arrive. Middleware and the handler receive `req.body_file` with `path`, `size` in bytes and lowercase hex `sha256`. Both `req.body` and `req.body_bytes` are empty. Use `rename` from `std/fs` on the same filesystem to keep the upload. The server removes the temporary path after the handler returns. Route files opt in with `export let body = "file"` or `export let body_put = "file"`. Other values remain application exports. Set limits with `max_body` or `max_body_put`.
 
 **Parameters:**
 
