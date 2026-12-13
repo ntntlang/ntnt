@@ -1309,6 +1309,8 @@ pub struct Interpreter {
     code_generation: u64,
     /// Current file path (for relative imports)
     current_file: Option<String>,
+    /// Task fallback for file operations only, not import resolution or diagnostics.
+    task_script: Option<String>,
     /// HTTP server state for routing
     server_state: crate::stdlib::http_server::ServerState,
     test_mode: Option<(u16, crate::stdlib::http_server_async::TestShutdown)>,
@@ -1622,6 +1624,7 @@ impl Interpreter {
             setup_frozen: false,
             code_generation: 0,
             current_file: None,
+            task_script: None,
             server_state: crate::stdlib::http_server::ServerState::new(),
             test_mode: None,
             test_server_listening: None,
@@ -2690,9 +2693,8 @@ impl Interpreter {
         }
     }
 
-    /// Run a task-starting native function with this interpreter's struct
-    /// invariants visible to the task. Kept out of line and cold so the
-    /// ordinary native-call path in `call_function` stays small.
+    /// Capture the caller's file context and struct invariants for tasks.
+    /// Keep ordinary native calls out of task-local storage.
     #[cold]
     #[inline(never)]
     fn call_task_native(
@@ -2700,12 +2702,24 @@ impl Interpreter {
         func: fn(&[Value]) -> Result<Value>,
         args: &[Value],
     ) -> Result<Value> {
-        crate::stdlib::concurrent::with_struct_invariants(&self.struct_invariants, || func(args))
+        crate::stdlib::concurrent::with_task_context(
+            &self.struct_invariants,
+            self.resource_script(),
+            || func(args),
+        )
     }
 
-    /// Install struct invariants (used for task interpreters).
-    pub(crate) fn set_struct_invariants(&mut self, invariants: HashMap<String, Vec<Expression>>) {
+    fn resource_script(&self) -> Option<&str> {
+        self.current_file.as_deref().or(self.task_script.as_deref())
+    }
+
+    pub(crate) fn set_task_context(
+        &mut self,
+        invariants: HashMap<String, Vec<Expression>>,
+        script: Option<String>,
+    ) {
         self.task_interpreter = true;
+        self.task_script = script;
         self.struct_invariants = invariants;
     }
 
@@ -2777,6 +2791,10 @@ impl Interpreter {
     /// If the path is absolute, return it as-is
     /// If relative, resolve it relative to the .tnt file's directory (not cwd)
     fn resolve_path_relative_to_script(&self, path: &str) -> String {
+        Self::resolve_file_path(self.current_file.as_deref(), path)
+    }
+
+    fn resolve_file_path(script: Option<&str>, path: &str) -> String {
         let path_obj = std::path::Path::new(path);
 
         // If already absolute, return as-is
@@ -2785,7 +2803,7 @@ impl Interpreter {
         }
 
         // Resolve relative to current script's directory
-        if let Some(current_file) = &self.current_file {
+        if let Some(current_file) = script {
             let script_dir = std::path::Path::new(current_file)
                 .parent()
                 .unwrap_or(std::path::Path::new("."));
@@ -10181,13 +10199,7 @@ impl Interpreter {
                             .map(std::path::Path::new),
                         || func(&args),
                     )
-                } else if !self.struct_invariants.is_empty()
-                    && crate::stdlib::concurrent::starts_tasks(&fn_name)
-                {
-                    // Tasks rebuild helpers in a fresh interpreter; give
-                    // them this interpreter's struct invariants. Checked
-                    // only when invariants exist, so ordinary native calls
-                    // pay a single length test.
+                } else if crate::stdlib::concurrent::starts_tasks(&fn_name) {
                     self.call_task_native(func, &args)
                 } else {
                     func(&args)

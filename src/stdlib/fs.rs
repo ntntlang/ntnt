@@ -715,7 +715,8 @@ pub fn init() -> HashMap<String, Value> {
     // already exists it is overwritten. The source must be a regular file.
     // With append enabled, stream the source onto the end of the destination,
     // creating it if missing. Appending a file to itself fails, even through
-    // a link. An I/O failure can leave a partial append.
+    // a link. A new destination is published only on success. An existing
+    // destination can contain a partial append on failure.
     // @param from The filesystem path of the source file.
     // @param to The filesystem path for the destination copy.
     // @param options Optional map with append Bool (default false).
@@ -1088,10 +1089,16 @@ fn open_regular_with(path: &str, options: &mut fs::OpenOptions) -> io::Result<(f
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
+    let file = options
+        .open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("open {path:?}: {e}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| io::Error::new(e.kind(), format!("metadata {path:?}: {e}")))?;
     if !metadata.is_file() {
-        return Err(io::Error::other("expected a regular file"));
+        return Err(io::Error::other(format!(
+            "expected a regular file: {path:?}"
+        )));
     }
     Ok((file, metadata.len()))
 }
@@ -1119,8 +1126,19 @@ fn read_bytes(path: &str, options: Option<&Value>) -> io::Result<Vec<u8>> {
     let length = length.ok_or_else(|| io::Error::other("read_bytes() range requires length"))?;
     let (mut file, size) = open_regular(path)?;
     let mut bytes = Vec::new();
-    if length > 0 && offset < size {
-        file.seek(SeekFrom::Start(offset))?;
+    if length > 0 {
+        // Virtual files may report zero length. Try the read; some filesystems
+        // reject seeks beyond their maximum offset rather than returning EOF.
+        if offset != 0 {
+            match file.seek(SeekFrom::Start(offset)) {
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput && offset >= size => {
+                    return Ok(bytes)
+                }
+                result => {
+                    result?;
+                }
+            }
+        }
         file.take(length).read_to_end(&mut bytes)?;
     }
     Ok(bytes)
@@ -1144,17 +1162,38 @@ fn copy(from: &str, to: &str, options: Option<&Value>) -> io::Result<u64> {
     }
 
     let (file, size) = open_regular(from)?;
+    append_part(file, size, to)
+}
+
+fn append_part(file: fs::File, size: u64, to: &str) -> io::Result<u64> {
     let mut source = same_file::Handle::from_file(file)?;
-    let (target, _) = open_regular_with(to, fs::File::options().create(true).append(true))?;
-    let mut destination = same_file::Handle::from_file(target)?;
+    let mut destination = match open_regular_with(to, fs::File::options().append(true)) {
+        Ok((target, _)) => same_file::Handle::from_file(target)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Publish a new destination only after a complete transfer. Never
+            // unlink a path that may have been replaced by another writer.
+            let parent = std::path::Path::new(to)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+            let copied = copy_part(source.as_file_mut(), size, staged.as_file_mut())?;
+            staged.persist_noclobber(to).map_err(|e| {
+                io::Error::new(e.error.kind(), format!("publish {to:?}: {}", e.error))
+            })?;
+            return Ok(copied);
+        }
+        Err(e) => return Err(e),
+    };
     if source == destination {
         return Err(io::Error::other("cannot append a file to itself"));
     }
+    copy_part(source.as_file_mut(), size, destination.as_file_mut())
+}
+
+fn copy_part(source: &mut fs::File, size: u64, destination: &mut fs::File) -> io::Result<u64> {
     // Bound the transfer even if another writer keeps growing the source.
-    let copied = io::copy(
-        &mut source.as_file_mut().take(size),
-        destination.as_file_mut(),
-    )?;
+    let copied = io::copy(&mut source.take(size), destination)?;
     if copied != size {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -1429,6 +1468,22 @@ fn system_access(args: &[Value]) -> SystemResult {
         let _ = (path, bits);
         Err("unsupported: real-ID access requires Unix".into())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn large_file_short_append_does_not_publish_a_partial_destination() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("part");
+    let dest = root.path().join("out");
+    fs::write(&source, b"ab").unwrap();
+    let append = || append_part(fs::File::open(&source).unwrap(), 3, dest.to_str().unwrap());
+    assert_eq!(append().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    fs::write(&dest, b"existing").unwrap();
+    assert_eq!(append().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    assert!(fs::read(&dest).unwrap().starts_with(b"existing"));
 }
 
 #[cfg(all(test, unix))]

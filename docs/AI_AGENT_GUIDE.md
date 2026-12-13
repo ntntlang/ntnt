@@ -3794,7 +3794,8 @@ let size = file_size("data.db")?
 ### Assemble and upload a large file
 
 Start with a fresh destination. Each append returns the number of bytes added.
-If an append fails, discard the partial file before retrying the assembly.
+The first append publishes a new file only after success. A later append can
+leave an existing file partially written; restart the assembly before retrying.
 
 ```ntnt
 import { copy, read_bytes } from "std/fs"
@@ -3815,7 +3816,12 @@ let response = fetch("https://example.com/object", map {
 
 The range starts at a zero-based byte offset (default 0) and returns up to
 `length` bytes. Omitting the options map reads the whole file. The other
-operations stream the file. These relative paths resolve from the calling script.
+operations stream the file. In a task, `sha256_file`, `fetch` with `body_file`,
+`copy` with options and ranged `read_bytes` inherit the spawning script's directory.
+Older task calls such as two-argument `copy` and whole-file `read_bytes` keep their
+working-directory semantics. Use absolute paths when combining both styles in a task.
+Imports keep their own rules. Keep files unchanged
+while hashing: the hash checks for cancellation and a one-hour timeout between reads.
 
 Keep the file unchanged while `fetch` sends it. NTNT sets `Content-Length`.
 Omit `Transfer-Encoding` and the other body options (`body`, `json`, `form`).

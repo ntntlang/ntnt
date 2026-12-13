@@ -939,14 +939,19 @@ struct PreparedHttpRequest {
 }
 
 /// A sized request must neither send appended bytes nor silently end early.
-struct FileBody(std::io::Take<std::fs::File>);
+struct FileBody<R>(std::io::Take<R>);
 
-impl Read for FileBody {
+impl<R: Read> Read for FileBody<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if crate::stdlib::concurrent::is_current_task_cancelled() {
-            return Err(std::io::Error::other("Task cancelled"));
-        }
-        let n = self.0.read(buffer)?;
+        let n = loop {
+            if crate::stdlib::concurrent::is_current_task_cancelled() {
+                return Err(std::io::Error::other("Task cancelled"));
+            }
+            match self.0.read(buffer) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
         if n == 0 && self.0.limit() != 0 && !buffer.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -3605,7 +3610,7 @@ mod tests {
             ),
         ]);
         assert!(
-            matches!(prepare_http_request(&opts, None, false).unwrap(), Err(message) if message.contains("body_file"))
+            matches!(prepare_http_request(&opts, None, false).unwrap(), Err(message) if message.contains("body_file") && message.contains("source"))
         );
         for bytes in [vec![], [0, 0xff, 0x80, 1].repeat(40_001)] {
             std::fs::write(&path, &bytes).unwrap();
@@ -3628,6 +3633,24 @@ mod tests {
         std::fs::write(path, []).unwrap();
         let mut request = prepared.request.build().unwrap();
         assert!(request.body_mut().as_mut().unwrap().buffer().is_err());
+    }
+
+    #[test]
+    fn file_body_retries_an_interrupted_read_without_replaying_bytes() {
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                b"part".as_slice().read(buf)
+            }
+        }
+        let mut body = FileBody(InterruptOnce(true).take(4));
+        let mut bytes = [0; 8];
+        assert_eq!(body.read(&mut bytes).unwrap(), 4);
+        assert_eq!(&bytes[..4], b"part");
+        assert_eq!(body.read(&mut bytes).unwrap(), 0);
     }
 
     #[test]
@@ -3711,6 +3734,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn file_body_task_upload_uses_script_path() {
+        if run_http_environment_case("file_body_task_upload_uses_script_path") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("upload.part"), b"script contents").unwrap();
+        let script = dir.path().join("upload.tnt");
+        std::fs::write(&script,r#"
+import { fetch } from "std/http"
+import { spawn, await_task } from "std/concurrent"
+let task = spawn(fn() { unwrap(fetch(map { "url": target, "method": "PUT", "body_file": "upload.part" }))["status"] })
+unwrap(await_task(task))
+"#).unwrap();
+        let fixture = ChainFixture::new(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        });
+        let mut interp = crate::interpreter::Interpreter::new();
+        interp.define_global("target".into(), Value::String(fixture.url.clone()));
+        let source = crate::source::SourceFile::read(script).unwrap();
+        let result = interp.eval_source(&source.parse().unwrap());
+        let requests = fixture.finish();
+        assert!(matches!(result, Ok(Value::Int(200))), "{result:?}");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].ends_with("\r\n\r\nscript contents"));
     }
 
     #[test]

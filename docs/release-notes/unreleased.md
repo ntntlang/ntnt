@@ -10,7 +10,7 @@ A failing native `ntnt intent check` now reports the scenario line, what failed 
 
 Set response defaults once before starting the server, for example `response_headers(map { "X-Robots-Tag": "noindex" })` on staging. Explicit response headers win. Restart the listener to apply changes (#499).
 
-Assemble large files with `copy(from, to, map { "append": true })`, inspect a byte range with `read_bytes`, and hash files with `sha256_file`. `download` returns the SHA-256 of the saved bytes. `fetch` streams `body_file` with its length and refuses redirects that would resend it (#526).
+Assemble large files with `copy(from, to, map { "append": true })`, inspect a byte range with `read_bytes`, and hash files with `sha256_file`. `download` returns the SHA-256 of the saved bytes. The new file forms inherit the spawning script’s directory in tasks; legacy calls retain their existing base. `fetch` streams `body_file` with its length and refuses redirects that would resend it (#526).
 
 Use `close(store)` before replacing a cached `std/kv` connection, or `with_store(url, callback)` for temporary work. Existing handles stay open until explicitly closed. Closing one copy invalidates all copies without retrying an operation (#320).
 

@@ -378,10 +378,16 @@ fn path_call(
     path_args: &[usize],
     args: &[Value],
 ) -> Result<Value> {
+    // Legacy task operations deliberately use CWD (#296). Only the new
+    // file APIs inherit the spawning script when a task has no current file.
+    let script = match (name, args.len()) {
+        ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3) => interp.resource_script(),
+        _ => interp.current_file.as_deref(),
+    };
     let mut resolved = args.to_vec();
     for &i in path_args {
         if let Some(Value::String(path)) = args.get(i) {
-            resolved[i] = Value::String(interp.resolve_path_relative_to_script(path));
+            resolved[i] = Value::String(Interpreter::resolve_file_path(script, path));
         }
     }
     plain(module, name)(&resolved)
@@ -400,7 +406,10 @@ fn fetch(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
             if let Some(Value::Map(options)) = resolved.last_mut() {
                 options.insert(
                     "body_file".into(),
-                    Value::String(interp.resolve_path_relative_to_script(path)),
+                    Value::String(Interpreter::resolve_file_path(
+                        interp.resource_script(),
+                        path,
+                    )),
                 );
             }
             return fetch(&resolved);

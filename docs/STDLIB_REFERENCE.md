@@ -5311,7 +5311,7 @@ import { base64_decode_bytes, base64url_encode_bytes, base64url_decode_bytes } f
 | [`random_hex`](#random_hex) | Generates n random bytes as hex string (2n chars). |
 | [`sha256`](#sha256) | SHA-256 hash as hex string. Accepts text or checked integer bytes in 0..255. |
 | [`sha256_bytes`](#sha256_bytes) | SHA-256 hash as byte array. Returns array of 32 integers (0-255). |
-| [`sha256_file`](#sha256_file) | Compute the SHA-256 of a file by streaming its raw bytes. |
+| [`sha256_file`](#sha256_file) | Compute the SHA-256 of a file by streaming its raw bytes. Keep the file unchanged while hashing. Size changes fail; cancellation and a one-hour deadline are checked between reads, not during a blocking OS call. |
 | [`sha384`](#sha384) | SHA-384 lowercase hex of exact UTF-8 or checked raw bytes. |
 | [`sha384_bytes`](#sha384_bytes) | SHA-384 as 48 raw digest bytes for SRI. |
 | [`sha512`](#sha512) | SHA-512 lowercase hex of UTF-8 text or checked integer bytes in 0..255. |
@@ -5989,7 +5989,7 @@ sha256_bytes("hello")[0]  // => 44  // First byte of SHA-256 hash of 'hello'
 sha256_file(path: String) -> Result<String, String>
 ```
 
-Compute the SHA-256 of a file by streaming its raw bytes.
+Compute the SHA-256 of a file by streaming its raw bytes. Keep the file unchanged while hashing. Size changes fail; cancellation and a one-hour deadline are checked between reads, not during a blocking OS call.
 
 **Parameters:**
 
@@ -6001,6 +6001,7 @@ Compute the SHA-256 of a file by streaming its raw bytes.
 
 ```ntnt
 sha256_file("empty.bin")  // => Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")  // Hash an empty file
+let digest = sha256_file("archive.zip")?  // Propagate a missing or unreadable file error
 ```
 
 **Errors:**
@@ -6754,7 +6755,7 @@ copy(from: String, to: String, options?: Map<String, Any>) -> Result<Int, String
 
 Copy a file to a new location, returning the number of bytes copied.
 
-Copies the file at `from` to the path `to`. If the destination file already exists it is overwritten. The source must be a regular file. With append enabled, stream the source onto the end of the destination, creating it if missing. Appending a file to itself fails, even through a link. An I/O failure can leave a partial append.
+Copies the file at `from` to the path `to`. If the destination file already exists it is overwritten. The source must be a regular file. With append enabled, stream the source onto the end of the destination, creating it if missing. Appending a file to itself fails, even through a link. A new destination is published only on success. An existing destination can contain a partial append on failure.
 
 **Parameters:**
 

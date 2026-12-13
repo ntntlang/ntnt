@@ -376,6 +376,61 @@ unwrap(sha256_file("whole"))
     assert_eq!(std::fs::read(root.path().join("out")).unwrap(), last);
 }
 
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+
+#[test]
+fn large_file_tasks_use_the_script_directory_not_a_cwd_decoy() {
+    use bounded_output::BoundedOutput;
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(app.join("part"), b"script").unwrap();
+    std::fs::write(dir.path().join("part"), b"cwd").unwrap();
+    let script = app.join("main.tnt");
+    std::fs::write(
+        &script,
+        r#"
+import { sha256, sha256_file } from "std/crypto"
+import { spawn, await_task, parallel } from "std/concurrent"
+import { copy, read_bytes } from "std/fs"
+let expected = sha256("script")
+let task = spawn(fn() { unwrap(sha256_file("part")) })
+assert(unwrap(await_task(task)) == expected)
+let nested = spawn(fn() { unwrap(await_task(spawn(fn() { unwrap(sha256_file("part")) }))) })
+assert(unwrap(await_task(nested)) == expected)
+let lengths = parallel([fn() { unwrap(copy("part", "assembled", map { "append": true })) }])
+let first = spawn(fn() { unwrap(read_bytes("part", map { "length": 1 }))[0] })
+assert(unwrap(await_task(first)) == 115)
+let legacy = spawn(fn() { unwrap(read_bytes("part"))[0] })
+assert(unwrap(await_task(legacy)) == 99)
+"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(dir.path())
+        .arg("run")
+        .arg(script)
+        .bounded_output();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(app.join("assembled")).unwrap(), b"script");
+    assert!(!dir.path().join("assembled").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_file_range_reads_zero_metadata_length_files() {
+    let file = "/proc/self/cmdline";
+    let first = std::fs::read(file).unwrap()[0];
+    let bytes = ok(call(
+        "fs",
+        "read_bytes",
+        &[string(file), map(&[("length", Value::Int(1))])],
+    )
+    .unwrap());
+    assert_eq!(bytes.as_packed_bytes().unwrap(), &[first]);
+}
+
 #[test]
 fn large_file_append_rejects_aliases_and_bad_options_before_writing() {
     let root = tempfile::tempdir().unwrap();
