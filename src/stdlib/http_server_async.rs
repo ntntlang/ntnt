@@ -1133,7 +1133,7 @@ fn sse_to_axum_response(
 #[derive(Default)]
 struct FileRequest {
     is_head: bool,
-    if_none_match: Option<header::HeaderValue>,
+    if_none_match: Vec<header::HeaderValue>,
     range: Option<header::HeaderValue>,
     if_range: Option<header::HeaderValue>,
 }
@@ -1153,7 +1153,11 @@ impl FileRequest {
         };
         Self {
             is_head,
-            if_none_match: headers.get(header::IF_NONE_MATCH).cloned(),
+            if_none_match: headers
+                .get_all(header::IF_NONE_MATCH)
+                .iter()
+                .cloned()
+                .collect(),
             range,
             if_range: headers.get(header::IF_RANGE).cloned(),
         }
@@ -1165,14 +1169,28 @@ impl FileRequest {
         fn opaque(tag: &str) -> &str {
             tag.strip_prefix("W/").unwrap_or(tag)
         }
-        self.if_none_match
-            .as_ref()
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|tags| {
-                tags.split(',').map(str::trim).any(|tag| {
-                    tag == "*" || etag.is_some_and(|current| opaque(tag) == opaque(current))
-                })
+        if let [value] = self.if_none_match.as_slice() {
+            if value.to_str().is_ok_and(|v| v.trim() == "*") {
+                return true;
+            }
+        }
+        let Some(current) = etag.map(opaque) else {
+            return false;
+        };
+        // Entity tags can contain commas; only split outside the quotes.
+        self.if_none_match.iter().any(|value| {
+            let Ok(tags) = value.to_str() else {
+                return false;
+            };
+            let mut quoted = false;
+            tags.split(|ch| {
+                if ch == '"' {
+                    quoted = !quoted;
+                }
+                ch == ',' && !quoted
             })
+            .any(|tag| opaque(tag.trim()) == current)
+        })
     }
 }
 

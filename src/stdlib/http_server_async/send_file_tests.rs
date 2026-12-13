@@ -161,6 +161,20 @@ async fn validators_head_and_ranges_share_the_uncompressed_representation() {
         "attachment; filename=\"Caf_ _50__.txt\"; filename*=UTF-8''Caf%C3%A9%20%2250%25%22.txt"
     );
     let etag = h.get("etag").cloned();
+    let not_a_wildcard = request(&mut router, "GET", &[("if-none-match", r#""a,*,b""#)]).await;
+    assert_eq!(not_a_wildcard.status(), 200);
+    if let Some(tag) = &etag {
+        let cached = request(
+            &mut router,
+            "GET",
+            &[
+                ("if-none-match", r#""a,b""#),
+                ("if-none-match", tag.to_str().unwrap()),
+            ],
+        )
+        .await;
+        assert_eq!(cached.status(), 304);
+    }
     #[cfg(unix)]
     assert!(etag.as_ref().unwrap().as_bytes().starts_with(b"W/\""));
     #[cfg(not(unix))]
