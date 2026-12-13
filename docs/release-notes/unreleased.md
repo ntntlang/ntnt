@@ -1,5 +1,5 @@
 # Unreleased
 
-No changes are recorded since 0.6.8.
+## Run HTTP Intent checks in parallel
 
-See [NTNT v0.6.8](v0.6.8.md) for the release announcement and upgrade guidance.
+Use `ntnt intent check server.intent --port 0` to let each app bind its own loopback port. The runner gets the port directly from the listening app, so parallel checks need no reserved port or fixed startup delay. Apps that explicitly request a non-loopback host cannot use this mode. The default remains 18081. Native-only checks and isolated journeys are unchanged.

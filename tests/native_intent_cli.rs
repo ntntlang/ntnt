@@ -732,6 +732,95 @@ fn native_library_value_call_needs_no_server() {
     }
 }
 
+#[test]
+fn simple_http_intent_remains_executable() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/simple_server/server.intent");
+    for json in [false, true] {
+        let mut args = vec!["--port", "0"];
+        if json {
+            args.push("--json");
+        }
+        let output = run_suite(&fixture, &args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if json {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["passed"], true);
+            assert_eq!(report["summary"]["passing_scenarios"], 2);
+            assert_eq!(report["passed_assertions"], 8);
+        } else {
+            assert!(
+                stdout.contains("Assertions: 8 passed, 0 failed"),
+                "{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ephemeral_http_uses_the_child_listener_not_its_output() {
+    let root = tempfile::tempdir().unwrap();
+    let suite = root.path().join("app.intent");
+    std::fs::write(&suite, include_str!("fixtures/simple_server/server.intent")).unwrap();
+    let run = |app: &str| {
+        std::fs::write(
+            suite.with_extension("tnt"),
+            format!(
+                r#"
+print("NTNT_READY {{\"host\":\"127.0.0.1\",\"port\":1}}")
+{app}
+"#
+            ),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .args(["intent", "check"])
+            .arg(&suite)
+            .args(["--port", "0", "--case", "Check server health", "--json"])
+            .env("TMPDIR", root.path())
+            .env("TMP", root.path())
+            .env("TEMP", root.path())
+            .bounded_output();
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ntnt-intent-")));
+        output
+    };
+    let output = run(r#"
+import { json } from "std/http/server"
+// @implements: feature.health_check
+fn health(req) { json(map { "status": "ok", "version": "1.0.0" }) }
+server 8080 { GET /health -> health }
+"#);
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["summary"]["passing_scenarios"], 1);
+    assert_eq!(report["passed_assertions"], 4);
+
+    for app in [
+        "",
+        r#"get("/health", fn(req) { text("ok") })
+listen(0, map { "host": "0.0.0.0" })"#,
+    ] {
+        let output = run(app);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("before becoming ready"));
+    }
+}
+
 /// Regression for #224: `header {name} exists|equals` must execute against a
 /// real response, pass on the right value and fail on a wrong/missing one.
 #[test]
@@ -753,10 +842,7 @@ fn http_header_exists_and_equals_execute_against_redirect() {
         path
     };
     let run = |path: &std::path::Path| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port().to_string();
-        drop(listener);
-        let output = run_suite(path, &["--port", port.as_str(), "--json"]);
+        let output = run_suite(path, &["--port", "0", "--json"]);
         let report: serde_json::Value =
             serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
                 panic!(

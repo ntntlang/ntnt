@@ -2,6 +2,8 @@
 //!
 //! Command-line interface for the NTNT (Intent) programming language.
 
+mod intent_app;
+
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use colored::*;
@@ -69,6 +71,10 @@ enum Commands {
         /// let blocking I/O (DB queries, fetch) run in parallel.
         #[arg(long)]
         workers: Option<usize>,
+
+        // Private handshake for `intent check --port 0`, never an app environment variable.
+        #[arg(long, hide = true)]
+        intent_ready: Option<PathBuf>,
     },
     /// Test an HTTP server by running it and making requests
     ///
@@ -430,7 +436,7 @@ enum IntentCommands {
         #[arg(long = "intent", short = 'i')]
         intent_file: Option<PathBuf>,
 
-        /// Port to run the test server on (default: 18081)
+        /// HTTP app port (default: 18081). Use 0 for an OS-assigned loopback port.
         #[arg(long = "port", default_value = "18081")]
         port: u16,
 
@@ -1112,8 +1118,9 @@ fn main() {
             file,
             timeout,
             workers,
+            intent_ready,
         }) => match install_run_shutdown_handler() {
-            Ok(()) => run_file_with_workers(&file, timeout, workers),
+            Ok(()) => run_file_with_workers(&file, timeout, workers, intent_ready),
             Err(error) => Err(error),
         },
         Some(Commands::Test {
@@ -1491,17 +1498,24 @@ fn evaluate(interpreter: &mut Interpreter, source: &str) -> anyhow::Result<Strin
 }
 
 fn run_file(path: &PathBuf, timeout: u64) -> anyhow::Result<()> {
-    run_file_with_workers(path, timeout, None)
+    run_file_with_workers(path, timeout, None, None)
 }
 
 fn run_file_with_workers(
     path: &PathBuf,
     timeout: u64,
     workers: Option<usize>,
+    intent_ready: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let source_file = SourceFile::read(path)?;
     let source = source_file.text();
     let mut interpreter = Interpreter::new();
+    if let Some(path) = intent_ready {
+        let report = fs::File::create_new(&path).map_err(|e| {
+            anyhow::anyhow!("Cannot create Intent port report {}: {e}", path.display())
+        })?;
+        interpreter.set_intent_port_report(report);
+    }
 
     // Set the current file path for imports and hot-reload
     let canonical_path = source_file.path().to_path_buf();
@@ -4662,60 +4676,22 @@ fn run_intent_check_command(
         None
     };
     // Native-only selections never start an application or bind a listener.
-    let mut app_process = if start_http {
+    let app_process = if start_http {
         let ntnt_path = tnt_path_opt.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Selected HTTP cases require a paired .tnt application")
         })?;
-        if !json_output {
-            println!("Starting server on port {}...", port);
+        if !json_output && port != 0 {
+            println!("Starting server on port {port}...");
         }
-
-        // Get the current executable path to run ntnt
-        let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ntnt"));
-
-        // Start the NTNT app server as a subprocess
-        use std::process::Command;
-        let mut app_process = Command::new(&current_exe)
-            .arg("run")
-            .arg(ntnt_path)
-            .env("NTNT_LISTEN_PORT", port.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("Failed to start app server: {}", e))?;
-
-        // Wait for the server to be ready (TCP connect poll, up to 30 seconds)
-        let start = std::time::Instant::now();
-        let timeout = std::time::Duration::from_secs(30);
-        let mut server_ready = false;
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        while start.elapsed() < timeout {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            // Check if subprocess died
-            if let Some(status) = app_process.try_wait().ok().flatten() {
-                let _ = app_process.kill();
-                anyhow::bail!(
-                    "Server process exited with status {} before becoming ready",
-                    status
-                );
-            }
-            // Try TCP connect with a short timeout
-            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
-                .is_ok()
-            {
-                server_ready = true;
-                break;
-            }
+        let app = intent_app::App::start(&native_exe, ntnt_path, port)?;
+        if !json_output && port == 0 {
+            println!("Server listening on port {}", app.port);
         }
-        if !server_ready {
-            let _ = app_process.kill();
-            anyhow::bail!("Server failed to start within 30 seconds on port {}", port);
-        }
-
-        Some(app_process)
+        Some(app)
     } else {
         None
     };
+    let port = app_process.as_ref().map_or(port, |app| app.port);
 
     // Run tests using the shared Intent execution path.
     let mut results = intent::run_selected_tests(
@@ -4727,9 +4703,8 @@ fn run_intent_check_command(
     );
 
     // Reap the owned HTTP child before rendering or selecting an exit code.
-    if let Some(ref mut child) = app_process {
-        child.kill()?;
-        child.wait()?;
+    if let Some(app) = app_process {
+        app.stop()?;
     }
     if fixture.as_ref().is_some_and(|f| (f.interrupted)()) {
         results.interrupted = true;

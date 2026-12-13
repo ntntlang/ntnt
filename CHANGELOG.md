@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.8.
+- Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).
 
 ## 0.6.8
 

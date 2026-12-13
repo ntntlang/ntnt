@@ -613,7 +613,7 @@ description = "CLI commands for IAL"
 
 [commands.check]
 command = "ntnt intent check <file>"
-description = "Run tests defined in intent file against implementation"
+description = "Run Intent checks. For ordinary HTTP cases, use `--port 0` to let the app bind an OS-assigned loopback port instead of the default 18081."
 example = "ntnt intent check server.tnt"
 
 [commands.lint]

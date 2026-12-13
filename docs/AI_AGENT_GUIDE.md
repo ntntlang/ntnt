@@ -332,6 +332,7 @@ For the complete list, see [IAL_REFERENCE.md](IAL_REFERENCE.md).
 
 ```bash
 ntnt intent check server.tnt       # Verify code matches intent
+ntnt intent check server.tnt --port 0  # Ordinary HTTP checks on a fresh loopback port
 ntnt intent lint server.intent     # Static glossary/scenario validation (no server)
 ntnt intent studio server.intent   # Live visual feedback (opens :3001)
 ntnt intent coverage server.tnt    # Feature coverage report
