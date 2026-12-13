@@ -1162,66 +1162,40 @@ async fn socket_that_falls_behind_the_broadcast_is_closed_with_1013() {
     reader.abort();
 }
 
-/// Runs the shipped example on a free port, in development mode.
+/// Keep the example and its assets together, changing only listener options.
+/// The child owns the port from bind through shutdown; probing and releasing a
+/// candidate port lets a competing process bind before the example starts.
 struct Example {
-    child: std::process::Child,
+    server: fixture::Fixture,
     addr: SocketAddr,
-    _log: tempfile::TempDir,
 }
 
 impl Example {
     fn start() -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let log = tempfile::tempdir().unwrap();
-        let out = std::fs::File::create(log.path().join("out")).unwrap();
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args(["run", "examples/websocket_demo/server.tnt"])
-            .env_remove("NTNT_ENV")
-            .env_remove("SITE_URL")
-            .env_remove("NTNT_WORKERS")
-            .env("NTNT_LISTEN_PORT", port.to_string())
-            .stdout(std::process::Stdio::from(out.try_clone().unwrap()))
-            .stderr(std::process::Stdio::from(out))
-            .spawn()
+        let source = include_str!("../examples/websocket_demo/server.tnt")
+            .trim_end()
+            .strip_suffix(r#"listen(int(get_env("PORT") ?? "8080") ?? 8080)"#)
+            .expect("websocket demo listener changed");
+        let source =
+            format!(r#"{source}listen(0, map {{ "fixture": true, "readiness": "json" }})"#);
+        let mut server = fixture::Fixture::start_with_command(&source, &[], |script| {
+            let public = script.parent().unwrap().join("public");
+            std::fs::create_dir(&public).unwrap();
+            std::fs::write(
+                public.join("app.js"),
+                include_bytes!("../examples/websocket_demo/public/app.js"),
+            )
             .unwrap();
-        let mut example = Self {
-            child,
-            addr: SocketAddr::from(([127, 0, 0, 1], port)),
-            _log: log,
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            assert!(
-                example.child.try_wait().unwrap().is_none(),
-                "example exited: {}",
-                example.log()
-            );
-            if std::net::TcpStream::connect(example.addr).is_ok() {
-                return example;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "example not listening: {}",
-                example.log()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"));
+            command.arg("run").arg(script).env_remove("SITE_URL");
+            command
+        });
+        let addr = server.ready();
+        Self { server, addr }
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(self._log.path().join("out")).unwrap_or_default()
-    }
-}
-
-impl Drop for Example {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        format!("{} {}", self.server.stdout(), self.server.stderr())
     }
 }
 
