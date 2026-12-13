@@ -947,6 +947,12 @@ fn next_serve_work(
     http_in_row: &mut usize,
 ) -> ServeWork {
     use crate::stdlib::websocket::{claimed_slot, slot_tokens, try_callback_slot};
+    // Alternate the first queue polled when both have work. The same
+    // priority applies while waiting for a callback or an available slot.
+    let (primary, http) = match primary {
+        Some(queue) if *http_in_row % 2 == 1 => (Some(http), queue),
+        _ => (primary, http),
+    };
     let receive_http = || {
         let message = match primary {
             Some(queue) => match recv_either(None, queue, http) {
@@ -960,6 +966,9 @@ fn next_serve_work(
         }
     };
     let Some(callbacks) = callbacks else {
+        if primary.is_some() {
+            *http_in_row ^= 1;
+        }
         return receive_http();
     };
     loop {
@@ -1055,6 +1064,34 @@ mod serve_wait_tests {
             },
             reply_tx,
         }
+    }
+
+    #[test]
+    fn sustained_primary_traffic_leaves_a_turn_for_shared_http() {
+        use crate::stdlib::http_bridge::WorkerRequest;
+        let (primary_tx, primary) = flume::unbounded();
+        let (shared_tx, shared) = flume::unbounded();
+        for _ in 0..3 {
+            let mut upload = request();
+            upload.request.method = "POST".into();
+            primary_tx
+                .send(WorkerRequest::Handle(Box::new(upload), None))
+                .unwrap();
+        }
+        shared_tx
+            .send(WorkerRequest::Handle(Box::new(request()), None))
+            .unwrap();
+        let mut count = 0;
+        let mut methods = Vec::new();
+        for _ in 0..2 {
+            let ServeWork::Http(WorkerRequest::Handle(req, _)) =
+                next_serve_work(&shared, Some(&primary), None, &mut count)
+            else {
+                panic!("missing work")
+            };
+            methods.push(req.request.method);
+        }
+        assert_eq!(methods, ["POST", "GET"]);
     }
 
     #[test]

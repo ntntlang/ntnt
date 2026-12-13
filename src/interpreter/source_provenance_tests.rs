@@ -134,7 +134,8 @@ async fn upload_cannot_cross_a_body_policy_reload() {
     fs::create_dir(&dir).unwrap();
     fs::write(
         dir.join("index.tnt"),
-        r#"export fn get(req) { return text("ready") }"#,
+        r#"export fn get(req) { return text("ready") }
+        export fn post(req) {return text("released")}"#,
     )
     .unwrap();
     let load = || {
@@ -165,15 +166,24 @@ async fn upload_cannot_cross_a_body_policy_reload() {
     };
     // Force the stale interpreter to win every race for the shared queue.
     let secondary = async {
-        let work = shared_rx.recv_async().await.unwrap();
-        assert!(matches!(&work, WorkerRequest::Handle(req, _) if req.request.method == "GET"));
-        stale.handle_http_work(work, None);
+        for method in ["POST", "GET"] {
+            let work = shared_rx.recv_async().await.unwrap();
+            assert!(matches!(&work,WorkerRequest::Handle(req,_) if req.request.method==method));
+            stale.handle_http_work(work, None);
+        }
         assert!(
             shared_rx.recv_async().await.is_err(),
             "unexpected shared work"
         );
     };
     let requests = async move {
+        let response = dispatch_request(
+            ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+            State(state.clone()),
+            Request::post("/").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
         // Create a route after startup. A new directory guarantees detection
         // even if the parent directory's timestamp has coarse resolution.
         fs::create_dir(dir.join("parts")).unwrap();

@@ -1447,15 +1447,32 @@ pub(super) fn cache_control_for(file_path: &str) -> &'static str {
     }
 }
 
-// Keep ordinary reads and WebSocket upgrades on one queue turn. With a
-// shared worker pool, separate refresh and dispatch turns can repeatedly
-// reach different workers, or stall behind occupied callback slots.
+// Empty requests to ordinary routes can run on any worker. File uploads,
+// including zero-byte uploads, need their policy before body conversion.
+#[derive(Clone, Copy)]
+struct RefreshBeforeBody;
+
 fn reload_at_dispatch(req: &Request<Body>) -> bool {
-    use axum::body::HttpBody as _;
-    matches!(
-        *req.method(),
-        axum::http::Method::GET | axum::http::Method::HEAD
-    ) && req.body().is_end_stream()
+    req.extensions().get::<RefreshBeforeBody>().is_none()
+}
+
+async fn needs_body_refresh(
+    empty: bool,
+    method: &axum::http::Method,
+    path: &str,
+    routes: &AsyncServerState,
+) -> bool {
+    if !empty {
+        return true;
+    }
+    if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        return false;
+    }
+    // A newly added upload route isn't in the published registry yet.
+    routes
+        .find_route_with_rate(method.as_str(), path)
+        .await
+        .is_none_or(|route| route.body.file)
 }
 
 /// Dispatch a dynamic route or a development miss.
@@ -1671,7 +1688,12 @@ pub(crate) async fn dispatch_request(
 
     // Development reloads can add a route or change an existing upload's
     // policy. Wait for the interpreter to publish both before reading any body.
-    if !state.is_production && !reload_at_dispatch(&req) {
+    use axum::body::HttpBody as _;
+    let mut req = req;
+    if !state.is_production
+        && needs_body_refresh(req.body().is_end_stream(), &method, &path, &state.routes).await
+    {
+        req.extensions_mut().insert(RefreshBeforeBody);
         if let Err(e) = state
             .interpreter
             .refresh_routes(method.as_str(), &path)
