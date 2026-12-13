@@ -5311,7 +5311,7 @@ import { base64_decode_bytes, base64url_encode_bytes, base64url_decode_bytes } f
 | [`random_hex`](#random_hex) | Generates n random bytes as hex string (2n chars). |
 | [`sha256`](#sha256) | SHA-256 hash as hex string. Accepts text or checked integer bytes in 0..255. |
 | [`sha256_bytes`](#sha256_bytes) | SHA-256 hash as byte array. Returns array of 32 integers (0-255). |
-| [`sha256_file`](#sha256_file) | Compute the SHA-256 of a file by streaming its raw bytes. Keep the file unchanged while hashing. Size changes fail; cancellation and a one-hour deadline are checked between reads, not during a blocking OS call. |
+| [`sha256_file`](#sha256_file) | Compute the SHA-256 of a file by streaming its raw bytes through EOF. Keep the file unchanged while hashing. Cancellation and a one-hour deadline are checked between reads, not during a blocking OS call. |
 | [`sha384`](#sha384) | SHA-384 lowercase hex of exact UTF-8 or checked raw bytes. |
 | [`sha384_bytes`](#sha384_bytes) | SHA-384 as 48 raw digest bytes for SRI. |
 | [`sha512`](#sha512) | SHA-512 lowercase hex of UTF-8 text or checked integer bytes in 0..255. |
@@ -5989,7 +5989,7 @@ sha256_bytes("hello")[0]  // => 44  // First byte of SHA-256 hash of 'hello'
 sha256_file(path: String) -> Result<String, String>
 ```
 
-Compute the SHA-256 of a file by streaming its raw bytes. Keep the file unchanged while hashing. Size changes fail; cancellation and a one-hour deadline are checked between reads, not during a blocking OS call.
+Compute the SHA-256 of a file by streaming its raw bytes through EOF. Keep the file unchanged while hashing. Cancellation and a one-hour deadline are checked between reads, not during a blocking OS call.
 
 **Parameters:**
 

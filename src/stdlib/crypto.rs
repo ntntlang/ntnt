@@ -318,8 +318,8 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt sha256_file
     // @module std/crypto
     // @signature sha256_file(path: String) -> Result<String, String>
-    // Compute the SHA-256 of a file by streaming its raw bytes. Keep the file
-    // unchanged while hashing. Size changes fail; cancellation and a one-hour
+    // Compute the SHA-256 of a file by streaming its raw bytes through EOF.
+    // Keep the file unchanged while hashing. Cancellation and a one-hour
     // deadline are checked between reads, not during a blocking OS call.
     // @param path Path to a regular file.
     // @returns Ok with the 64 lowercase hex digits, or Err if the file cannot be opened or read.
@@ -343,8 +343,8 @@ pub fn init() -> HashMap<String, Value> {
                     ));
                 };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
-                let result = super::fs::open_regular(path)
-                    .and_then(|(file, size)| hash_file(file, size, deadline));
+                let result =
+                    super::fs::open_regular(path).and_then(|(file, _)| hash_file(file, deadline));
                 Ok(match result {
                     Ok(digest) => Value::ok(Value::String(digest)),
                     Err(error) => Value::err(Value::String(error.to_string())),
@@ -1271,16 +1271,14 @@ fn verify_hmac(args: &[Value]) -> Result<bool, String> {
 }
 
 fn hash_file(
-    reader: impl std::io::Read,
-    size: u64,
+    mut reader: impl std::io::Read,
     deadline: std::time::Instant,
 ) -> std::io::Result<String> {
-    use std::io::{self, Read};
-    // Probe at most one extra byte, even if an active writer never stops.
-    let mut reader = reader.take(size.saturating_add(1));
+    use std::io;
+    // Virtual files can report a length unrelated to their readable contents.
+    // The deadline, not metadata, bounds a stream that never reaches EOF.
     let mut hash = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
-    let mut remaining = size;
     loop {
         if super::concurrent::is_current_task_cancelled() {
             return Err(io::Error::other("Task cancelled"));
@@ -1291,16 +1289,8 @@ fn hash_file(
         match reader.read(&mut buf) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
-            Ok(0) if remaining == 0 => return Ok(hex::encode(hash.finalize())),
-            Ok(n) if n != 0 && n as u64 <= remaining => {
-                hash.update(&buf[..n]);
-                remaining -= n as u64;
-            }
-            Ok(_) => {
-                return Err(io::Error::other(
-                    "sha256_file() file size changed while hashing",
-                ))
-            }
+            Ok(0) => return Ok(hex::encode(hash.finalize())),
+            Ok(n) => hash.update(&buf[..n]),
         }
     }
 }
@@ -1310,18 +1300,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_file_hash_rejects_growth_truncation_timeout_and_cancellation() {
+    fn large_file_hash_checks_timeout_and_cancellation() {
         use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
         use std::time::Instant;
         let deadline = Instant::now() + std::time::Duration::from_secs(3600);
-        for size in [2, 4] {
-            assert!(hash_file(b"abc".as_slice(), size, deadline)
-                .unwrap_err()
-                .to_string()
-                .contains("size changed"));
-        }
         assert_eq!(
-            hash_file(std::io::empty(), 0, Instant::now())
+            hash_file(std::io::empty(), Instant::now())
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::TimedOut
@@ -1329,7 +1313,7 @@ mod tests {
         let token = std::sync::Arc::new(CancelToken::new());
         token.cancel();
         let previous = CURRENT_CANCEL_TOKEN.with(|cell| cell.replace(Some(token)));
-        let result = hash_file(std::io::empty(), 0, deadline);
+        let result = hash_file(std::io::empty(), deadline);
         CURRENT_CANCEL_TOKEN.with(|cell| cell.replace(previous));
         assert!(result.unwrap_err().to_string().contains("cancelled"));
     }

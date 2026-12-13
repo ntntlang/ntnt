@@ -421,7 +421,13 @@ assert(unwrap(await_task(legacy)) == 99)
 #[test]
 fn large_file_range_reads_zero_metadata_length_files() {
     let file = "/proc/self/cmdline";
-    let first = std::fs::read(file).unwrap()[0];
+    let expected = std::fs::read(file).unwrap();
+    let first = expected[0];
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        ok(call("crypto", "sha256_file", &[string(file)]).unwrap()).to_string(),
+        hex::encode(Sha256::digest(&expected))
+    );
     let bytes = ok(call(
         "fs",
         "read_bytes",
