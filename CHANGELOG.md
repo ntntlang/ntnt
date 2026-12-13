@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).
+- Prevent shutdown from missing a supervised child between launch and registration (#382).
 
 ## 0.6.8
 

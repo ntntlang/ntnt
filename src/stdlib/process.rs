@@ -17,7 +17,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -405,6 +405,7 @@ impl ProcessSummary {
 pub struct ProcessRuntime {
     next_id: AtomicU64,
     shutting_down: AtomicBool,
+    launches: RwLock<()>,
     entries: Mutex<HashMap<u64, Arc<ProcessEntry>>>,
 }
 
@@ -842,11 +843,11 @@ fn spawn_reader<R: ProcessPipe>(
     })
 }
 
-fn spawn_process(
+fn prepare_command(
     executable: &Path,
     arguments: &[String],
-    options: ProcessOptions,
-) -> std::result::Result<Arc<ProcessEntry>, String> {
+    options: &ProcessOptions,
+) -> std::result::Result<Command, String> {
     let mut command = Command::new(executable);
     command.args(arguments);
     if let Some(cwd) = &options.cwd {
@@ -864,12 +865,29 @@ fn spawn_process(
     command.stdout(output_stdio(&options.stdout)?);
     command.stderr(output_stdio(&options.stderr)?);
     command.stdin(input_stdio(&options.stdin)?);
+    Ok(command)
+}
 
+fn spawn_registered(
+    executable: &Path,
+    arguments: &[String],
+    options: ProcessOptions,
+) -> std::result::Result<(u64, Arc<ProcessEntry>), String> {
+    RUNTIME.ensure_open()?;
+    // Opening redirected files (notably FIFOs) can block without a child to reap.
+    let command = prepare_command(executable, arguments, &options)?;
+    RUNTIME.launch(|| spawn_prepared(command, options))
+}
+
+fn spawn_prepared(
+    mut command: Command,
+    options: ProcessOptions,
+) -> std::result::Result<Arc<ProcessEntry>, String> {
     let started_at = Instant::now();
     let mut child = command.spawn().map_err(|error| {
         format!(
             "failed to launch process '{}': {error}",
-            executable.display()
+            Path::new(command.get_program()).display()
         )
     })?;
     #[cfg(target_os = "macos")]
@@ -1471,8 +1489,7 @@ pub(crate) fn run_fixture_child(
             .ok_or_else(|| "Native response path is not UTF-8".to_string())?
             .to_string(),
     ];
-    let process = spawn_process(executable, &arguments, options)?;
-    let id = register_process(&process)?;
+    let (id, process) = spawn_registered(executable, &arguments, options)?;
     let mut interrupted = false;
     let result = loop {
         match monitor_process(&process, false) {
@@ -1540,12 +1557,8 @@ fn run_from_args(args: &[Value]) -> Result<Value> {
         Ok(executable) => executable,
         Err(error) => return Ok(Value::err(Value::String(error))),
     };
-    let process = match spawn_process(&executable, &arguments, options) {
-        Ok(process) => process,
-        Err(error) => return Ok(Value::err(Value::String(error))),
-    };
-    let process_id = match register_process(&process) {
-        Ok(process_id) => process_id,
+    let (process_id, process) = match spawn_registered(&executable, &arguments, options) {
+        Ok(registered) => registered,
         Err(error) => return Ok(Value::err(Value::String(error))),
     };
     let result = monitor_process(&process, true);
@@ -1562,24 +1575,33 @@ impl ProcessRuntime {
         Self {
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
+            launches: RwLock::new(()),
             entries: Mutex::new(HashMap::new()),
         }
     }
 
-    fn insert(&self, process: Arc<ProcessEntry>) -> std::result::Result<u64, String> {
+    fn ensure_open(&self) -> std::result::Result<(), String> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err("process runtime is shutting down".to_string());
         }
+        Ok(())
+    }
+
+    fn launch(
+        &self,
+        spawn: impl FnOnce() -> std::result::Result<Arc<ProcessEntry>, String>,
+    ) -> std::result::Result<(u64, Arc<ProcessEntry>), String> {
+        // Admit concurrent launches, but never let shutdown snapshot the registry
+        // between OS spawn and insertion. Do not hold this guard while monitoring.
+        let _launch = self.launches.read().unwrap_or_else(|e| e.into_inner());
+        self.ensure_open()?;
+        let process = spawn()?;
         let id = self.next_id.fetch_add(1, Ordering::AcqRel);
-        let mut entries = self
-            .entries
+        self.entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err("process runtime is shutting down".to_string());
-        }
-        entries.insert(id, process);
-        Ok(id)
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&process));
+        Ok((id, process))
     }
 
     fn get(&self, id: u64) -> Option<Arc<ProcessEntry>> {
@@ -1646,8 +1668,12 @@ impl ProcessRuntime {
         }
     }
 
+    /// Close admission and wait for already admitted OS launches to register
+    /// or fail before stopping and reaping the registered children.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        // Drain admitted launches before collecting children. Later calls cannot spawn.
+        drop(self.launches.write().unwrap_or_else(|e| e.into_inner()));
         let processes = self
             .entries
             .lock()
@@ -1691,20 +1717,6 @@ impl ProcessRuntime {
     }
 }
 
-fn register_process(process: &Arc<ProcessEntry>) -> std::result::Result<u64, String> {
-    match RUNTIME.insert(Arc::clone(process)) {
-        Ok(process_id) => Ok(process_id),
-        Err(error) => {
-            let cleanup = stop_and_reap(process)
-                .and_then(|status| finalize_process(process, status, false).map(|_| ()));
-            match cleanup {
-                Ok(()) => Err(error),
-                Err(cleanup_error) => Err(format!("{error}; cleanup failed: {cleanup_error}")),
-            }
-        }
-    }
-}
-
 fn process_handle(value: &Value) -> Result<u64> {
     match value {
         Value::ProcessHandle(id) => Ok(*id),
@@ -1731,12 +1743,8 @@ fn start_from_args(args: &[Value]) -> Result<Value> {
         Ok(executable) => executable,
         Err(error) => return Ok(Value::err(Value::String(error))),
     };
-    let process = match spawn_process(&executable, &arguments, options) {
-        Ok(process) => process,
-        Err(error) => return Ok(Value::err(Value::String(error))),
-    };
-    let id = match register_process(&process) {
-        Ok(process_id) => process_id,
+    let (id, process) = match spawn_registered(&executable, &arguments, options) {
+        Ok(registered) => registered,
         Err(error) => return Ok(Value::err(Value::String(error))),
     };
     supervise_process(process);
@@ -1980,6 +1988,15 @@ mod tests {
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static RUNTIME_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    // Low-level observer tests intentionally own their child without a runtime.
+    fn spawn_process(
+        executable: &Path,
+        arguments: &[String],
+        options: ProcessOptions,
+    ) -> std::result::Result<Arc<ProcessEntry>, String> {
+        spawn_prepared(prepare_command(executable, arguments, &options)?, options)
+    }
 
     fn current_test_command(fixture: &str, trailing: &[&str]) -> (String, Vec<Value>) {
         let executable = std::env::current_exe().unwrap();
@@ -2533,11 +2550,8 @@ mod tests {
         let mut options = ProcessOptions::start_defaults();
         options.stdout = OutputMode::Null;
         options.stderr = OutputMode::Null;
-        let process = spawn_process(Path::new(&program), &arguments, options)
+        let (id, process) = spawn_registered(Path::new(&program), &arguments, options)
             .expect("spawn completed-process signal fixture");
-        let id = RUNTIME
-            .insert(Arc::clone(&process))
-            .expect("register process");
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let exited = child_has_exited(
@@ -2585,11 +2599,8 @@ mod tests {
         let mut options = ProcessOptions::start_defaults();
         options.stdout = OutputMode::Null;
         options.stderr = OutputMode::Null;
-        let process = spawn_process(Path::new(&program), &arguments, options)
+        let (id, process) = spawn_registered(Path::new(&program), &arguments, options)
             .expect("spawn finalization-gap fixture");
-        let id = RUNTIME
-            .insert(Arc::clone(&process))
-            .expect("register process");
         let deadline = Instant::now() + Duration::from_secs(2);
         let status = loop {
             if let Some(status) = try_status(&process).expect("observe and reap child") {
@@ -2732,6 +2743,64 @@ mod tests {
         with_process_capability(&program, || {
             wait_from_args(std::slice::from_ref(&kill_handle)).unwrap()
         });
+    }
+
+    #[test]
+    fn shutdown_during_launch_reaps_the_not_yet_registered_child() {
+        const HANG_GUARD: Duration = Duration::from_secs(60);
+        let runtime = ProcessRuntime::new();
+        let executable = std::env::current_exe().unwrap();
+        let args = [
+            "--exact",
+            "stdlib::process::tests::fixture_print_args",
+            "--ignored",
+        ]
+        .map(str::to_owned);
+        let options = ProcessOptions {
+            stdout: OutputMode::Null,
+            stderr: OutputMode::Null,
+            ..ProcessOptions::run_defaults()
+        };
+        let command = prepare_command(&executable, &args, &options).unwrap();
+        let (id, process) = std::thread::scope(|scope| {
+            let (spawned, wait) = std::sync::mpsc::channel();
+            let rt = &runtime;
+            let shutdown = scope.spawn(move || {
+                wait.recv_timeout(HANG_GUARD).unwrap();
+                rt.shutdown();
+            });
+            runtime
+                .launch(|| {
+                    let process = spawn_prepared(command, options)?;
+                    // Even an already-exited child needs a reaper. No running-time
+                    // assumption about the fixture is needed to exercise this gap.
+                    assert!(matches!(
+                        runtime.launches.try_write(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    spawned.send(()).unwrap();
+                    let deadline = Instant::now() + HANG_GUARD;
+                    while !runtime.shutting_down.load(Ordering::Acquire) {
+                        assert!(
+                            !shutdown.is_finished() && Instant::now() < deadline,
+                            "shutdown missed the in-flight launch"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Ok(process)
+                })
+                .unwrap()
+        });
+        assert!(process.reaped.load(Ordering::Acquire));
+        assert!(runtime.get(id).is_none());
+    }
+
+    #[test]
+    fn shutdown_before_admission_never_invokes_spawn() {
+        let runtime = ProcessRuntime::new();
+        runtime.shutting_down.store(true, Ordering::Release);
+        let result = runtime.launch(|| panic!("spawned after shutdown"));
+        assert!(matches!(result, Err(message) if message == "process runtime is shutting down"));
     }
 
     #[test]
