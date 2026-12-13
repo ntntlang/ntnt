@@ -522,6 +522,10 @@ impl<'a> Store<'a> {
             self.prefetch(&[], true)?;
             self.now_ms.ok_or_else(|| err(()))
         } else {
+            #[cfg(test)]
+            if let Some(seconds) = self.expiry_clock.fixed {
+                return Ok(seconds * 1000);
+            }
             Ok(millis())
         }
     }
@@ -924,7 +928,7 @@ pub(crate) fn claim(
             LAST_CLAIM_CONTENTION_MS.store(local, std::sync::atomic::Ordering::Relaxed);
         }
         let candidate: Option<String> = if let Some(conn) = store.sql {
-            conn.query_row("SELECT key FROM _kv WHERE key LIKE 'jobs:pending:%' AND key>=? AND key<=? AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT 1", params![floor, ceiling, millis()/1000], |r| r.get(0)).optional().map_err(err)?
+            conn.query_row("SELECT key FROM _kv WHERE key LIKE 'jobs:pending:%' AND key>=? AND key<=? AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT 1", params![floor, ceiling, store.expiry_clock.now()], |r| r.get(0)).optional().map_err(err)?
         } else {
             let conn = store.redis.as_deref_mut().unwrap();
             let spread = if contended { CLAIM_SPREAD } else { 1 };

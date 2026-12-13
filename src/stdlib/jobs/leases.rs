@@ -46,7 +46,21 @@ struct State {
     stopped: bool,
     assignment: Option<Assignment>,
     #[cfg(test)]
-    renewals: Option<std::sync::mpsc::Sender<(Instant, Result<bool>)>>,
+    manual: Option<ManualClock>,
+}
+
+#[cfg(test)]
+struct ManualClock {
+    now: Instant,
+    reply: Option<std::sync::mpsc::Sender<Tick>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) enum Tick {
+    Waiting(Instant),
+    Attempt { next: Instant, result: Result<bool> },
+    Cancelled,
 }
 
 pub(super) struct Keeper {
@@ -72,12 +86,36 @@ impl Keeper {
                         drop(wake.wait(current).unwrap_or_else(|e| e.into_inner()));
                         continue;
                     };
+                    // In tests a tick runs one pass of this same loop. Hold time
+                    // still between acknowledgements, including on spurious wakes.
+                    #[cfg(test)]
+                    let tick = if let Some(clock) = &mut current.manual {
+                        let Some(reply) = clock.reply.take() else {
+                            drop(wake.wait(current).unwrap());
+                            continue;
+                        };
+                        Some((clock.now, reply))
+                    } else {
+                        None
+                    };
+                    let now = || {
+                        #[cfg(test)]
+                        if let Some((now, _)) = &tick {
+                            return *now;
+                        }
+                        Instant::now()
+                    };
                     if assignment.token != previous {
                         previous = assignment.token.clone();
-                        next = Instant::now() + assignment.policy.renewal_interval();
+                        next = now() + assignment.policy.renewal_interval();
                     }
-                    let remaining = next.saturating_duration_since(Instant::now());
+                    let remaining = next.saturating_duration_since(now());
                     if !remaining.is_zero() {
+                        #[cfg(test)]
+                        if let Some((_, reply)) = tick {
+                            let _ = reply.send(Tick::Waiting(next));
+                            continue;
+                        }
                         drop(
                             wake.wait_timeout(current, remaining)
                                 .unwrap_or_else(|e| e.into_inner()),
@@ -86,18 +124,30 @@ impl Keeper {
                     }
                     if assignment.cancel.is_cancelled() {
                         current.assignment = None;
+                        #[cfg(test)]
+                        if let Some((_, reply)) = tick {
+                            let _ = reply.send(Tick::Cancelled);
+                        }
                         continue;
                     }
-                    #[cfg(test)]
-                    let renewals = current.renewals.clone();
                     drop(current);
-                    let sent = Instant::now();
-                    let result = kv::job_leases::renew(
-                        &handle,
-                        &assignment.id,
-                        &assignment.token,
-                        assignment.policy.duration_ms,
-                    );
+                    let sent = now();
+                    let renew = || {
+                        kv::job_leases::renew(
+                            &handle,
+                            &assignment.id,
+                            &assignment.token,
+                            assignment.policy.duration_ms,
+                        )
+                    };
+                    #[cfg(test)]
+                    let result = if tick.is_some() {
+                        super::lease_tests::retry_local_busy("renew", renew)
+                    } else {
+                        renew()
+                    };
+                    #[cfg(not(test))]
+                    let result = renew();
                     let retry_after = match &result {
                         Ok(true) => {
                             assignment.cancel.renew_deadline(
@@ -118,12 +168,10 @@ impl Keeper {
                         // still expires the attempt.
                         Err(_) => assignment.policy.renewal_interval(),
                     };
-                    next = Instant::now() + retry_after;
-                    // Observe completed real attempts after their next wake is
-                    // scheduled; tests never drive the supervisor's clock.
+                    next = now() + retry_after;
                     #[cfg(test)]
-                    if let Some(renewals) = renewals {
-                        let _ = renewals.send((Instant::now(), result));
+                    if let Some((_, reply)) = tick {
+                        let _ = reply.send(Tick::Attempt { next, result });
                     }
                 }
             })
@@ -134,11 +182,33 @@ impl Keeper {
     }
 
     #[cfg(test)]
-    pub fn observe_renewals(&self) -> std::sync::mpsc::Receiver<(Instant, Result<bool>)> {
+    pub(super) fn controlled(info: KvHandleInfo, now: Instant) -> Self {
+        let keeper = Self::new(info).unwrap();
+        keeper.shared.0.lock().unwrap().manual = Some(ManualClock { now, reply: None });
+        keeper
+    }
+
+    #[cfg(test)]
+    pub(super) fn tick(&self, at: Instant) -> Tick {
+        const HANG_GUARD: Duration = Duration::from_secs(60);
         let (send, receive) = std::sync::mpsc::channel();
-        let (lock, _) = &*self.shared;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).renewals = Some(send);
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().unwrap();
+        let clock = state.manual.as_mut().unwrap();
+        assert!(at >= clock.now && clock.reply.is_none());
+        clock.now = at;
+        clock.reply = Some(send);
+        state
+            .assignment
+            .as_ref()
+            .expect("no attached lease")
+            .cancel
+            .set_test_now(at);
+        drop(state);
+        wake.notify_one();
         receive
+            .recv_timeout(HANG_GUARD)
+            .expect("keeper did not acknowledge tick")
     }
 
     pub fn attach(&self, claim: &kv::job_leases::Claim, sent: Instant, policy: Policy) -> Scope {

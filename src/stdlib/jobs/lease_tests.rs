@@ -1,5 +1,6 @@
 use super::*;
 use std::time::{Duration, Instant};
+
 #[test]
 fn requeue_detaches_attempt_before_worker_backoff() {
     let parent = Arc::new(CancelToken::new());
@@ -7,12 +8,13 @@ fn requeue_detaches_attempt_before_worker_backoff() {
     let h = kv::open_kv(":memory:").unwrap();
     let sent = Instant::now();
     let c = seed(&h);
-    let keeper = leases::Keeper::new(extract_kv_handle_info(&h).unwrap()).unwrap();
-    let mut scope = keeper.attach(&c, sent, leases::Policy { duration_ms: 500 });
+    let (_keeper, mut scope) = attach(&h, &c, sent);
     let mut expected = Some(c.snapshot);
     reenqueue_job(&h, &mut expected, &c.data, &c.id, &mut scope);
     assert!(scope.cancel.is_cancelled());
-    assert!(!sleep_cancellable(Duration::from_millis(600)));
+    CURRENT_CANCEL_TOKEN
+        .with(|cell| assert!(Arc::ptr_eq(cell.borrow().as_ref().unwrap(), &parent)));
+    assert!(!sleep_cancellable(Duration::ZERO));
     assert!(!parent.is_cancelled());
     drop(scope);
     parent.cancel();
@@ -25,8 +27,7 @@ fn deferring_a_legacy_failed_ready_job_keeps_it_runnable() {
     let h = kv::open_kv(":memory:").unwrap();
     let sent = Instant::now();
     let c = seed_status(&h, "failed");
-    let keeper = leases::Keeper::new(extract_kv_handle_info(&h).unwrap()).unwrap();
-    let mut scope = keeper.attach(&c, sent, leases::Policy { duration_ms: 500 });
+    let (_keeper, mut scope) = attach(&h, &c, sent);
     let mut expected = Some(c.snapshot);
     reenqueue_job(&h, &mut expected, &c.data, &c.id, &mut scope);
     let Value::Map(data) = kv::kv_get(&h, "jobs:data:lease-fixture").unwrap() else {
@@ -53,9 +54,7 @@ fn seed(h: &Value) -> kv::job_leases::Claim {
     seed_status(h, "pending")
 }
 fn seed_status(h: &Value, status: &str) -> kv::job_leases::Claim {
-    seed_status_with_lease(h, status, 500)
-}
-fn seed_status_with_lease(h: &Value, status: &str, duration_ms: i64) -> kv::job_leases::Claim {
+    kv::set_sqlite_test_time(h, 100);
     let id = "lease-fixture";
     let pk = "jobs:pending:050:00000000000000000000:lease-fixture";
     let data = HashMap::from([
@@ -65,145 +64,153 @@ fn seed_status_with_lease(h: &Value, status: &str, duration_ms: i64) -> kv::job_
     ]);
     kv::kv_set(h, &format!("jobs:data:{id}"), &Value::Map(data), None).unwrap();
     kv::kv_set(h, pk, &Value::String(id.into()), None).unwrap();
-    retrying("seed claim", || {
+    let claim = retrying("seed claim", || {
         kv::job_leases::claim(
             h,
             "jobs:pending:",
             "jobs:pending:zzz",
             "keeper",
-            duration_ms,
+            POLICY.duration_ms,
         )
     })
-    .expect("seeded job was not claimable")
+    .expect("seeded job was not claimable");
+    assert_eq!(
+        claim.observed_now_ms, 100_000,
+        "claim ignored the fixture clock"
+    );
+    assert_eq!(claim.deadline_ms, 112_000);
+    claim
 }
-/// Lease operations intentionally fast-fail on contention: the SQLite path
-/// only try-locks the process-wide store registry, which parallel tests and
-/// keepers hold briefly. Retry for up to a second; persistent errors still
-/// fail the test.
-fn retrying<T>(what: &str, mut op: impl FnMut() -> crate::error::Result<T>) -> T {
-    let until = Instant::now() + Duration::from_secs(1);
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+// The background TTL sweeper and parallel tests can hold a local mutex. Never
+// mistake that for contention on the SQLite writer exercised by these tests.
+pub(super) fn retry_local_busy<T>(what: &str, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         match op() {
-            Ok(value) => return value,
-            Err(error) => {
+            Err(error) if kv::conditional::contention_label(&error) == Some("local_busy") => {
                 assert!(
-                    Instant::now() < until,
+                    Instant::now() < deadline,
                     "{what} remained unavailable: {error}"
                 );
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::yield_now();
             }
+            other => return other,
         }
     }
 }
+
+fn retrying<T>(what: &str, op: impl FnMut() -> Result<T>) -> T {
+    retry_local_busy(what, op)
+        .unwrap_or_else(|error| panic!("{what} remained unavailable: {error}"))
+}
+
 fn recover_fixture(h: &Value) -> kv::job_leases::RecoveryCounts {
     retrying("recovery", || kv::job_leases::recover(h, 64))
 }
+
 #[test]
 #[should_panic(expected = "recovery remained unavailable")]
 fn recovery_fixture_does_not_hide_permanent_storage_failure() {
     recover_fixture(&Value::Unit);
 }
+
 #[test]
 fn recovery_fixture_handles_transient_sqlite_writer_contention() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recovery-contention.db");
     let h = kv::open_kv(path.to_str().unwrap()).unwrap();
-    // This fixture tests contention, not renewal: keep its lease longer than
-    // the recovery observation's one-second retry budget.
-    let c = seed_status_with_lease(&h, "pending", 10_000);
+    let c = seed(&h);
     let locked = rusqlite::Connection::open(&path).unwrap();
     locked.execute_batch("BEGIN IMMEDIATE").unwrap();
-    // Fast failure is the storage API contract, not a failed lease renewal.
-    assert!(kv::job_leases::recover(&h, 64).is_err());
-    let release = std::thread::spawn(move || {
-        // Exceed the former 500 ms lease to guard against expiry masquerading
-        // as a contention-handling failure after delayed CI scheduling.
-        std::thread::sleep(Duration::from_millis(600));
-        locked.execute_batch("ROLLBACK").unwrap();
-    });
+    let error =
+        retry_local_busy("locked recovery", || kv::job_leases::recover(&h, 64)).unwrap_err();
+    assert_eq!(kv::conditional::contention_label(&error), Some("busy"));
+    locked.execute_batch("ROLLBACK").unwrap();
     let counts = recover_fixture(&h);
-    release.join().unwrap();
     assert_eq!((counts.requeued, counts.unknown), (0, 0));
     assert_eq!(
-        kv::conditional::read(&h, "jobs:data:lease-fixture")
-            .unwrap()
-            .unwrap(),
+        kv::conditional::read(&h, PRIMARY).unwrap().unwrap(),
         c.snapshot
     );
 }
+
+const PRIMARY: &str = "jobs:data:lease-fixture";
+const POLICY: leases::Policy = leases::Policy {
+    duration_ms: 12_000,
+};
+const INTERVAL: Duration = Duration::from_secs(4);
+const RETRY: Duration = Duration::from_millis(25);
+
+fn attach(h: &Value, c: &kv::job_leases::Claim, sent: Instant) -> (leases::Keeper, leases::Scope) {
+    let keeper = leases::Keeper::controlled(extract_kv_handle_info(h).unwrap(), sent);
+    let scope = keeper.attach(c, sent, POLICY);
+    waiting(&keeper, sent, sent + INTERVAL);
+    (keeper, scope)
+}
+
+fn waiting(keeper: &leases::Keeper, at: Instant, expected: Instant) {
+    match keeper.tick(at) {
+        leases::Tick::Waiting(next) => assert_eq!(next, expected),
+        event => panic!("expected keeper to wait, got {event:?}"),
+    }
+}
+
+fn attempt(keeper: &leases::Keeper, at: Instant, delay: Duration) -> Result<bool> {
+    match keeper.tick(at) {
+        leases::Tick::Attempt { next, result } => {
+            assert_eq!(next, at + delay, "incorrect keeper retry schedule");
+            result
+        }
+        event => panic!("expected renewal attempt, got {event:?}"),
+    }
+}
+
+fn blocked(keeper: &leases::Keeper, at: Instant) {
+    let error = attempt(keeper, at, RETRY).unwrap_err();
+    assert_eq!(kv::conditional::contention_label(&error), Some("busy"));
+}
+
 #[test]
 fn keeper_renews_claim_without_changing_primary_snapshot() {
     let h = kv::open_kv(":memory:").unwrap();
-    // Use the shortest public lease policy rather than requiring a loaded CI
-    // scheduler to service a test-only 500 ms lease. Observe real renewal below.
-    let duration_ms = 10_000;
+    let c = seed(&h);
     let sent = Instant::now();
-    let c = seed_status_with_lease(&h, "pending", duration_ms);
-    let keeper = leases::Keeper::new(extract_kv_handle_info(&h).unwrap()).unwrap();
-    let scope = keeper.attach(&c, sent, leases::Policy { duration_ms });
-    let renewal_deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let counts = recover_fixture(&h);
-        assert_eq!((counts.requeued, counts.unknown), (0, 0));
-        assert!(!scope.cancel.is_cancelled());
-        // This read can also contend with the renewing keeper. A successful
-        // read must prove a later persisted deadline, not just an unexpired job.
-        if let Ok(Some(lease)) = kv::job_leases::get(&h, &c.id) {
-            if lease.deadline_ms > c.deadline_ms {
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < renewal_deadline,
-            "keeper did not renew lease"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let current = kv::conditional::read(&h, "jobs:data:lease-fixture")
-        .unwrap()
-        .unwrap();
-    assert_eq!(current, c.snapshot);
+    let (keeper, scope) = attach(&h, &c, sent);
+    kv::set_sqlite_test_time(&h, 104);
+    assert!(attempt(&keeper, sent + INTERVAL, INTERVAL).unwrap());
+    let lease = retrying("renewal", || kv::job_leases::get(&h, &c.id)).unwrap();
+    assert_eq!(lease.deadline_ms, 116_000);
+    assert_eq!(
+        kv::conditional::read(&h, PRIMARY).unwrap().unwrap(),
+        c.snapshot
+    );
+    assert!(!scope.cancel.is_cancelled());
     drop(scope);
     assert!(!is_current_task_cancelled());
-    let expiry_deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let counts = recover_fixture(&h);
-        assert_eq!(counts.unknown, 0);
-        if counts.requeued == 1 {
-            break;
-        }
-        assert_eq!(counts.requeued, 0);
-        assert!(
-            Instant::now() < expiry_deadline,
-            "detached claim did not expire"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    kv::set_sqlite_test_time(&h, 112);
+    let counts = recover_fixture(&h);
+    assert_eq!((counts.requeued, counts.unknown), (0, 0));
+    kv::set_sqlite_test_time(&h, 116);
+    let counts = recover_fixture(&h);
+    assert_eq!((counts.requeued, counts.unknown), (1, 0));
 }
-/// Hold a real SQLite writer until the keeper reports a failed renewal, then
-/// release it. No sleep is used to guess whether the keeper tried to renew.
+
 fn keeper_after_contention(lost: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keeper-contention.db");
     let h = kv::open_kv(path.to_str().unwrap()).unwrap();
-    let duration_ms = 10_000;
-    let normal_interval = Duration::from_millis((duration_ms / 3) as u64);
+    let c = seed(&h);
     let sent = Instant::now();
-    let c = seed_status_with_lease(&h, "pending", duration_ms);
-    let keeper = leases::Keeper::new(extract_kv_handle_info(&h).unwrap()).unwrap();
-    let renewals = keeper.observe_renewals();
+    let (keeper, scope) = attach(&h, &c, sent);
     let locked = rusqlite::Connection::open(path).unwrap();
     locked.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let scope = keeper.attach(&c, sent, leases::Policy { duration_ms });
-    let (failed_at, result) = renewals
-        .recv_timeout(Duration::from_secs(8))
-        .expect("keeper never attempted renewal while the store was locked");
-    let error = result.expect_err("locked store unexpectedly allowed renewal");
-    assert!(kv::conditional::is_contention_error(&error), "{error}");
+    let due = sent + INTERVAL;
+    blocked(&keeper, due);
     assert!(!scope.cancel.is_cancelled());
     if lost {
-        // Simulate ownership disappearing before the retry, using the same
-        // held transaction so the keeper cannot race this fixture change.
         assert_eq!(
             locked
                 .execute(
@@ -215,26 +222,9 @@ fn keeper_after_contention(lost: bool) {
         );
     }
     locked.execute_batch("COMMIT").unwrap();
-
-    // Half the normal interval leaves scheduling headroom for the 25 ms
-    // retry but cannot admit the pre-#239 full-interval retry. Use the failed
-    // attempt's timestamp, not when this test thread happened to receive it.
-    let retry_deadline = failed_at + normal_interval / 2;
-    let renewed_at = loop {
-        let (at, result) = renewals
-            .recv_timeout(retry_deadline.saturating_duration_since(Instant::now()))
-            .expect("keeper did not retry contention before the next normal interval");
-        match result {
-            Ok(renewed) => {
-                assert_eq!(renewed, !lost);
-                break at;
-            }
-            // Parallel tests can briefly hold the process-wide store registry.
-            Err(error) => assert!(kv::conditional::is_contention_error(&error), "{error}"),
-        }
-    };
-    assert!(renewed_at < retry_deadline);
-    assert!(renewed_at < failed_at + normal_interval);
+    kv::set_sqlite_test_time(&h, 104);
+    waiting(&keeper, due + Duration::from_millis(24), due + RETRY);
+    assert_eq!(attempt(&keeper, due + RETRY, INTERVAL).unwrap(), !lost);
     assert_eq!(scope.cancel.is_cancelled(), lost);
     let lease = retrying("lease after contention", || kv::job_leases::get(&h, &c.id));
     if lost {
@@ -242,16 +232,20 @@ fn keeper_after_contention(lost: bool) {
     } else {
         let lease = lease.expect("renewed lease disappeared");
         assert_eq!(lease.token, c.token);
-        assert!(lease.deadline_ms > c.deadline_ms);
+        assert_eq!(lease.deadline_ms, 116_000);
+        // Prove both deadlines moved beyond the original expiry.
+        scope.cancel.set_test_now(sent + Duration::from_secs(12));
+        assert!(!scope.cancel.is_cancelled());
+        scope
+            .cancel
+            .set_test_now(due + RETRY + Duration::from_secs(12));
+        assert!(scope.cancel.is_cancelled());
+        kv::set_sqlite_test_time(&h, 112);
         let counts = recover_fixture(&h);
         assert_eq!((counts.requeued, counts.unknown), (0, 0));
     }
     assert_eq!(
-        retrying("primary after contention", || kv::conditional::read(
-            &h,
-            "jobs:data:lease-fixture"
-        ))
-        .unwrap(),
+        kv::conditional::read(&h, PRIMARY).unwrap().unwrap(),
         c.snapshot
     );
     drop(scope);
@@ -259,8 +253,56 @@ fn keeper_after_contention(lost: bool) {
 }
 
 #[test]
+fn keeper_retries_contention_before_next_normal_interval() {
+    keeper_after_contention(false);
+}
+
+#[test]
 fn keeper_contention_retry_cancels_a_lost_lease() {
     keeper_after_contention(true);
+}
+
+#[test]
+fn expired_child_stops_even_when_backend_cannot_renew() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expiry.db");
+    let h = kv::open_kv(path.to_str().unwrap()).unwrap();
+    let c = seed(&h);
+    let mut active = c.data.clone();
+    active.insert("status".into(), Value::String("active".into()));
+    let prepared = history::Prepared::new(&h, PRIMARY, Some(c.snapshot.clone()), active).unwrap();
+    assert!(retrying("activate", || prepared.apply_owned(&h)));
+    let sent = Instant::now();
+    let (keeper, scope) = attach(&h, &c, sent);
+    let locked = rusqlite::Connection::open(path).unwrap();
+    locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+    blocked(&keeper, sent + INTERVAL);
+    let expiry = sent + Duration::from_secs(12);
+    blocked(&keeper, expiry - RETRY);
+    assert!(!scope.cancel.is_cancelled());
+    // The child's own send-time deadline must fire independently of the keeper
+    // or SQLite accepting another write. Storage time is still before expiry.
+    scope.cancel.set_test_now(expiry);
+    assert!(is_current_task_cancelled());
+    assert!(scope.cancel.wait_timeout(Duration::ZERO));
+    assert!(matches!(keeper.tick(expiry), leases::Tick::Cancelled));
+    drop(scope);
+    assert!(!is_current_task_cancelled());
+    locked.execute_batch("ROLLBACK").unwrap();
+    let lease = retrying("expired lease", || kv::job_leases::get(&h, &c.id)).unwrap();
+    assert_eq!(lease.deadline_ms, c.deadline_ms);
+    kv::set_sqlite_test_time(&h, 111);
+    let counts = recover_fixture(&h);
+    assert_eq!((counts.requeued, counts.unknown), (0, 0));
+    kv::set_sqlite_test_time(&h, 112);
+    let counts = recover_fixture(&h);
+    assert_eq!((counts.requeued, counts.unknown), (0, 1));
+    let again = recover_fixture(&h);
+    assert_eq!((again.requeued, again.unknown), (0, 0));
+    let Value::Map(data) = kv::kv_get(&h, PRIMARY).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(data.get("status"), Some(Value::String(s)) if s == "outcome_unknown"));
 }
 
 #[test]
