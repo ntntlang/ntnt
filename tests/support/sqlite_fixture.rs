@@ -1,4 +1,7 @@
 #![allow(dead_code)]
+#[path = "bounded_output.rs"]
+pub mod bounded_output;
+pub use bounded_output::BoundedOutput;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -60,7 +63,7 @@ disposable = true
             .current_dir(self.root.path());
     }
     pub fn command(&self, command: &str, args: &[&str]) -> Value {
-        let out = self.process(command).args(args).output().unwrap();
+        let out = self.process(command).args(args).bounded_output();
         serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
     }
@@ -75,7 +78,7 @@ disposable = true
         if let Some(value) = approval {
             c.env("DB_APPROVAL", value);
         }
-        let out = c.output().unwrap();
+        let out = c.bounded_output();
         serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
     }
@@ -125,7 +128,7 @@ impl Running {
         ))
     }
     pub fn until(&mut self, mut predicate: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + bounded_output::DEADLINE;
         loop {
             if predicate() {
                 return;

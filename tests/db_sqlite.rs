@@ -1,5 +1,3 @@
-#[path = "support/bounded_output.rs"]
-mod bounded_output;
 #[path = "support/sqlite_fixture.rs"]
 mod sqlite_fixture;
 use serde_json::Value;
@@ -1748,7 +1746,7 @@ fn approval_refusals_say_how_to_approve_the_plan() {
 #[cfg(unix)]
 #[test]
 fn approval_advice_runs_as_written_for_any_secret_name() {
-    use bounded_output::BoundedOutput;
+    use sqlite_fixture::BoundedOutput;
     let json = |output: std::process::Output| -> Value {
         serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))

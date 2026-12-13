@@ -3,7 +3,7 @@
 #[path = "support/sqlite_fixture.rs"]
 mod sqlite_fixture;
 use serde_json::Value;
-use sqlite_fixture::Fixture;
+use sqlite_fixture::{BoundedOutput, Fixture};
 
 /// The one diagnostic of report `r` with `code`.
 fn diagnostic<'a>(r: &'a Value, code: &str) -> &'a Value {
@@ -446,8 +446,7 @@ fn human_migrate(f: &Fixture, plan: &str, approval: &str) -> String {
         .env("NTNT_ENV", "development")
         .env("NTNT_SECRETS_PROVIDER", "env")
         .current_dir(f.root.path())
-        .output()
-        .unwrap();
+        .bounded_output();
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -501,10 +500,35 @@ fn sqlite_busy_target_names_the_lock_and_retry_works() {
     let human = human_migrate(&f, "more.json", digest);
     assert!(human.contains("Target: \"test\" / \"main\""), "{human}");
     assert!(!human.contains("(null)"), "{human}");
-    // Following the advice: once the writer finishes, the same plan runs.
+    // Inspect committed state independently of the lock holder and the CLI report.
+    let committed = || {
+        let db = rusqlite::Connection::open_with_flags(
+            &f.target_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='more'),
+                    (SELECT count(*) FROM _ntnt_schema_migrations_v2)",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(committed(), (0, 0, 1));
     app.execute_batch("COMMIT").unwrap();
+    assert_eq!(committed(), (1, 0, 1));
     let again = f.apply("more.json", Some(digest));
     assert_eq!(again["outcome"], "pass", "{again}");
+    assert_eq!(again["progress"][1]["state"], "committed", "{again}");
+    assert_eq!(committed(), (1, 1, 2));
 }
 
 /// Inspection of a target in EXCLUSIVE locking mode and replay on a scratch

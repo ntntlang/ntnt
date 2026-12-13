@@ -2,6 +2,131 @@ use super::*;
 use crate::interpreter::SecretValue;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
+#[tokio::test(start_paused = true)]
+async fn sqlite_busy_writer_is_bounded_and_cleanup_allows_retry() {
+    exercise_writer_conflict(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sqlite_unacknowledged_begin_discards_the_session() {
+    exercise_writer_conflict(true).await;
+}
+
+async fn exercise_writer_conflict(discard: bool) {
+    use std::sync::mpsc;
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("writer.sqlite");
+    let writer = Connection::open(&path).unwrap();
+    let secret = SecretValue::new("TARGET", path.to_str().unwrap().to_owned()).unwrap();
+    let reader = Sqlite::connect(&secret, Access::Inspect).await.unwrap();
+    let target = json!(reader.identity().await.unwrap());
+    drop(reader);
+    let connect = || {
+        Sqlite::connect(
+            &secret,
+            Access::Execute {
+                target: target.clone(),
+                statement_limit: Duration::from_secs(90),
+            },
+        )
+    };
+    let db = connect().await.unwrap();
+    let (completed, native_result) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    {
+        let mut state = db.state.lock().unwrap();
+        assert_eq!(integer(&state.conn, "PRAGMA busy_timeout").unwrap(), 2_000);
+        // SQLite has finished BEGIN but the worker has not returned its result.
+        // Keep the writer locked and move only the caller's clock at this boundary.
+        state
+            .conn
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Profile(stmt, _) = event {
+                        if stmt.sql().trim() == "BEGIN IMMEDIATE" && completed.send(()).is_ok() {
+                            let _ = held.recv_timeout(HANG_GUARD);
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    {
+        let begin = db.begin_migration();
+        tokio::pin!(begin);
+        tokio::select! {
+            biased;
+            result = &mut begin => panic!("BEGIN returned before its native boundary: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        native_result
+            .recv_timeout(HANG_GUARD)
+            .expect("no native BEGIN result");
+        let advance = if discard {
+            IO_TIMEOUT + DISCARD_GRACE
+        } else {
+            BUSY_TIMEOUT
+        };
+        tokio::time::advance(advance + Duration::from_secs(1)).await;
+        let observed = tokio::select! {
+            biased;
+            result = &mut begin => Some(result),
+            () = std::future::ready(()) => None,
+        };
+        release.send(()).unwrap();
+        if discard {
+            let error = observed
+                .expect("stalled BEGIN should time out")
+                .unwrap_err();
+            assert_eq!(error.code, "DB_TIMEOUT", "{error:?}");
+            assert!(error.message.contains("session discarded"), "{error:?}");
+        } else {
+            assert!(observed.is_none(), "premature discard: {observed:?}");
+            let error = begin.await.unwrap_err();
+            assert_eq!(error.code, "DB_BUSY", "{error:?}");
+            assert!(error.message.contains("SQLITE_BUSY"), "{error:?}");
+        }
+    }
+    // Wait for the native worker to leave the connection before inspecting it.
+    assert!(db.state.lock().unwrap().conn.is_autocommit());
+    if discard {
+        assert_eq!(db.begin_migration().await.unwrap_err().code, "DB_CANCELLED");
+    }
+    drop(db);
+    writer.execute_batch("ROLLBACK").unwrap();
+    let inspect = || Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        integer(&inspect(), "SELECT count(*) FROM sqlite_schema").unwrap(),
+        0
+    );
+    let retry = connect().await.unwrap();
+    retry.begin_migration().await.unwrap();
+    let step = migration(
+        1,
+        "0001_initial.sql",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (17);",
+    );
+    let frozen = Instant::now();
+    retry
+        .execute_with_clock(&step, move || frozen)
+        .await
+        .unwrap();
+    retry
+        .record_migration(&step, 1, "app", false)
+        .await
+        .unwrap();
+    retry.commit().await.unwrap();
+    let reader = inspect();
+    assert_eq!(integer(&reader, "SELECT id FROM t").unwrap(), 17);
+    assert_eq!(
+        integer(&reader, "SELECT count(*) FROM _ntnt_schema_migrations_v2").unwrap(),
+        1
+    );
+}
+
 fn migration(id: u64, name: &str, sql: &str) -> Migration {
     Migration {
         id,

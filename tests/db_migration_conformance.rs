@@ -1,11 +1,10 @@
 //! The same lifecycle, contract and recovery expectations run on both adapters.
-#[path = "support/bounded_output.rs"]
-mod bounded_output;
 #[path = "support/db_fixture.rs"]
 mod pg_fixture;
 #[path = "support/sqlite_fixture.rs"]
 mod sqlite_fixture;
 use serde_json::Value;
+use sqlite_fixture::bounded_output;
 use std::path::Path;
 
 enum Fixture {
