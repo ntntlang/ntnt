@@ -6,6 +6,8 @@ use std::collections::HashMap;
 pub(crate) struct SendDeadline {
     wall: Option<i64>,
     monotonic: Option<i64>,
+    #[cfg(test)]
+    pub(crate) test_now_ms: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
 }
 
 impl SendDeadline {
@@ -25,6 +27,8 @@ impl SendDeadline {
         Ok(Self {
             wall: field(opts, "start_deadline_ms")?,
             monotonic: field(opts, "start_monotonic_deadline_ms")?,
+            #[cfg(test)]
+            test_now_ms: None,
         })
     }
 
@@ -33,15 +37,23 @@ impl SendDeadline {
         self.wall.is_some() || self.monotonic.is_some()
     }
 
+    fn now(&self, clock: impl FnOnce() -> i64) -> i64 {
+        #[cfg(test)]
+        if let Some(time) = &self.test_now_ms {
+            return time.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        clock()
+    }
+
     // Call adjacent to the actual connect/send syscall, after all setup.
     // This authorizes a userspace syscall; it cannot promise NIC wire time.
     pub(crate) fn check(&self) -> Result<(), String> {
         if self
             .wall
-            .is_some_and(|n| chrono::Utc::now().timestamp_millis() >= n)
+            .is_some_and(|n| self.now(|| chrono::Utc::now().timestamp_millis()) >= n)
             || self
                 .monotonic
-                .is_some_and(|n| super::time::monotonic_millis() >= n)
+                .is_some_and(|n| self.now(super::time::monotonic_millis) >= n)
         {
             Err("start_deadline_expired".into())
         } else {
@@ -53,6 +65,24 @@ impl SendDeadline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_clock_expires_cloned_deadlines_at_the_boundary() {
+        use std::sync::{
+            atomic::{AtomicI64, Ordering},
+            Arc,
+        };
+        for key in ["start_deadline_ms", "start_monotonic_deadline_ms"] {
+            let time = Arc::new(AtomicI64::new(0));
+            let mut deadline =
+                SendDeadline::parse(Some(&HashMap::from([(key.into(), Value::Int(1))]))).unwrap();
+            deadline.test_now_ms = Some(time.clone());
+            let clone = deadline.clone();
+            assert!(clone.check().is_ok());
+            time.store(1, Ordering::SeqCst);
+            assert_eq!(clone.check().unwrap_err(), "start_deadline_expired");
+        }
+    }
 
     #[test]
     fn malformed_deadlines_fail_closed_and_absent_is_compatible() {

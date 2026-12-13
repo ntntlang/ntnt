@@ -22,12 +22,20 @@ use std::{
 struct ContactState {
     started: bool,
     denied: bool,
+    #[cfg(test)]
+    udp_sends: usize,
+    #[cfg(test)]
+    udp_binds: usize,
+    #[cfg(test)]
+    tcp_connects: usize,
 }
 
 #[derive(Clone)]
 struct Guard {
     deadline: SendDeadline,
     state: Arc<Mutex<ContactState>>,
+    #[cfg(test)]
+    expire_at: Option<Boundary>,
 }
 
 impl Guard {
@@ -35,6 +43,8 @@ impl Guard {
         Self {
             deadline,
             state: Arc::default(),
+            #[cfg(test)]
+            expire_at: None,
         }
     }
 
@@ -58,6 +68,10 @@ impl Guard {
         // ambiguous: never relabel possible contact as a later no-send expiry.
         if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
             state.started = true;
+            #[cfg(test)]
+            if result.is_ok() {
+                state.udp_sends += 1;
+            }
         }
         result
     }
@@ -65,6 +79,10 @@ impl Guard {
     fn connect_tcp(&self, socket: &socket2::Socket, addr: &socket2::SockAddr) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         self.authorize(&mut state)?;
+        #[cfg(test)]
+        {
+            state.tcp_connects += 1;
+        }
         let result = socket.connect(addr);
         // Connect initiation (including EINPROGRESS or an ambiguous error) can
         // emit SYN traffic. DNS framing writes are NOT the first-contact boundary.
@@ -78,24 +96,18 @@ impl Guard {
     }
 }
 
-// Test-only pauses sit AFTER resolver/socket setup and readiness, not at entry.
-#[derive(Clone, Default)]
-struct Pauses {
-    #[cfg(test)]
-    setup: Duration,
-    #[cfg(test)]
-    bind: Duration,
-    #[cfg(test)]
-    udp: Duration,
-    #[cfg(test)]
-    connect: Duration,
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Boundary {
+    Setup,
+    Bind,
+    Ready,
+    Connect,
 }
 
 struct GuardedUdp {
     socket: tokio::net::UdpSocket,
     guard: Guard,
-    #[cfg(test)]
-    pause: Duration,
 }
 
 impl DnsUdpSocket for GuardedUdp {
@@ -120,7 +132,7 @@ impl DnsUdpSocket for GuardedUdp {
             // always passes through a fresh check next to try_send_to.
             ready!(self.socket.poll_send_ready(cx))?;
             #[cfg(test)]
-            std::thread::sleep(self.pause);
+            self.guard.reach(Boundary::Ready);
             match self.guard.send_udp(|| self.socket.try_send_to(buf, target)) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return Poll::Ready(result),
@@ -152,8 +164,6 @@ fn bind_udp_socket(
 struct Provider {
     handle: TokioHandle,
     guard: Guard,
-    #[cfg(test)]
-    pauses: Pauses,
 }
 
 impl RuntimeProvider for Provider {
@@ -179,12 +189,13 @@ impl RuntimeProvider for Provider {
             socket.set_nonblocking(true)?;
             let socket = tokio::net::UdpSocket::from_std(socket)?;
             #[cfg(test)]
-            std::thread::sleep(provider.pauses.bind);
+            {
+                provider.guard.state.lock().unwrap().udp_binds += 1;
+                provider.guard.reach(Boundary::Bind);
+            }
             Ok(GuardedUdp {
                 socket,
                 guard: provider.guard,
-                #[cfg(test)]
-                pause: provider.pauses.udp,
             })
         })
     }
@@ -209,7 +220,7 @@ impl RuntimeProvider for Provider {
             socket.set_tcp_nodelay(true)?;
             let addr = server.into();
             #[cfg(test)]
-            std::thread::sleep(provider.pauses.connect);
+            provider.guard.reach(Boundary::Connect);
             if let Err(error) = provider.guard.connect_tcp(&socket, &addr) {
                 let in_progress = error.kind() == io::ErrorKind::WouldBlock;
                 #[cfg(unix)]
@@ -282,42 +293,37 @@ pub(super) fn lookup(
     deadline: SendDeadline,
 ) -> Result<Vec<DnsAnswer>, String> {
     let (config, resolver_opts) = super::dns_resolver_options(opts)?;
-    lookup_with_config(
-        config,
-        resolver_opts,
-        deadline,
-        name,
-        kind,
-        Pauses::default(),
-    )
-}
-
-fn lookup_with_config(
-    config: ResolverConfig,
-    opts: ResolverOpts,
-    deadline: SendDeadline,
-    name: &str,
-    kind: DnsRecordType,
-    _pauses: Pauses,
-) -> Result<Vec<DnsAnswer>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("failed to initialize DNS resolver: {}", e))?;
-    let guard = Guard::new(deadline);
+    runtime.block_on(lookup_with_config(
+        config,
+        resolver_opts,
+        Guard::new(deadline),
+        name,
+        kind,
+    ))
+}
+
+async fn lookup_with_config(
+    config: ResolverConfig,
+    opts: ResolverOpts,
+    guard: Guard,
+    name: &str,
+    kind: DnsRecordType,
+) -> Result<Vec<DnsAnswer>, String> {
     let provider = Provider {
         handle: TokioHandle::default(),
         guard: guard.clone(),
-        #[cfg(test)]
-        pauses: _pauses.clone(),
     };
     let resolver = Resolver::builder_with_config(config, Connector(provider))
         .with_options(opts)
         .build()
         .map_err(|e| format!("failed to initialize DNS resolver: {}", e))?;
     #[cfg(test)]
-    std::thread::sleep(_pauses.setup);
-    let result = runtime.block_on(resolver.lookup(name, kind.hickory_type()));
+    guard.reach(Boundary::Setup);
+    let result = resolver.lookup(name, kind.hickory_type()).await;
     // Hickory can aggregate/drop I/O error text. Consult per-operation state
     // before its normal no-record translation, without rejecting local answers.
     if result.is_err() && guard.denied_without_contact() {
@@ -340,8 +346,6 @@ pub(super) fn reverse(
     let provider = Provider {
         handle: TokioHandle::default(),
         guard: Guard::new(SendDeadline::parse(None)?),
-        #[cfg(test)]
-        pauses: Pauses::default(),
     };
     let resolver = Resolver::builder_with_config(config, Connector(provider))
         .with_options(resolver_opts)
@@ -363,13 +367,63 @@ mod tests {
             },
         },
     };
-    use std::{
-        io::{Read, Write},
-        sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc,
-        },
-    };
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    // Hickory uses Tokio timers for transport timeouts. Keep paused time from
+    // auto-advancing while the OS is delivering real loopback I/O. Only the
+    // dropped-query fixture advances the resolver clock.
+    fn run(test: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let watchdog = tokio::task::spawn_blocking(move || wait.recv_timeout(HANG_GUARD));
+            tokio::select! {
+                _ = watchdog => panic!("DNS fixture stalled"),
+                () = test => drop(done),
+            }
+        });
+    }
+
+    impl Guard {
+        fn controlled() -> Self {
+            let mut deadline = SendDeadline::parse(Some(&HashMap::from([
+                ("start_deadline_ms".into(), Value::Int(1)),
+                ("start_monotonic_deadline_ms".into(), Value::Int(1)),
+            ])))
+            .unwrap();
+            deadline.test_now_ms = Some(Arc::new(AtomicI64::new(0)));
+            Self::new(deadline)
+        }
+
+        fn expire(&self) {
+            self.deadline
+                .test_now_ms
+                .as_ref()
+                .unwrap()
+                .store(2, Ordering::SeqCst);
+        }
+
+        pub(super) fn reach(&self, stage: Boundary) {
+            if self.expire_at == Some(stage) {
+                self.expire();
+            }
+        }
+
+        // At the syscall boundary, not a snapshot of a slower receiver thread.
+        fn contacts(&self) -> (usize, usize) {
+            let state = self.state.lock().unwrap();
+            (state.udp_sends, state.tcp_connects)
+        }
+    }
+
     fn answer(query: &[u8], truncated: bool) -> Vec<u8> {
         let q = Message::from_vec(query).unwrap();
         let mut r = Message::response(q.metadata.id, q.metadata.op_code);
@@ -411,215 +465,163 @@ mod tests {
     // separate per-protocol exclusion ranges, so a port assigned for TCP may
     // be forbidden for UDP; the resolver config names each address anyway.
     struct Fixture {
-        udp_addr: SocketAddr,
-        tcp_addr: SocketAddr,
-        udp: Arc<AtomicUsize>,
-        tcp_bytes: Arc<AtomicUsize>,
-        connections: Arc<AtomicUsize>,
-        stop: Arc<AtomicBool>,
-        threads: Vec<thread::JoinHandle<()>>,
+        udp: UdpSocket,
+        tcp: TcpListener,
     }
+
     impl Fixture {
-        fn new(truncated: bool, delay_ms: u64, drop_first: bool) -> Self {
-            let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let tcp_addr = tcp_listener.local_addr().unwrap();
-            let udp_addr = udp_socket.local_addr().unwrap();
-            tcp_listener.set_nonblocking(true).unwrap();
-            udp_socket
-                .set_read_timeout(Some(Duration::from_millis(20)))
-                .unwrap();
-            let udp = Arc::new(AtomicUsize::new(0));
-            let connections = Arc::new(AtomicUsize::new(0));
-            let tcp_bytes = Arc::new(AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (u, s) = (udp.clone(), stop.clone());
-            let ut = thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                while !s.load(Ordering::SeqCst) {
-                    if let Ok((n, src)) = udp_socket.recv_from(&mut buf) {
-                        assert!(src.ip().is_loopback());
-                        let count = u.fetch_add(1, Ordering::SeqCst) + 1;
-                        if drop_first && count == 1 {
-                            continue;
-                        }
-                        thread::sleep(Duration::from_millis(delay_ms));
-                        udp_socket
-                            .send_to(&answer(&buf[..n], truncated), src)
-                            .unwrap();
-                    }
-                }
-            });
-            let (b, c, s) = (tcp_bytes.clone(), connections.clone(), stop.clone());
-            let tt = thread::spawn(move || {
-                while !s.load(Ordering::SeqCst) {
-                    match tcp_listener.accept() {
-                        Ok((mut stream, src)) => {
-                            assert!(src.ip().is_loopback());
-                            c.fetch_add(1, Ordering::SeqCst);
-                            // BSD/macOS may inherit the nonblocking listener mode.
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_read_timeout(Some(Duration::from_millis(500)))
-                                .unwrap();
-                            let mut len = [0; 2];
-                            match stream.read(&mut len) {
-                                Ok(n) if n > 0 => {
-                                    b.fetch_add(n, Ordering::SeqCst);
-                                    if n < 2 && stream.read_exact(&mut len[n..]).is_err() {
-                                        continue;
-                                    }
-                                }
-                                _ => continue,
-                            };
-                            let n = u16::from_be_bytes(len) as usize;
-                            let mut body = vec![0; n];
-                            if stream.read_exact(&mut body).is_ok() {
-                                b.fetch_add(n, Ordering::SeqCst);
-                                thread::sleep(Duration::from_millis(delay_ms));
-                                let resp = answer(&body, false);
-                                let _ = stream.write_all(&(resp.len() as u16).to_be_bytes());
-                                let _ = stream.write_all(&resp);
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2))
-                        }
-                        Err(e) => panic!("{e}"),
-                    }
-                }
-            });
+        async fn new() -> Self {
             Self {
-                udp_addr,
-                tcp_addr,
-                udp,
-                tcp_bytes,
-                connections,
-                stop,
-                threads: vec![ut, tt],
+                udp: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                tcp: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             }
         }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            for t in self.threads.drain(..) {
-                t.join().unwrap();
+
+        fn options(&self, tcp_only: bool) -> (ResolverConfig, ResolverOpts) {
+            let mut config = ResolverConfig::default();
+            let mut connections = Vec::new();
+            if !tcp_only {
+                let mut udp = ConnectionConfig::udp();
+                udp.port = self.udp.local_addr().unwrap().port();
+                connections.push(udp);
             }
-        }
-    }
-
-    fn fixture_options(
-        fixture: &Fixture,
-        tcp_only: bool,
-        retry: bool,
-    ) -> (ResolverConfig, ResolverOpts) {
-        let mut config = ResolverConfig::default();
-        let mut connections = Vec::new();
-        if !tcp_only {
-            let mut udp = ConnectionConfig::udp();
-            udp.port = fixture.udp_addr.port();
-            connections.push(udp);
-        }
-        let mut tcp = ConnectionConfig::tcp();
-        tcp.port = fixture.tcp_addr.port();
-        connections.push(tcp);
-        // UDP and TCP are transports of the same server, including fallback.
-        config.add_name_server(NameServerConfig::new(
-            fixture.udp_addr.ip(),
-            true,
-            connections,
-        ));
-        let mut opts = ResolverOpts::default();
-        opts.timeout = Duration::from_millis(if retry { 150 } else { 800 });
-        opts.attempts = 1;
-        opts.num_concurrent_reqs = 1;
-        opts.use_hosts_file = ResolveHosts::Never;
-        (config, opts)
-    }
-
-    fn deadline(ms: i64) -> SendDeadline {
-        SendDeadline::parse(Some(&HashMap::from([
-            (
-                "start_deadline_ms".into(),
-                Value::Int(chrono::Utc::now().timestamp_millis() + ms),
-            ),
-            (
-                "start_monotonic_deadline_ms".into(),
-                Value::Int(crate::stdlib::time::monotonic_millis() + ms),
-            ),
-        ])))
-        .unwrap()
-    }
-
-    #[test]
-    fn dns_deadline_delayed_setup_has_zero_udp_and_tcp_contact() {
-        for tcp_only in [false, true] {
-            let fixture = Fixture::new(false, 0, false);
-            let (config, opts) = fixture_options(&fixture, tcp_only, false);
-            let result = lookup_with_config(
-                config,
-                opts,
-                deadline(50),
-                "fixture.example.",
-                DnsRecordType::parse("A").unwrap(),
-                Pauses {
-                    setup: Duration::from_millis(100),
-                    ..Pauses::default()
-                },
-            );
-            thread::sleep(Duration::from_millis(25));
-            assert_eq!(fixture.udp.load(Ordering::SeqCst), 0, "late UDP contact");
-            assert_eq!(
-                fixture.connections.load(Ordering::SeqCst),
-                0,
-                "late TCP connect"
-            );
-            assert_eq!(result.unwrap_err(), "start_deadline_expired");
-        }
-    }
-
-    #[test]
-    fn dns_deadline_expiry_after_bind_readiness_and_tcp_setup_has_no_contact() {
-        for (tcp_only, pauses) in [
-            (
-                false,
-                Pauses {
-                    bind: Duration::from_millis(100),
-                    ..Pauses::default()
-                },
-            ),
-            (
-                false,
-                Pauses {
-                    udp: Duration::from_millis(100),
-                    ..Pauses::default()
-                },
-            ),
-            (
+            let mut tcp = ConnectionConfig::tcp();
+            tcp.port = self.tcp.local_addr().unwrap().port();
+            connections.push(tcp);
+            // UDP and TCP are transports of the same server, including fallback.
+            config.add_name_server(NameServerConfig::new(
+                self.udp.local_addr().unwrap().ip(),
                 true,
-                Pauses {
-                    connect: Duration::from_millis(100),
-                    ..Pauses::default()
-                },
-            ),
-        ] {
-            let fixture = Fixture::new(false, 0, false);
-            let (config, opts) = fixture_options(&fixture, tcp_only, false);
-            let result = lookup_with_config(
-                config,
-                opts,
-                deadline(50),
-                "fixture.example.",
-                DnsRecordType::parse("A").unwrap(),
-                pauses,
-            );
-            thread::sleep(Duration::from_millis(25));
-            assert_eq!(fixture.udp.load(Ordering::SeqCst), 0);
-            assert_eq!(fixture.connections.load(Ordering::SeqCst), 0);
-            assert_eq!(fixture.tcp_bytes.load(Ordering::SeqCst), 0);
-            assert_eq!(result.unwrap_err(), "start_deadline_expired");
+                connections,
+            ));
+            let mut opts = ResolverOpts::default();
+            opts.timeout = HANG_GUARD;
+            opts.attempts = 1;
+            opts.num_concurrent_reqs = 1;
+            opts.use_hosts_file = ResolveHosts::Never;
+            (config, opts)
         }
+
+        async fn datagram(&self) -> (Vec<u8>, SocketAddr) {
+            let mut query = vec![0; 4096];
+            let (n, peer) = self.udp.recv_from(&mut query).await.unwrap();
+            assert!(peer.ip().is_loopback());
+            query.truncate(n);
+            (query, peer)
+        }
+
+        async fn reply_udp(&self, guard: &Guard, truncated: bool) {
+            let (query, peer) = self.datagram().await;
+            guard.expire();
+            self.udp
+                .send_to(&answer(&query, truncated), peer)
+                .await
+                .unwrap();
+        }
+
+        async fn reply_tcp(&self, guard: &Guard) {
+            let (mut stream, peer) = self.tcp.accept().await.unwrap();
+            assert!(peer.ip().is_loopback());
+            let mut query = vec![0; stream.read_u16().await.unwrap() as usize];
+            stream.read_exact(&mut query).await.unwrap();
+            guard.expire();
+            let reply = answer(&query, false);
+            stream.write_u16(reply.len() as u16).await.unwrap();
+            stream.write_all(&reply).await.unwrap();
+        }
+
+        async fn drop_first(&self, guard: &Guard, timeout: Duration) {
+            let (query, _) = self.datagram().await;
+            Message::from_vec(&query).unwrap();
+            guard.expire();
+            // Drive Hickory's inner retransmission timer separately. Jumping
+            // straight to the outer timeout can cancel a second socket before
+            // it ever becomes writable, hiding an unintended retry.
+            let checkpoint = tokio::time::sleep(timeout / 3);
+            tokio::join!(biased; checkpoint, tokio::time::advance(timeout / 2));
+            tokio::time::advance(timeout).await;
+        }
+    }
+
+    #[test]
+    fn dns_deadline_expires_before_first_contact() {
+        run(async {
+            for (tcp_only, boundary) in [
+                (false, Boundary::Setup),
+                (true, Boundary::Setup),
+                (false, Boundary::Bind),
+                (false, Boundary::Ready),
+                (true, Boundary::Connect),
+            ] {
+                let fixture = Fixture::new().await;
+                let (config, opts) = fixture.options(tcp_only);
+                let mut guard = Guard::controlled();
+                guard.expire_at = Some(boundary);
+                let result = lookup_with_config(
+                    config,
+                    opts,
+                    guard.clone(),
+                    "fixture.example.",
+                    DnsRecordType::parse("A").unwrap(),
+                )
+                .await;
+                assert_eq!(
+                    result.unwrap_err(),
+                    "start_deadline_expired",
+                    "{boundary:?}"
+                );
+                assert!(guard.denied_without_contact());
+                assert_eq!(guard.contacts(), (0, 0), "{boundary:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn dns_deadline_allows_late_reply_tcp_fallback_and_retry() {
+        run(async {
+            for (tcp_only, truncated, drop_first, expected) in [
+                (false, false, false, (1, 0)),
+                (false, true, false, (1, 1)),
+                (true, false, false, (0, 1)),
+                (false, false, true, (2, 0)),
+            ] {
+                let fixture = Fixture::new().await;
+                let (config, opts) = fixture.options(tcp_only);
+                let guard = Guard::controlled();
+                let timeout = opts.timeout;
+                let lookup = lookup_with_config(
+                    config,
+                    opts,
+                    guard.clone(),
+                    "fixture.example.",
+                    DnsRecordType::parse("A").unwrap(),
+                );
+                let serve = async {
+                    if drop_first {
+                        fixture.drop_first(&guard, timeout).await;
+                    }
+                    if !tcp_only {
+                        fixture.reply_udp(&guard, truncated).await;
+                    }
+                    if truncated || tcp_only {
+                        fixture.reply_tcp(&guard).await;
+                    }
+                };
+                tokio::pin!(lookup);
+                tokio::select! {
+                    biased;
+                    () = serve => {},
+                    result = &mut lookup => panic!("lookup finished before expected {expected:?} exchange: {result:?}"),
+                }
+                let answers = lookup.await.unwrap();
+                assert!(guard.deadline.check().is_err());
+                assert_eq!(guard.contacts(), expected);
+                assert_eq!(answers.len(), 1);
+                assert_eq!(answers[0].value, "192.0.2.7");
+                assert_eq!(answers[0].record_type, "A");
+                assert_eq!(answers[0].ttl, 60);
+            }
+        });
     }
 
     #[test]
@@ -674,36 +676,40 @@ mod tests {
     #[test]
     fn dns_deadline_pending_readiness_does_not_latch() {
         use std::task::Waker;
-        let fixture = Fixture::new(false, 0, false);
+        // Register the socket without driving the current-thread I/O driver.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let _entered = runtime.enter();
-        let guard = Guard::new(deadline(50));
+        let guard = Guard::controlled();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = peer.local_addr().unwrap();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let socket = GuardedUdp {
-            socket: tokio::net::UdpSocket::from_std(socket).unwrap(),
+            socket: UdpSocket::from_std(socket).unwrap(),
             guard: guard.clone(),
-            pause: Duration::ZERO,
         };
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(socket
-            .poll_send_to(&mut cx, b"query", fixture.udp_addr)
-            .is_pending());
+        assert!(socket.poll_send_to(&mut cx, b"query", target).is_pending());
         assert!(!guard.state.lock().unwrap().started);
-        thread::sleep(Duration::from_millis(100));
-        let result = runtime.block_on(std::future::poll_fn(|cx| {
-            socket.poll_send_to(cx, b"query", fixture.udp_addr)
-        }));
+        guard.expire();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                HANG_GUARD,
+                std::future::poll_fn(|cx| socket.poll_send_to(cx, b"query", target)),
+            )
+            .await
+            .unwrap()
+        });
         assert_eq!(result.unwrap_err().to_string(), "start_deadline_expired");
-        assert_eq!(fixture.udp.load(Ordering::SeqCst), 0);
+        assert_eq!(guard.contacts(), (0, 0));
     }
 
     #[test]
     fn dns_deadline_would_block_rechecks_but_ambiguous_error_commits() {
-        let guard = Guard::new(deadline(50));
+        let guard = Guard::controlled();
         assert_eq!(
             guard
                 .send_udp(|| Err(io::ErrorKind::WouldBlock.into()))
@@ -712,7 +718,7 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert!(!guard.state.lock().unwrap().started);
-        thread::sleep(Duration::from_millis(100));
+        guard.expire();
         assert_eq!(
             guard
                 .send_udp(|| panic!("expired retry sent"))
@@ -722,129 +728,123 @@ mod tests {
         );
         assert!(guard.denied_without_contact());
 
-        let guard = Guard::new(deadline(50));
+        let guard = Guard::controlled();
         assert!(guard
             .send_udp(|| Err(io::ErrorKind::ConnectionRefused.into()))
             .is_err());
-        thread::sleep(Duration::from_millis(100));
+        guard.expire();
         assert_eq!(guard.send_udp(|| Ok(1)).unwrap(), 1);
         assert!(!guard.denied_without_contact());
     }
 
     #[test]
     fn dns_deadline_tcp_bind_failure_has_no_contact() {
-        let fixture = Fixture::new(false, 0, false);
-        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let guard = Guard::new(SendDeadline::parse(None).unwrap());
-        let provider = Provider {
-            handle: TokioHandle::default(),
-            guard: guard.clone(),
-            pauses: Pauses::default(),
-        };
-        let result = runtime.block_on(provider.connect_tcp(
-            fixture.tcp_addr,
-            Some(occupied.local_addr().unwrap()),
-            Some(Duration::from_millis(800)),
-        ));
-        assert!(result.is_err(), "the requested local bind must be honored");
-        assert!(!guard.state.lock().unwrap().started);
-        assert!(!guard.denied_without_contact());
-        assert_eq!(fixture.connections.load(Ordering::SeqCst), 0);
+        run(async {
+            let fixture = Fixture::new().await;
+            let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let guard = Guard::controlled();
+            let provider = Provider {
+                handle: TokioHandle::default(),
+                guard: guard.clone(),
+            };
+            let result = provider
+                .connect_tcp(
+                    fixture.tcp.local_addr().unwrap(),
+                    Some(occupied.local_addr().unwrap()),
+                    Some(HANG_GUARD),
+                )
+                .await;
+            assert!(result.is_err(), "the requested local bind must be honored");
+            assert!(!guard.state.lock().unwrap().started);
+            assert!(!guard.denied_without_contact());
+            assert_eq!(guard.contacts(), (0, 0));
+        });
     }
 
     #[test]
     fn dns_deadline_tcp_initiation_commits_before_dns_write() {
-        let fixture = Fixture::new(false, 0, false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let guard = Guard::new(deadline(100));
-        let provider = Provider {
-            handle: TokioHandle::default(),
-            guard: guard.clone(),
-            pauses: Pauses::default(),
-        };
-        let stream = runtime
-            .block_on(provider.connect_tcp(fixture.tcp_addr, None, None))
-            .unwrap();
-        thread::sleep(Duration::from_millis(150));
-        assert!(guard.state.lock().unwrap().started);
-        assert!(!guard.denied_without_contact());
-        assert_eq!(fixture.connections.load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.tcp_bytes.load(Ordering::SeqCst), 0);
-        assert_eq!(guard.send_udp(|| Ok(1)).unwrap(), 1);
-        drop(stream);
+        run(async {
+            let fixture = Fixture::new().await;
+            let guard = Guard::controlled();
+            let provider = Provider {
+                handle: TokioHandle::default(),
+                guard: guard.clone(),
+            };
+            let stream = provider
+                .connect_tcp(fixture.tcp.local_addr().unwrap(), None, None)
+                .await
+                .unwrap();
+            let (mut peer, _) = fixture.tcp.accept().await.unwrap();
+            guard.expire();
+            assert!(guard.state.lock().unwrap().started);
+            assert!(!guard.denied_without_contact());
+            assert_eq!(guard.contacts(), (0, 1));
+            assert_eq!(guard.send_udp(|| Ok(1)).unwrap(), 1);
+            drop(stream);
+            assert_eq!(
+                peer.read(&mut [0]).await.unwrap(),
+                0,
+                "unexpected DNS bytes"
+            );
+        });
     }
 
     #[test]
     fn dns_deadline_either_clock_denies_but_local_and_cached_answers_work() {
-        let fixture = Fixture::new(false, 0, false);
-        let (config, opts) = fixture_options(&fixture, false, false);
-        for key in ["start_deadline_ms", "start_monotonic_deadline_ms"] {
-            let mut values = HashMap::from([
-                ("start_deadline_ms".into(), Value::Int(i64::MAX)),
-                ("start_monotonic_deadline_ms".into(), Value::Int(i64::MAX)),
-            ]);
-            values.insert(key.into(), Value::Int(0));
-            let deadline = SendDeadline::parse(Some(&values)).unwrap();
-            assert_eq!(
-                lookup_with_config(
-                    config.clone(),
-                    opts.clone(),
-                    deadline.clone(),
-                    "uncached.example.",
-                    DnsRecordType::parse("A").unwrap(),
-                    Pauses::default()
-                )
-                .unwrap_err(),
-                "start_deadline_expired"
+        run(async {
+            let fixture = Fixture::new().await;
+            let (config, opts) = fixture.options(false);
+            for key in ["start_deadline_ms", "start_monotonic_deadline_ms"] {
+                let mut values = HashMap::from([
+                    ("start_deadline_ms".into(), Value::Int(i64::MAX)),
+                    ("start_monotonic_deadline_ms".into(), Value::Int(i64::MAX)),
+                ]);
+                values.insert(key.into(), Value::Int(0));
+                let deadline = SendDeadline::parse(Some(&values)).unwrap();
+                for name in ["uncached.example.", "localhost."] {
+                    let guard = Guard::new(deadline.clone());
+                    let result = lookup_with_config(
+                        config.clone(),
+                        opts.clone(),
+                        guard.clone(),
+                        name,
+                        DnsRecordType::parse("A").unwrap(),
+                    )
+                    .await;
+                    if name == "localhost." {
+                        assert_eq!(result.unwrap()[0].value, "127.0.0.1");
+                    } else {
+                        assert_eq!(result.unwrap_err(), "start_deadline_expired");
+                    }
+                    assert_eq!(guard.contacts(), (0, 0));
+                }
+            }
+            let guard = Guard::controlled();
+            let provider = Provider {
+                handle: TokioHandle::default(),
+                guard: guard.clone(),
+            };
+            let resolver = Resolver::builder_with_config(config, Connector(provider))
+                .with_options(opts)
+                .build()
+                .unwrap();
+            let (first, ()) = tokio::join!(
+                resolver.lookup("cached.example.", RecordType::A),
+                fixture.reply_udp(&guard, false)
             );
-            let local = lookup_with_config(
-                config.clone(),
-                opts.clone(),
-                deadline,
-                "localhost.",
-                DnsRecordType::parse("A").unwrap(),
-                Pauses::default(),
-            )
-            .unwrap();
-            assert_eq!(local[0].value, "127.0.0.1");
-        }
-        assert_eq!(fixture.udp.load(Ordering::SeqCst), 0);
-        assert_eq!(fixture.connections.load(Ordering::SeqCst), 0);
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let guard = Guard::new(deadline(100));
-        let provider = Provider {
-            handle: TokioHandle::default(),
-            guard: guard.clone(),
-            pauses: Pauses::default(),
-        };
-        let resolver = Resolver::builder_with_config(config, Connector(provider))
-            .with_options(opts)
-            .build()
-            .unwrap();
-        let first = runtime
-            .block_on(resolver.lookup("cached.example.", RecordType::A))
-            .unwrap();
-        thread::sleep(Duration::from_millis(150));
-        // Fixture-only fresh operation state against a populated Hickory cache.
-        *guard.state.lock().unwrap() = ContactState::default();
-        let cached = runtime
-            .block_on(resolver.lookup("cached.example.", RecordType::A))
-            .unwrap();
-        assert_eq!(first.answers(), cached.answers());
-        assert_eq!(fixture.udp.load(Ordering::SeqCst), 1);
-        assert!(!guard.state.lock().unwrap().started);
-        assert!(!guard.denied_without_contact());
+            let first = first.unwrap();
+            assert_eq!(guard.contacts(), (1, 0));
+            assert!(guard.deadline.check().is_err());
+            // Keep the populated resolver cache but start a new operation.
+            *guard.state.lock().unwrap() = ContactState::default();
+            let cached = resolver
+                .lookup("cached.example.", RecordType::A)
+                .await
+                .unwrap();
+            assert_eq!(first.answers(), cached.answers());
+            assert_eq!(guard.contacts(), (0, 0));
+            assert!(!guard.denied_without_contact());
+        });
     }
 
     #[test]
@@ -894,64 +894,73 @@ mod tests {
 
     #[test]
     fn dns_compat_preserves_referenced_ns_and_srv_addresses() {
-        for kind in ["NS", "SRV"] {
-            let fixture = Fixture::new(false, 0, false);
-            let (config, opts) = fixture_options(&fixture, false, false);
-            let answers = lookup_with_config(
-                config,
-                opts,
-                SendDeadline::parse(None).unwrap(),
-                "fixture.example.",
-                DnsRecordType::parse(kind).unwrap(),
-                Pauses::default(),
-            )
-            .unwrap();
-            assert_eq!(
-                answers.len(),
-                3,
-                "missing {kind} related records: {answers:?}"
-            );
-            assert_eq!(answers[0].record_type, kind);
-            for (record_type, value) in [("A", "192.0.2.7"), ("AAAA", "2001:db8::7")] {
-                assert!(
-                    answers
-                        .iter()
-                        .any(|answer| answer.record_type == record_type
-                            && answer.value == value
-                            && answer.name == "target.fixture.example."
-                            && answer.ttl == 60),
-                    "missing {record_type} glue for {kind}: {answers:?}"
+        run(async {
+            for kind in ["NS", "SRV"] {
+                let fixture = Fixture::new().await;
+                let (config, opts) = fixture.options(false);
+                let guard = Guard::controlled();
+                let (answers, ()) = tokio::join!(
+                    lookup_with_config(
+                        config,
+                        opts,
+                        guard.clone(),
+                        "fixture.example.",
+                        DnsRecordType::parse(kind).unwrap()
+                    ),
+                    fixture.reply_udp(&guard, false)
                 );
+                let answers = answers.unwrap();
+                assert_eq!(
+                    answers.len(),
+                    3,
+                    "missing {kind} related records: {answers:?}"
+                );
+                assert_eq!(answers[0].record_type, kind);
+                for (record_type, value) in [("A", "192.0.2.7"), ("AAAA", "2001:db8::7")] {
+                    assert!(
+                        answers
+                            .iter()
+                            .any(|answer| answer.record_type == record_type
+                                && answer.value == value
+                                && answer.name == "target.fixture.example."
+                                && answer.ttl == 60),
+                        "missing {record_type} glue for {kind}: {answers:?}"
+                    );
+                }
+                assert!(answers
+                    .iter()
+                    .all(|answer| answer.name != "unrelated.example."));
             }
-            assert!(answers
-                .iter()
-                .all(|answer| answer.name != "unrelated.example."));
-        }
+        });
     }
 
     #[test]
     fn dns_deadline_retries_zero_sends_once_on_loss() {
-        let fixture = Fixture::new(false, 0, true);
-        let (config, mut opts) = fixture_options(&fixture, false, true);
-        // Exceed Hickory 0.26's 333ms internal retransmission floor.
-        opts.timeout = Duration::from_millis(1000);
-        opts.attempts =
-            dns_resolver_options(Some(&HashMap::from([("retries".into(), Value::Int(0))])))
-                .unwrap()
-                .1
-                .attempts;
-        let result = lookup_with_config(
-            config,
-            opts,
-            deadline(100),
-            "fixture.example.",
-            DnsRecordType::parse("A").unwrap(),
-            Pauses::default(),
-        );
-        assert_eq!(fixture.udp.load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.connections.load(Ordering::SeqCst), 0);
-        assert!(result.is_err());
-        assert_ne!(result.unwrap_err(), "start_deadline_expired");
+        run(async {
+            let fixture = Fixture::new().await;
+            let (config, mut opts) = fixture.options(false);
+            opts.attempts =
+                dns_resolver_options(Some(&HashMap::from([("retries".into(), Value::Int(0))])))
+                    .unwrap()
+                    .1
+                    .attempts;
+            let guard = Guard::controlled();
+            let timeout = opts.timeout;
+            let (result, ()) = tokio::join!(
+                biased;
+                lookup_with_config(
+                    config,
+                    opts,
+                    guard.clone(),
+                    "fixture.example.",
+                    DnsRecordType::parse("A").unwrap()
+                ),
+                fixture.drop_first(&guard, timeout)
+            );
+            assert_eq!(guard.state.lock().unwrap().udp_binds, 1);
+            assert_eq!(guard.contacts(), (1, 0));
+            assert_ne!(result.unwrap_err(), "start_deadline_expired");
+        });
     }
 
     #[test]
