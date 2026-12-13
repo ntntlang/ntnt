@@ -21,6 +21,9 @@ pub mod source;
 #[cfg(test)]
 mod std_secrets_tests;
 pub mod stdlib;
+#[cfg(test)]
+#[path = "../tests/support/system_fixture.rs"]
+mod system_fixture;
 pub mod typechecker;
 pub mod types;
 

@@ -1,16 +1,13 @@
 //! Real HTTP/WebSocket worker-failure tests with an explicit native panic.
 //! This entire module and its builtins are absent from normal library/CLI builds.
 use super::{Interpreter, Value};
+use crate::system_fixture::{self as fixture, HANG_GUARD};
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-
-#[path = "../../tests/support/system_fixture.rs"]
-mod fixture;
-use fixture::HANG_GUARD;
 
 /// How long a fixture waits for the test to remove one of its gate files. A
 /// gate can stay closed across many test steps, so this is far longer than a

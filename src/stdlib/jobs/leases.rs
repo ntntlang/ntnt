@@ -184,8 +184,13 @@ impl Keeper {
     #[cfg(test)]
     pub(super) fn controlled(info: KvHandleInfo, now: Instant) -> Self {
         let keeper = Self::new(info).unwrap();
-        keeper.shared.0.lock().unwrap().manual = Some(ManualClock { now, reply: None });
+        keeper.freeze(now);
         keeper
+    }
+
+    #[cfg(test)]
+    pub(super) fn freeze(&self, now: Instant) {
+        self.shared.0.lock().unwrap().manual = Some(ManualClock { now, reply: None });
     }
 
     #[cfg(test)]
@@ -222,6 +227,13 @@ impl Keeper {
             previous.clone(),
             sent + Duration::from_millis(remaining),
         ));
+        // Freeze both local clocks before publishing the assignment. The
+        // stale worker must lose at the store, not through local cancellation.
+        #[cfg(test)]
+        if super::claim_tests::AFTER_CLAIM.get().is_some() {
+            self.freeze(sent);
+            cancel.set_test_now(sent);
+        }
         CURRENT_CANCEL_TOKEN.with(|c| *c.borrow_mut() = Some(Arc::clone(&cancel)));
         let (lock, wake) = &*self.shared;
         lock.lock().unwrap_or_else(|e| e.into_inner()).assignment = Some(Assignment {

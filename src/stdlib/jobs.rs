@@ -46,6 +46,8 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod claim_tests;
 mod history;
 #[cfg(test)]
 mod history_tests;
@@ -2131,6 +2133,10 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
     let mut claim_busy = None;
 
     loop {
+        #[cfg(test)]
+        if claim_tests::ACTIVATION.get().is_some() {
+            break;
+        }
         if is_current_task_cancelled() {
             break;
         }
@@ -2475,7 +2481,12 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
                     break;
                 }
             };
-        match active_write.retry(&kv_handle) {
+        #[cfg(test)]
+        claim_tests::before_activation(&_lease_scope);
+        let activation = active_write.retry(&kv_handle);
+        #[cfg(test)]
+        claim_tests::observe_activation(&activation);
+        match activation {
             Ok(true) => expected = Some(active_write.next),
             Ok(false) => continue, // A concurrent state change won.
             Err(_) => {
