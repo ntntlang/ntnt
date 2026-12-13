@@ -2,6 +2,10 @@ use std::fs;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "support/system_fixture.rs"]
+mod system_fixture;
+
 /// Hang guard for fixture processes; only a bug reaches it.
 const FIXTURE_HANG_GUARD: Duration = Duration::from_secs(120);
 
@@ -176,6 +180,72 @@ configure_queue(map {{ "store": {store} }})
         }
     }
     assert!(!survived, "child {pid} survived CLI exit");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_shutdowns_started_processes() {
+    let dir = private_fixture_dir("ntnt-sigint-");
+    let release = fs::File::create_new(dir.path().join("release")).unwrap();
+    release.lock().unwrap();
+    let fixture = std::env::current_exe().unwrap();
+    let program = fixture.to_string_lossy();
+    let code = format!(
+        r#"
+import {{ start }} from "std/process"
+import {{ sleep_ms }} from "std/concurrent"
+let child = unwrap(start({}, ["--exact", "process_fixture_hold_lock", "--ignored", "--nocapture", "--", {}], map {{
+    "stdout": map {{ "mode": "null" }},
+    "stderr": map {{ "mode": "null" }}
+}}))
+print("registered")
+while true {{ sleep_ms(1000) }}
+"#,
+        program_literal(&program),
+        program_literal(&dir.path().to_string_lossy())
+    );
+    let mut run = system_fixture::Fixture::start(
+        &code,
+        &["run"],
+        &[
+            ("NTNT_PROCESS_ENABLE", "1"),
+            ("NTNT_PROCESS_ALLOW", &program),
+        ],
+    );
+    let ready = dir.path().join("ready");
+    let deadline = Instant::now() + FIXTURE_HANG_GUARD;
+    while !ready.exists() || !run.stdout().lines().any(|line| line == "registered") {
+        assert!(
+            run.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "fixture failed to start: {} {}",
+            run.stdout(),
+            run.stderr()
+        );
+        std::thread::yield_now();
+    }
+    // The lock is released on exit, even when a zombie still has a PID.
+    let live = fs::File::open(ready).unwrap();
+    assert!(matches!(live.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    // SAFETY: the CLI is our unreaped child, so its PID cannot be reused.
+    assert_eq!(
+        unsafe { libc::kill(run.child.id().try_into().unwrap(), libc::SIGINT) },
+        0
+    );
+    assert_eq!(run.wait().code(), Some(130), "{}", run.stderr());
+    live.try_lock().expect("child survived NTNT SIGINT");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn process_fixture_hold_lock() {
+    let root = std::path::PathBuf::from(std::env::args_os().next_back().unwrap());
+    let release = fs::File::open(root.join("release")).unwrap();
+    let live = fs::File::create_new(root.join("starting")).unwrap();
+    live.lock().unwrap();
+    fs::rename(root.join("starting"), root.join("ready")).unwrap();
+    // A failed test also releases this gate, so it cannot strand the fixture.
+    release.lock().unwrap();
 }
 
 #[test]
