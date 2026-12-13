@@ -386,6 +386,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # nextest checks the source against this list. Don't let a PR make
+      # that test pass by adding exceptions, including duplicate rows.
+      - name: Only remove legacy test timing allowances
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          file=tests/fixtures/test-timing.allow
+          base=$(git rev-parse HEAD^1)
+          existing=$(git ls-tree --name-only "$base" -- "$file")
+          if [[ -n "$existing" ]]; then
+            added=$(git diff --numstat --no-renames "$base" HEAD -- "$file" | cut -f1)
+            if [[ -n "$added" && "$added" != 0 ]]; then
+              echo "::error file=$file::Remove obsolete entries only. Fix new timing dependencies instead of allowing them."
+              exit 1
+            fi
+          fi
 
       # rust-toolchain.toml pins Rust (with rustfmt and clippy) for every job,
       # so a new Rust release cannot add lints that fail main by itself.

@@ -93,6 +93,30 @@ ntnt/
 3. Request review from maintainers
 4. Address feedback promptly
 
+## Deterministic tests
+
+If pausing a correct implementation between two steps could fail the test, control
+the order with a barrier, acknowledgement, or test clock. Assert the resulting
+state, not how quickly the runner got there. Use a named hang guard of at least
+60 seconds to bound a stalled fixture. A timeout is not evidence that something
+didn't happen. Reuse bounded polling helpers for persistent external state.
+
+Run `cargo test --locked --test timing_guard`. CI runs it through nextest without
+retries. It checks Rust integration tests, helpers and test-only modules for
+sleep calls, elapsed-time assertions, and short timeouts or deadlines expressed
+with `Duration`. It recognizes simple local bindings and constants. Explicit
+`tokio::time::sleep` and `tokio::time::timeout` in a `#[tokio::test(start_paused = true)]`
+use virtual time; blocking thread sleeps still count.
+
+`tests/fixtures/test-timing.allow` records existing occurrences, not exempt files.
+When replacing a timing dependency, delete the obsolete row reported by the test
+(one per occurrence). CI rejects additions. Existing polling and performance
+checks are included; an entry is a review target, not necessarily a bug.
+
+This is a syntax check, not a proof of determinism. Review indirect calls,
+computed budgets, macro expansions, and NTNT programs embedded in strings
+separately. Don't work around the check by hiding a wait behind another name.
+
 ## macOS CI
 
 CI prefers the private BEASTMODE runner for trusted maintainer PRs and pushes to `main`. The public workflow waits up to six minutes for the controller’s result for that run and commit. If the worker is unavailable or cannot complete the run, CI uses `macos-latest`; a reported build or test failure during that wait fails CI. If you explicitly rerun the lane-selection job, it chooses `macos-latest` for a fresh test rather than reusing the original attempt’s BEASTMODE result. Forks, other contributors, and PRs whose merge tree differs from the tested head tree also use `macos-latest` without waiting. The release-mode socket regression and tagged release builds still use GitHub-hosted macOS.
