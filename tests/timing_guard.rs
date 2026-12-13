@@ -217,20 +217,34 @@ impl Body<'_> {
     }
 }
 
+fn binding_name(pat: &syn::Pat) -> Option<String> {
+    match pat {
+        syn::Pat::Type(ty) => binding_name(&ty.pat),
+        syn::Pat::Ident(p) => Some(p.ident.to_string()),
+        _ => None,
+    }
+}
+
 impl<'ast> Visit<'ast> for Body<'_> {
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let saved = self.bindings.clone();
         visit::visit_block(self, block);
         self.bindings = saved;
     }
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        // Defining a closure does not execute it, even for an unbraced body.
+        let saved = self.bindings.clone();
+        for name in closure.inputs.iter().filter_map(binding_name) {
+            self.bindings.durations.remove(&name);
+            self.bindings.elapsed.remove(&name);
+        }
+        visit::visit_expr_closure(self, closure);
+        self.bindings = saved;
+    }
     fn visit_local(&mut self, local: &'ast syn::Local) {
         visit::visit_local(self, local);
-        let pattern = match &local.pat {
-            syn::Pat::Type(ty) => ty.pat.as_ref(),
-            other => other,
-        };
-        if let (syn::Pat::Ident(p), Some(init)) = (pattern, &local.init) {
-            self.bindings.bind(&p.ident.to_string(), &init.expr);
+        if let (Some(name), Some(init)) = (binding_name(&local.pat), &local.init) {
+            self.bindings.bind(&name, &init.expr);
         }
     }
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
@@ -603,6 +617,23 @@ fn select_branches_track_their_own_bindings() {
     "#,
     );
     assert_eq!(sites.values().flatten().count(), 2, "{sites:?}");
+}
+
+#[test]
+fn closure_assignments_do_not_change_the_callers_budget() {
+    let sites = findings(
+        "tests/a.rs",
+        r#"
+        fn probe() {
+            let mut budget = Duration::from_millis(77);
+            let reset = || budget = Duration::from_secs(60);
+            drop(reset);
+            let receive = |budget: Duration| rx.recv_timeout(budget);
+            rx.recv_timeout(budget);
+        }
+    "#,
+    );
+    assert_eq!(sites["tests/a.rs::probe | recv_timeout 0.077s"], [7]);
 }
 
 #[test]
