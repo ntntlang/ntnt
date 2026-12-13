@@ -4,7 +4,7 @@
 
 `ntnt lint` now flags invalid literal `enable_auth` options, presets and provider configurations at their source. Local-only `[]` remains valid. Computed values still go through the runtime checks (#225).
 
-Run `ntnt intent check examples/session_journey/server.intent --case "Send a message"` to try a cookie-backed session from login through logout. The example captures CSRF fields, checks redirects without following them, then reads a new message back by ID. Each `Journey:` starts a separate local app with its own temporary SQLite path. Use trusted fixtures only; this is not an application sandbox (#226).
+Run `ntnt intent check examples/session_journey/server.intent --case "Send a message"` to try a cookie-backed session from login through logout. The example captures CSRF fields, checks redirects without following them, then reads a new message back by ID. Each `Journey:` starts a separate local app with its own temporary SQLite path. Keep ordinary HTTP tests in a separate file: checks refuse to start an ordinary app from a journey file. Native tests and glossary tables can share the file. Use trusted fixtures only; this is not an application sandbox (#226).
 
 A failing native `ntnt intent check` now reports the scenario line, what failed and a focused rerun command when one name selects the case. JSON exposes `native_failures` and argument arrays. Native CLI reports omit raw call bindings, row values, and arbitrary expected/actual payloads. Rerunning selects a case in your checkout, not a saved environment (#436).
 
