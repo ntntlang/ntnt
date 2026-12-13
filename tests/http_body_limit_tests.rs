@@ -676,7 +676,9 @@ fn exercise_uploads(addr: SocketAddr, root: &std::path::Path) {
     assert_eq!(info["sha256"], hex::encode(Sha256::digest(b"\0\xff123456")));
     assert!(!std::path::Path::new(info["path"].as_str().unwrap()).exists());
     assert!(empty());
-    assert_refused(&post_chunked(addr, "/parts", b"123456789"), 8, None);
+    // The ninth byte triggers 413. Writing the chunk trailer after that
+    // races the server closing the connection on a correct early refusal.
+    assert_refused(&begin_chunk(addr, "/parts", 9), 8, None);
     assert_echoed(&put(addr, "/parts", b"text"), b"text");
     assert_refused(
         &reply(begin_request(addr, "PUT", "/parts", "Content-Length: 5")),
