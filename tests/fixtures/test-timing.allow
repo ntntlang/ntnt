@@ -160,39 +160,6 @@ src/stdlib/postgres/pool_registry.rs::tests::pending_distinct_creation_reserves_
 src/stdlib/postgres/pool_registry.rs::tests::warm_hit_is_not_blocked_by_an_unrelated_factory | recv_timeout 5s
 src/stdlib/postgres/pool_registry.rs::tests::warm_hit_is_not_blocked_by_an_unrelated_factory | recv_timeout 5s
 src/stdlib/postgres/pool_registry.rs::tests::warm_hit_is_not_blocked_by_an_unrelated_factory | recv_timeout 5s
-src/stdlib/process.rs::tests::detached_descendant_cannot_block_autonomous_finalization | deadline 2s
-src/stdlib/process.rs::tests::detached_descendant_cannot_block_autonomous_finalization | elapsed assertion wait_elapsed < Duration :: from_secs (1)
-src/stdlib/process.rs::tests::detached_descendant_cannot_block_autonomous_finalization | sleep Duration :: from_millis (5)
-src/stdlib/process.rs::tests::exit_observer_accepts_a_child_that_exited_before_attaching | sleep Duration :: from_millis (10)
-src/stdlib/process.rs::tests::fixture_large_output | sleep Duration :: from_secs (10)
-src/stdlib/process.rs::tests::fixture_sleep | sleep Duration :: from_secs (10)
-src/stdlib/process.rs::tests::fixture_sleep_short | sleep Duration :: from_millis (100)
-src/stdlib/process.rs::tests::fixture_spawn_descendant | sleep Duration :: from_secs (10)
-src/stdlib/process.rs::tests::fixture_spawn_detached_descendant | deadline 1s
-src/stdlib/process.rs::tests::fixture_spawn_detached_descendant | sleep Duration :: from_millis (5)
-src/stdlib/process.rs::tests::fixture_write_pid_and_sleep | sleep Duration :: from_secs (10)
-src/stdlib/process.rs::tests::lifecycle_output_limit_is_enforced_without_polling | deadline 2s
-src/stdlib/process.rs::tests::lifecycle_output_limit_is_enforced_without_polling | sleep Duration :: from_millis (10)
-src/stdlib/process.rs::tests::lifecycle_signal_after_exit_preserves_result_for_wait | deadline 2s
-src/stdlib/process.rs::tests::lifecycle_signal_after_exit_preserves_result_for_wait | sleep Duration :: from_millis (5)
-src/stdlib/process.rs::tests::lifecycle_signal_during_finalization_is_a_noop | deadline 2s
-src/stdlib/process.rs::tests::lifecycle_signal_during_finalization_is_a_noop | sleep Duration :: from_millis (5)
-src/stdlib/process.rs::tests::lifecycle_terminate_remains_responsive_while_waiting | elapsed assertion started . elapsed () < Duration :: from_secs (1)
-src/stdlib/process.rs::tests::lifecycle_terminate_remains_responsive_while_waiting | sleep Duration :: from_millis (30)
-src/stdlib/process.rs::tests::lifecycle_timeout_is_enforced_without_polling | deadline 2s
-src/stdlib/process.rs::tests::lifecycle_timeout_is_enforced_without_polling | sleep Duration :: from_millis (10)
-src/stdlib/process.rs::tests::observing_exit_preserves_pid_until_group_cleanup | deadline 2s
-src/stdlib/process.rs::tests::observing_exit_preserves_pid_until_group_cleanup | sleep Duration :: from_millis (5)
-src/stdlib/process.rs::tests::run_honors_timeout_and_reaps_child | elapsed assertion started . elapsed () < Duration :: from_secs (2)
-src/stdlib/process.rs::tests::run_timeout_terminates_descendants_that_inherit_capture_pipes | elapsed assertion started . elapsed () < Duration :: from_secs (1)
-src/stdlib/process.rs::tests::runtime_shutdown_interrupts_blocking_run_processes | deadline 2s
-src/stdlib/process.rs::tests::runtime_shutdown_interrupts_blocking_run_processes | elapsed assertion started . elapsed () < Duration :: from_secs (2)
-src/stdlib/process.rs::tests::runtime_shutdown_interrupts_blocking_run_processes | sleep Duration :: from_millis (5)
-src/stdlib/process.rs::tests::windows_capture_cancellation_completes_pending_read | deadline 1s
-src/stdlib/process.rs::tests::windows_capture_cancellation_completes_pending_read | deadline 2s
-src/stdlib/process.rs::tests::windows_capture_cancellation_completes_pending_read | sleep Duration :: from_millis (25)
-src/stdlib/process.rs::tests::windows_capture_cancellation_completes_pending_read | sleep Duration :: from_millis (5)
-src/stdlib/process.rs::tests::windows_capture_cancellation_completes_pending_read | sleep Duration :: from_millis (5)
 src/stdlib/rate_limit.rs::tests::check_timing | elapsed assertion single < 100.0
 src/stdlib/realtime.rs::tests::budget_pressure_evicts_stalled_subscribers_on_any_bus | sleep Duration :: from_millis (STALL_AGE_MS * 2)
 src/stdlib/realtime.rs::tests::eviction_spares_progressing_streams_and_stops_when_enough | sleep Duration :: from_millis (20)
@@ -308,9 +275,6 @@ tests/postgres_pool_lifecycle_tests.rs::Fixture::wait_names | sleep Duration :: 
 tests/postgres_pool_lifecycle_tests.rs::isolated | deadline 45s
 tests/postgres_pool_lifecycle_tests.rs::isolated | sleep Duration :: from_millis (10)
 tests/postgres_pool_lifecycle_tests.rs::postgres_pool_lifecycle_concurrent_admission | recv_timeout 10s
-tests/process_tests.rs::process_fixture_sleep | sleep std :: time :: Duration :: from_secs (10)
-tests/process_tests.rs::process_fixture_wait_for_file | sleep Duration :: from_millis (10)
-tests/process_tests.rs::process_fixture_write_pid_and_sleep | sleep FIXTURE_HANG_GUARD
 tests/realtime_sse_tests.rs::configured_payload_budget_rejects_a_burst_and_is_released_on_disconnect | deadline 5s
 tests/realtime_sse_tests.rs::configured_payload_budget_rejects_a_burst_and_is_released_on_disconnect | sleep Duration :: from_millis (10)
 tests/realtime_sse_tests.rs::configured_stream_and_topic_limits_apply_across_workers_and_release_on_disconnect | deadline 5s

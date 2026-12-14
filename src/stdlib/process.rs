@@ -136,7 +136,11 @@ fn read_pipe_cancellable(
         let error = std::io::Error::last_os_error();
         match error.raw_os_error().map(|code| code as u32) {
             Some(ERROR_BROKEN_PIPE) => return Ok(Some(0)),
-            Some(WAIT_TIMEOUT) if !io_cancel.load(Ordering::Acquire) => continue,
+            Some(WAIT_TIMEOUT) if !io_cancel.load(Ordering::Acquire) => {
+                #[cfg(test)]
+                tests::observe_pending_read(io_cancel);
+                continue;
+            }
             Some(ERROR_OPERATION_ABORTED) if io_cancel.load(Ordering::Acquire) => return Ok(None),
             Some(WAIT_TIMEOUT) => {
                 let cancelled = unsafe { CancelIoEx(handle, &overlapped) };
@@ -351,6 +355,8 @@ impl MacExitObserver {
 }
 
 struct ProcessEntry {
+    #[cfg(test)]
+    clock: Option<Arc<tests::Clock>>,
     child: Mutex<Child>,
     #[cfg(target_os = "macos")]
     exit_observer: MacExitObserver,
@@ -365,6 +371,16 @@ struct ProcessEntry {
     monitor: Mutex<()>,
     terminal_at: Mutex<Option<Instant>>,
     terminal: Mutex<Option<std::result::Result<ProcessSummary, String>>>,
+}
+
+impl ProcessEntry {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.now();
+        }
+        Instant::now()
+    }
 }
 
 #[derive(Clone)]
@@ -884,6 +900,10 @@ fn spawn_prepared(
     options: ProcessOptions,
 ) -> std::result::Result<Arc<ProcessEntry>, String> {
     let started_at = Instant::now();
+    #[cfg(test)]
+    let clock = tests::NEXT_CLOCK.take();
+    #[cfg(test)]
+    let started_at = clock.as_ref().map_or(started_at, |c| c.origin);
     let mut child = command.spawn().map_err(|error| {
         format!(
             "failed to launch process '{}': {error}",
@@ -935,6 +955,8 @@ fn spawn_prepared(
     let timeout = options.timeout;
     let termination_grace = options.termination_grace;
     Ok(Arc::new(ProcessEntry {
+        #[cfg(test)]
+        clock,
         child: Mutex::new(child),
         #[cfg(target_os = "macos")]
         exit_observer,
@@ -1324,7 +1346,7 @@ fn finalize_process(
         stdout,
         stderr,
         timed_out,
-        process.started_at.elapsed(),
+        process.now().duration_since(process.started_at),
     ))
 }
 
@@ -1355,7 +1377,7 @@ fn monitor_process_uncached(
         }
         if process
             .timeout
-            .is_some_and(|timeout| process.started_at.elapsed() >= timeout)
+            .is_some_and(|timeout| process.now().duration_since(process.started_at) >= timeout)
         {
             timed_out = true;
             break stop_and_reap(process)?;
@@ -1363,8 +1385,16 @@ fn monitor_process_uncached(
         if let Some(status) = try_status(process)? {
             break status;
         }
+        #[cfg(test)]
+        if let Some(clock) = &process.clock {
+            clock.pending.store(true, Ordering::Release);
+        }
         if !block {
             return Ok(None);
+        }
+        #[cfg(test)]
+        if let Some(waiting) = tests::ON_WAIT.take() {
+            let _ = waiting.send(());
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -1403,7 +1433,7 @@ fn monitor_process(
             *process
                 .terminal_at
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+                .unwrap_or_else(|error| error.into_inner()) = Some(process.now());
             *process
                 .terminal
                 .lock()
@@ -1414,7 +1444,7 @@ fn monitor_process(
             *process
                 .terminal_at
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+                .unwrap_or_else(|error| error.into_inner()) = Some(process.now());
             *process
                 .terminal
                 .lock()
@@ -1703,7 +1733,7 @@ impl ProcessRuntime {
                 *process
                     .terminal_at
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+                    .unwrap_or_else(|error| error.into_inner()) = Some(process.now());
                 *terminal =
                     Some(status.and_then(|status| finalize_process(&process, status, false)));
             }
@@ -1981,13 +2011,61 @@ pub fn init() -> HashMap<String, Value> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/process_gate.rs"]
+mod process_gate;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::interpreter::Value;
+    use process_gate::{until, wait_exit, Gate, HANG_GUARD};
+    use std::sync::mpsc;
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static RUNTIME_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    thread_local! {
+        pub(super) static NEXT_CLOCK: std::cell::Cell<Option<Arc<Clock>>> = const { std::cell::Cell::new(None) };
+        pub(super) static ON_WAIT: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    // Transfer time with the entry: the autonomous supervisor runs on another
+    // thread. Leave OS exit, pipe draining and termination grace on real time.
+    pub(super) struct Clock {
+        pub(super) origin: Instant,
+        millis: AtomicU64,
+        pub(super) pending: AtomicBool,
+    }
+
+    impl Clock {
+        fn new(ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                origin: Instant::now(),
+                millis: AtomicU64::new(ms),
+                pending: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn now(&self) -> Instant {
+            self.origin + Duration::from_millis(self.millis.load(Ordering::Acquire))
+        }
+
+        fn expire(&self) -> Arc<ProcessEntry> {
+            until("pending before timeout", || {
+                self.pending.load(Ordering::Acquire).then_some(())
+            });
+            let process = only_registered();
+            self.millis.store(20, Ordering::Release);
+            process
+        }
+    }
+
+    fn terminal(process: &ProcessEntry) -> std::result::Result<ProcessSummary, String> {
+        until("autonomous finalization", || {
+            process.terminal.lock().unwrap().clone()
+        })
+    }
 
     // Low-level observer tests intentionally own their child without a runtime.
     fn spawn_process(
@@ -2229,59 +2307,53 @@ mod tests {
     }
 
     #[cfg(windows)]
+    static PENDING_READ: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+    #[cfg(windows)]
+    pub(super) fn observe_pending_read(cancel: &AtomicBool) {
+        let mut pending = PENDING_READ.lock().unwrap();
+        if pending
+            .as_deref()
+            .is_some_and(|flag| std::ptr::eq(flag, cancel))
+        {
+            *pending = None;
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_capture_cancellation_completes_pending_read() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let program = std::env::var_os("COMSPEC").expect("Windows command interpreter path");
-        let arguments = ["/D", "/Q", "/C", "ping -n 6 127.0.0.1 >nul"].map(str::to_string);
+        let gate = Gate::new();
+        // The test harness prints to stdout, so use its quiet stderr pipe.
+        let args = [
+            "--exact",
+            "stdlib::process::tests::fixture_hold",
+            "--ignored",
+            "--nocapture",
+            "--",
+            gate.path(),
+        ]
+        .map(str::to_owned);
         let mut options = ProcessOptions::run_defaults();
-        options.stderr = OutputMode::Null;
-        let process = spawn_process(Path::new(&program), &arguments, options)
-            .expect("spawn pending-read cancellation fixture");
-        let reader_start_deadline = Instant::now() + Duration::from_secs(1);
-        while ACTIVE_OUTPUT_READERS.load(Ordering::Acquire) == 0
-            && Instant::now() < reader_start_deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(ACTIVE_OUTPUT_READERS.load(Ordering::Acquire), 1);
-        std::thread::sleep(Duration::from_millis(25));
-
-        let reader = process
-            .stdout_reader
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .expect("stdout capture reader");
+        options.stdout = OutputMode::Null;
+        let process = spawn_process(&std::env::current_exe().unwrap(), &args, options).unwrap();
+        let live = process_gate::ready(gate.path());
+        let reader = process.stderr_reader.lock().unwrap().take().unwrap();
+        *PENDING_READ.lock().unwrap() = Some(process.io_cancel.clone());
+        until("outstanding overlapped read", || {
+            PENDING_READ.lock().unwrap().is_none().then_some(())
+        });
         process.io_cancel.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !reader.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let completed_before_child_exit = reader.is_finished();
-
-        if !completed_before_child_exit {
-            let mut child = process
-                .child
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let _ = kill_child(&mut child);
-        }
+        until("capture cancellation", || {
+            reader.is_finished().then_some(())
+        });
         let result = reader.join().expect("capture reader must not panic");
-        assert!(
-            completed_before_child_exit,
-            "cancellation must complete the pending read before its buffer is released"
-        );
-        assert!(result.is_ok(), "capture cancellation must be graceful");
-
-        let mut child = process
-            .child
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if completed_before_child_exit {
-            let _ = kill_child(&mut child);
-        }
-        let _ = child.wait();
+        let still_running = try_status(&process).unwrap().is_none();
+        stop_and_reap(&process).unwrap();
+        wait_exit(&live);
+        assert!(still_running, "read finished only because the child exited");
+        assert!(result.unwrap().is_empty());
         assert_eq!(ACTIVE_OUTPUT_READERS.load(Ordering::Acquire), 0);
     }
 
@@ -2301,19 +2373,12 @@ mod tests {
         options.stderr = OutputMode::Null;
         let process =
             spawn_process(&program, &arguments, options).expect("spawn exit-observation fixture");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let child = process
-                .child
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if child_exit_is_pending(&process, &child).expect("observe child exit") {
-                break;
-            }
-            drop(child);
-            assert!(Instant::now() < deadline, "child did not exit in time");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("unreaped child exit", || {
+            let child = process.child.lock().unwrap();
+            child_exit_is_pending(&process, &child)
+                .unwrap()
+                .then_some(())
+        });
 
         let mut child = process
             .child
@@ -2373,44 +2438,66 @@ mod tests {
             .expect("spawn /usr/bin/true");
         // Wait for the event, not for time: the kernel refuses to watch the exited,
         // unreaped child. The guard only stops a hang.
-        let guard = Instant::now() + Duration::from_secs(60);
-        while exit_watch_error(child.id()) != Some(libc::ESRCH) {
-            assert!(Instant::now() < guard, "the child never became a zombie");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        until("zombie rejected by kqueue", || {
+            (exit_watch_error(child.id()) == Some(libc::ESRCH)).then_some(())
+        });
         let observer =
             MacExitObserver::new(&child).expect("an exited, unreaped child is observable");
         assert!(observer.is_exited(&child).expect("observe exit"));
         assert!(child.wait().expect("reap").success());
     }
 
+    fn run_to_timeout(fixture: &'static str) {
+        let gate = Gate::new();
+        let root = gate.path().to_owned();
+        let clock = Clock::new(19);
+        let launch = clock.clone();
+        let runner = std::thread::spawn(move || {
+            let (program, args) = current_test_command(fixture, &[&root]);
+            NEXT_CLOCK.set(Some(launch));
+            let options = HashMap::from([
+                ("timeout_ms".to_string(), Value::Int(20)),
+                ("termination_grace_ms".to_string(), Value::Int(20)),
+            ]);
+            let result = with_process_capability(&program, || {
+                run_from_args(&run_args_with_options(program.clone(), args, options)).unwrap()
+            });
+            let (variant, value) = result_variant(result);
+            assert_eq!(variant, "Ok", "{value:?}");
+            let Value::Map(result) = value else {
+                panic!("expected process result map")
+            };
+            assert!(matches!(result.get("success"), Some(Value::Bool(false))));
+            assert!(matches!(result.get("timed_out"), Some(Value::Bool(true))));
+            assert!(matches!(result.get("duration_ms"), Some(Value::Int(20))));
+        });
+        let live = process_gate::ready(gate.path());
+        let process = clock.expire();
+        until("timeout result", || runner.is_finished().then_some(()));
+        runner.join().unwrap();
+        assert!(process.reaped.load(Ordering::Acquire));
+        // A killed descendant can be a zombie; only a live one holds this lock.
+        wait_exit(&live);
+    }
+
+    fn only_registered() -> Arc<ProcessEntry> {
+        let entries = RUNTIME.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        entries.values().next().unwrap().clone()
+    }
+
     #[test]
     fn run_honors_timeout_and_reaps_child() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, args) = current_test_command("fixture_sleep", &[]);
-        let options = HashMap::from([
-            ("timeout_ms".to_string(), Value::Int(20)),
-            ("termination_grace_ms".to_string(), Value::Int(20)),
-        ]);
-        let started = Instant::now();
-        let result = with_process_capability(&program, || {
-            run_from_args(&run_args_with_options(program.clone(), args, options))
-                .expect("run result")
-        });
-        assert!(started.elapsed() < Duration::from_secs(2));
-        let (variant, value) = result_variant(result);
-        assert_eq!(variant, "Ok");
-        let Value::Map(result) = value else {
-            panic!("expected process result map");
-        };
-        assert!(matches!(result.get("success"), Some(Value::Bool(false))));
-        assert!(matches!(result.get("timed_out"), Some(Value::Bool(true))));
+        RUNTIME.shutdown();
+        run_to_timeout("fixture_hold");
     }
 
     #[test]
     fn run_stops_child_when_captured_output_exceeds_limit() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, args) = current_test_command("fixture_large_output", &[]);
+        let gate = Gate::new();
+        let (program, args) = current_test_command("fixture_large_output", &[gate.path()]);
         let options = HashMap::from([
             ("max_output_bytes".to_string(), Value::Int(64)),
             ("termination_grace_ms".to_string(), Value::Int(20)),
@@ -2525,8 +2612,8 @@ mod tests {
         )
     }
 
-    fn start_supervised_fixture(fixture: &str) -> (String, Value) {
-        let (program, args) = current_test_command(fixture, &[]);
+    fn start_supervised_fixture(fixture: &str, trailing: &[&str]) -> (String, Value) {
+        let (program, args) = current_test_command(fixture, trailing);
         let value = with_process_capability(&program, || {
             start_from_args(&supervised_args(program.clone(), args)).expect("start result")
         });
@@ -2552,22 +2639,11 @@ mod tests {
         options.stderr = OutputMode::Null;
         let (id, process) = spawn_registered(Path::new(&program), &arguments, options)
             .expect("spawn completed-process signal fixture");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let exited = child_has_exited(
-                &process,
-                &mut process
-                    .child
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-            )
-            .expect("observe child exit");
-            if exited {
-                break;
-            }
-            assert!(Instant::now() < deadline, "child did not exit in time");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("exit before signal", || {
+            child_has_exited(&process, &mut process.child.lock().unwrap())
+                .unwrap()
+                .then_some(())
+        });
 
         let signalled = terminate_from_args(&[Value::ProcessHandle(id)]).expect("signal result");
         let (variant, value) = result_variant(signalled);
@@ -2601,14 +2677,7 @@ mod tests {
         options.stderr = OutputMode::Null;
         let (id, process) = spawn_registered(Path::new(&program), &arguments, options)
             .expect("spawn finalization-gap fixture");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let status = loop {
-            if let Some(status) = try_status(&process).expect("observe and reap child") {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "child did not exit in time");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let status = until("reap before finalization", || try_status(&process).unwrap());
         assert!(process.terminal.lock().unwrap().is_none());
 
         let signalled = terminate_from_args(&[Value::ProcessHandle(id)]).expect("signal result");
@@ -2627,7 +2696,9 @@ mod tests {
     #[test]
     fn lifecycle_start_try_wait_and_cached_wait() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, handle) = start_supervised_fixture("fixture_sleep_short");
+        let mut gate = Gate::new();
+        let (program, handle) = start_supervised_fixture("fixture_hold", &[gate.path()]);
+        let _live = process_gate::ready(gate.path());
         assert!(matches!(handle, Value::ProcessHandle(_)));
         let first = with_process_capability(&program, || {
             try_wait_from_args(std::slice::from_ref(&handle)).expect("try_wait result")
@@ -2636,6 +2707,7 @@ mod tests {
         assert_eq!(variant, "Ok");
         assert!(matches!(pending, Value::EnumValue { variant, .. } if variant == "None"));
 
+        gate.release();
         let final_value = with_process_capability(&program, || {
             wait_from_args(std::slice::from_ref(&handle)).expect("wait result")
         });
@@ -2672,13 +2744,18 @@ mod tests {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         RUNTIME.shutdown();
         let mut handles = Vec::new();
-        for _ in 0..(MAX_RETAINED_TERMINAL_PROCESSES + 4) {
-            let (program, handle) = start_supervised_fixture("fixture_nonzero");
+        let clock = Clock::new(0);
+        for index in 0..(MAX_RETAINED_TERMINAL_PROCESSES + 4) {
+            clock.millis.store(index as u64, Ordering::Release);
+            NEXT_CLOCK.set(Some(clock.clone()));
+            let (program, handle) = start_supervised_fixture("fixture_nonzero", &[]);
             let waited = with_process_capability(&program, || {
                 wait_from_args(std::slice::from_ref(&handle)).expect("wait result")
             });
             let (variant, value) = result_variant(waited);
             assert_eq!(variant, "Ok", "unexpected process result: {value}");
+            let process = registered_process(&handle).unwrap().unwrap();
+            assert_eq!(*process.terminal_at.lock().unwrap(), Some(clock.now()));
             handles.push(handle);
         }
 
@@ -2718,7 +2795,9 @@ mod tests {
     #[test]
     fn lifecycle_terminate_and_kill_active_processes() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, terminate_handle) = start_supervised_fixture("fixture_sleep");
+        let gate = Gate::new();
+        let (program, terminate_handle) = start_supervised_fixture("fixture_hold", &[gate.path()]);
+        let _live = process_gate::ready(gate.path());
         let terminated = with_process_capability(&program, || {
             terminate_from_args(std::slice::from_ref(&terminate_handle)).unwrap()
         });
@@ -2735,7 +2814,9 @@ mod tests {
             matches!(result_variant(terminated_again), (variant, Value::Bool(false)) if variant == "Ok")
         );
 
-        let (_, kill_handle) = start_supervised_fixture("fixture_sleep");
+        let kill_gate = Gate::new();
+        let (_, kill_handle) = start_supervised_fixture("fixture_hold", &[kill_gate.path()]);
+        let _kill_live = process_gate::ready(kill_gate.path());
         let killed = with_process_capability(&program, || {
             kill_from_args(std::slice::from_ref(&kill_handle)).unwrap()
         });
@@ -2747,7 +2828,6 @@ mod tests {
 
     #[test]
     fn shutdown_during_launch_reaps_the_not_yet_registered_child() {
-        const HANG_GUARD: Duration = Duration::from_secs(60);
         let runtime = ProcessRuntime::new();
         let executable = std::env::current_exe().unwrap();
         let args = [
@@ -2806,8 +2886,13 @@ mod tests {
     #[test]
     fn lifecycle_runtime_shutdown_reaps_children() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, handle) = start_supervised_fixture("fixture_sleep");
+        let gate = Gate::new();
+        let (program, handle) = start_supervised_fixture("fixture_hold", &[gate.path()]);
+        let live = process_gate::ready(gate.path());
+        let process = registered_process(&handle).unwrap().unwrap();
         RUNTIME.shutdown();
+        assert!(process.reaped.load(Ordering::Acquire));
+        wait_exit(&live);
         let waited = with_process_capability(&program, || {
             wait_from_args(std::slice::from_ref(&handle)).unwrap()
         });
@@ -2819,27 +2904,40 @@ mod tests {
     #[test]
     fn lifecycle_terminate_remains_responsive_while_waiting() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, handle) = start_supervised_fixture("fixture_sleep");
+        let gate = Gate::new();
+        let (_, handle) = start_supervised_fixture("fixture_hold", &[gate.path()]);
+        let live = process_gate::ready(gate.path());
         let Value::ProcessHandle(id) = handle else {
-            panic!("expected process handle");
+            panic!("expected handle")
         };
         let process = RUNTIME.get(id).unwrap();
-        let waiter = std::thread::spawn(move || monitor_process(&process, true));
-        std::thread::sleep(Duration::from_millis(30));
-        let started = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ON_WAIT.set(Some(tx));
+            monitor_process(&process, true)
+        });
+        rx.recv_timeout(HANG_GUARD).expect("monitor never blocked");
         let terminated = terminate_from_args(&[Value::ProcessHandle(id)]).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+
         assert!(
             matches!(result_variant(terminated), (variant, Value::Bool(true)) if variant == "Ok")
         );
-        let waited = waiter.join().unwrap().expect("wait result");
-        assert!(waited.is_some());
+        until("wait after termination", || {
+            waiter.is_finished().then_some(())
+        });
+        let result = waiter.join().unwrap().unwrap().unwrap();
+        assert!(!result.success && !result.timed_out);
+        wait_exit(&live);
     }
 
     #[test]
     fn lifecycle_timeout_is_enforced_without_polling() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, args) = current_test_command("fixture_sleep", &[]);
+        let gate = Gate::new();
+        RUNTIME.shutdown();
+        let clock = Clock::new(19);
+        NEXT_CLOCK.set(Some(clock.clone()));
+        let (program, args) = current_test_command("fixture_hold", &[gate.path()]);
         let options = HashMap::from([
             ("timeout_ms".to_string(), Value::Int(20)),
             ("termination_grace_ms".to_string(), Value::Int(20)),
@@ -2855,27 +2953,22 @@ mod tests {
         };
 
         let process = RUNTIME.get(id).expect("registered process");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let terminal = loop {
-            let terminal = process.terminal.lock().unwrap().clone();
-            if terminal.is_some() || Instant::now() >= deadline {
-                break terminal;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(
-            terminal.is_some(),
-            "timeout must be enforced without wait/try_wait"
-        );
-        let summary = terminal.unwrap().expect("timeout result");
+        let live = process_gate::ready(gate.path());
+        let timed = clock.expire();
+        assert!(Arc::ptr_eq(&process, &timed));
+        let summary = terminal(&process).expect("timeout result");
+        assert!(process.reaped.load(Ordering::Acquire));
+        wait_exit(&live);
         assert!(summary.timed_out);
+        assert_eq!(summary.duration_ms, 20);
         RUNTIME.shutdown();
     }
 
     #[test]
     fn lifecycle_output_limit_is_enforced_without_polling() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, args) = current_test_command("fixture_large_output", &[]);
+        let gate = Gate::new();
+        let (program, args) = current_test_command("fixture_large_output", &[gate.path()]);
         let options = HashMap::from([
             (
                 "stdout".to_string(),
@@ -2898,19 +2991,8 @@ mod tests {
         };
 
         let process = RUNTIME.get(id).expect("registered process");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let terminal = loop {
-            let terminal = process.terminal.lock().unwrap().clone();
-            if terminal.is_some() || Instant::now() >= deadline {
-                break terminal;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(
-            terminal.is_some(),
-            "output limits must be enforced without polling"
-        );
-        let result = terminal.unwrap();
+        let result = terminal(&process);
+        assert!(process.reaped.load(Ordering::Acquire));
         match result {
             Err(error) => assert!(error.contains("stdout exceeded max_output_bytes")),
             Ok(_) => panic!("output overflow must fail"),
@@ -2922,158 +3004,70 @@ mod tests {
     #[test]
     fn run_timeout_terminates_descendants_that_inherit_capture_pipes() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (program, args) = current_test_command("fixture_spawn_descendant", &[]);
-        let options = HashMap::from([
-            ("timeout_ms".to_string(), Value::Int(20)),
-            ("termination_grace_ms".to_string(), Value::Int(20)),
-        ]);
-        let started = Instant::now();
-        let result = with_process_capability(&program, || {
-            run_from_args(&run_args_with_options(program.clone(), args, options))
-                .expect("run result")
-        });
-
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "descendant-held pipes must not defeat the timeout"
-        );
-        let (variant, value) = result_variant(result);
-        assert_eq!(
-            variant, "Ok",
-            "timed-out run must return a result: {value:?}"
-        );
-        let Value::Map(result) = value else {
-            panic!("expected process result map");
-        };
-        assert!(matches!(result.get("timed_out"), Some(Value::Bool(true))));
+        RUNTIME.shutdown();
+        run_to_timeout("fixture_spawn_descendant");
     }
 
     #[cfg(unix)]
     #[test]
     fn detached_descendant_cannot_block_autonomous_finalization() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let marker =
-            std::env::temp_dir().join(format!("ntnt-process-detached-{}", std::process::id()));
-        std::fs::remove_file(&marker).ok();
-        let marker_text = marker.to_string_lossy().into_owned();
-        let (program, args) =
-            current_test_command("fixture_spawn_detached_descendant", &[&marker_text]);
-        let options = HashMap::from([
-            (
-                "stdout".to_string(),
-                Value::Map(HashMap::from([(
-                    "mode".to_string(),
-                    Value::String("capture".to_string()),
-                )])),
-            ),
-            (
-                "stderr".to_string(),
-                Value::Map(HashMap::from([(
-                    "mode".to_string(),
-                    Value::String("capture".to_string()),
-                )])),
-            ),
-        ]);
-
-        let started = with_process_capability(&program, || {
-            start_from_args(&run_args_with_options(program.clone(), args, options))
-                .expect("start result")
-        });
-        let (variant, handle) = result_variant(started);
-        assert_eq!(variant, "Ok");
-        let Value::ProcessHandle(id) = handle else {
-            panic!("expected process handle");
-        };
-        let process = RUNTIME.get(id).expect("registered process");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let terminal = loop {
-            if let Some(terminal) = process
-                .terminal
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
-            {
-                break Some(terminal);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-
-        let detached_pid: libc::pid_t = std::fs::read_to_string(&marker)
-            .expect("detached fixture wrote pid")
-            .parse()
-            .expect("valid detached fixture pid");
-        unsafe {
-            libc::kill(-detached_pid, libc::SIGKILL);
-        }
-        std::fs::remove_file(marker).ok();
-
-        let wait_started = Instant::now();
-        let waited = wait_from_args(&[Value::ProcessHandle(id)]).expect("wait result");
-        let wait_elapsed = wait_started.elapsed();
-        RUNTIME.shutdown();
-
-        let terminal = terminal.expect("autonomous finalization must be bounded");
-        let error = match terminal {
-            Err(error) => error,
-            Ok(_) => panic!("detached captured pipe must fail clearly"),
+        let mut gate = Gate::new();
+        let (_, handle) =
+            start_supervised_fixture("fixture_spawn_detached_descendant", &[gate.path()]);
+        let process = registered_process(&handle).unwrap().unwrap();
+        let live = process_gate::ready(gate.path());
+        let Err(error) = terminal(&process) else {
+            panic!("detached pipe must fail clearly")
         };
         assert!(
             error.contains("remained open after the child exited"),
-            "unexpected process error: {error}"
+            "{error}"
         );
-        assert!(wait_elapsed < Duration::from_secs(1));
-        assert_eq!(result_variant(waited).0, "Err");
+        // Keep the writer alive across the repeated wait: EOF cannot rescue it.
+        let waited = wait_from_args(&[handle]).expect("wait result");
+        let (variant, cached) = result_variant(waited);
+        assert_eq!(variant, "Err");
+        assert!(matches!(cached, Value::String(message) if message == error));
         assert_eq!(ACTIVE_OUTPUT_READERS.load(Ordering::Acquire), 0);
+        assert!(matches!(
+            live.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        gate.release();
+        wait_exit(&live);
+        RUNTIME.shutdown();
     }
 
     #[test]
     fn runtime_shutdown_interrupts_blocking_run_processes() {
         let _runtime_guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         RUNTIME.shutdown();
-        let runner = std::thread::spawn(|| {
-            let (program, args) = current_test_command("fixture_sleep", &[]);
-            let options = HashMap::from([
-                ("timeout_ms".to_string(), Value::Int(5_000)),
-                ("termination_grace_ms".to_string(), Value::Int(20)),
-            ]);
-            let result = with_process_capability(&program, || {
-                run_from_args(&run_args_with_options(program.clone(), args, options))
-                    .expect("run result")
+        let gate = Gate::new();
+        let root = gate.path().to_owned();
+        let (tx, rx) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            ON_WAIT.set(Some(tx));
+            let (program, args) = current_test_command("fixture_hold", &[&root]);
+            let value = with_process_capability(&program, || {
+                run_from_args(&run_args(program.clone(), args)).unwrap()
             });
-            let (variant, value) = result_variant(result);
+            let (variant, value) = result_variant(value);
             assert_eq!(variant, "Ok");
             let Value::Map(result) = value else {
-                panic!("expected process result map");
+                panic!("expected process result map")
             };
-            matches!(result.get("success"), Some(Value::Bool(false)))
+            assert!(matches!(result.get("success"), Some(Value::Bool(false))));
+            assert!(matches!(result.get("timed_out"), Some(Value::Bool(false))));
         });
-
-        let registration_deadline = Instant::now() + Duration::from_secs(2);
-        while RUNTIME
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty()
-            && Instant::now() < registration_deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            !RUNTIME
-                .entries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .is_empty(),
-            "blocking run() processes must be registered for runtime shutdown"
-        );
-
-        let started = Instant::now();
+        rx.recv_timeout(HANG_GUARD).expect("run never blocked");
+        let live = process_gate::ready(gate.path());
+        let process = only_registered();
         RUNTIME.shutdown();
-        assert!(runner.join().expect("run thread"));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        until("interrupted run", || runner.is_finished().then_some(()));
+        runner.join().unwrap();
+        assert!(process.reaped.load(Ordering::Acquire));
+        wait_exit(&live);
     }
 
     #[test]
@@ -3093,33 +3087,36 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn fixture_sleep() {
-        std::thread::sleep(Duration::from_secs(10));
-    }
-
-    #[test]
-    #[ignore]
-    fn fixture_sleep_short() {
-        std::thread::sleep(Duration::from_millis(100));
+    fn fixture_hold() {
+        process_gate::hold(Path::new(&std::env::args_os().next_back().unwrap()));
     }
 
     #[test]
     #[ignore]
     fn fixture_large_output() {
         println!("{}", "x".repeat(32 * 1024));
-        std::thread::sleep(Duration::from_secs(10));
+        fixture_hold();
+    }
+
+    #[cfg(unix)]
+    fn descendant() -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "stdlib::process::tests::fixture_hold",
+            "--ignored",
+            "--nocapture",
+            "--",
+        ]);
+        command.arg(std::env::args_os().next_back().unwrap());
+        command
     }
 
     #[cfg(unix)]
     #[test]
     #[ignore]
     fn fixture_spawn_descendant() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 2"])
-            .spawn()
-            .expect("spawn descendant fixture");
-        std::thread::sleep(Duration::from_secs(10));
-        let _ = child.wait();
+        descendant().spawn().unwrap().wait().unwrap();
     }
 
     #[cfg(unix)]
@@ -3127,21 +3124,7 @@ mod tests {
     #[ignore]
     fn fixture_spawn_detached_descendant() {
         use std::os::unix::process::CommandExt;
-
-        let marker = std::env::args()
-            .skip_while(|argument| argument != "--")
-            .nth(1)
-            .expect("pid marker argument");
-        let executable = std::env::current_exe().unwrap();
-        let mut command = std::process::Command::new(executable);
-        command.args([
-            "--exact",
-            "stdlib::process::tests::fixture_write_pid_and_sleep",
-            "--ignored",
-            "--nocapture",
-            "--",
-            &marker,
-        ]);
+        let mut command = descendant();
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -3150,29 +3133,10 @@ mod tests {
                 Ok(())
             });
         }
-        // Deliberately never waited on: the parent test checks that cleanup
-        // reaches a descendant that left this process group.
+        // Exit with the writer still alive. Its lifetime belongs to the outer gate.
         #[allow(clippy::zombie_processes)]
-        let _detached = command.spawn().expect("spawn detached descendant fixture");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !Path::new(&marker).is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            Path::new(&marker).is_file(),
-            "detached fixture did not start"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn fixture_write_pid_and_sleep() {
-        let marker = std::env::args()
-            .skip_while(|argument| argument != "--")
-            .nth(1)
-            .expect("pid marker argument");
-        std::fs::write(marker, std::process::id().to_string()).unwrap();
-        std::thread::sleep(Duration::from_secs(10));
+        let _detached = command.spawn().unwrap();
+        process_gate::ready(Path::new(&std::env::args_os().next_back().unwrap()));
     }
 
     #[test]
