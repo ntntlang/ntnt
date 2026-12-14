@@ -345,18 +345,6 @@ tests/tcp_listener_tests.rs::stalled_reader_write_timeout_closes_stream_with_pre
 tests/tcp_listener_tests.rs::stalled_reader_write_timeout_closes_stream_with_prefix_count | deadline 3s
 tests/tcp_listener_tests.rs::tcp_bytes_eof_timeout_alias_and_independent_progress | connect_timeout 2s
 tests/tcp_listener_tests.rs::tcp_bytes_eof_timeout_alias_and_independent_progress | set_read_timeout 2s
-tests/websocket_refusal_framing_tests.rs::admission_refusal_has_fixed_length_without_changing_successful_upgrades | timeout 5s
-tests/websocket_refusal_framing_tests.rs::admission_refusal_has_fixed_length_without_changing_successful_upgrades | timeout 5s
-tests/websocket_refusal_framing_tests.rs::admission_refusal_has_fixed_length_without_changing_successful_upgrades | timeout 5s
-tests/websocket_refusal_framing_tests.rs::ordinary_http_responses_still_negotiate_gzip | timeout 5s
-tests/websocket_refusal_framing_tests.rs::refusal | timeout 5s
-tests/websocket_shutdown_tests.rs::shutdown_closes_open_sockets_with_going_away_and_refuses_new_ones | deadline 5s
-tests/websocket_shutdown_tests.rs::shutdown_closes_open_sockets_with_going_away_and_refuses_new_ones | sleep Duration :: from_millis (20)
-tests/websocket_shutdown_tests.rs::shutdown_closes_open_sockets_with_going_away_and_refuses_new_ones | timeout 5s
-tests/websocket_transport_tests.rs::open_count_is | deadline 5s
-tests/websocket_transport_tests.rs::open_count_is | sleep Duration :: from_millis (20)
-tests/websocket_transport_tests.rs::oversized_single_frame_ends_the_connection | timeout 5s
-tests/websocket_transport_tests.rs::server_pings_and_drops_a_peer_that_never_answers | timeout 5s
 tests/worker_startup_tests.rs::isolated | deadline 20s
 tests/worker_startup_tests.rs::isolated | sleep Duration :: from_millis (20)
 tests/worker_startup_tests.rs::scenario | deadline 3s

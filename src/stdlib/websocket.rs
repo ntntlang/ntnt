@@ -1674,6 +1674,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn pong_deadline_starts_at_the_first_unanswered_ping() {
+        let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
+        let tick = Duration::from_millis(1);
+        let timings = Timings {
+            ping_interval: Duration::from_millis(200),
+            pong_timeout: Duration::from_millis(300),
+            ..Timings::default()
+        };
+        for timely in [false, true] {
+            let (input, incoming) = mpsc::unbounded_channel();
+            let (outgoing, mut output) = mpsc::unbounded_channel();
+            let (permit, shutdown, max_event) =
+                crate::stdlib::realtime::admit_connection().unwrap();
+            let mut owner = Box::pin(run(
+                FakeSocket { incoming, outgoing },
+                WsSpec::echo(OriginPolicy::default()).with_timings(timings),
+                permit,
+                OwnerGuard::new(),
+                shutdown,
+                effective_max_message(max_event),
+            ));
+            assert!(owner.as_mut().now_or_never().is_none());
+            tokio::time::advance(timings.ping_interval - tick).await;
+            assert!(owner.as_mut().now_or_never().is_none());
+            assert!(matches!(
+                output.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            tokio::time::advance(tick).await;
+            assert!(owner.as_mut().now_or_never().is_none());
+            assert_eq!(output.try_recv().unwrap(), Message::Ping(vec![]));
+            tokio::time::advance(timings.ping_interval).await;
+            assert!(owner.as_mut().now_or_never().is_none());
+            assert_eq!(output.try_recv().unwrap(), Message::Ping(vec![]));
+            tokio::time::advance(timings.pong_timeout - timings.ping_interval - tick).await;
+            if timely {
+                input.send(Message::Pong(vec![])).unwrap();
+            }
+            assert!(owner.as_mut().now_or_never().is_none());
+            tokio::time::advance(tick).await;
+            // Expiry wins over an input that first becomes readable at the deadline.
+            if !timely {
+                input.send(Message::Pong(vec![])).unwrap();
+            }
+            assert_eq!(owner.as_mut().now_or_never().is_some(), !timely);
+            if timely {
+                input.send(Message::Text("alive".into())).unwrap();
+                assert!(owner.as_mut().now_or_never().is_none());
+                assert_eq!(output.try_recv().unwrap(), Message::Text("alive".into()));
+                drop(input);
+                assert!(owner.as_mut().now_or_never().is_some());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn lifetime_expires_at_the_configured_tick() {
         let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
         let (input, incoming) = mpsc::unbounded_channel();
