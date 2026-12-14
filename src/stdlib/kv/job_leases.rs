@@ -839,6 +839,8 @@ fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) 
             };
             let result: Result<T> = (|| {
                 let clock = guard.clock;
+                #[cfg(test)]
+                tests::observe_begin(&guard.conn);
                 let tx = guard
                     .conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1792,6 +1794,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         concurrency(dir.path().join("leases.db").to_str().unwrap());
     }
+    tokio::task_local! {
+        static BEGIN_TIMEOUT: std::cell::Cell<Option<i64>>;
+    }
+
+    fn busy_timeout(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    // A blocked BEGIN never reaches the transaction callback. Observe the
+    // setting under the store lock just before SQLite tries to take the writer.
+    pub(super) fn observe_begin(conn: &Connection) {
+        let _ = BEGIN_TIMEOUT.try_with(|sample| sample.set(Some(busy_timeout(conn))));
+    }
+
+    fn check_begin<T>(run: impl FnOnce() -> T) -> T {
+        BEGIN_TIMEOUT.sync_scope(std::cell::Cell::new(None), || {
+            let result = run();
+            assert_eq!(
+                BEGIN_TIMEOUT.with(|sample| sample.get()),
+                Some(0),
+                "busy timeout at BEGIN IMMEDIATE"
+            );
+            result
+        })
+    }
+
     #[test]
     fn sqlite_contention_is_bounded_and_timeout_restored() {
         let dir = tempfile::tempdir().unwrap();
@@ -1839,21 +1868,10 @@ mod tests {
             .pragma_update(None, "busy_timeout", prior)
             .unwrap();
         drop(guard);
-        let timeout = || {
-            shared
-                .lock()
-                .unwrap()
-                .conn
-                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
-                .unwrap()
-        };
-        let effective = retry_test_contention(HANG_GUARD, || {
-            transaction(&handle, |store| {
-                store
-                    .sql
-                    .unwrap()
-                    .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
-                    .map_err(err)
+        let timeout = || busy_timeout(&shared.lock().unwrap().conn);
+        let effective = check_begin(|| {
+            retry_test_contention(HANG_GUARD, || {
+                transaction(&handle, |store| Ok(busy_timeout(store.sql.unwrap())))
             })
         })
         .unwrap();
@@ -1861,32 +1879,30 @@ mod tests {
         assert_eq!(timeout(), prior);
         let other = Connection::open(path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        for action in ["renew", "recover"] {
-            let limit = std::time::Instant::now() + HANG_GUARD;
-            loop {
-                let result = if action == "renew" {
-                    renew(&handle, &id, &claim.token, 60_000).map(|_| ())
-                } else {
-                    recover(&handle, 1).map(|_| ())
-                };
-                if result
-                    .as_ref()
-                    .is_err_and(|e| conditional::contention_label(e) == Some("local_busy"))
-                {
-                    assert!(std::time::Instant::now() < limit, "store stayed locked");
-                    std::thread::yield_now();
-                    continue;
+        let renew_claim = || renew(&handle, &id, &claim.token, 60_000);
+        let blocked = |attempt: &dyn Fn() -> Result<()>| {
+            check_begin(|| {
+                let limit = std::time::Instant::now() + HANG_GUARD;
+                loop {
+                    let result = attempt();
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| conditional::contention_label(e) == Some("local_busy"))
+                    {
+                        assert!(std::time::Instant::now() < limit, "store stayed locked");
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    expect(result, "busy");
+                    break;
                 }
-                expect(result, "busy");
-                assert_eq!(timeout(), prior);
-                break;
-            }
-        }
+            });
+            assert_eq!(timeout(), prior);
+        };
+        blocked(&|| renew_claim().map(|_| ()));
+        blocked(&|| recover(&handle, 1).map(|_| ()));
         other.execute_batch("ROLLBACK").unwrap();
-        assert!(
-            retry_test_contention(HANG_GUARD, || renew(&handle, &id, &claim.token, 60_000))
-                .unwrap()
-        );
+        assert!(check_begin(|| retry_test_contention(HANG_GUARD, renew_claim)).unwrap());
         assert_eq!(timeout(), prior);
     }
     // Intercept the real commit after the reads and TIME sample. Forward
