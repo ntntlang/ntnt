@@ -1674,6 +1674,122 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn lifetime_expires_at_the_configured_tick() {
+        let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
+        let (input, incoming) = mpsc::unbounded_channel();
+        let (outgoing, mut output) = mpsc::unbounded_channel();
+        let (permit, shutdown, max_event) = crate::stdlib::realtime::admit_connection().unwrap();
+        let limit = Duration::from_millis(1200);
+        let tick = Duration::from_millis(1);
+        let mut owner = Box::pin(run(
+            FakeSocket { incoming, outgoing },
+            WsSpec::echo(OriginPolicy::default()).with_lifetime(limit),
+            permit,
+            OwnerGuard::new(),
+            shutdown,
+            effective_max_message(max_event),
+        ));
+        assert!(owner.as_mut().now_or_never().is_none());
+        tokio::time::advance(limit - tick).await;
+        input.send(Message::Text("live".into())).unwrap();
+        assert!(owner.as_mut().now_or_never().is_none());
+        assert_eq!(output.try_recv().unwrap(), Message::Text("live".into()));
+        tokio::time::advance(tick).await;
+        assert!(owner.as_mut().now_or_never().is_none());
+        assert!(matches!(output.try_recv().unwrap(), Message::Close(Some(f))
+            if f.code == 1001 && f.reason == "connection lifetime reached"));
+        drop(input);
+        owner.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn socket_that_falls_behind_the_broadcast_is_closed_with_1013() {
+        use crate::stdlib::realtime::{admit_connection, broadcast_value, publish_value};
+        use crate::system_fixture::HANG_GUARD;
+        use axum::extract::ws::WebSocketUpgrade;
+        use tokio_tungstenite::tungstenite::{
+            protocol::frame::coding::CloseCode, Message as Frame,
+        };
+        let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
+        let value = broadcast_value(&[
+            Value::String("ws-lag-test".into()),
+            Value::Map(HashMap::from([("capacity".into(), Value::Int(4))])),
+        ])
+        .unwrap();
+        let Value::Broadcast(bus) = &value else {
+            panic!("expected bus")
+        };
+        let spec = WsSpec::echo(OriginPolicy::default()).with_source(bus.clone());
+        let resume = Arc::new(Notify::new());
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback({
+            let resume = resume.clone();
+            move |uri: axum::http::Uri, upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |socket| async move {
+                    let (permit, shutdown, max_event) = admit_connection().unwrap();
+                    let mut owner = Box::pin(run(
+                        socket,
+                        spec,
+                        permit,
+                        OwnerGuard::new(),
+                        shutdown,
+                        effective_max_message(max_event),
+                    ));
+                    // One poll installs the subscription. Withhold further polls
+                    // from only this owner, not the client or the network stack.
+                    assert!(owner.as_mut().now_or_never().is_none());
+                    events.send(uri.path().to_owned()).unwrap();
+                    if uri.path() == "/slow" {
+                        resume.notified().await;
+                    }
+                    owner.await;
+                    events.send("done".into()).unwrap();
+                })
+            }
+        });
+        // Freeze ping/pong and write timers while the network delivers real
+        // frames. Blocking work prevents Tokio's idle auto-advance.
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = tokio::task::spawn_blocking(move || wait.recv_timeout(HANG_GUARD));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let exercise = async {
+            let connect =
+                |path: &str| tokio_tungstenite::connect_async(format!("ws://{addr}{path}"));
+            let (mut healthy, _) = connect("/healthy").await.unwrap();
+            assert_eq!(seen.recv().await.unwrap(), "/healthy");
+            let (mut slow, _) = connect("/slow").await.unwrap();
+            assert_eq!(seen.recv().await.unwrap(), "/slow");
+            for n in 1..=5 {
+                publish_value(&[value.clone(), Value::Int(n)]).unwrap();
+                assert_eq!(
+                    healthy.next().await.unwrap().unwrap(),
+                    Frame::Text(n.to_string())
+                );
+            }
+            resume.notify_one();
+            let frame = slow.next().await.unwrap().unwrap();
+            assert!(
+                matches!(frame, Frame::Close(Some(ref f)) if f.code == CloseCode::Again && f.reason == "fell behind the broadcast"),
+                "{frame:?}"
+            );
+            futures_util::SinkExt::flush(&mut slow).await.unwrap();
+            healthy.close(None).await.unwrap();
+            drop((slow, healthy));
+            for _ in 0..2 {
+                assert_eq!(seen.recv().await.unwrap(), "done");
+            }
+        };
+        tokio::select! {
+            _ = watchdog => panic!("broadcast fixture stalled"),
+            () = exercise => drop(done),
+        }
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn client_input_is_served_before_a_ready_broadcast_backlog() {
         // A broadcast backlog and a client message become ready together. The
         // owner must read the client first (the same branch reads pongs), so
