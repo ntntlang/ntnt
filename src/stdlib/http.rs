@@ -2551,8 +2551,7 @@ mod tests {
 
     // Only acceptance is asynchronous. Use the same blocking reader for raw,
     // redirect and TLS fixtures, including platforms that inherit O_NONBLOCK.
-    fn blocking_stream(stream: tokio::net::TcpStream) -> TcpStream {
-        let stream = stream.into_std().unwrap();
+    fn blocking_stream(stream: TcpStream) -> TcpStream {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
         stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
@@ -2567,7 +2566,7 @@ mod tests {
                 .await
                 .expect("HTTP request never arrived")
                 .unwrap();
-            blocking_stream(stream)
+            blocking_stream(stream.into_std().unwrap())
         })
     }
 
@@ -3382,7 +3381,9 @@ mod tests {
     #[test]
     fn chain_fixture_reads_delayed_request_on_nonblocking_accepted_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut client =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), HANG_GUARD).unwrap();
+        client.set_write_timeout(Some(HANG_GUARD)).unwrap();
         // Tokio hands back a nonblocking socket on every platform. Inspect its
         // normalized mode before the client can put any bytes on the wire.
         let mut server = accept_one(listener);
@@ -3406,6 +3407,53 @@ mod tests {
             let mut input = partial.as_bytes().chain(Timeout(kind));
             assert_eq!(read_fixture_request(&mut input), partial);
         }
+    }
+
+    fn serve_connections(
+        listener: TcpListener,
+        mut done: tokio::sync::oneshot::Receiver<()>,
+        mut serve: impl FnMut(TcpStream),
+    ) {
+        fixture_runtime().block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let (stream, _) = tokio::select! {
+                    connection = listener.accept() => connection.unwrap(),
+                    _ = &mut done => break,
+                };
+                serve(blocking_stream(stream.into_std().unwrap()));
+            }
+            // Shutdown may be ready before the reactor reports a connection
+            // already in the kernel queue. Check the nonblocking socket itself
+            // before a test can conclude that a redirect target was untouched.
+            let listener = listener.into_std().unwrap();
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => serve(blocking_stream(stream)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("drain queued HTTP requests: {e}"),
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn shutdown_counts_a_request_queued_before_listener_registration() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), HANG_GUARD).unwrap();
+        client.set_write_timeout(Some(HANG_GUARD)).unwrap();
+        let request = "GET /queued HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.write_all(request.as_bytes()).unwrap();
+        let (stop, done) = tokio::sync::oneshot::channel();
+        stop.send(()).unwrap();
+        let mut received = Vec::new();
+        serve_connections(listener, done, |mut stream| {
+            received.push(read_fixture_request(&mut stream));
+        });
+        assert_eq!(received, [request]);
     }
 
     struct ChainFixture {
@@ -3483,43 +3531,33 @@ mod tests {
             };
             let requests = Arc::new(Mutex::new(Vec::new()));
             let captured = requests.clone();
-            let (stop, mut done) = tokio::sync::oneshot::channel();
+            let (stop, done) = tokio::sync::oneshot::channel();
             let server = thread::spawn(move || {
-                fixture_runtime().block_on(async move {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    loop {
-                        // Drain already queued requests before reporting the final hit count.
-                        let accepted = tokio::select! {
-                            biased;
-                            connection = listener.accept() => connection.unwrap(),
-                            _ = &mut done => break,
-                        };
-                        let mut stream = blocking_stream(accepted.0);
-                        let mut tls_stream = tls.as_ref().map(|config| {
-                            rustls::StreamOwned::new(
-                                rustls::ServerConnection::new(config.clone()).unwrap(),
-                                stream.try_clone().unwrap(),
-                            )
-                        });
-                        let request = match tls_stream.as_mut() {
-                            Some(stream) => read_fixture_request(stream),
-                            None => read_fixture_request(&mut stream),
-                        };
-                        if request.is_empty() {
-                            continue;
+                serve_connections(listener, done, |mut stream| {
+                    let mut tls_stream = tls.as_ref().map(|config| {
+                        rustls::StreamOwned::new(
+                            rustls::ServerConnection::new(config.clone()).unwrap(),
+                            stream.try_clone().unwrap(),
+                        )
+                    });
+                    let request = match tls_stream.as_mut() {
+                        Some(stream) => read_fixture_request(stream),
+                        None => read_fixture_request(&mut stream),
+                    };
+                    if request.is_empty() {
+                        return;
+                    }
+                    let mut requests = captured.lock().unwrap();
+                    let n = requests.len();
+                    requests.push(request.clone());
+                    drop(requests);
+                    let response = respond(n, &request);
+                    match tls_stream.as_mut() {
+                        Some(stream) => {
+                            let _ = stream.write_all(response.as_bytes());
                         }
-                        let mut requests = captured.lock().unwrap();
-                        let n = requests.len();
-                        requests.push(request.clone());
-                        drop(requests);
-                        let response = respond(n, &request);
-                        match tls_stream.as_mut() {
-                            Some(stream) => {
-                                let _ = stream.write_all(response.as_bytes());
-                            }
-                            None => {
-                                let _ = stream.write_all(response.as_bytes());
-                            }
+                        None => {
+                            let _ = stream.write_all(response.as_bytes());
                         }
                     }
                 });
