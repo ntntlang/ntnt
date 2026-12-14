@@ -1,7 +1,7 @@
 //! Durable job ownership. Ready removal, primary state, lease and due index
 //! share one transaction; expiry never makes executing work replayable.
 use super::*;
-use conditional::Snapshot;
+use conditional::{wait, wait_now, Snapshot};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,7 @@ const DUE_PREFIX: &str = "jobs:lease_due:";
 pub(super) const READY: &str = "jobs:ready";
 const READY_INITIALIZED: &str = "jobs:ready:initialized";
 const READY_MIGRATION_LOCK: &str = "jobs:ready:migration_lock";
-const READY_MIGRATION_LOCK_MS: usize = 5_000;
+const READY_MIGRATION_TTL: Duration = Duration::from_secs(5);
 const READY_SENTINEL: &str = "__ntnt_ready_index__";
 /// Ready-index members read per claim attempt, and how many all-stale
 /// windows one claim may prune before giving up (bounds work per claim).
@@ -90,10 +90,14 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
         return Ok(());
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ttl = READY_MIGRATION_TTL;
+    #[cfg(test)]
+    let ttl = conditional::timing::external_limit(ttl);
+    let lock_ms = ttl.as_millis() as u64;
+    let deadline = wait_now() + Duration::from_secs(30);
     let token = uuid::Uuid::new_v4().to_string();
     'acquire: loop {
-        if std::time::Instant::now() >= deadline {
+        if wait_now() >= deadline {
             return Err(redis::RedisError::from((
                 redis::ErrorKind::ResponseError,
                 "READY_INDEX_BUSY migration did not finish within 30 seconds",
@@ -104,7 +108,7 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
             .arg(&token)
             .arg("NX")
             .arg("PX")
-            .arg(READY_MIGRATION_LOCK_MS)
+            .arg(lock_ms)
             .query(conn)?;
         if acquired.is_some() {
             break;
@@ -122,13 +126,13 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
             {
                 continue 'acquire;
             }
-            if std::time::Instant::now() >= deadline {
+            if wait_now() >= deadline {
                 return Err(redis::RedisError::from((
                     redis::ErrorKind::ResponseError,
                     "READY_INDEX_BUSY migration did not finish within 30 seconds",
                 )));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            wait(Duration::from_millis(25));
         }
     }
 
@@ -162,7 +166,7 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
             )
             .key(READY_MIGRATION_LOCK)
             .arg(&token)
-            .arg(READY_MIGRATION_LOCK_MS)
+            .arg(lock_ms)
             .invoke(conn)?;
             if renewed == 0 {
                 return Err(redis::RedisError::from((
@@ -520,6 +524,10 @@ impl<'a> Store<'a> {
     fn now(&mut self) -> R<i64> {
         if self.redis.is_some() {
             self.prefetch(&[], true)?;
+            #[cfg(test)]
+            if let Ok(now) = tests::REDIS_MS.try_with(|ms| *ms) {
+                return Ok(now);
+            }
             self.now_ms.ok_or_else(|| err(()))
         } else {
             #[cfg(test)]
@@ -877,7 +885,7 @@ fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) 
                             .duration_since(UNIX_EPOCH)
                             .map(|duration| duration.subsec_nanos() as u64 % (base_ms + 1))
                             .unwrap_or(0);
-                        std::thread::sleep(Duration::from_millis(base_ms + jitter_ms));
+                        wait(Duration::from_millis(base_ms + jitter_ms));
                     }
                     Err(failure) => {
                         if failure == conditional::StorageFailure::Conflict {
@@ -1237,7 +1245,15 @@ pub(super) fn redis_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_fixture::HANG_GUARD;
+    use conditional::timing::{controlled, gated_io};
     use std::sync::Barrier;
+
+    tokio::task_local! {
+        // Only the transaction's sampled time. Redis enforces PXAT and checks
+        // authorization in the unmodified commit script.
+        pub(super) static REDIS_MS: i64;
+    }
 
     fn fixture(handle: &Value, status: &str) -> (String, String) {
         let id = uuid::Uuid::new_v4().to_string();
@@ -1265,7 +1281,7 @@ mod tests {
         .unwrap()
     }
     fn expire(handle: &Value, id: &str) {
-        retry_test_contention(Duration::from_secs(5), || {
+        retry_test_contention(HANG_GUARD, || {
             transaction(handle, |store| {
                 let mut lease = store.lease(id)?.unwrap();
                 store.remove_due(&due_key(id, &lease))?;
@@ -1628,10 +1644,7 @@ mod tests {
                     if conditional::is_contention_error(&error)
                         && std::time::Instant::now() < deadline =>
                 {
-                    std::thread::sleep(
-                        Duration::from_millis(5)
-                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                    );
+                    std::thread::yield_now();
                 }
                 result => return result,
             }
@@ -1641,7 +1654,7 @@ mod tests {
     #[test]
     fn concurrent_claim_fixture_does_not_retry_permanent_errors() {
         let mut attempts = 0;
-        let error = retry_test_contention(Duration::from_secs(5), || {
+        let error = retry_test_contention(HANG_GUARD, || {
             attempts += 1;
             recover(&Value::Unit, 1)
         })
@@ -1673,8 +1686,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recovery-contention.db");
         let handle = open_kv(path.to_str().unwrap()).unwrap();
+        set_sqlite_test_time(&handle, 100);
         let (id, pending) = fixture(&handle, "pending");
-        retry_test_contention(Duration::from_secs(5), || {
+        retry_test_contention(HANG_GUARD, || {
             claim(
                 &handle,
                 "jobs:pending:05:",
@@ -1689,63 +1703,34 @@ mod tests {
         let locked = rusqlite::Connection::open(&path).unwrap();
         locked.execute_batch("BEGIN IMMEDIATE").unwrap();
         let shared = get_sqlite_kv(&handle).unwrap();
-        let (store_locked, wait_for_store) = std::sync::mpsc::channel();
-        let (local_seen, wait_for_local) = std::sync::mpsc::channel();
-        let (busy_seen, wait_for_busy) = std::sync::mpsc::channel();
-        let release = std::thread::spawn(move || {
-            // Force local mutex contention before permitting any SQLite access.
-            let guard = shared.lock().unwrap();
-            store_locked.send(()).unwrap();
-            wait_for_local.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(
-                matches!(
-                    wait_for_busy.try_recv(),
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                ),
-                "local_busy must not signal that the SQLite writer may be released"
-            );
-            drop(guard);
-            // The separate SQLite writer remains held until recovery reaches it.
-            wait_for_busy.recv_timeout(Duration::from_secs(5)).unwrap();
-            locked.execute_batch("ROLLBACK").unwrap();
-        });
-        wait_for_store.recv_timeout(Duration::from_secs(5)).unwrap();
-        let local_error = conditional::StorageFailure::LocalBusy.intent().to_string();
-        let sqlite_error = conditional::StorageFailure::Busy.intent().to_string();
-        let mut observed_local = false;
+        // Hold both locks in this thread. Release each only after the worker
+        // path reports that precise kind of contention, not after a delay.
+        let mut local = Some(shared.lock().unwrap());
         let mut observed_sqlite = false;
-        let recovery = retry_test_contention(Duration::from_secs(5), || {
+        let recovery = retry_test_contention(HANG_GUARD, || {
             let result = recover(&handle, 1);
-            if result
-                .as_ref()
-                .is_err_and(|error| error.to_string() == sqlite_error)
-                && !observed_sqlite
-            {
-                observed_sqlite = true;
-                busy_seen.send(()).unwrap();
-            }
-            if result
-                .as_ref()
-                .is_err_and(|error| error.to_string() == local_error)
-                && !observed_local
-            {
-                observed_local = true;
-                local_seen.send(()).unwrap();
+            if let Err(error) = &result {
+                match conditional::contention_label(error) {
+                    Some("local_busy") => drop(local.take()),
+                    Some("busy") if !observed_sqlite => {
+                        assert!(local.is_none(), "writer reached before the store lock");
+                        locked.execute_batch("ROLLBACK").unwrap();
+                        observed_sqlite = true;
+                    }
+                    _ => {}
+                }
             }
             result
         });
-        release.join().unwrap();
-        assert!(observed_local && observed_sqlite);
+        assert!(local.is_none() && observed_sqlite);
         let counts = recovery.unwrap();
         assert_eq!((counts.requeued, counts.unknown), (1, 0));
-        assert!(
-            retry_test_contention(Duration::from_secs(5), || get(&handle, &id))
-                .unwrap()
-                .is_none()
-        );
+        assert!(retry_test_contention(HANG_GUARD, || get(&handle, &id))
+            .unwrap()
+            .is_none());
         assert!(matches!(kv_get(&handle, &pending).unwrap(), Value::String(owner) if owner == id));
         assert_eq!(
-            retry_test_contention(Duration::from_secs(5), || recover(&handle, 1))
+            retry_test_contention(HANG_GUARD, || recover(&handle, 1))
                 .unwrap()
                 .requeued,
             0
@@ -1763,7 +1748,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let handle = open_kv(&url).unwrap();
                     barrier.wait();
-                    retry_test_contention(Duration::from_secs(5), || {
+                    retry_test_contention(HANG_GUARD, || {
                         claim(
                             &handle,
                             "jobs:pending:05:",
@@ -1784,7 +1769,7 @@ mod tests {
         assert_eq!(winners.len(), 1);
         assert_eq!(winners[0].0, id);
         assert_eq!(
-            retry_test_contention(Duration::from_secs(5), || get(&handle, &id))
+            retry_test_contention(HANG_GUARD, || get(&handle, &id))
                 .unwrap()
                 .unwrap()
                 .token,
@@ -1792,7 +1777,7 @@ mod tests {
         );
         expire(&handle, &id);
         assert_eq!(
-            retry_test_contention(Duration::from_secs(5), || recover(&handle, 1))
+            retry_test_contention(HANG_GUARD, || recover(&handle, 1))
                 .unwrap()
                 .requeued,
             1
@@ -1812,11 +1797,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("leases.db");
         let handle = open_kv(path.to_str().unwrap()).unwrap();
+        set_sqlite_test_time(&handle, 100);
         let (id, _) = fixture(&handle, "pending");
-        let claim = take(&handle);
+        let claim = retry_test_contention(HANG_GUARD, || {
+            claim(
+                &handle,
+                "jobs:pending:05:",
+                "jobs:pending:05:~",
+                "fixture",
+                60_000,
+            )
+        })
+        .unwrap()
+        .unwrap();
         let shared = get_sqlite_kv(&handle).unwrap();
         let guard = shared.lock().unwrap();
-        let start = std::time::Instant::now();
         // A held store lock is labelled retryable contention, not a generic
         // storage failure.
         let expect = |result: Result<()>, label: &str| {
@@ -1836,38 +1831,81 @@ mod tests {
             "local_busy",
         );
         expect(recover(&handle, 1).map(|_| ()), "local_busy");
-        assert!(start.elapsed() < Duration::from_millis(100));
-        guard.conn.busy_timeout(Duration::from_millis(987)).unwrap();
+        // Configure a distinctive prior value and inspect SQLite itself,
+        // including during a successful BEGIN, rather than timing the caller.
+        let prior = 987_i64;
+        guard
+            .conn
+            .pragma_update(None, "busy_timeout", prior)
+            .unwrap();
         drop(guard);
+        let timeout = || {
+            shared
+                .lock()
+                .unwrap()
+                .conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let effective = retry_test_contention(HANG_GUARD, || {
+            transaction(&handle, |store| {
+                store
+                    .sql
+                    .unwrap()
+                    .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                    .map_err(err)
+            })
+        })
+        .unwrap();
+        assert_eq!(effective, 0);
+        assert_eq!(timeout(), prior);
         let other = Connection::open(path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let start = std::time::Instant::now();
-        // Another connection's write lock (SQLITE_BUSY) is labelled `busy`.
-        expect(
-            renew(&handle, &id, &claim.token, 60_000).map(|_| ()),
-            "busy",
-        );
-        expect(recover(&handle, 1).map(|_| ()), "busy");
-        assert!(start.elapsed() < Duration::from_millis(100));
-        let timeout: i64 = shared
-            .lock()
-            .unwrap()
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(timeout, 987);
+        for action in ["renew", "recover"] {
+            let limit = std::time::Instant::now() + HANG_GUARD;
+            loop {
+                let result = if action == "renew" {
+                    renew(&handle, &id, &claim.token, 60_000).map(|_| ())
+                } else {
+                    recover(&handle, 1).map(|_| ())
+                };
+                if result
+                    .as_ref()
+                    .is_err_and(|e| conditional::contention_label(e) == Some("local_busy"))
+                {
+                    assert!(std::time::Instant::now() < limit, "store stayed locked");
+                    std::thread::yield_now();
+                    continue;
+                }
+                expect(result, "busy");
+                assert_eq!(timeout(), prior);
+                break;
+            }
+        }
         other.execute_batch("ROLLBACK").unwrap();
-        assert!(renew(&handle, &id, &claim.token, 60_000).unwrap());
+        assert!(
+            retry_test_contention(HANG_GUARD, || renew(&handle, &id, &claim.token, 60_000))
+                .unwrap()
+        );
+        assert_eq!(timeout(), prior);
     }
-    // A real TCP proxy forwards every Redis reply unchanged except at the
-    // commit script. This catches delays AFTER the reads and TIME sample.
+    // Intercept the real commit after the reads and TIME sample. Forward
+    // the exact server reply unless the test deliberately loses the ACK.
     // Commit replies: `:1` committed, `:0` a guard no longer matched.
     const COMMITTED: &[u8] = b":1\r\n";
     const REJECTED: &[u8] = b":0\r\n";
     enum ExecFault {
-        ExpireAt(i64),
-        Delay(Duration),
+        Pass,
+        ExpireAuthorization { key: String, deadline: i64 },
         LoseAck,
+    }
+    impl ExecFault {
+        fn expire(claim: &Claim) -> Self {
+            Self::ExpireAuthorization {
+                key: auth_key(&claim.id),
+                deadline: claim.deadline_ms,
+            }
+        }
     }
     fn resp_frame(reader: &mut impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
         let mut raw = Vec::new();
@@ -1905,7 +1943,6 @@ mod tests {
         let mut proxy_url = upstream_url.clone();
         proxy_url.set_host(Some("127.0.0.1")).unwrap();
         proxy_url.set_port(Some(address.port())).unwrap();
-        let url_owned = url.to_owned();
         // Load the script first so the proxy sees exactly one commit EVALSHA
         // (no NOSCRIPT round trip) per transaction.
         let mut direct = redis::Client::open(url).unwrap().get_connection().unwrap();
@@ -1915,17 +1952,16 @@ mod tests {
             commit_prefix[commit_prefix.iter().position(|&b| b == b'\n').unwrap() + 1..].to_vec();
         let thread = std::thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            client.set_nonblocking(false).unwrap();
+            client.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            client.set_write_timeout(Some(HANG_GUARD)).unwrap();
             let mut upstream = TcpStream::connect((
                 upstream_url.host_str().unwrap(),
                 upstream_url.port().unwrap_or(6379),
             ))
             .unwrap();
-            upstream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            upstream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            upstream.set_write_timeout(Some(HANG_GUARD)).unwrap();
             let mut requests = BufReader::new(client.try_clone().unwrap());
             let mut responses = BufReader::new(upstream.try_clone().unwrap());
             loop {
@@ -1934,22 +1970,24 @@ mod tests {
                     .windows(commit_prefix.len())
                     .any(|window| window == commit_prefix.as_slice());
                 if is_exec {
-                    if let ExecFault::Delay(duration) = fault {
-                        std::thread::sleep(duration);
-                    }
-                    if let ExecFault::ExpireAt(deadline) = fault {
-                        let mut clock = redis::Client::open(url_owned.as_str())
-                            .unwrap()
-                            .get_connection()
+                    if let ExecFault::ExpireAuthorization { key, deadline } = &fault {
+                        // EVALSHA has already been assembled using the live token.
+                        // Expire only that key. The primary, lease and due index
+                        // must not change and cannot cause a spurious conflict.
+                        let expires: i64 = redis::cmd("PEXPIRETIME")
+                            .arg(key)
+                            .query(&mut direct)
                             .unwrap();
-                        let (sec, micros): (i64, i64) =
-                            redis::cmd("TIME").query(&mut clock).unwrap();
-                        let now = sec * 1000 + micros / 1000;
-                        assert!(
-                            now < deadline,
-                            "test must reach the commit while still authorized"
-                        );
-                        std::thread::sleep(Duration::from_millis((deadline - now + 25) as u64));
+                        assert_eq!(expires, *deadline);
+                        assert!(redis::cmd("PEXPIREAT")
+                            .arg(key)
+                            .arg(1)
+                            .query::<bool>(&mut direct)
+                            .unwrap());
+                        assert!(!redis::cmd("EXISTS")
+                            .arg(key)
+                            .query::<bool>(&mut direct)
+                            .unwrap());
                     }
                 }
                 upstream.write_all(&request).unwrap();
@@ -2175,68 +2213,83 @@ mod tests {
         .unwrap();
         assert_eq!(take(&handle).id, next_id);
     }
-    #[test]
-    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
-    fn redis_ready_migration_waits_and_reelects() {
-        let (_, handle) = redis_fixture();
-        conditional::redis_call(&handle, |conn| {
+    // A bystander must finish at the actual wait site, before the caller can
+    // retry. Check the gate before entering the transaction to catch a deadlock.
+    fn bystander(handle: &Value) {
+        drop(
+            REDIS_TRANSACTION_GATE
+                .try_lock()
+                .expect("retry held the transaction gate"),
+        );
+        assert!(transaction(handle, |store| store.now()).unwrap() > 0);
+    }
+
+    fn hold_migration<T>(url: &str, run: impl FnOnce() -> T) -> T {
+        let other = open_kv(url).unwrap();
+        conditional::redis_call(&other, |conn| {
+            redis::cmd("DEL").arg(READY_INITIALIZED).query::<()>(conn)?;
+            redis::cmd("ZREM")
+                .arg(READY)
+                .arg(READY_SENTINEL)
+                .query::<()>(conn)?;
+            // Only the observer below may expire the other migrator's lock.
             redis::cmd("SET")
                 .arg(READY_MIGRATION_LOCK)
-                .arg("departed-migrator")
-                .arg("PX")
-                .arg(125)
+                .arg("other")
                 .query::<()>(conn)
         })
         .unwrap();
-        let start = std::time::Instant::now();
-        conditional::redis_call(&handle, ensure_ready_index).unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(100));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = observed.clone();
+        let result = controlled(
+            move |elapsed, delay| {
+                assert_eq!(delay, Duration::from_millis(25));
+                assert_eq!(elapsed, delay, "failed to re-elect after lock expiry");
+                bystander(&other);
+                conditional::redis_call(&other, |conn| {
+                    assert!(!ready_index_initialized(conn)?);
+                    let owner: String = redis::cmd("GET").arg(READY_MIGRATION_LOCK).query(conn)?;
+                    assert_eq!(owner, "other");
+                    assert!(redis::cmd("PEXPIREAT")
+                        .arg(READY_MIGRATION_LOCK)
+                        .arg(1)
+                        .query::<bool>(conn)?);
+                    Ok(())
+                })
+                .unwrap();
+                seen.set(true);
+            },
+            || gated_io(run),
+        );
+        assert!(observed.get(), "migration skipped the other owner's lock");
+        result
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_ready_migration_waits_and_reelects() {
+        let (url, handle) = redis_fixture();
+        hold_migration(&url, || {
+            conditional::redis_call(&handle, ensure_ready_index)
+        })
+        .unwrap();
         assert!(conditional::redis_call(&handle, ready_index_initialized).unwrap());
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_migration_wait_does_not_hold_transaction_gate() {
         let (url, handle) = redis_fixture();
-        fixture(&handle, "pending");
-        conditional::redis_call(&handle, |conn| {
-            redis::cmd("DEL").arg(READY_INITIALIZED).query::<()>(conn)?;
-            redis::cmd("ZREM")
-                .arg(READY)
-                .arg(READY_SENTINEL)
-                .query::<()>(conn)?;
-            redis::cmd("SET")
-                .arg(READY_MIGRATION_LOCK)
-                .arg("slow-other-process")
-                .arg("PX")
-                .arg(500)
-                .query::<()>(conn)
-        })
-        .unwrap();
-        let waiting_claim = std::thread::spawn(move || {
-            let handle = open_kv(&url).unwrap();
-            claim(
-                &handle,
-                "jobs:pending:00:",
-                "jobs:pending:99:~",
-                "waiting-worker",
-                10_000,
-            )
-            .unwrap()
-            .is_some()
-        });
-        std::thread::sleep(Duration::from_millis(75));
-        let start = std::time::Instant::now();
-        assert!(transaction(&handle, |store| store.now()).unwrap() > 0);
-        assert!(start.elapsed() < Duration::from_millis(200));
-        assert!(waiting_claim.join().unwrap());
+        let (id, _) = fixture(&handle, "pending");
+        let claim = hold_migration(&url, || take(&handle));
+        assert_eq!(claim.id, id);
+        assert!(conditional::redis_call(&handle, ready_index_initialized).unwrap());
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_owned_valkey_handle_unregisters_on_drop() {
         let (url, _) = redis_fixture();
         let valkey_url = url.replacen("redis://", "valkey://", 1);
-        let owned = crate::stdlib::kv::open_owned_kv(&valkey_url, Duration::from_secs(1)).unwrap();
+        let owned = crate::stdlib::kv::open_owned_kv(&valkey_url, HANG_GUARD).unwrap();
         let handle = owned.value().clone();
         assert!(matches!(
             &handle,
@@ -2365,6 +2418,27 @@ mod tests {
         })
         .unwrap());
     }
+    fn check_backoff<T>(
+        expected: u32,
+        on_retry: impl Fn() + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let pauses = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = pauses.clone();
+        let result = controlled(
+            move |_, delay| {
+                let n = count.get();
+                let base = Duration::from_millis(1 << n.min(3));
+                assert!((base..=base * 2).contains(&delay));
+                on_retry();
+                count.set(n + 1);
+            },
+            run,
+        );
+        assert_eq!(pauses.get(), expected);
+        result
+    }
+
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_transaction_serializes_32_worker_wave() {
@@ -2373,17 +2447,23 @@ mod tests {
         kv_set(&handle, "retry:watch", &Value::Int(1), None).unwrap();
         let mut calls = 0;
         let conflicts_before = conditional::redis_transaction_conflicts();
-        transaction(&handle, |store| {
-            calls += 1;
-            let _ = store.read("retry:watch")?;
-            if calls < 32 {
-                // A different value each time: commit guards compare values,
-                // so rewriting the value that was read is not a conflict.
-                kv_set(&other, "retry:watch", &Value::Int(calls + 1), None).map_err(err)?;
-            }
-            let value = store.snapshot(&Value::String("committed".into()))?;
-            store.put("retry:result", &value)
-        })
+        check_backoff(
+            31,
+            || {},
+            || {
+                transaction(&handle, |store| {
+                    calls += 1;
+                    let _ = store.read("retry:watch")?;
+                    if calls < 32 {
+                        // A different value each time: commit guards compare values,
+                        // so rewriting the value that was read is not a conflict.
+                        kv_set(&other, "retry:watch", &Value::Int(calls + 1), None).map_err(err)?;
+                    }
+                    let value = store.snapshot(&Value::String("committed".into()))?;
+                    store.put("retry:result", &value)
+                })
+            },
+        )
         .unwrap();
         assert_eq!(calls, 32);
         assert!(
@@ -2401,13 +2481,28 @@ mod tests {
         let (_, handle) = redis_fixture();
         let shared = get_redis_kv(&handle).unwrap();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (unlocked, ready) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _guard = shared.lock().unwrap();
+            let guard = shared.lock().unwrap();
             locked_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(8));
+            blocked.recv_timeout(HANG_GUARD).unwrap();
+            drop(guard);
+            unlocked.send(()).unwrap();
         });
-        locked_rx.recv().unwrap();
-        let now = transaction(&handle, |store| store.now()).unwrap();
+        locked_rx.recv_timeout(HANG_GUARD).unwrap();
+        let now = controlled(
+            move |elapsed, delay| {
+                assert_eq!(delay, Duration::from_millis(1));
+                assert!(elapsed < Duration::from_millis(250));
+                if elapsed == Duration::from_millis(249) {
+                    release.send(()).unwrap();
+                    ready.recv_timeout(HANG_GUARD).unwrap();
+                }
+            },
+            || transaction(&handle, |store| store.now()),
+        )
+        .unwrap();
         assert!(now > 0);
         holder.join().unwrap();
     }
@@ -2425,7 +2520,6 @@ mod tests {
         let url = url.clone();
         let store_id = *store_id;
         let barrier = Arc::new(Barrier::new(33));
-        let start = std::time::Instant::now();
         let threads: Vec<_> = (0..32)
             .map(|_| {
                 let url = url.clone();
@@ -2438,7 +2532,7 @@ mod tests {
                     ]));
                     barrier.wait();
                     for _ in 0..25 {
-                        transaction(&handle, |store| store.now())?;
+                        assert!(transaction(&handle, |store| store.now())? > 0);
                     }
                     Ok::<(), IntentError>(())
                 })
@@ -2448,49 +2542,35 @@ mod tests {
         for thread in threads {
             thread.join().unwrap().unwrap();
         }
-        assert!(start.elapsed() < Duration::from_secs(5));
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_transaction_backoff_releases_local_gate() {
         let (url, handle) = redis_fixture();
         kv_set(&handle, "retry:gate", &Value::Int(0), None).unwrap();
-        let retrying_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (first_attempt_tx, first_attempt_rx) = std::sync::mpsc::channel();
-        let retrying = {
-            let url = url.clone();
-            let retrying_done = Arc::clone(&retrying_done);
-            std::thread::spawn(move || {
-                let handle = open_kv(&url).unwrap();
-                let other = open_kv(&url).unwrap();
-                let mut calls = 0;
+        let competitor = open_kv(&url).unwrap();
+        let unrelated = open_kv(&url).unwrap();
+        let mut calls = 0;
+        check_backoff(
+            23,
+            move || bystander(&unrelated),
+            || {
                 transaction(&handle, |store| {
                     calls += 1;
                     let _ = store.read("retry:gate")?;
-                    if calls == 1 {
-                        first_attempt_tx.send(()).unwrap();
-                    }
-                    // Force ~24 conflicts; their backoff sleeps total well
-                    // over 100 ms, which must not be spent holding the gate.
                     if calls < 24 {
-                        kv_set(&other, "retry:gate", &Value::Int(calls), None).map_err(err)?;
+                        kv_set(&competitor, "retry:gate", &Value::Int(calls), None).map_err(err)?;
                     }
                     let value = store.snapshot(&Value::String("done".into()))?;
                     store.put("retry:gate:result", &value)
                 })
-                .unwrap();
-                retrying_done.store(true, std::sync::atomic::Ordering::SeqCst);
-                calls
-            })
-        };
-        first_attempt_rx.recv().unwrap();
-        let bystander = open_kv(&url).unwrap();
-        assert!(transaction(&bystander, |store| store.now()).unwrap() > 0);
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 24);
         assert!(
-            !retrying_done.load(std::sync::atomic::Ordering::SeqCst),
-            "an unrelated transaction waited for another transaction's whole retry budget"
+            matches!(kv_get(&handle, "retry:gate:result").unwrap(), Value::String(value) if value == "done")
         );
-        assert_eq!(retrying.join().unwrap(), 24);
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
@@ -2512,7 +2592,12 @@ mod tests {
                         let concurrent =
                             active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         maximum.fetch_max(concurrent, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(5));
+                        // A single-core scheduler may run every caller serially
+                        // even without the gate. Check ownership inside the call.
+                        assert!(matches!(
+                            REDIS_TRANSACTION_GATE.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
                         active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         store.now()
                     })?;
@@ -2531,20 +2616,28 @@ mod tests {
     fn redis_shared_handle_wait_is_bounded_and_typed() {
         let (_, handle) = redis_fixture();
         let shared = get_redis_kv(&handle).unwrap();
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let _guard = shared.lock().unwrap();
-            locked_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(350));
-        });
-        locked_rx.recv().unwrap();
-        let start = std::time::Instant::now();
-        let error = transaction(&handle, |store| store.now()).unwrap_err();
-        let elapsed = start.elapsed();
-        assert!(error.to_string().contains("(local_busy)"));
-        assert!(elapsed >= Duration::from_millis(200));
-        assert!(elapsed < Duration::from_millis(500));
-        holder.join().unwrap();
+        let _held = shared.lock().unwrap();
+        expect_local_busy(|| transaction(&handle, |store| store.now()));
+    }
+
+    fn expect_local_busy<T>(operation: impl FnOnce() -> Result<T>) {
+        let elapsed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let observed = elapsed.clone();
+        let error = controlled(
+            move |now, delay| {
+                assert_eq!(delay, Duration::from_millis(1));
+                assert!(
+                    now <= Duration::from_millis(250),
+                    "exceeded handle wait budget"
+                );
+                observed.set(now);
+            },
+            operation,
+        )
+        .err()
+        .expect("held handle unexpectedly acquired");
+        assert_eq!(conditional::contention_label(&error), Some("local_busy"));
+        assert_eq!(elapsed.get(), Duration::from_millis(250));
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
@@ -2552,17 +2645,23 @@ mod tests {
         let (_, handle) = redis_fixture();
         let mut calls = 0;
         let conflicts_before = conditional::redis_transaction_conflicts();
-        let pong: String = conditional::redis_call(&handle, |conn| {
-            calls += 1;
-            if calls < 32 {
-                return Err(redis::RedisError::from((
-                    redis::ErrorKind::ResponseError,
-                    "job state transaction conflicted; retry",
-                )));
-            }
-            redis::cmd("PING").query(conn)
-        })
-        .unwrap();
+        let pong: String = check_backoff(
+            31,
+            || {},
+            || {
+                conditional::redis_call(&handle, |conn| {
+                    calls += 1;
+                    if calls < 32 {
+                        return Err(redis::RedisError::from((
+                            redis::ErrorKind::ResponseError,
+                            "job state transaction conflicted; retry",
+                        )));
+                    }
+                    redis::cmd("PING").query(conn)
+                })
+                .unwrap()
+            },
+        );
         assert_eq!(calls, 32);
         assert!(
             conditional::redis_transaction_conflicts() - conflicts_before >= 31,
@@ -2571,31 +2670,56 @@ mod tests {
         assert_eq!(pong, "PONG");
     }
     fn short_claim(handle: &Value) -> Claim {
-        claim(
-            handle,
-            "jobs:pending:05:",
-            "jobs:pending:05:~",
-            "worker-a",
-            700,
-        )
-        .unwrap()
-        .unwrap()
+        // Place the logical lease epoch beyond the test watchdog. Redis uses
+        // wall time for PXAT, so only the proxy can expire the key mid-commit.
+        let epoch =
+            transaction(handle, |store| store.now()).unwrap() + HANG_GUARD.as_millis() as i64;
+        let claim = REDIS_MS
+            .sync_scope(epoch, || {
+                claim(
+                    handle,
+                    "jobs:pending:05:",
+                    "jobs:pending:05:~",
+                    "worker-a",
+                    700,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.observed_now_ms, epoch);
+        assert_eq!(claim.deadline_ms, epoch + 700);
+        claim
+    }
+
+    fn recover_at_expiry(handle: &Value, claim: &Claim) -> RecoveryCounts {
+        REDIS_MS
+            .sync_scope(claim.deadline_ms, || recover(handle, 1))
+            .unwrap()
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_late_initial_claim_keeps_recovery_but_not_authorization() {
         let (url, handle) = redis_fixture();
         let (id, pending) = fixture(&handle, "pending");
-        let (proxy, thread) = exec_proxy(&url, ExecFault::Delay(Duration::from_millis(200)));
-        let claim = claim(
-            &proxy,
-            "jobs:pending:05:",
-            "jobs:pending:05:~",
-            "late-worker",
-            100,
-        )
-        .unwrap()
-        .unwrap();
+        // Replay a stale read snapshot. The real commit runs after the
+        // absolute deadline without delaying the TCP connection.
+        let now = transaction(&handle, |store| store.now()).unwrap();
+        let (proxy, thread) = exec_proxy(&url, ExecFault::Pass);
+        let claim = gated_io(|| {
+            REDIS_MS
+                .sync_scope(now - 101, || {
+                    claim(
+                        &proxy,
+                        "jobs:pending:05:",
+                        "jobs:pending:05:~",
+                        "late-worker",
+                        100,
+                    )
+                })
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(claim.deadline_ms, now - 1);
         let response = thread.join().unwrap();
         assert_eq!(response, COMMITTED);
         assert_eq!(claim.id, id);
@@ -2675,18 +2799,20 @@ mod tests {
         let active = next(&handle, &claim, "active");
         assert!(write(&handle, &claim, &active, true));
         let completed = next(&handle, &claim, "completed");
-        let (proxy, thread) = exec_proxy(&url, ExecFault::ExpireAt(claim.deadline_ms));
-        let result = conditional::write(
-            &proxy,
-            &data_key(&claim.id),
-            Some(&active),
-            &completed,
-            Some(60),
-            &claim.id,
-            &[],
-            None,
-            true,
-        );
+        let (proxy, thread) = exec_proxy(&url, ExecFault::expire(&claim));
+        let result = gated_io(|| {
+            conditional::write(
+                &proxy,
+                &data_key(&claim.id),
+                Some(&active),
+                &completed,
+                Some(60),
+                &claim.id,
+                &[],
+                None,
+                true,
+            )
+        });
         let response = thread.join().unwrap();
         assert_eq!(
             response, REJECTED,
@@ -2698,7 +2824,7 @@ mod tests {
             Some(active)
         );
         assert!(get(&handle, &claim.id).unwrap().is_some());
-        assert_eq!(recover(&handle, 1).unwrap().unknown, 1);
+        assert_eq!(recover_at_expiry(&handle, &claim).unknown, 1);
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
@@ -2706,8 +2832,13 @@ mod tests {
         let (url, handle) = redis_fixture();
         fixture(&handle, "pending");
         let claim = short_claim(&handle);
-        let (proxy, thread) = exec_proxy(&url, ExecFault::ExpireAt(claim.deadline_ms));
-        let result = renew(&proxy, &claim.id, &claim.token, 60_000);
+        let (proxy, thread) = exec_proxy(&url, ExecFault::expire(&claim));
+        // Sample just before expiry, so success would actually extend the lease.
+        let result = gated_io(|| {
+            REDIS_MS.sync_scope(claim.deadline_ms - 1, || {
+                renew(&proxy, &claim.id, &claim.token, 60_000)
+            })
+        });
         let response = thread.join().unwrap();
         assert_eq!(response, REJECTED, "expiry must reject the renewal commit");
         assert!(result.is_err());
@@ -2715,7 +2846,7 @@ mod tests {
             get(&handle, &claim.id).unwrap().unwrap().deadline_ms,
             claim.deadline_ms
         );
-        assert_eq!(recover(&handle, 1).unwrap().requeued, 1);
+        assert_eq!(recover_at_expiry(&handle, &claim).requeued, 1);
         kv_del(&handle, &get_pending(&handle, &claim.id)).unwrap();
     }
     #[test]
@@ -2733,25 +2864,27 @@ mod tests {
                 claim.snapshot.clone()
             };
             assert!(write(&handle, &claim, &receipt, true));
-            let (proxy, thread) = exec_proxy(&url, ExecFault::ExpireAt(claim.deadline_ms));
-            let result = conditional::write(
-                &proxy,
-                &data_key(&claim.id),
-                Some(&claim.snapshot),
-                &receipt,
-                None,
-                &claim.id,
-                &[],
-                None,
-                true,
-            );
+            let (proxy, thread) = exec_proxy(&url, ExecFault::expire(&claim));
+            let result = gated_io(|| {
+                conditional::write(
+                    &proxy,
+                    &data_key(&claim.id),
+                    Some(&claim.snapshot),
+                    &receipt,
+                    None,
+                    &claim.id,
+                    &[],
+                    None,
+                    true,
+                )
+            });
             assert!(
                 !matches!(result, Ok(true)),
                 "{status} receipt must run its commit fence"
             );
             assert_eq!(thread.join().unwrap(), REJECTED);
             assert!(!write(&handle, &claim, &receipt, true));
-            let counts = recover(&handle, 1).unwrap();
+            let counts = recover_at_expiry(&handle, &claim);
             assert_eq!(
                 (counts.requeued, counts.unknown),
                 if status == "active" { (0, 1) } else { (1, 0) }
@@ -2791,7 +2924,7 @@ mod tests {
                 )
             };
             assert!(
-                publish().is_err(),
+                gated_io(publish).is_err(),
                 "the first committed ACK must actually be lost"
             );
             let response = thread.join().unwrap();
@@ -2808,23 +2941,9 @@ mod tests {
                 kv_get(&handle, &auth_key(&id)).unwrap(),
                 Value::Unit
             ));
-            // Retry on the same handle after the real reconnect handoff.
-            let until = std::time::Instant::now() + Duration::from_secs(3);
-            loop {
-                match publish() {
-                    Ok(value) => {
-                        assert!(value, "{status} receipt must acknowledge");
-                        break;
-                    }
-                    Err(_) => {
-                        assert!(
-                            std::time::Instant::now() < until,
-                            "reconnect did not finish"
-                        );
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            }
+            // Wait for the connector, not an arbitrary sequence of failed writes.
+            conditional::wait_for_reconnect(&proxy);
+            assert!(publish().unwrap(), "{status} receipt must acknowledge");
             if ready.is_some() {
                 let fresh = take(&handle);
                 assert_eq!(fresh.id, id);
@@ -2932,11 +3051,8 @@ mod tests {
         // Registry lookup remains immediate; each store operation waits for the
         // shared connection only up to the bounded local-ownership deadline.
         let guard = shared.lock().unwrap();
-        let start = std::time::Instant::now();
-        assert!(renew(&handle, &id, &claim.token, 60_000).is_err());
-        assert!(recover(&handle, 1).is_err());
-        assert!(start.elapsed() >= Duration::from_millis(400));
-        assert!(start.elapsed() < Duration::from_millis(750));
+        expect_local_busy(|| renew(&handle, &id, &claim.token, 60_000));
+        expect_local_busy(|| recover(&handle, 1));
         drop(guard);
         conditional::check_redis_reconnect(&handle);
     }

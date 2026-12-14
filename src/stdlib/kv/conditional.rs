@@ -120,19 +120,87 @@ pub(crate) fn redis_transaction_conflicts() -> u64 {
     REDIS_TRANSACTION_CONFLICTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// Keep local ownership waits and transaction backoff on the same monotonic
+// clock. A synchronous test scope can drive these waits without changing I/O.
+#[cfg(test)]
+pub(super) mod timing {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    pub(super) struct Clock {
+        pub start: Instant,
+        pub elapsed: Cell<Duration>,
+        pub step: Box<dyn Fn(Duration, Duration)>,
+    }
+
+    tokio::task_local! {
+        pub(super) static CLOCK: Clock;
+        static GATED_IO: ();
+    }
+
+    // A proxy, stand-in or competing migrator deliberately stops progress.
+    // Use only the harness watchdog for unrelated real I/O and lock expiry.
+    pub(in crate::stdlib::kv) fn gated_io<T>(run: impl FnOnce() -> T) -> T {
+        GATED_IO.sync_scope((), run)
+    }
+
+    pub(in crate::stdlib::kv) fn external_limit(normal: Duration) -> Duration {
+        GATED_IO
+            .try_with(|_| crate::system_fixture::HANG_GUARD)
+            .unwrap_or(normal)
+    }
+
+    pub(in crate::stdlib::kv) fn controlled<T>(
+        step: impl Fn(Duration, Duration) + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        CLOCK.sync_scope(
+            Clock {
+                start: Instant::now(),
+                elapsed: Cell::new(Duration::ZERO),
+                step: Box::new(step),
+            },
+            run,
+        )
+    }
+}
+
+pub(super) fn wait_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Ok(now) = timing::CLOCK.try_with(|c| c.start + c.elapsed.get()) {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
+pub(super) fn wait(duration: Duration) {
+    #[cfg(test)]
+    if timing::CLOCK
+        .try_with(|c| {
+            let elapsed = c.elapsed.get() + duration;
+            c.elapsed.set(elapsed);
+            (c.step)(elapsed, duration);
+        })
+        .is_ok()
+    {
+        return;
+    }
+    std::thread::sleep(duration);
+}
+
 fn lock_redis_store(
     shared: &Arc<Mutex<RedisKV>>,
 ) -> std::result::Result<std::sync::MutexGuard<'_, RedisKV>, StorageFailure> {
-    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    let deadline = wait_now() + Duration::from_millis(250);
     loop {
         match shared.try_lock() {
             Ok(store) => return Ok(store),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(StorageFailure::Other),
             Err(std::sync::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
+                if wait_now() >= deadline {
                     return Err(StorageFailure::LocalBusy);
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                wait(Duration::from_millis(1));
             }
         }
     }
@@ -176,9 +244,12 @@ pub(super) fn redis_call_raw<T>(
     if store.reconnecting {
         return Err(StorageFailure::Connection);
     }
+    let timeout = Duration::from_secs(1);
+    #[cfg(test)]
+    let timeout = timing::external_limit(timeout);
     let result = (|| {
-        store.conn.set_read_timeout(Some(Duration::from_secs(1)))?;
-        store.conn.set_write_timeout(Some(Duration::from_secs(1)))?;
+        store.conn.set_read_timeout(Some(timeout))?;
+        store.conn.set_write_timeout(Some(timeout))?;
         call(&mut store.conn)
     })();
     let broken = result.as_ref().is_err_and(|e| e.is_io_error());
@@ -202,9 +273,8 @@ pub(super) fn redis_call_raw<T>(
                     .name("ntnt-redis-reconnect".into())
                     .spawn(move || {
                         // The same scheme mapping and TLS verification as open().
-                        let result = crate::stdlib::redis_tls::client(&url).and_then(|c| {
-                            crate::stdlib::redis_tls::connection(&c, Duration::from_secs(1))
-                        });
+                        let result = crate::stdlib::redis_tls::client(&url)
+                            .and_then(|c| crate::stdlib::redis_tls::connection(&c, timeout));
                         if let Ok(mut store) = shared.lock() {
                             if let Ok(conn) = result {
                                 store.conn = conn;
@@ -238,7 +308,7 @@ pub(super) fn redis_call<T>(
                 let jitter = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |time| u64::from(time.subsec_nanos()) % (base + 1));
-                std::thread::sleep(std::time::Duration::from_millis(base + jitter));
+                wait(Duration::from_millis(base + jitter));
             }
             Err(failure) => {
                 if failure == StorageFailure::Conflict {
@@ -360,6 +430,19 @@ pub(crate) fn write(
 }
 
 #[cfg(test)]
+pub(super) fn wait_for_reconnect(handle: &Value) {
+    let shared = get_redis_kv(handle).unwrap();
+    let deadline = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
+    while shared.lock().unwrap().reconnecting {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reconnect did not finish"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn check_redis_reconnect(handle: &Value) {
     let key = "conditional-reconnect-test";
     let next = Snapshot::prepare(handle, &Value::String("prepared".into())).unwrap();
@@ -380,15 +463,9 @@ pub(crate) fn check_redis_reconnect(handle: &Value) {
         false
     )
     .is_err());
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     // Handoff must also heal ordinary KV callers, without a conditional poll.
-    while kv_get(handle, key).is_err() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "reconnect did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_reconnect(handle);
+    assert!(matches!(kv_get(handle, key).unwrap(), Value::Unit));
     assert!(write(
         handle,
         key,
@@ -505,16 +582,8 @@ pub(crate) fn check_redis_acl_abort(handle: &Value) {
 
 #[cfg(test)]
 pub(crate) fn check_stalled_reconnect(handle: &Value) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let (ready, accepted) = std::sync::mpsc::channel();
-    let (release, finish) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let (socket, _) = listener.accept().unwrap();
-        ready.send(()).unwrap();
-        let _ = finish.recv_timeout(Duration::from_secs(5));
-        drop(socket);
-    });
+    use crate::stdlib::redis_test_server::{self, Event, Plan};
+    let server = redis_test_server::start(vec![Plan::StallSetup], None);
     let store = get_redis_kv(handle).unwrap();
     redis::cmd("QUIT")
         .query::<String>(&mut store.lock().unwrap().conn)
@@ -524,25 +593,35 @@ pub(crate) fn check_stalled_reconnect(handle: &Value) {
     };
     fake.insert(
         "_url".into(),
-        Value::String(format!("redis://{address}/15")),
+        Value::String(format!("redis://127.0.0.1:{}/15", server.port)),
     );
     let fake = Value::Map(fake);
-    assert!(read(&fake, "anything").is_err());
-    accepted.recv_timeout(Duration::from_secs(3)).unwrap();
-    let start = std::time::Instant::now();
-    for _ in 0..10 {
+    timing::gated_io(|| {
         assert!(read(&fake, "anything").is_err());
-    }
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "a stalled setup must not block callers"
-    );
-    assert!(
-        store.lock().unwrap().reconnecting,
-        "retain one connector, not one per retry"
-    );
-    release.send(()).unwrap();
-    server.join().unwrap();
+        let pending = server.next();
+        let Event::Stalled {
+            connection: 0,
+            first: b'*',
+            release,
+        } = pending
+        else {
+            panic!("expected stalled reconnect: {pending:?}");
+        };
+        // The server cannot respond until after all callers return. Require the
+        // pending-connector path, not another failed command on a broken socket.
+        assert!(store.try_lock().unwrap().reconnecting);
+        for _ in 0..10 {
+            assert!(read(&fake, "anything").is_err());
+            assert_eq!(
+                redis_call_raw::<()>(&fake, |_| panic!("used a reconnecting store")),
+                Err(StorageFailure::Connection)
+            );
+        }
+        assert!(store.try_lock().unwrap().reconnecting);
+        release.close();
+        assert!(matches!(server.next(), Event::Released { connection: 0 }));
+        wait_for_reconnect(&fake);
+    });
 }
 
 /// Release only the caller's reservation, never one acquired after its TTL.
@@ -567,7 +646,7 @@ pub(crate) fn release(handle: &Value, key: &str, owner: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
+    use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan};
 
     fn ping(handle: &Value) -> std::result::Result<String, StorageFailure> {
         redis_call_raw(handle, |conn| redis::cmd("PING").query::<String>(conn))
@@ -609,14 +688,7 @@ mod tests {
             matches!(event, Event::ClosedByClient { connection: 1 }),
             "{event:?}"
         );
-        let guard = std::time::Instant::now() + HANG_GUARD;
-        while store.lock().unwrap().reconnecting {
-            assert!(
-                std::time::Instant::now() < guard,
-                "the reconnect was still pending at the hang guard"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_reconnect(&handle);
         // So the next call is free to try again.
         assert_eq!(ping(&handle), Err(StorageFailure::Connection));
         let event = server.next();

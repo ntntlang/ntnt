@@ -76,37 +76,6 @@ src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_skips_database_lock_and_rest
 src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_skips_database_lock_and_restores_timeout | elapsed assertion start . elapsed () < Duration :: from_secs (1)
 src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_while_idle | deadline 6s
 src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_while_idle | sleep std :: time :: Duration :: from_millis (50)
-src/stdlib/kv/conditional.rs::check_redis_reconnect | deadline 3s
-src/stdlib/kv/conditional.rs::check_redis_reconnect | sleep Duration :: from_millis (20)
-src/stdlib/kv/conditional.rs::check_stalled_reconnect | elapsed assertion start . elapsed () < Duration :: from_secs (1)
-src/stdlib/kv/conditional.rs::check_stalled_reconnect | recv_timeout 3s
-src/stdlib/kv/conditional.rs::check_stalled_reconnect | recv_timeout 5s
-src/stdlib/kv/conditional.rs::tests::a_reconnect_to_a_stalled_server_gives_up_and_a_later_call_retries | sleep Duration :: from_millis (10)
-src/stdlib/kv/job_leases.rs::tests::concurrent_claim_fixture_recovery_handles_a_busy_writer | recv_timeout 5s
-src/stdlib/kv/job_leases.rs::tests::concurrent_claim_fixture_recovery_handles_a_busy_writer | recv_timeout 5s
-src/stdlib/kv/job_leases.rs::tests::concurrent_claim_fixture_recovery_handles_a_busy_writer | recv_timeout 5s
-src/stdlib/kv/job_leases.rs::tests::exec_proxy | set_read_timeout 5s
-src/stdlib/kv/job_leases.rs::tests::exec_proxy | set_read_timeout 5s
-src/stdlib/kv/job_leases.rs::tests::exec_proxy | sleep Duration :: from_millis ((deadline - now + 25) as u64)
-src/stdlib/kv/job_leases.rs::tests::exec_proxy | sleep duration
-src/stdlib/kv/job_leases.rs::tests::redis_lease_contracts | elapsed assertion start . elapsed () < Duration :: from_millis (750)
-src/stdlib/kv/job_leases.rs::tests::redis_lease_contracts | elapsed assertion start . elapsed () >= Duration :: from_millis (400)
-src/stdlib/kv/job_leases.rs::tests::redis_migration_wait_does_not_hold_transaction_gate | elapsed assertion start . elapsed () < Duration :: from_millis (200)
-src/stdlib/kv/job_leases.rs::tests::redis_migration_wait_does_not_hold_transaction_gate | sleep Duration :: from_millis (75)
-src/stdlib/kv/job_leases.rs::tests::redis_private_handles_serialize_local_transactions | sleep Duration :: from_millis (5)
-src/stdlib/kv/job_leases.rs::tests::redis_ready_migration_waits_and_reelects | elapsed assertion start . elapsed () < Duration :: from_secs (2)
-src/stdlib/kv/job_leases.rs::tests::redis_ready_migration_waits_and_reelects | elapsed assertion start . elapsed () >= Duration :: from_millis (100)
-src/stdlib/kv/job_leases.rs::tests::redis_shared_handle_serializes_32_callers | elapsed assertion start . elapsed () < Duration :: from_secs (5)
-src/stdlib/kv/job_leases.rs::tests::redis_shared_handle_wait_is_bounded_and_typed | elapsed assertion elapsed < Duration :: from_millis (500)
-src/stdlib/kv/job_leases.rs::tests::redis_shared_handle_wait_is_bounded_and_typed | elapsed assertion elapsed >= Duration :: from_millis (200)
-src/stdlib/kv/job_leases.rs::tests::redis_shared_handle_wait_is_bounded_and_typed | sleep Duration :: from_millis (350)
-src/stdlib/kv/job_leases.rs::tests::redis_terminal_ready_lost_ack_receipts | deadline 3s
-src/stdlib/kv/job_leases.rs::tests::redis_terminal_ready_lost_ack_receipts | sleep Duration :: from_millis (10)
-src/stdlib/kv/job_leases.rs::tests::redis_transaction_retries_shared_handle_busy | sleep Duration :: from_millis (8)
-src/stdlib/kv/job_leases.rs::tests::retry_test_contention | sleep Duration :: from_millis (5) . min (deadline . saturating_duration_since (std :: time :: Instant :: now ())) ,
-src/stdlib/kv/job_leases.rs::tests::sqlite_contention_is_bounded_and_timeout_restored | busy_timeout 0.987s
-src/stdlib/kv/job_leases.rs::tests::sqlite_contention_is_bounded_and_timeout_restored | elapsed assertion start . elapsed () < Duration :: from_millis (100)
-src/stdlib/kv/job_leases.rs::tests::sqlite_contention_is_bounded_and_timeout_restored | elapsed assertion start . elapsed () < Duration :: from_millis (100)
 src/stdlib/net/dns_deadline.rs::tests::Fixture::drop_first | sleep timeout / 3
 src/stdlib/net/icmp.rs::tests::delay_before_send | sleep Duration :: from_millis (1)
 src/stdlib/net/icmp.rs::tests::persistent_receive_tiny_wait_never_disables_socket_timeout | recv_timeout 0.15s
