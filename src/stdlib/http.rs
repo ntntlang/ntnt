@@ -1161,6 +1161,14 @@ struct RedirectPolicy {
     deadline: Option<Instant>,
 }
 
+fn chain_now() -> Instant {
+    #[cfg(test)]
+    if let Ok(now) = tests::CLOCK.try_with(tests::ChainClock::now) {
+        return now;
+    }
+    Instant::now()
+}
+
 impl RedirectPolicy {
     fn parse(opts: &HashMap<String, Value>) -> Result<Self> {
         let explicit = match opts.get("redirect") {
@@ -1220,7 +1228,7 @@ impl RedirectPolicy {
                 }
             };
             Some(
-                Instant::now()
+                chain_now()
                     .checked_add(Duration::from_secs(seconds))
                     .ok_or_else(|| {
                         IntentError::type_error("fetch() timeout is too large".to_string())
@@ -1246,7 +1254,7 @@ impl RedirectPolicy {
         }
         Ok(self
             .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline))
+            .is_some_and(|deadline| chain_now() >= deadline))
     }
 }
 
@@ -1392,9 +1400,18 @@ fn send_http_request(
         let request = if let Some(deadline) = policy.deadline {
             prepared
                 .request
-                .timeout(deadline.saturating_duration_since(Instant::now()))
+                .timeout(deadline.saturating_duration_since(chain_now()))
         } else {
             prepared.request
+        };
+        #[cfg(test)]
+        let request = if tests::CLOCK
+            .try_with(|clock| clock.record(&request))
+            .is_ok()
+        {
+            request.timeout(crate::system_fixture::HANG_GUARD)
+        } else {
+            request
         };
         let response = match request.send() {
             Ok(response) => response,
@@ -1503,6 +1520,8 @@ fn read_redirect_body(
             return Ok(Err("Response body too large".into()));
         }
         bytes.extend_from_slice(&buffer[..read]);
+        #[cfg(test)]
+        let _ = tests::ON_CHUNK.try_with(|observe| observe(bytes.len()));
     }
     decode_http_text(&bytes, &headers, policy, max_response_size())
 }
@@ -1859,6 +1878,8 @@ fn save_download(
             }
             hash.update(&buffer[..read]);
             bytes_written += read as i64;
+            #[cfg(test)]
+            let _ = tests::ON_CHUNK.try_with(|observe| observe(bytes_written as usize));
         }
         if policy.bounded() && policy.expired()? {
             return Ok(Err("HTTP chain timeout".into()));
@@ -2383,8 +2404,9 @@ pub fn init() -> HashMap<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_fixture::HANG_GUARD;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread;
@@ -2421,21 +2443,19 @@ mod tests {
             .env("NTNT_ALLOW_PRIVATE_IPS", "false")
             .stdout(output.try_clone().expect("clone test stdout"))
             .stderr(output.try_clone().expect("clone test stderr"));
-        // Only a hang reaches this bound; it is not a performance limit.
-        const HANG_GUARD: Duration = Duration::from_secs(60);
-        let mut child = command.spawn().expect("spawn isolated HTTP test");
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("poll isolated HTTP test") {
-                break status;
+        let status = fixture_runtime().block_on(async {
+            let mut child = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn isolated HTTP test");
+            match tokio::time::timeout(HANG_GUARD, child.wait()).await {
+                Ok(result) => result.expect("wait for isolated HTTP test"),
+                Err(_) => {
+                    child.kill().await.expect("reap hung HTTP test");
+                    panic!("isolated HTTP test hung: {test}");
+                }
             }
-            if started.elapsed() >= HANG_GUARD {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("isolated HTTP test hung past its {HANG_GUARD:?} guard: {test}");
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
+        });
         std::io::Seek::rewind(&mut output).expect("rewind test log");
         let mut log = String::new();
         output.read_to_string(&mut log).expect("read test log");
@@ -2522,16 +2542,40 @@ mod tests {
         );
     }
 
+    fn fixture_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    // Only acceptance is asynchronous. Use the same blocking reader for raw,
+    // redirect and TLS fixtures, including platforms that inherit O_NONBLOCK.
+    fn blocking_stream(stream: TcpStream) -> TcpStream {
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
+        stream
+    }
+
+    fn accept_one(listener: TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        fixture_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = tokio::time::timeout(HANG_GUARD, listener.accept())
+                .await
+                .expect("HTTP request never arrived")
+                .unwrap();
+            blocking_stream(stream.into_std().unwrap())
+        })
+    }
+
     fn raw_response_fixture(response: Vec<u8>) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind response fixture");
         let url = format!("http://{}/audio", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept response request");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set response request timeout");
-            let mut buffer = [0_u8; 1024];
-            let _ = stream.read(&mut buffer).expect("read response request");
+            let mut stream = accept_one(listener);
+            assert!(!read_fixture_request(&mut stream).is_empty());
             stream.write_all(&response).expect("write raw response");
         });
         (url, server)
@@ -2540,41 +2584,13 @@ mod tests {
     fn binary_post_fixture(
         expected_body: &'static str,
         bytes: Vec<u8>,
+        consumed: mpsc::Receiver<()>,
     ) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind binary fixture");
         let url = format!("http://{}/speech", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept binary request");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set binary request timeout");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            loop {
-                let read = stream.read(&mut buffer).expect("read binary request");
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let headers = String::from_utf8_lossy(&request[..header_end]);
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= header_end + 4 + length {
-                    break;
-                }
-            }
-
-            let request_text = String::from_utf8_lossy(&request).to_string();
+            let mut stream = accept_one(listener);
+            let request_text = read_fixture_request(&mut stream);
             assert!(request_text.starts_with("POST /speech HTTP/1.1"));
             assert!(request_text
                 .to_ascii_lowercase()
@@ -2591,7 +2607,9 @@ mod tests {
                 .write_all(&bytes[..split])
                 .expect("write first binary chunk");
             stream.flush().expect("flush first binary chunk");
-            thread::sleep(Duration::from_millis(10));
+            consumed
+                .recv_timeout(HANG_GUARD)
+                .expect("first chunk not written to disk");
             stream
                 .write_all(&bytes[split..])
                 .expect("write second binary chunk");
@@ -2602,133 +2620,27 @@ mod tests {
 
     struct RedirectFixture {
         url: String,
-        destination_hits: Arc<AtomicUsize>,
-        destination_done: mpsc::Sender<()>,
-        redirect_thread: thread::JoinHandle<()>,
-        destination_thread: thread::JoinHandle<()>,
+        source: ChainFixture,
+        destination: ChainFixture,
     }
 
     impl RedirectFixture {
         fn finish(self) -> usize {
-            self.redirect_thread.join().expect("redirect thread");
-            self.destination_done
-                .send(())
-                .expect("stop destination listener");
-            self.destination_thread.join().expect("destination thread");
-            self.destination_hits.load(Ordering::SeqCst)
+            assert_eq!(self.source.finish().len(), 1);
+            self.destination.finish().len()
         }
-    }
-
-    fn drain_http_request(stream: &mut std::net::TcpStream) {
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .expect("set request read timeout");
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        loop {
-            let read = match stream.read(&mut buffer) {
-                Ok(0) => return,
-                Ok(read) => read,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return;
-                }
-                Err(error) => panic!("read request: {error}"),
-            };
-            request.extend_from_slice(&buffer[..read]);
-
-            let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
-                continue;
-            };
-            let headers = String::from_utf8_lossy(&request[..header_end]);
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length").then(|| {
-                        value
-                            .trim()
-                            .parse::<usize>()
-                            .expect("integer content length")
-                    })
-                })
-                .unwrap_or(0);
-            if request.len() >= header_end + 4 + content_length {
-                return;
-            }
-        }
-    }
-
-    #[test]
-    fn drain_http_request_treats_an_incomplete_request_timeout_as_completion() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind timeout fixture");
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap())
-            .expect("connect timeout fixture");
-        client
-            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n")
-            .expect("write incomplete request");
-        let (mut server, _) = listener.accept().expect("accept timeout fixture");
-
-        drain_http_request(&mut server);
     }
 
     fn redirect_fixture(status: u16) -> RedirectFixture {
-        let destination = TcpListener::bind("127.0.0.1:0").expect("bind destination");
-        destination
-            .set_nonblocking(true)
-            .expect("set destination nonblocking");
-        let destination_url = format!("http://{}/private", destination.local_addr().unwrap());
-        let destination_hits = Arc::new(AtomicUsize::new(0));
-        let hits = Arc::clone(&destination_hits);
-        let (destination_done, destination_done_rx) = mpsc::channel();
-        let destination_thread = thread::spawn(move || loop {
-            if destination_done_rx.try_recv().is_ok() {
-                break;
-            }
-            match destination.accept() {
-                Ok((mut stream, _)) => {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    drain_http_request(&mut stream);
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ndestination",
-                        )
-                        .expect("write destination response");
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(error) => panic!("destination accept failed: {error}"),
-            }
+        let destination = ChainFixture::new(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ndestination".into()
         });
-
-        let redirector = TcpListener::bind("127.0.0.1:0").expect("bind redirector");
-        let url = format!("http://{}/redirect", redirector.local_addr().unwrap());
-        let redirect_thread = thread::spawn(move || {
-            let (mut stream, _) = redirector.accept().expect("accept redirect request");
-            drain_http_request(&mut stream);
-            let response = format!(
-                "HTTP/1.1 {status} Redirect\r\nLocation: {destination_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write redirect response");
-        });
-
+        let target = destination.url.replace("/start", "/private");
+        let source = ChainFixture::new(move |_, _| redirect_response(status, &target));
         RedirectFixture {
-            url,
-            destination_hits,
-            destination_done,
-            redirect_thread,
-            destination_thread,
+            url: source.url.replace("/start", "/redirect"),
+            source,
+            destination,
         }
     }
 
@@ -2912,10 +2824,11 @@ mod tests {
 
     #[test]
     fn request_errors_do_not_echo_url_or_method_canaries() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/?query-canary", listener.local_addr().unwrap());
-        drop(listener);
-        let error = result_error(http_get(&url).unwrap());
+        // Close after consuming the request; a released port could be reused.
+        let (url, server) = raw_response_fixture(Vec::new());
+        let error = result_error(http_get(&format!("{url}?query-canary")).unwrap());
+        server.join().unwrap();
+        assert!(error.contains("HTTP request failed"), "{error}");
         assert!(!error.contains("query-canary"));
         let fixture = ChainFixture::new(|_, _| panic!("invalid request contacted server"));
         let opts = HashMap::from([
@@ -3202,26 +3115,83 @@ mod tests {
         }
     }
 
+    // reqwest's blocking client owns a separate runtime. Move only the NTNT
+    // chain clock and inspect the actual request's budget before substituting
+    // a watchdog for the real socket timer in these tests.
+    pub(super) struct ChainClock {
+        now: Arc<Mutex<Instant>>,
+        budgets: std::cell::RefCell<Vec<Duration>>,
+    }
+
+    tokio::task_local! {
+        pub(super) static CLOCK: ChainClock;
+        pub(super) static ON_CHUNK: Box<dyn Fn(usize)>;
+    }
+
+    impl ChainClock {
+        pub(super) fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+
+        pub(super) fn record(&self, request: &reqwest::blocking::RequestBuilder) {
+            let built = request.try_clone().unwrap().build().unwrap();
+            self.budgets
+                .borrow_mut()
+                .push(*built.timeout().expect("missing chain budget"));
+        }
+    }
+
+    fn with_clock<T>(
+        now: Arc<Mutex<Instant>>,
+        expected: &[Duration],
+        run: impl FnOnce() -> T,
+    ) -> T {
+        CLOCK.sync_scope(
+            ChainClock {
+                now,
+                budgets: Default::default(),
+            },
+            || {
+                let result = run();
+                CLOCK.with(|clock| assert_eq!(clock.budgets.borrow().as_slice(), expected));
+                result
+            },
+        )
+    }
+
     #[test]
     fn aggregate_deadline_includes_headers_and_body() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            read_chain_request(&mut stream);
-            thread::sleep(Duration::from_millis(600));
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            thread::sleep(Duration::from_millis(600));
-            let _ = stream.write_all(b"x");
-        });
-        let result = http_fetch(&HashMap::from([
-            ("url".into(), Value::String(url)),
-            ("timeout".into(), Value::Int(1)),
-        ]));
-        server.join().unwrap();
-        assert!(!result_error(result.unwrap()).is_empty());
+        for body_ms in [399, 400] {
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let server = now.clone();
+            let source = ChainFixture::new(move |_, _| {
+                *server.lock().unwrap() += Duration::from_millis(600);
+                "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".into()
+            });
+            let mut opts = source.options();
+            opts.insert("timeout".into(), Value::Int(1));
+            let body = now.clone();
+            let result = with_clock(now, &[Duration::from_secs(1)], || {
+                ON_CHUNK
+                    .sync_scope(
+                        Box::new(move |n| {
+                            assert_eq!(n, 1);
+                            *body.lock().unwrap() += Duration::from_millis(body_ms);
+                        }),
+                        || http_fetch(&opts),
+                    )
+                    .unwrap()
+            });
+            assert_eq!(source.finish().len(), 1);
+            if body_ms == 399 {
+                assert!(matches!(&result_map(result)["body"], Value::String(s) if s == "x"));
+            } else {
+                assert_eq!(
+                    result_error(result),
+                    "Failed to read response body: HTTP chain timeout"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3237,33 +3207,49 @@ mod tests {
         assert!(matches!(map["redirected"], Value::Bool(true)));
     }
 
+    // More than one transfer buffer: cancellation must win before a second
+    // chunk is consumed, not just at the final response or rename check.
+    fn cancel_after_first_chunk(
+        run: impl FnOnce(&HashMap<String, Value>) -> Result<Value>,
+    ) -> IntentError {
+        use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+        const SIZE: usize = 64 * 1024 + 1;
+        let source = ChainFixture::new(|_, _| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nConnection: close\r\n\r\n{}",
+                "x".repeat(SIZE)
+            )
+        });
+        let token = Arc::new(CancelToken::new());
+        let old = CURRENT_CANCEL_TOKEN.with(|current| current.replace(Some(token.clone())));
+        let cancel = token.clone();
+        let result = with_clock(
+            Arc::new(Mutex::new(Instant::now())),
+            &[Duration::from_secs(30)],
+            || {
+                ON_CHUNK.sync_scope(
+                    Box::new(move |n| {
+                        assert!((1..SIZE).contains(&n));
+                        assert!(
+                            !cancel.is_cancelled(),
+                            "consumed another chunk after cancellation"
+                        );
+                        cancel.cancel();
+                    }),
+                    || run(&source.options()),
+                )
+            },
+        );
+        CURRENT_CANCEL_TOKEN.with(|current| current.replace(old));
+        assert_eq!(source.finish().len(), 1);
+        assert!(token.is_cancelled(), "no transfer progress");
+        result.expect_err("cancelled transfer must raise a runtime error")
+    }
+
     #[test]
     fn fetch_cancellation_during_body_consumption_is_observed() {
-        let token = Arc::new(crate::stdlib::concurrent::CancelToken::new());
-        let server_token = token.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let (reading, read_started) = mpsc::channel();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            read_chain_request(&mut stream);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx")
-                .unwrap();
-            read_started.recv_timeout(Duration::from_secs(2)).unwrap();
-            server_token.cancel();
-            let _ = stream.write_all(b"y");
-        });
-        let opts = HashMap::from([("url".into(), Value::String(url))]);
-        let chain = send_http_request(&opts, None, false).unwrap().unwrap();
-        crate::stdlib::concurrent::CURRENT_CANCEL_TOKEN
-            .with(|current| *current.borrow_mut() = Some(token));
-        reading.send(()).unwrap();
-        let result = read_redirect_body(chain.response, chain.policy);
-        crate::stdlib::concurrent::CURRENT_CANCEL_TOKEN
-            .with(|current| *current.borrow_mut() = None);
-        server.join().unwrap();
-        assert!(result.unwrap_err().to_string().contains("Task cancelled"));
+        let error = cancel_after_first_chunk(http_fetch);
+        assert!(error.to_string().contains("Task cancelled"));
     }
 
     #[test]
@@ -3363,18 +3349,6 @@ mod tests {
         }
     }
 
-    fn read_chain_request(stream: &mut std::net::TcpStream) -> String {
-        // Accepted sockets can inherit the listener's nonblocking mode.
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        read_fixture_request(stream)
-    }
-
     fn read_fixture_request(stream: &mut impl Read) -> String {
         let mut bytes = Vec::new();
         let mut buffer = [0; 4096];
@@ -3407,22 +3381,85 @@ mod tests {
     #[test]
     fn chain_fixture_reads_delayed_request_on_nonblocking_accepted_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        server.set_nonblocking(true).unwrap();
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            let _ = client.write_all(b"GET /delayed HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let mut client =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), HANG_GUARD).unwrap();
+        client.set_write_timeout(Some(HANG_GUARD)).unwrap();
+        // Tokio hands back a nonblocking socket on every platform. Inspect its
+        // normalized mode before the client can put any bytes on the wire.
+        let mut server = accept_one(listener);
+        #[cfg(unix)]
+        assert!(!socket2::SockRef::from(&server).nonblocking().unwrap());
+        let request = "GET /delayed HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.write_all(request.as_bytes()).unwrap();
+        assert_eq!(read_fixture_request(&mut server), request);
+    }
+
+    #[test]
+    fn incomplete_fixture_request_stops_on_either_socket_timeout() {
+        struct Timeout(std::io::ErrorKind);
+        impl Read for Timeout {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        let partial = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nx";
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::TimedOut] {
+            let mut input = partial.as_bytes().chain(Timeout(kind));
+            assert_eq!(read_fixture_request(&mut input), partial);
+        }
+    }
+
+    fn serve_connections(
+        listener: TcpListener,
+        mut done: tokio::sync::oneshot::Receiver<()>,
+        mut serve: impl FnMut(TcpStream),
+    ) {
+        fixture_runtime().block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let (stream, _) = tokio::select! {
+                    connection = listener.accept() => connection.unwrap(),
+                    _ = &mut done => break,
+                };
+                serve(blocking_stream(stream.into_std().unwrap()));
+            }
+            // Shutdown may be ready before the reactor reports a connection
+            // already in the kernel queue. Check the nonblocking socket itself
+            // before a test can conclude that a redirect target was untouched.
+            let listener = listener.into_std().unwrap();
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => serve(blocking_stream(stream)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("drain queued HTTP requests: {e}"),
+                }
+            }
         });
-        let request = read_chain_request(&mut server);
-        writer.join().unwrap();
-        assert_eq!(request, "GET /delayed HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    }
+
+    #[test]
+    fn shutdown_counts_a_request_queued_before_listener_registration() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), HANG_GUARD).unwrap();
+        client.set_write_timeout(Some(HANG_GUARD)).unwrap();
+        let request = "GET /queued HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.write_all(request.as_bytes()).unwrap();
+        let (stop, done) = tokio::sync::oneshot::channel();
+        stop.send(()).unwrap();
+        let mut received = Vec::new();
+        serve_connections(listener, done, |mut stream| {
+            received.push(read_fixture_request(&mut stream));
+        });
+        assert_eq!(received, [request]);
     }
 
     struct ChainFixture {
         url: String,
         requests: Arc<Mutex<Vec<String>>>,
-        stop: mpsc::Sender<()>,
+        stop: tokio::sync::oneshot::Sender<()>,
         server: thread::JoinHandle<()>,
     }
 
@@ -3494,51 +3531,36 @@ mod tests {
             };
             let requests = Arc::new(Mutex::new(Vec::new()));
             let captured = requests.clone();
-            let (stop, done) = mpsc::channel();
+            let (stop, done) = tokio::sync::oneshot::channel();
             let server = thread::spawn(move || {
-                while done.try_recv().is_err() {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(2)))
-                                .unwrap();
-                            stream
-                                .set_write_timeout(Some(Duration::from_secs(2)))
-                                .unwrap();
-                            let mut tls_stream = tls.as_ref().map(|config| {
-                                rustls::StreamOwned::new(
-                                    rustls::ServerConnection::new(config.clone()).unwrap(),
-                                    stream.try_clone().unwrap(),
-                                )
-                            });
-                            let request = match tls_stream.as_mut() {
-                                Some(stream) => read_fixture_request(stream),
-                                None => read_chain_request(&mut stream),
-                            };
-                            if request.is_empty() {
-                                continue;
-                            }
-                            let mut requests = captured.lock().unwrap();
-                            let n = requests.len();
-                            requests.push(request.clone());
-                            drop(requests);
-                            let response = respond(n, &request);
-                            match tls_stream.as_mut() {
-                                Some(stream) => {
-                                    let _ = stream.write_all(response.as_bytes());
-                                }
-                                None => {
-                                    let _ = stream.write_all(response.as_bytes());
-                                }
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2))
-                        }
-                        Err(e) => panic!("{e}"),
+                serve_connections(listener, done, |mut stream| {
+                    let mut tls_stream = tls.as_ref().map(|config| {
+                        rustls::StreamOwned::new(
+                            rustls::ServerConnection::new(config.clone()).unwrap(),
+                            stream.try_clone().unwrap(),
+                        )
+                    });
+                    let request = match tls_stream.as_mut() {
+                        Some(stream) => read_fixture_request(stream),
+                        None => read_fixture_request(&mut stream),
+                    };
+                    if request.is_empty() {
+                        return;
                     }
-                }
+                    let mut requests = captured.lock().unwrap();
+                    let n = requests.len();
+                    requests.push(request.clone());
+                    drop(requests);
+                    let response = respond(n, &request);
+                    match tls_stream.as_mut() {
+                        Some(stream) => {
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                        None => {
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                    }
+                });
             });
             Self {
                 url,
@@ -3548,7 +3570,7 @@ mod tests {
             }
         }
         fn finish(self) -> Vec<String> {
-            self.stop.send(()).unwrap();
+            let _ = self.stop.send(());
             self.server.join().unwrap();
             Arc::try_unwrap(self.requests)
                 .unwrap()
@@ -4782,68 +4804,57 @@ fetch(target, map { "method": "PUT", "body_file": "part" })
 
     #[test]
     fn safe_redirect_whole_chain_timeout() {
-        // Each hop fits a per-request budget (1.2 s < 2 s), but the chain does
-        // not (2.4 s > 2 s). The fixture records the second request before
-        // sleeping, so it only needs to arrive within 2 s; the 0.8 s margin
-        // absorbs a loaded CI host. Extra load only lengthens the chain, so it
-        // cannot hide a missing whole-chain deadline.
-        let source = ChainFixture::new(|n, _| {
-            thread::sleep(Duration::from_millis(1_200));
-            if n == 0 {
-                redirect_response(302, "/final")
+        for final_ms in [799, 800] {
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let server = now.clone();
+            let source = ChainFixture::new(move |hop, _| {
+                if hop == 0 {
+                    *server.lock().unwrap() += Duration::from_millis(1_200);
+                    redirect_response(302, "/final")
+                } else {
+                    *server.lock().unwrap() += Duration::from_millis(final_ms);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                }
+            });
+            let mut opts = source.options();
+            opts.insert("timeout".into(), Value::Int(2));
+            let result = with_clock(
+                now,
+                &[Duration::from_secs(2), Duration::from_millis(800)],
+                || http_fetch(&opts),
+            )
+            .unwrap();
+            let requests = source.finish();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].starts_with("GET /final "));
+            if final_ms == 799 {
+                assert_eq!(response_status(result), 200);
             } else {
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()
+                assert_eq!(result_error(result), "HTTP chain timeout");
             }
-        });
-        let mut opts = source.options();
-        opts.insert("timeout".into(), Value::Int(2));
-        let result = http_fetch(&opts);
-        assert!(!result_error(result.unwrap()).is_empty());
-        assert_eq!(source.finish().len(), 2);
+        }
     }
 
     #[test]
     fn safe_redirect_relative_success() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}/start", listener.local_addr().unwrap());
-        let hits = Arc::new(AtomicUsize::new(0));
-        let count = hits.clone();
-        let (stop, done) = mpsc::channel();
-        let server = thread::spawn(move || {
-            while done.try_recv().is_err() {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        drain_http_request(&mut stream);
-                        let n = count.fetch_add(1, Ordering::SeqCst);
-                        let response = if n == 0 {
-                            "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        } else {
-                            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
-                        };
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2))
-                    }
-                    Err(e) => panic!("{e}"),
-                }
+        let source = ChainFixture::new(|n, _| {
+            if n == 0 {
+                redirect_response(302, "/final")
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone".into()
             }
         });
-        let result = http_fetch(&HashMap::from([
-            ("url".to_string(), Value::String(url.clone())),
-            ("follow_redirects".to_string(), Value::Bool(true)),
-        ]));
-        stop.send(()).unwrap();
-        server.join().unwrap();
+        let result = http_fetch(&source.options());
         let map = result_map(result.expect("safe opt-in should be accepted"));
         assert!(matches!(map.get("status"), Some(Value::Int(200))));
         assert!(matches!(map.get("redirected"), Some(Value::Bool(true))));
         assert!(matches!(map.get("body"), Some(Value::String(s)) if s == "done"));
         assert!(
-            matches!(map.get("url"), Some(Value::String(s)) if s == &url.replace("/start", "/final"))
+            matches!(map.get("url"), Some(Value::String(s)) if s == &source.url.replace("/start", "/final"))
         );
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let requests = source.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("GET /final "));
     }
 
     #[test]
@@ -4930,7 +4941,8 @@ fetch(target, map { "method": "PUT", "body_file": "part" })
     fn download_posts_request_options_and_streams_binary_bytes() {
         let expected = vec![b'R', b'I', b'F', b'F', 0, 255, 128, b'W', b'A', b'V', b'E'];
         let expected_body = "{\"cfg_scale\":4,\"input\":\"Hello\"}";
-        let (url, server) = binary_post_fixture(expected_body, expected.clone());
+        let (written, consumed) = mpsc::channel();
+        let (url, server) = binary_post_fixture(expected_body, expected.clone(), consumed);
         let directory = std::env::temp_dir().join(format!(
             "ntnt-binary-download-{}-{}",
             std::process::id(),
@@ -4956,15 +4968,31 @@ fetch(target, map { "method": "PUT", "body_file": "part" })
             ),
         ]);
 
-        let result = http_download(
-            &request,
-            destination.to_str().expect("UTF-8 destination"),
-            DownloadOptions {
-                overwrite: false,
-                create_parent: true,
+        let split = expected.len() / 2;
+        let result = with_clock(
+            Arc::new(Mutex::new(Instant::now())),
+            &[Duration::from_secs(30)],
+            || {
+                ON_CHUNK.sync_scope(
+                    Box::new(move |n| {
+                        if n == split {
+                            written.send(()).unwrap();
+                        }
+                    }),
+                    || {
+                        http_download(
+                            &request,
+                            destination.to_str().expect("UTF-8 destination"),
+                            DownloadOptions {
+                                overwrite: false,
+                                create_parent: true,
+                            },
+                        )
+                        .expect("download result")
+                    },
+                )
             },
-        )
-        .expect("download result");
+        );
 
         server.join().expect("binary fixture");
         assert_eq!(std::fs::read(&destination).unwrap(), expected);
@@ -5075,80 +5103,22 @@ fetch(target, map { "method": "PUT", "body_file": "part" })
 
     #[test]
     fn download_cancellation_preserves_destination_and_removes_temporary_file() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancellation fixture");
-        let url = format!("http://{}/audio", listener.local_addr().unwrap());
-        let (chunk_sent, chunk_received) = mpsc::channel();
-        let (cancelled, cancellation_received) = mpsc::channel();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept cancellation request");
-            read_chain_request(&mut stream);
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                1024 * 1024
-            )
-            .unwrap();
-            stream.write_all(&vec![1_u8; 64 * 1024]).unwrap();
-            stream.flush().unwrap();
-            chunk_sent.send(()).unwrap();
-            cancellation_received
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap();
-            let _ = stream.write_all(&vec![2_u8; 64 * 1024]);
-        });
-
-        let directory = download_directory("cancelled-download");
-        let destination = directory.join("take.wav");
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("take.wav");
         std::fs::write(&destination, b"approved take").unwrap();
-        let token = Arc::new(crate::stdlib::concurrent::CancelToken::new());
-        crate::stdlib::concurrent::CURRENT_CANCEL_TOKEN.with(|current| {
-            *current.borrow_mut() = Some(Arc::clone(&token));
+        let error = cancel_after_first_chunk(|options| {
+            http_download(
+                options,
+                destination.to_str().unwrap(),
+                DownloadOptions {
+                    overwrite: true,
+                    create_parent: false,
+                },
+            )
         });
-        let staging_directory = directory.clone();
-        let canceller = thread::spawn(move || {
-            chunk_received.recv().unwrap();
-            // Cancel during consumption, after transport handed ownership to download.
-            // Merely sending headers races the transport's earlier cancellation check.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !std::fs::read_dir(&staging_directory).unwrap().any(|entry| {
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".ntnt-download-")
-            }) {
-                assert!(
-                    Instant::now() < deadline,
-                    "download never opened its staging file"
-                );
-                thread::sleep(Duration::from_millis(2));
-            }
-            token.cancel();
-            cancelled.send(()).unwrap();
-        });
-
-        let result = http_download(
-            &HashMap::from([("url".to_string(), Value::String(url))]),
-            destination.to_str().unwrap(),
-            DownloadOptions {
-                overwrite: true,
-                create_parent: false,
-            },
-        );
-        crate::stdlib::concurrent::CURRENT_CANCEL_TOKEN.with(|current| {
-            *current.borrow_mut() = None;
-        });
-
-        canceller.join().unwrap();
-        server.join().unwrap();
-        assert!(result
-            .expect_err("cancelled download must return a runtime error")
-            .to_string()
-            .contains("download cancelled"));
+        assert!(error.to_string().contains("download cancelled"));
         assert_eq!(std::fs::read(&destination).unwrap(), b"approved take");
-        assert_no_download_temporary_file(&directory);
-        std::fs::remove_dir_all(directory).unwrap();
+        assert_no_download_temporary_file(directory.path());
     }
 
     #[test]
