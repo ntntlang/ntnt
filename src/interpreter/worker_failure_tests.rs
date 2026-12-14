@@ -77,6 +77,81 @@ fn serve_fixture() {
     interpreter.eval_source(&parsed).unwrap();
 }
 
+pub(super) struct StartupReports<T>(pub(super) std::sync::mpsc::Receiver<T>);
+
+impl<T> StartupReports<T> {
+    pub(super) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        if std::env::var_os("NTNT_TEST_TRACE_STARTUP").is_none() {
+            return self.0.recv_timeout(timeout);
+        }
+        // The isolated child's parent drives this wait, with a hang guard and
+        // kill-on-drop. The CLI test exercises the real deadline separately.
+        println!("WAIT_FOR_REPORT");
+        let report = self
+            .0
+            .recv()
+            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)?;
+        println!("REPORT_RECEIVED");
+        Ok(report)
+    }
+}
+
+#[tokio::test]
+async fn realtime_listener_is_not_bound_while_a_worker_is_still_initializing() {
+    // Primary setup runs before the one-topic policy is installed. Secondary
+    // setup sees the retained bus and cannot allocate the transient topic.
+    let source = r#"
+import { exists } from "std/fs"
+import { text } from "std/http/server"
+import { broadcast, sleep_ms } from "std/concurrent"
+fn warmup() {
+    let temporary = broadcast("transient") otherwise {
+        print("WORKER_WAITING")
+        while !exists("continue") { sleep_ms(10) }
+        print("WORKER_RELEASED")
+        return 0
+    }
+    return 0
+}
+warmup()
+let bus = broadcast("ready")
+get("/health", fn(req) { text("ready") })
+listen(0, map { "host": "127.0.0.1", "readiness": "json", "realtime": map { "max_topics": 1 } })
+"#;
+    let mut server = start(
+        source,
+        &[
+            ("NTNT_ENV", "production"),
+            ("NTNT_WORKERS", "2"),
+            ("NTNT_TEST_TRACE_STARTUP", "1"),
+        ],
+    );
+    wait_for(&server, "coordinator and worker at setup gate", |server| {
+        let out = server.stdout();
+        assert!(!out.contains("BIND_ATTEMPT"), "early bind: {out}");
+        out.contains("WORKER_WAITING") && out.contains("WAIT_FOR_REPORT")
+    })
+    .await;
+    std::fs::write(server.dir.path().join("continue"), "").unwrap();
+    let addr = server.ready();
+    assert_eq!(get_body(addr, "/health").await, "ready");
+    let trace = server.stdout();
+    let expected = [
+        "WORKER_RELEASED",
+        "REPORT_RECEIVED",
+        "BIND_ATTEMPT",
+        "NTNT_READY ",
+    ];
+    let events: Vec<_> = trace
+        .lines()
+        .filter_map(|line| expected.into_iter().find(|name| line.starts_with(name)))
+        .collect();
+    assert_eq!(events, expected, "{trace}");
+}
+
 fn origin(addr: SocketAddr) -> String {
     format!("http://127.0.0.1:{}", addr.port())
 }

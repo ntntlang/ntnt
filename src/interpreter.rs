@@ -10752,6 +10752,8 @@ impl Interpreter {
                 Some(worker_startup_tx),
                 generation.clone(),
             );
+            #[cfg(test)]
+            let worker_startup_rx = worker_failure_tests::StartupReports(worker_startup_rx);
             for initialized in 1..num_workers {
                 match worker_startup_rx.recv_timeout(
                     deadline.saturating_duration_since(std::time::Instant::now()),
@@ -11329,6 +11331,8 @@ impl Interpreter {
                 let source = source_file.to_string();
                 let mut startup = startup.clone();
                 let generation = generation.clone();
+                #[cfg(test)]
+                let retry = tests::NEXT_HTTP_RETRY.take();
                 std::thread::spawn(move || {
                     let mut backoff = std::time::Duration::from_secs(1);
                     const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
@@ -11362,7 +11366,13 @@ impl Interpreter {
                         if started.elapsed() > MAX_BACKOFF {
                             backoff = std::time::Duration::from_secs(1);
                         }
-                        std::thread::sleep(backoff);
+                        let wait = std::thread::sleep;
+                        #[cfg(test)]
+                        let wait = |delay| match &retry {
+                            Some(gate) => gate.wait(error),
+                            None => wait(delay),
+                        };
+                        wait(backoff);
                         backoff = (backoff * 2).min(MAX_BACKOFF);
                     }
                 })
@@ -12874,6 +12884,7 @@ mod tests {
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
+    use crate::system_fixture::HANG_GUARD;
 
     #[test]
     fn self_append_fast_paths_match_parsed_statements() {
@@ -17092,13 +17103,13 @@ c")
     }
 
     fn assert_http_workers_exit(workers: Vec<std::thread::JoinHandle<()>>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         while workers.iter().any(|worker| !worker.is_finished()) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "HTTP startup worker did not exit"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::yield_now();
         }
         for worker in workers {
             worker.join().expect("startup worker panicked");
@@ -17211,23 +17222,22 @@ if true { outer(); new_server() }
         reply_rx
     }
 
-    fn worker_get(
-        tx: &flume::Sender<WorkerRequest>,
-        path: &str,
-        timeout: std::time::Duration,
-    ) -> Option<crate::stdlib::http_bridge::BridgeResponse> {
-        let mut reply_rx = enqueue_worker_get(tx, path);
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            match reply_rx.try_recv() {
-                Ok(response) => return Some(response),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            }
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    thread_local! {
+        // Transfer the gate to just the worker this test is about to spawn.
+        pub(super) static NEXT_HTTP_RETRY: std::cell::Cell<Option<RetryGate>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) struct RetryGate {
+        rejected: std::sync::mpsc::Sender<String>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl RetryGate {
+        pub(super) fn wait(&self, error: String) {
+            self.rejected.send(error).unwrap();
+            self.resume
+                .recv_timeout(HANG_GUARD)
+                .expect("retry not released");
         }
     }
 
@@ -17312,9 +17322,7 @@ get("/file", fn(req: Request) {
                 )
             }
         });
-        let (_, loaded) = probe_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let (_, loaded) = probe_rx.recv_timeout(HANG_GUARD).unwrap();
         drop(probe_requests);
         assert_eq!(probe.join().unwrap(), WorkerExit::Shutdown);
         let generation = CommittedGeneration::default();
@@ -17322,18 +17330,38 @@ get("/file", fn(req: Request) {
 
         std::fs::write(&helper, "fn tag() { \"v2\" }\n").unwrap();
         let (tx, rx) = flume::unbounded();
+        let mut reply = enqueue_worker_get(&tx, "/tag");
+        let (rejected, attempts) = std::sync::mpsc::channel();
+        let (advance, resume) = std::sync::mpsc::channel();
+        NEXT_HTTP_RETRY.set(Some(RetryGate { rejected, resume }));
         let workers = Interpreter::spawn_http_workers(2, &rx, None, &path, None, generation);
-        assert!(
-            worker_get(&tx, "/tag", std::time::Duration::from_millis(1500)).is_none(),
-            "a worker with changed source answered"
-        );
-        std::fs::write(&helper, "fn tag() { \"v1\" }\n").unwrap();
-        let response = worker_get(&tx, "/tag", std::time::Duration::from_secs(10))
-            .expect("worker with the committed source must serve again");
-        assert_eq!(response.body, "v1");
+        // Each refusal is complete and the supervisor is parked. The original
+        // request must still be queued, not silently consumed by a stale worker.
+        for attempt in 1..=2 {
+            let error = attempts
+                .recv_timeout(HANG_GUARD)
+                .expect("expected a rejection");
+            assert!(
+                error.contains("loaded different source than the running generation"),
+                "{error}"
+            );
+            assert_eq!(rx.len(), 1);
+            assert!(matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            if attempt == 2 {
+                std::fs::write(&helper, "fn tag() { \"v1\" }\n").unwrap();
+            }
+            advance.send(()).unwrap();
+        }
         drop(tx);
-        drop(rx);
         assert_http_workers_exit(workers);
+        let response = reply
+            .try_recv()
+            .expect("committed worker did not serve queued request");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "v1");
     }
 
     #[test]
@@ -17353,9 +17381,7 @@ get("/file", fn(req: Request) {
             Default::default(),
         );
         assert!(matches!(
-            startup_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
+            startup_rx.recv_timeout(HANG_GUARD).unwrap(),
             (1, Ok(_))
         ));
         assert!(
@@ -17399,13 +17425,13 @@ while !exists({}) {{ sleep_ms(10) }}
             Some(startup_tx),
             Default::default(),
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !started.exists() {
+        let deadline = std::time::Instant::now() + HANG_GUARD;
+        while !started.try_exists().unwrap() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "worker did not enter setup gate"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::yield_now();
         }
         assert!(matches!(
             startup_rx.try_recv(),
@@ -17545,7 +17571,7 @@ listen(0)
             done_tx.send(exit).unwrap();
         });
         let exit = done_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(HANG_GUARD)
             .expect("HTTP worker must finish after the request channel closes");
         worker.join().unwrap();
         assert_eq!(exit, WorkerExit::Shutdown);

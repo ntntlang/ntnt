@@ -2,15 +2,16 @@
 #[path = "support/system_fixture.rs"]
 mod fixture;
 
+use fixture::HANG_GUARD;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::Instant;
 
 fn app(setup: &str, realtime: &str) -> String {
     format!(
         r#"
 import {{ text }} from "std/http/server"
-import {{ broadcast, sleep_ms }} from "std/concurrent"
+import {{ broadcast }} from "std/concurrent"
 {setup}
 print("SETUP_DONE")
 get("/health", fn(req) {{ text("ready") }})
@@ -31,7 +32,7 @@ fn setups_before_readiness(server: &fixture::Fixture) -> usize {
 #[test]
 fn realtime_readiness_waits_for_every_configured_worker() {
     for workers in ["1", "3"] {
-        let source = app("sleep_ms(150)\nlet bus = broadcast(\"ready\")", "");
+        let source = app("let bus = broadcast(\"ready\")", "");
         let mut server = fixture::Fixture::start(
             &source,
             &["run"],
@@ -44,26 +45,33 @@ fn realtime_readiness_waits_for_every_configured_worker() {
             "{}",
             server.stdout()
         );
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        write!(
-            stream,
-            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("ready"), "{response}");
+        assert_health(addr);
     }
+}
+
+fn assert_health(addr: std::net::SocketAddr) {
+    let mut stream = TcpStream::connect_timeout(&addr, HANG_GUARD).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream
+        .take(64 * 1024)
+        .read_to_string(&mut response)
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .expect("incomplete HTTP response");
+    assert!(body.contains("ready"), "{response}");
 }
 
 #[test]
 fn explicit_realtime_options_wait_even_with_only_request_time_buses() {
     let source = app(
-        "sleep_ms(150)\nget(\"/events\", fn(req) { text(str(broadcast(\"lazy\"))) })",
+        "get(\"/events\", fn(req) { text(str(broadcast(\"lazy\"))) })",
         ", \"realtime\": map {}",
     );
     let mut server = fixture::Fixture::start(
@@ -76,70 +84,27 @@ fn explicit_realtime_options_wait_even_with_only_request_time_buses() {
 }
 
 #[test]
-fn realtime_listener_is_not_bound_while_a_worker_is_still_initializing() {
-    let gate = tempfile::tempdir().unwrap();
-    let gate_file = gate.path().join("continue");
-    let gate_literal = serde_json::to_string(gate_file.to_str().unwrap()).unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = reservation.local_addr().unwrap();
-    drop(reservation);
-    let source = app(
-        &format!(
-            r#"
-import {{ exists }} from "std/fs"
-fn warmup() {{
-    let temporary = broadcast("transient") otherwise {{
-        print("WORKER_WAITING")
-        while !exists({gate_literal}) {{ sleep_ms(10) }}
-        return 0
-    }}
-    return 0
-}}
-warmup()
-let bus = broadcast("ready")
-"#
-        ),
-        ", \"realtime\": map { \"max_topics\": 1 }",
-    )
-    .replace("listen(0,", &format!("listen({},", addr.port()));
-    let mut server = fixture::Fixture::start(
-        &source,
-        &["run"],
-        &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "2")],
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !server.stdout().contains("WORKER_WAITING") {
-        assert!(
-            server.child.try_wait().unwrap().is_none(),
-            "{}",
-            server.stderr()
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "worker did not reach setup gate"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!server.stdout().contains("NTNT_READY"));
-    assert!(
-        TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err(),
-        "listener admitted a connection before worker initialization"
-    );
-    std::fs::write(gate_file, b"continue").unwrap();
-    assert_eq!(server.ready(), addr);
-    assert_eq!(setups_before_readiness(&server), 2);
-}
-
-#[test]
 fn buffered_only_readiness_retains_the_existing_startup_path() {
-    let source = app("sleep_ms(150)", "");
+    let source = app("", "");
     let mut server = fixture::Fixture::start(
         &source,
         &["run"],
         &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "3")],
     );
-    server.ready();
+    let addr = server.ready();
     assert_eq!(setups_before_readiness(&server), 1, "{}", server.stdout());
+    assert_health(addr);
+    // Buffered listeners still have to launch the other workers after binding.
+    let limit = Instant::now() + HANG_GUARD;
+    while server.stdout().matches("SETUP_DONE").count() < 3 {
+        assert!(
+            server.child.try_wait().unwrap().is_none() && Instant::now() < limit,
+            "{}",
+            server.stderr()
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(server.stdout().matches("SETUP_DONE").count(), 3);
 }
 
 #[test]
@@ -175,9 +140,13 @@ let bus = broadcast("ready")
 fn stalled_realtime_worker_setup_has_a_bounded_startup_decision() {
     let source = app(
         r#"
+import { channel, recv } from "std/concurrent"
 fn warmup() {
     let temporary = broadcast("transient") otherwise {
-        sleep_ms(12000)
+        // Keep the sender alive without sending. No finite sleep can guarantee
+        // that the worker remains blocked if the coordinator is suspended.
+        let [tx, rx] = channel()
+        recv(rx)
         return 0
     }
     return 0
@@ -196,9 +165,9 @@ let bus = broadcast("ready")
     assert!(!server.wait().success());
     assert!(!server.stdout().contains("NTNT_READY"));
     assert!(
-        server
-            .stderr()
-            .contains("realtime worker initialization timed out"),
+        server.stderr().contains(
+            "realtime worker initialization timed out after 10s (0/1 secondary workers ready)"
+        ),
         "{}",
         server.stderr()
     );
@@ -305,39 +274,43 @@ server 0 {
     GET /health -> health
 }
 "#;
-    let mut server = fixture::Fixture::start(
+    // A server block has no JSON readiness option. The existing private
+    // report forces loopback port zero and is written only after bind.
+    let mut server = fixture::Fixture::start_with_command(
         source,
-        &["run"],
         &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "2")],
+        |file| {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"));
+            command
+                .args(["run", "--intent-ready"])
+                .arg(file.with_extension("port"))
+                .arg(file);
+            command
+        },
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        let err = server.stderr();
-        assert!(
-            !err.contains("requires a source fingerprint")
-                && !err.contains("loaded different source"),
-            "{err}"
-        );
-        if server.stdout().matches("SETUP_DONE").count() >= 2 {
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(
-                server.child.try_wait().unwrap().is_none(),
-                "{}",
-                server.stderr()
-            );
-            break;
+    let report = server.dir.path().join("fixture.port");
+    let limit = Instant::now() + HANG_GUARD;
+    let port = loop {
+        match std::fs::read(&report) {
+            Ok(bytes) => match bytes.as_slice() {
+                [hi, lo] => break u16::from_be_bytes([*hi, *lo]),
+                [] | [_] => {}
+                _ => panic!("invalid port report"),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("reading port report: {error}"),
         }
         assert!(
-            server.child.try_wait().unwrap().is_none(),
-            "{}",
+            server.child.try_wait().unwrap().is_none() && Instant::now() < limit,
+            "missing server block port: {} {}",
+            server.stdout(),
             server.stderr()
         );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "server block app did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        std::thread::yield_now();
+    };
+    assert_ne!(port, 0);
+    assert_eq!(server.stdout().matches("SETUP_DONE").count(), 2);
+    assert_health(([127, 0, 0, 1], port).into());
 }
 
 #[test]
