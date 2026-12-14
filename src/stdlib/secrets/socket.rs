@@ -36,9 +36,16 @@ const MAX_RESPONSE_SIZE: usize = 65_536;
 const MAX_SECRET_SIZE: usize = 32_768;
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(test))]
+fn attempt_now() -> Instant {
+    Instant::now()
+}
+#[cfg(test)]
+use tests::now as attempt_now;
+
 fn remaining_until(deadline: Instant) -> std::io::Result<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(attempt_now())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| {
             std::io::Error::new(
@@ -60,6 +67,8 @@ fn wait_ready(
     deadline: Instant,
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    let mut entering = events == libc::POLLIN;
     loop {
         let remaining = remaining_until(deadline)?;
         // Round up so a sub-millisecond remainder still waits.
@@ -72,6 +81,11 @@ fn wait_ready(
             events,
             revents: 0,
         };
+        // One agent handoff per WouldBlock, not per interrupted poll.
+        #[cfg(test)]
+        if std::mem::take(&mut entering) {
+            tests::read_wait(timeout_ms);
+        }
         // SAFETY: one valid pollfd for a descriptor owned by `stream`.
         match unsafe { libc::poll(&mut descriptor, 1, timeout_ms) } {
             0 => continue, // re-checks the deadline
@@ -193,6 +207,8 @@ impl SocketSecretProvider {
         stream
             .set_nonblocking(true)
             .map_err(|_| self.error(ProviderErrorKind::Unavailable))?;
+        #[cfg(test)]
+        let _ = tests::CONNECT_COST.try_with(|cost| tests::advance(*cost));
         Ok(stream)
     }
 
@@ -428,7 +444,7 @@ impl SecretProvider for SocketSecretProvider {
     }
 
     fn lookup(&self, name: &str) -> std::result::Result<ProviderLookup, ProviderError> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = attempt_now() + self.timeout;
         let mut stream = self.connect(deadline)?;
         let request_id = self.send_request(&mut stream, deadline, name)?;
         self.finish_lookup(&mut stream, deadline, request_id)
@@ -472,13 +488,15 @@ mod tests {
         ProviderLookup, SecretProvider,
     };
     use super::SocketSecretProvider;
+    use crate::system_fixture::HANG_GUARD;
     use serde_json::Value as JsonValue;
+    use std::cell::{Cell, RefCell};
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const SECRET_CANARY: &str = "SOCKET_SECRET_CANARY_DO_NOT_DISCLOSE";
     const REQUEST_ID_PLACEHOLDER: &str = "__REQUEST_ID__";
@@ -503,15 +521,25 @@ mod tests {
         let listener = UnixListener::bind(&path).expect("bind fixture socket");
         let (request_tx, request_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
+            // If a retry goes missing, report that instead of hanging in accept.
+            listener.set_nonblocking(true).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let listener =
+                runtime.block_on(async { tokio::net::UnixListener::from_std(listener).unwrap() });
             for mut response in responses {
-                let (mut stream, _) = listener.accept().expect("accept provider request");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .expect("set fixture read timeout");
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(1)))
-                    .expect("set fixture write timeout");
-
+                let (stream, _) = runtime.block_on(async {
+                    tokio::time::timeout(HANG_GUARD, listener.accept())
+                        .await
+                        .expect("provider never connected")
+                        .expect("accept provider request")
+                });
+                let mut stream = stream.into_std().unwrap();
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
                 let mut request = String::new();
                 let mut reader = BufReader::new(&stream);
                 reader
@@ -578,6 +606,10 @@ mod tests {
             "deployment-a".to_string(),
             Duration::from_millis(250),
         )
+    }
+
+    fn lookup(path: &Path) -> std::result::Result<ProviderLookup, super::ProviderError> {
+        frozen(|| provider(path.to_owned()).lookup("API_KEY"))
     }
 
     #[test]
@@ -657,8 +689,7 @@ mod tests {
             false,
         )
         .expect("valid socket provider group");
-        let secret = group
-            .lookup("API_KEY")
+        let secret = frozen(|| group.lookup("API_KEY"))
             .expect("failover lookup")
             .expect("secret found");
         assert_eq!(secret.expose(), SECRET_CANARY);
@@ -678,7 +709,7 @@ mod tests {
             ("partial-eof", b"{\"protocol\":1".as_slice()),
         ] {
             let (path, _requests, server) = serve_response(label, response.to_vec());
-            let Err(error) = provider(path.clone()).lookup("API_KEY") else {
+            let Err(error) = lookup(&path) else {
                 panic!("incomplete EOF must fail");
             };
             assert_eq!(error.kind, ProviderErrorKind::Unavailable);
@@ -687,139 +718,177 @@ mod tests {
         }
     }
 
+    // Only the provider's clock is frozen. The kernel still performs the real
+    // connect, half-close, nonblocking reads and poll. Bound a stuck fixture
+    // separately so a missing response cannot spin on the same virtual instant.
+    struct Clock {
+        at: Cell<Instant>,
+        guard: Instant,
+    }
+
+    tokio::task_local! {
+        static CLOCK: Clock;
+        pub(super) static CONNECT_COST: Duration;
+        static ON_READ_WAIT: RefCell<Box<dyn FnMut(libc::c_int)>>;
+    }
+
+    pub(super) fn now() -> Instant {
+        CLOCK
+            .try_with(|clock| {
+                assert!(Instant::now() < clock.guard, "stalled socket fixture");
+                clock.at.get()
+            })
+            .unwrap_or_else(|_| Instant::now())
+    }
+
+    fn frozen<T>(run: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        CLOCK.sync_scope(
+            Clock {
+                at: Cell::new(start),
+                guard: start + HANG_GUARD,
+            },
+            run,
+        )
+    }
+
+    pub(super) fn advance(by: Duration) {
+        CLOCK.with(|clock| clock.at.set(clock.at.get() + by));
+    }
+
+    pub(super) fn read_wait(ms: libc::c_int) {
+        let _ = ON_READ_WAIT.try_with(|callback| callback.borrow_mut()(ms));
+    }
+
+    fn on_read_wait<T>(callback: impl FnMut(libc::c_int) + 'static, run: impl FnOnce() -> T) -> T {
+        ON_READ_WAIT.sync_scope(RefCell::new(Box::new(callback)), run)
+    }
+
+    // Run the agent synchronously at WouldBlock. By then the real lookup
+    // must have connected, sent the entire request and half-closed its side.
+    // Keep the accepted stream open until the lookup returns, even on expiry.
+    fn lookup_with_agent(
+        timeout_ms: u64,
+        steps: Vec<(i32, Duration, usize)>,
+    ) -> std::result::Result<ProviderLookup, super::ProviderError> {
+        let path = socket_path("gated");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let provider = SocketSecretProvider {
+            timeout: Duration::from_millis(timeout_ms),
+            ..provider(path.clone())
+        };
+        let mut agent = None;
+        let mut reply = Vec::new();
+        let mut steps = steps.into_iter();
+        let complete = std::rc::Rc::new(Cell::new(false));
+        let sent = complete.clone();
+        let result = frozen(|| {
+            on_read_wait(
+                move |ms| {
+                    let (budget, cost, count) =
+                        steps.next().expect("unexpected read wait after reply");
+                    assert_eq!(ms, budget, "poll must use the remaining attempt budget");
+                    let stream = agent.get_or_insert_with(|| {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        stream.set_nonblocking(true).unwrap();
+                        let mut request = String::new();
+                        stream
+                            .read_to_string(&mut request)
+                            .expect("request must be half-closed");
+                        let request: JsonValue = serde_json::from_str(&request).unwrap();
+                        assert_eq!(request["name"], "API_KEY");
+                        reply = serde_json::to_vec(&serde_json::json!({
+                            "protocol": 1, "request_id": request["request_id"],
+                            "status": "found", "scope": "deployment-a", "value": SECRET_CANARY,
+                        }))
+                        .unwrap();
+                        reply.push(b'\n');
+                        stream
+                    });
+                    advance(cost);
+                    let len = count.min(reply.len());
+                    stream.write_all(&reply[..len]).unwrap();
+                    reply.drain(..len);
+                    sent.set(steps.len() == 0 && reply.is_empty());
+                },
+                || {
+                    CONNECT_COST
+                        .sync_scope(Duration::from_millis(10), || provider.lookup("API_KEY"))
+                },
+            )
+        });
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            complete.get(),
+            "lookup returned before the complete reply was queued"
+        );
+        result
+    }
+
     #[test]
     fn socket_provider_accepts_complete_frame_without_waiting_for_eof() {
-        let path = socket_path("complete-without-eof");
-        let listener = UnixListener::bind(&path).expect("bind fixture socket");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept fixture request");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .expect("set fixture timeout");
-            let mut request = String::new();
-            BufReader::new(&stream)
-                .read_line(&mut request)
-                .expect("read request");
-            let request: JsonValue =
-                serde_json::from_str(request.trim_end()).expect("request JSON");
-            let response = serde_json::json!({
-                "protocol": 1,
-                "request_id": request["request_id"],
-                "status": "found",
-                "scope": "deployment-a",
-                "value": SECRET_CANARY,
-            });
-            writeln!(stream, "{response}").expect("write complete response");
-            stream.flush().expect("flush response");
-            std::thread::sleep(Duration::from_millis(150));
-        });
-
-        let result = SocketSecretProvider::new(
-            path.clone(),
-            ProviderEndpointLabel::socket(1),
-            "deployment-a".to_string(),
-            Duration::from_millis(30),
-        )
-        .lookup("API_KEY")
-        .expect("complete frame should decode without waiting for EOF");
-        assert!(matches!(result, ProviderLookup::Found(_)));
-
-        server.join().expect("fixture server");
-        std::fs::remove_file(path).ok();
+        let result = lookup_with_agent(30, vec![(20, Duration::ZERO, usize::MAX)]).unwrap();
+        assert!(matches!(result, ProviderLookup::Found(v) if v.as_str() == SECRET_CANARY));
     }
 
     #[test]
     fn socket_provider_bounds_connect_and_read_failures() {
-        let missing_path = socket_path("missing-endpoint");
-        let started = std::time::Instant::now();
-        let Err(connect_error) = SocketSecretProvider::new(
-            missing_path,
-            ProviderEndpointLabel::socket(1),
-            "deployment-a".to_string(),
-            Duration::from_millis(30),
-        )
-        .lookup("API_KEY") else {
+        let missing = provider(socket_path("missing-endpoint"));
+        let Err(error) = missing.lookup("API_KEY") else {
             panic!("missing endpoint must be unavailable");
         };
-        assert_eq!(connect_error.kind, ProviderErrorKind::Unavailable);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(error.kind, ProviderErrorKind::Unavailable);
 
-        let path = socket_path("silent-endpoint");
-        let listener = UnixListener::bind(&path).expect("bind silent fixture");
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept silent request");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .expect("set fixture timeout");
-            let mut request = String::new();
-            BufReader::new(&stream)
-                .read_line(&mut request)
-                .expect("read request");
-            std::thread::sleep(Duration::from_millis(150));
-        });
-
-        let started = std::time::Instant::now();
-        let Err(read_error) = SocketSecretProvider::new(
-            path.clone(),
-            ProviderEndpointLabel::socket(1),
-            "deployment-a".to_string(),
-            Duration::from_millis(30),
-        )
-        .lookup("API_KEY") else {
-            panic!("silent endpoint must time out");
+        // The listener stays bound but never responds. No EOF or response can
+        // masquerade as expiry. The real poll must return before the next check.
+        let path = socket_path("silent");
+        let listener = UnixListener::bind(&path).unwrap();
+        let provider = SocketSecretProvider {
+            timeout: Duration::from_millis(30),
+            ..provider(path.clone())
         };
-        assert_eq!(read_error.kind, ProviderErrorKind::Unavailable);
-        assert!(started.elapsed() < Duration::from_secs(1));
-
-        server.join().expect("silent fixture server");
-        std::fs::remove_file(path).ok();
+        let result = frozen(|| {
+            let start = now();
+            let result = on_read_wait(
+                |ms| {
+                    assert_eq!(ms, 30);
+                    advance(Duration::from_millis(30));
+                },
+                || provider.lookup("API_KEY"),
+            );
+            assert_eq!(now(), start + provider.timeout);
+            result
+        });
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(error) if error.kind == ProviderErrorKind::Unavailable));
     }
 
     #[test]
     fn socket_provider_applies_one_deadline_to_slow_drip_responses() {
-        let path = socket_path("slow-drip");
-        let listener = UnixListener::bind(&path).expect("bind slow-drip fixture");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept slow-drip request");
-            let mut request = String::new();
-            BufReader::new(&stream)
-                .read_line(&mut request)
-                .expect("read request");
-            let request: JsonValue =
-                serde_json::from_str(request.trim_end()).expect("request JSON");
-            let response = format!(
-                "{}\n",
-                serde_json::json!({
-                    "protocol": 1,
-                    "request_id": request["request_id"],
-                    "status": "found",
-                    "scope": "deployment-a",
-                    "value": SECRET_CANARY,
-                })
+        // Release each fragment only after the previous one was consumed.
+        // The last fraction of a millisecond must round up to a 1 ms poll.
+        for last_us in [499, 500] {
+            // Connecting already consumed 10 ms of the original 40 ms.
+            let result = lookup_with_agent(
+                40,
+                vec![
+                    (30, Duration::from_millis(15), 1),
+                    (15, Duration::from_micros(14_500), 1),
+                    (1, Duration::from_micros(last_us), usize::MAX),
+                ],
             );
-            for byte in response.bytes() {
-                if stream.write_all(&[byte]).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            if last_us == 499 {
+                assert!(
+                    matches!(result, Ok(ProviderLookup::Found(v)) if v.as_str() == SECRET_CANARY)
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(error) if error.kind == ProviderErrorKind::Unavailable)
+                );
             }
-        });
-
-        let started = std::time::Instant::now();
-        let Err(error) = SocketSecretProvider::new(
-            path.clone(),
-            ProviderEndpointLabel::socket(1),
-            "deployment-a".to_string(),
-            Duration::from_millis(40),
-        )
-        .lookup("API_KEY") else {
-            panic!("slow-drip response must exceed the attempt deadline");
-        };
-        assert_eq!(error.kind, ProviderErrorKind::Unavailable);
-        assert!(started.elapsed() < Duration::from_millis(250));
-
-        server.join().expect("slow-drip fixture");
-        std::fs::remove_file(path).ok();
+        }
     }
 
     struct PartialWriteFailure {
@@ -864,7 +933,7 @@ mod tests {
         drop(agent);
         client.set_nonblocking(true).unwrap();
         let provider = provider(socket_path("closed-agent"));
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_GUARD;
         let frame = provider
             .read_response_frame(&mut client, deadline)
             .expect("buffered response from a closed agent must be read");
@@ -885,7 +954,7 @@ mod tests {
         let (mut client, agent) = std::os::unix::net::UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         let provider = provider(socket_path("closed-before-half-close"));
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_GUARD;
         let request_id = provider
             .send_request(&mut client, deadline, "API_KEY")
             .expect("send request");
@@ -921,10 +990,7 @@ mod tests {
         client.set_nonblocking(true).unwrap();
         let provider = provider(socket_path("closed-bad-agent"));
         let error = provider
-            .read_response_frame(
-                &mut client,
-                std::time::Instant::now() + Duration::from_secs(2),
-            )
+            .read_response_frame(&mut client, Instant::now() + HANG_GUARD)
             .unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::InvalidConfiguration);
     }
@@ -955,26 +1021,31 @@ mod tests {
 
     #[test]
     fn socket_provider_read_waits_for_a_slow_agent_within_the_deadline() {
-        let (mut client, mut agent) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (mut client, mut agent) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            agent.write_all(b"{\"ok\":2}\n").unwrap();
-        });
         let provider = provider(socket_path("slow-agent"));
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let frame = provider.read_response_frame(&mut client, deadline).unwrap();
-        writer.join().unwrap();
-        assert_eq!(&frame[..], b"{\"ok\":2}\n");
-        // And an agent that never answers is bounded by the deadline.
-        let (mut silent, _held) = std::os::unix::net::UnixStream::pair().unwrap();
+        frozen(|| {
+            let deadline = now() + provider.timeout;
+            let frame = on_read_wait(
+                move |ms| {
+                    assert_eq!(ms, 250);
+                    advance(Duration::from_millis(249));
+                    agent.write_all(b"{\"ok\":2}\n").unwrap();
+                },
+                || provider.read_response_frame(&mut client, deadline),
+            )
+            .unwrap();
+            assert_eq!(&frame[..], b"{\"ok\":2}\n");
+        });
+
+        // Also exercise the unmodified OS timer. Hold the peer open and
+        // silent until poll reports the deadline, never an early hangup.
+        let (silent, _held) = UnixStream::pair().unwrap();
         silent.set_nonblocking(true).unwrap();
-        let started = std::time::Instant::now();
-        let error = provider
-            .read_response_frame(&mut silent, started + Duration::from_millis(100))
-            .unwrap_err();
-        assert_eq!(error.kind, ProviderErrorKind::Unavailable);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(100);
+        let error = super::wait_ready(&silent, libc::POLLIN, deadline).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -1019,13 +1090,13 @@ mod tests {
             let (path, _request_rx, server) = serve_response(label, frame);
             // Use the original budget: classification depends on consuming a
             // buffered closed-peer response, not on waiting longer for the agent.
-            let result = SocketSecretProvider::new(
+            let provider = SocketSecretProvider::new(
                 path.clone(),
                 ProviderEndpointLabel::socket(1),
                 "deployment-a".to_string(),
                 Duration::from_secs(2),
-            )
-            .lookup("API_KEY");
+            );
+            let result = frozen(|| provider.lookup("API_KEY"));
             server.join().expect("fixture server");
             let Err(error) = result else {
                 panic!("malformed frame '{label}' must fail closed");
@@ -1078,7 +1149,7 @@ mod tests {
             );
             let (path, _request_rx, server) = serve_response(status, response.into_bytes());
 
-            let Err(error) = provider(path.clone()).lookup("API_KEY") else {
+            let Err(error) = lookup(&path) else {
                 panic!("agent failure must remain an error");
             };
             assert_eq!(error.kind, expected);
@@ -1131,7 +1202,7 @@ mod tests {
         );
         let (path, _request_rx, server) = serve_response("wrong-request-id", response.into_bytes());
 
-        let Err(error) = provider(path.clone()).lookup("API_KEY") else {
+        let Err(error) = lookup(&path) else {
             panic!("mismatched request id must fail closed");
         };
         assert_eq!(error.kind, ProviderErrorKind::InvalidConfiguration);
@@ -1155,7 +1226,7 @@ mod tests {
         );
         let (path, _request_rx, server) = serve_response("wrong-scope", response.into_bytes());
 
-        let Err(error) = provider(path.clone()).lookup("API_KEY") else {
+        let Err(error) = lookup(&path) else {
             panic!("wrong authorization scope must fail closed");
         };
         assert_eq!(error.kind, ProviderErrorKind::AccessDenied);
@@ -1173,7 +1244,7 @@ mod tests {
             b"{\"protocol\":1,\"request_id\":\"__REQUEST_ID__\",\"status\":\"access_denied\",\"scope\":\"deployment-a\"}\n".to_vec();
         let (path, _request_rx, server) = serve_response("secret-denied", response);
 
-        let Err(error) = provider(path.clone()).lookup("API_KEY") else {
+        let Err(error) = lookup(&path) else {
             panic!("access denial must be terminal");
         };
         assert_eq!(error.kind, ProviderErrorKind::AccessDenied);
@@ -1189,9 +1260,7 @@ mod tests {
             b"{\"protocol\":1,\"request_id\":\"__REQUEST_ID__\",\"status\":\"missing\",\"scope\":\"deployment-a\"}\n".to_vec();
         let (path, _request_rx, server) = serve_response("secret-missing", response);
 
-        let lookup = provider(path.clone())
-            .lookup("API_KEY")
-            .expect("missing is a successful optional lookup");
+        let lookup = lookup(&path).expect("missing is a successful optional lookup");
         assert!(matches!(lookup, ProviderLookup::Missing));
 
         server.join().expect("fixture server");
@@ -1212,9 +1281,7 @@ mod tests {
         );
         let (path, request_rx, server) = serve_response("secret-found", response.into_bytes());
 
-        let lookup = provider(path.clone())
-            .lookup("API_KEY")
-            .expect("socket lookup");
+        let lookup = lookup(&path).expect("socket lookup");
         match lookup {
             ProviderLookup::Found(value) => assert_eq!(value.as_str(), SECRET_CANARY),
             ProviderLookup::Missing => panic!("expected found secret"),
@@ -1222,7 +1289,7 @@ mod tests {
 
         let mut request: JsonValue = serde_json::from_str(
             request_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(HANG_GUARD)
                 .expect("captured request")
                 .trim_end(),
         )
