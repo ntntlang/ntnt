@@ -30,27 +30,6 @@ src/stdlib/concurrent.rs::cancel_token_tests::unobserved_expiry_rejects_late_ren
 src/stdlib/concurrent/structured_tests.rs::race_returns_before_uncooperative_loser_exits_and_discards_late_result | recv_timeout 5s
 src/stdlib/concurrent/structured_tests.rs::race_returns_before_uncooperative_loser_exits_and_discards_late_result | recv_timeout 5s
 src/stdlib/crypto.rs::tests::large_file_hash_cancellation_does_not_join_blocked_io | recv_timeout 30s
-src/stdlib/http.rs::tests::ChainFixture::with_tls | set_read_timeout 2s
-src/stdlib/http.rs::tests::ChainFixture::with_tls | set_write_timeout 2s
-src/stdlib/http.rs::tests::ChainFixture::with_tls | sleep Duration :: from_millis (2)
-src/stdlib/http.rs::tests::aggregate_deadline_includes_headers_and_body | sleep Duration :: from_millis (600)
-src/stdlib/http.rs::tests::aggregate_deadline_includes_headers_and_body | sleep Duration :: from_millis (600)
-src/stdlib/http.rs::tests::binary_post_fixture | set_read_timeout 2s
-src/stdlib/http.rs::tests::binary_post_fixture | sleep Duration :: from_millis (10)
-src/stdlib/http.rs::tests::chain_fixture_reads_delayed_request_on_nonblocking_accepted_socket | sleep Duration :: from_millis (50)
-src/stdlib/http.rs::tests::download_cancellation_preserves_destination_and_removes_temporary_file | deadline 2s
-src/stdlib/http.rs::tests::download_cancellation_preserves_destination_and_removes_temporary_file | recv_timeout 2s
-src/stdlib/http.rs::tests::download_cancellation_preserves_destination_and_removes_temporary_file | sleep Duration :: from_millis (2)
-src/stdlib/http.rs::tests::drain_http_request | set_read_timeout 1s
-src/stdlib/http.rs::tests::drain_http_request | set_write_timeout 2s
-src/stdlib/http.rs::tests::fetch_cancellation_during_body_consumption_is_observed | recv_timeout 2s
-src/stdlib/http.rs::tests::raw_response_fixture | set_read_timeout 2s
-src/stdlib/http.rs::tests::read_chain_request | set_read_timeout 2s
-src/stdlib/http.rs::tests::read_chain_request | set_write_timeout 2s
-src/stdlib/http.rs::tests::redirect_fixture | sleep Duration :: from_millis (1)
-src/stdlib/http.rs::tests::run_http_environment_case | sleep Duration :: from_millis (10)
-src/stdlib/http.rs::tests::safe_redirect_relative_success | sleep Duration :: from_millis (2)
-src/stdlib/http.rs::tests::safe_redirect_whole_chain_timeout | sleep Duration :: from_millis (1_200)
 src/stdlib/http/probe.rs::tests::Fixture::new | set_read_timeout 2s
 src/stdlib/http/probe.rs::tests::Fixture::new | set_write_timeout 2s
 src/stdlib/http/probe.rs::tests::Fixture::new | sleep Duration :: from_millis (1)
