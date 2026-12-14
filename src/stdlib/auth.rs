@@ -9311,6 +9311,72 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_session_setup_rolls_back_schema_on_late_migration_failure() {
+        let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+        reset_auth_test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let store = SessionStore::Sqlite(path.to_str().unwrap().to_owned());
+        let observer = rusqlite::Connection::open(&path).unwrap();
+        // The legacy OAuth table needs new columns. An orphaned reset token
+        // should fail the final copy with foreign key enforcement still on.
+        observer.execute_batch(
+            "CREATE TABLE auth_oauth_states (
+                state TEXT PRIMARY KEY, nonce TEXT, pkce_verifier TEXT,
+                provider TEXT NOT NULL, redirect_url TEXT NOT NULL, created_at INTEGER NOT NULL
+             );
+             INSERT INTO auth_oauth_states VALUES ('existing', NULL, NULL, 'local', '/', 1);
+             CREATE TABLE auth_local_password_reset_tokens (
+                selector TEXT PRIMARY KEY, local_user_id TEXT NOT NULL,
+                token_hash TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+             );
+             INSERT INTO auth_local_password_reset_tokens VALUES ('orphan', 'missing', 'test', 1, 2);"
+        ).unwrap();
+        let version = || {
+            observer
+                .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = version();
+        let error = initialize_session_store(&store).unwrap_err();
+        assert!(
+            error.contains("Failed to migrate legacy password reset tokens"),
+            "{error}"
+        );
+        assert!(SQLITE_CONN.lock().unwrap().is_none());
+        assert_eq!(version(), before, "setup committed a partial schema");
+        let remaining: String = observer
+            .query_row(
+                "SELECT selector FROM auth_local_password_reset_tokens",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, "orphan");
+
+        // Repair just the injected fault and repeat setup against the same store.
+        observer
+            .execute(
+                "DELETE FROM auth_local_password_reset_tokens WHERE selector='orphan'",
+                [],
+            )
+            .unwrap();
+        initialize_session_store(&store).unwrap();
+        let upgraded = version();
+        initialize_session_store(&store).unwrap();
+        reset_auth_test_state();
+        assert_eq!(version(), upgraded);
+        let remembered: i64 = observer
+            .query_row(
+                "SELECT remember_me FROM auth_oauth_states WHERE state='existing'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remembered, 0);
+    }
+
+    #[test]
     fn test_sqlite_migrates_legacy_password_reset_tokens_without_replay_copy() {
         let _guard = AUTH_TEST_MUTEX.lock().unwrap();
         let unique = std::time::SystemTime::now()

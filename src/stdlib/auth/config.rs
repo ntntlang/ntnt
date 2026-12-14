@@ -266,6 +266,22 @@ fn init_sqlite_sessions(path: &str) -> std::result::Result<(), String> {
     conn.execute("PRAGMA foreign_keys = ON", [])
         .map_err(|e| format!("Failed to enable SQLite foreign key enforcement: {}", e))?;
 
+    // SQLite ignores changes to foreign_keys inside a transaction. Start it
+    // only after the pragma, and publish the connection only after commit.
+    let setup = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Failed to begin SQLite auth setup: {e}"))?;
+    ensure_sqlite_auth_schema(&setup)?;
+    setup
+        .commit()
+        .map_err(|e| format!("Failed to commit SQLite auth setup: {e}"))?;
+
+    let mut sqlite_conn = SQLITE_CONN.lock().unwrap();
+    *sqlite_conn = Some(conn);
+    Ok(())
+}
+
+fn ensure_sqlite_auth_schema(conn: &rusqlite::Transaction<'_>) -> std::result::Result<(), String> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS auth_sessions (
             id TEXT PRIMARY KEY,
@@ -459,10 +475,7 @@ fn init_sqlite_sessions(path: &str) -> std::result::Result<(), String> {
     )
     .map_err(|e| format!("Failed to create auth_local_one_time_tokens magic-link index: {}", e))?;
 
-    let migration = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| format!("Failed to begin local one-time token migration: {}", e))?;
-    let has_legacy_reset_table: bool = migration
+    let has_legacy_reset_table: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_local_password_reset_tokens')",
             [],
@@ -471,7 +484,7 @@ fn init_sqlite_sessions(path: &str) -> std::result::Result<(), String> {
         .map(|exists| exists != 0)
         .map_err(|e| format!("Failed to inspect legacy password reset table: {}", e))?;
     if has_legacy_reset_table {
-        migration
+        conn
             .execute(
                 "INSERT OR IGNORE INTO auth_local_one_time_tokens
                  (purpose, selector, local_user_id, token_hash, created_at, expires_at)
@@ -480,19 +493,11 @@ fn init_sqlite_sessions(path: &str) -> std::result::Result<(), String> {
                 [],
             )
             .map_err(|e| format!("Failed to migrate legacy password reset tokens: {}", e))?;
-        migration
-            .execute("DELETE FROM auth_local_password_reset_tokens", [])
+        conn.execute("DELETE FROM auth_local_password_reset_tokens", [])
             .map_err(|e| format!("Failed to clear legacy password reset tokens: {}", e))?;
-        migration
-            .execute("DROP TABLE auth_local_password_reset_tokens", [])
+        conn.execute("DROP TABLE auth_local_password_reset_tokens", [])
             .map_err(|e| format!("Failed to drop legacy password reset table: {}", e))?;
     }
-    migration
-        .commit()
-        .map_err(|e| format!("Failed to commit local one-time token migration: {}", e))?;
-
-    let mut sqlite_conn = SQLITE_CONN.lock().unwrap();
-    *sqlite_conn = Some(conn);
     Ok(())
 }
 
