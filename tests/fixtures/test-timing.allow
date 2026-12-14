@@ -1,15 +1,7 @@
 src/control_socket.rs::ownership_tests::client_deadline_and_stale_failure_are_distinct | elapsed assertion start . elapsed () < std :: time :: Duration :: from_secs (2)
 src/control_socket.rs::ownership_tests::client_deadline_and_stale_failure_are_distinct | elapsed assertion start . elapsed () >= timeout
-src/interpreter.rs::tests::assert_http_workers_exit | deadline 5s
-src/interpreter.rs::tests::assert_http_workers_exit | sleep std :: time :: Duration :: from_millis (10)
-src/interpreter.rs::tests::test_acknowledged_http_worker_exits_when_startup_aborts | recv_timeout 5s
-src/interpreter.rs::tests::test_http_worker_finishing_after_startup_receiver_drops_exits_without_retry | deadline 5s
-src/interpreter.rs::tests::test_http_worker_finishing_after_startup_receiver_drops_exits_without_retry | sleep std :: time :: Duration :: from_millis (10)
-src/interpreter.rs::tests::test_http_worker_request_tasks_preserve_bootstrap_suppression | recv_timeout 10s
 src/interpreter.rs::tests::test_jobs_hot_reload_modified_file | sleep std :: time :: Duration :: from_millis (50)
 src/interpreter.rs::tests::test_jobs_hot_reload_modified_file | sleep std :: time :: Duration :: from_millis (50)
-src/interpreter.rs::tests::test_supervised_realtime_worker_restart_serves_only_the_committed_source | recv_timeout 5s
-src/interpreter.rs::tests::worker_get | sleep std :: time :: Duration :: from_millis (20)
 src/interpreter/source_provenance_tests.rs::upload_cannot_cross_a_body_policy_reload | timeout 30s
 src/migrations/mod.rs::tests::the_outer_deadline_is_the_one_supplied | sleep deadline + Duration :: from_secs (1)
 src/migrations/mod.rs::tests::the_outer_deadline_is_the_one_supplied | sleep work
@@ -258,14 +250,6 @@ tests/postgres_pool_lifecycle_tests.rs::Fixture::wait_names | sleep Duration :: 
 tests/postgres_pool_lifecycle_tests.rs::isolated | deadline 45s
 tests/postgres_pool_lifecycle_tests.rs::isolated | sleep Duration :: from_millis (10)
 tests/postgres_pool_lifecycle_tests.rs::postgres_pool_lifecycle_concurrent_admission | recv_timeout 10s
-tests/realtime_worker_startup_tests.rs::realtime_listener_is_not_bound_while_a_worker_is_still_initializing | connect_timeout 0.1s
-tests/realtime_worker_startup_tests.rs::realtime_listener_is_not_bound_while_a_worker_is_still_initializing | deadline 5s
-tests/realtime_worker_startup_tests.rs::realtime_listener_is_not_bound_while_a_worker_is_still_initializing | sleep Duration :: from_millis (10)
-tests/realtime_worker_startup_tests.rs::realtime_readiness_waits_for_every_configured_worker | connect_timeout 2s
-tests/realtime_worker_startup_tests.rs::realtime_readiness_waits_for_every_configured_worker | set_read_timeout 3s
-tests/realtime_worker_startup_tests.rs::server_block_realtime_app_starts_with_matching_workers | deadline 8s
-tests/realtime_worker_startup_tests.rs::server_block_realtime_app_starts_with_matching_workers | sleep Duration :: from_millis (20)
-tests/realtime_worker_startup_tests.rs::server_block_realtime_app_starts_with_matching_workers | sleep Duration :: from_millis (300)
 tests/runtime_error_location_tests.rs::run_in | sleep Duration :: from_millis (10)
 tests/serve_static_extensions_tests.rs::javascript_modules_have_javascript_mime_in_async_server | timeout 3s
 tests/serve_static_extensions_tests.rs::request | connect_timeout 2s

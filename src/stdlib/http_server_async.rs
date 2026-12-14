@@ -2105,6 +2105,10 @@ pub(crate) async fn start_server_with_headers(
         .unwrap_or(false);
 
     let app = build_app(&config, interpreter_handle, routes, is_production, defaults);
+    #[cfg(test)]
+    if std::env::var_os("NTNT_TEST_TRACE_STARTUP").is_some() {
+        println!("BIND_ATTEMPT");
+    }
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| IntentError::runtime_error(format!("Failed to bind: {e}")))?;
