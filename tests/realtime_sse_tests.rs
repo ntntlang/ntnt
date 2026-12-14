@@ -160,6 +160,7 @@ fn sse_delivers_cross_worker_events_with_fixed_headers_and_denials_open_nothing(
 
         let first = match held {
             Some(publisher) => {
+                // std/fs resolves exists() beside fixture.tnt, not in the test runner's CWD.
                 std::fs::write(server.dir.path().join("release-publish"), "").unwrap();
                 response(publisher)
             }

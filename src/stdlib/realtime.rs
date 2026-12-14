@@ -1210,20 +1210,34 @@ pub(crate) mod tests {
             let bytes = encode_frame(&Value::Int(1), None, None).unwrap().len();
             let charge = charge_payload(MAX_PAYLOAD_BUDGET - baseline.1 - bytes).unwrap();
             let publish = |bus: &Arc<Bus>| {
-                publish_value(&[Value::Broadcast(bus.clone()), Value::Int(1)]).unwrap()
+                let result =
+                    publish_value(&[Value::Broadcast(bus.clone()), Value::Int(1)]).unwrap();
+                let Value::EnumValue {
+                    enum_name,
+                    variant,
+                    values,
+                } = result
+                else {
+                    panic!("expected publish Result, got {result:?}");
+                };
+                assert_eq!(enum_name, "Result");
+                match (variant.as_str(), values.as_slice()) {
+                    ("Ok", [Value::Unit]) => Ok(()),
+                    ("Err", [Value::String(message)]) => Err(message.clone()),
+                    _ => panic!("unexpected publish result: {variant} {values:?}"),
+                }
             };
             let other = bus("test.other");
-            assert!(
-                matches!(publish(&spec.bus), Value::EnumValue { variant, .. } if variant == "Ok")
-            );
+            assert_eq!(publish(&spec.bus), Ok(()));
             assert_eq!(stats().1, MAX_PAYLOAD_BUDGET);
             tokio::time::advance(Duration::from_millis(STALL_AGE_MS - 1)).await;
-            assert!(
-                matches!(publish(&other), Value::EnumValue { variant, .. } if variant == "Err")
+            assert_eq!(
+                publish(&other).unwrap_err(),
+                "realtime payload budget exhausted"
             );
             assert_eq!(subscribers(&spec.bus), 1);
             tokio::time::advance(Duration::from_millis(1)).await;
-            assert!(matches!(publish(&other), Value::EnumValue { variant, .. } if variant == "Ok"));
+            assert_eq!(publish(&other), Ok(()));
             assert_eq!(subscribers(&spec.bus), 0);
             assert_eq!(stats().1, MAX_PAYLOAD_BUDGET - bytes);
             assert_eq!(&stalled.next().await.unwrap().unwrap()[..], OVERFLOW);
