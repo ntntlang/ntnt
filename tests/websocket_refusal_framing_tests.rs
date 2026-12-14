@@ -3,9 +3,13 @@
 mod fixture;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use fixture::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
-use std::time::Duration;
+#[path = "support/websocket_reader.rs"]
+mod websocket_reader;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -46,7 +50,7 @@ fn start() -> (fixture::Fixture, SocketAddr) {
 /// Read the actual HTTP/1 bytes without decoding chunked framing or forcing
 /// connection-close framing. Bound both the response size and the whole read.
 async fn refusal(addr: SocketAddr, headers: &str, encoding: &str) -> Vec<u8> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_GUARD, async {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(
@@ -83,7 +87,7 @@ async fn refusal(addr: SocketAddr, headers: &str, encoding: &str) -> Vec<u8> {
         bytes
     })
     .await
-    .expect("refusal did not complete within 5s")
+    .expect("incomplete HTTP refusal")
 }
 
 fn assert_refusal(wire: &[u8], status: u16, expected_body: &str) {
@@ -189,7 +193,7 @@ async fn ordinary_http_responses_still_negotiate_gzip() {
     let (_server, addr) = start();
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(HANG_GUARD)
         .build()
         .unwrap();
     let mut response = client
@@ -218,40 +222,34 @@ async fn admission_refusal_has_fixed_length_without_changing_successful_upgrades
     request
         .headers_mut()
         .insert("accept-encoding", "gzip".parse().unwrap());
-    let (mut socket, handshake) = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .expect("upgrade timed out")
-    .unwrap();
+    let (socket, handshake) =
+        tokio::time::timeout(HANG_GUARD, tokio_tungstenite::connect_async(request))
+            .await
+            .expect("upgrade timed out")
+            .unwrap();
     assert_eq!(handshake.status().as_u16(), 101);
     assert_eq!(handshake.headers()["upgrade"], "websocket");
     assert!(handshake.headers().contains_key("sec-websocket-accept"));
     for name in ["content-length", "transfer-encoding", "content-encoding"] {
         assert!(!handshake.headers().contains_key(name), "{name} on 101");
     }
-    // A round trip proves the admitted connection owns the only permit.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        socket
-            .send(Message::Text("still open".into()))
-            .await
-            .unwrap();
-        assert_eq!(
-            socket.next().await.unwrap().unwrap(),
-            Message::Text("still open".into())
-        );
+    // Keep servicing pings even while a raw HTTP refusal is being read.
+    let (mut writer, reader) = socket.split();
+    let mut replies = websocket_reader::read_in_background(reader);
+    tokio::time::timeout(HANG_GUARD, async {
+        for encoding in ["identity", "gzip"] {
+            let wire = refusal(addr, &format!("{HANDSHAKE}Origin: {ORIGIN}\r\n"), encoding).await;
+            assert_refusal(&wire, 503, "Too many open realtime connections");
+            let echo = Message::Text(format!("still open after {encoding}"));
+            writer.send(echo.clone()).await.unwrap();
+            assert_eq!(websocket_reader::next_reply(&mut replies).await, echo);
+        }
+        writer.send(Message::Close(None)).await.unwrap();
+        assert!(matches!(
+            websocket_reader::next_reply(&mut replies).await,
+            Message::Close(_)
+        ));
     })
     .await
-    .expect("echo timed out");
-    // This message is large enough for the default compression threshold.
-    // Accepting gzip must not erase the finite refusal's fixed framing.
-    for encoding in ["identity", "gzip"] {
-        let wire = refusal(addr, &format!("{HANDSHAKE}Origin: {ORIGIN}\r\n"), encoding).await;
-        assert_refusal(&wire, 503, "Too many open realtime connections");
-    }
-    tokio::time::timeout(Duration::from_secs(5), socket.close(None))
-        .await
-        .expect("close timed out")
-        .unwrap();
+    .expect("admitted socket stalled");
 }
