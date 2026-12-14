@@ -1,13 +1,14 @@
 use std::fs;
 use std::process::Command;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Instant;
+#[path = "support/process_gate.rs"]
+mod process_gate;
+use process_gate::Gate;
 
 #[cfg(unix)]
 #[path = "support/system_fixture.rs"]
 mod system_fixture;
-
-/// Hang guard for fixture processes; only a bug reaches it.
-const FIXTURE_HANG_GUARD: Duration = Duration::from_secs(120);
 
 /// A private directory with an unpredictable name, removed on drop. Fixture
 /// files inside it cannot be planted or replaced by another local user.
@@ -40,20 +41,13 @@ fn program_literal(path: &str) -> String {
     serde_json::to_string(path).unwrap()
 }
 
-#[cfg(unix)]
-fn process_exists(pid: u32) -> bool {
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if result == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 #[test]
 fn process_run_and_lifecycle_work_through_language_api() {
     let fixture = std::env::current_exe().unwrap();
     let fixture_text = fixture.to_string_lossy();
     let program = program_literal(&fixture_text);
+    let gate = Gate::new();
+    let root = program_literal(gate.path());
     let code = format!(
         r#"
 import {{ run, start, try_wait, wait, terminate }} from "std/process"
@@ -66,12 +60,14 @@ match run({program}, ["--exact", "process_fixture_print_args", "--ignored", "--n
     Err(error) => print("run-error:" + error)
 }}
 
-match start({program}, ["--exact", "process_fixture_sleep", "--ignored", "--nocapture"], map {{
+match start({program}, ["--exact", "process_fixture_hold_lock", "--ignored", "--nocapture", "--", {root}], map {{
     "stdout": map {{ "mode": "capture" }},
     "stderr": map {{ "mode": "capture" }},
     "termination_grace_ms": 20
 }}) {{
     Ok(child) => {{
+        let ready = unwrap(run({program}, ["--exact", "process_fixture_ready", "--ignored", "--nocapture", "--", {root}]))
+        assert(ready["success"])
         match try_wait(child) {{
             Ok(None) => print("pending"),
             Ok(Some(_)) => print("finished-early"),
@@ -96,10 +92,16 @@ match start({program}, ["--exact", "process_fixture_sleep", "--ignored", "--noca
     assert!(stdout.contains("semi;colon"), "stdout={stdout}");
     assert!(stdout.contains("$(literal)"), "stdout={stdout}");
     assert!(
-        stdout.lines().any(|line| line == "pending"),
+        stdout
+            .lines()
+            .collect::<Vec<_>>()
+            .windows(3)
+            .any(|lines| lines == ["pending", "true", "false"]),
         "stdout={stdout}"
     );
-    assert!(stdout.lines().any(|line| line == "true"), "stdout={stdout}");
+    process_gate::wait_exit(
+        &fs::File::open(std::path::Path::new(gate.path()).join("live")).unwrap(),
+    );
     assert!(!stdout.contains("-error:"), "stdout={stdout}");
 }
 
@@ -128,28 +130,27 @@ fn direct_exit_commands_shutdown_started_processes() {
     let fixture = std::env::current_exe().unwrap();
     let fixture_text = fixture.to_string_lossy();
     let program = program_literal(&fixture_text);
-    // Kept until the end of the test: the program, the PID marker the test
-    // signals and the job store all live in a private directory.
+    let gate = Gate::new();
     let directory = private_fixture_dir("ntnt-process-direct-exit-");
     let source = directory.path().join("server.tnt");
-    let marker = directory.path().join("child.pid");
     let store = directory.path().join("jobs.db");
     let code = format!(
         r#"
 import {{ run, start }} from "std/process"
 import {{ configure_queue }} from "std/jobs"
 
-match start({program}, ["--exact", "process_fixture_write_pid_and_sleep", "--ignored", "--nocapture", "--", {marker}], map {{
+match start({program}, ["--exact", "process_fixture_hold_lock", "--ignored", "--nocapture", "--", {root}], map {{
     "stdout": map {{ "mode": "null" }},
     "stderr": map {{ "mode": "null" }}
 }}) {{
     Ok(_) => {{}},
     Err(error) => print(error)
 }}
-let marker_written = run({program}, ["--exact", "process_fixture_wait_for_file", "--ignored", "--nocapture", "--", {marker}])
+let ready = unwrap(run({program}, ["--exact", "process_fixture_ready", "--ignored", "--nocapture", "--", {root}]))
+assert(ready["success"])
 configure_queue(map {{ "store": {store} }})
 "#,
-        marker = program_literal(&marker.to_string_lossy()),
+        root = program_literal(gate.path()),
         store = program_literal(&format!("sqlite:{}", store.to_string_lossy())),
     );
     fs::write(&source, code).unwrap();
@@ -169,25 +170,15 @@ configure_queue(map {{ "store": {store} }})
         "stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let pid: u32 = fs::read_to_string(&marker)
-        .expect("started fixture wrote pid")
-        .parse()
-        .expect("valid fixture pid");
-    let survived = process_exists(pid);
-    if survived {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-    }
-    assert!(!survived, "child {pid} survived CLI exit");
+    process_gate::wait_exit(
+        &fs::File::open(std::path::Path::new(gate.path()).join("live")).unwrap(),
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn sigint_shutdowns_started_processes() {
-    let dir = private_fixture_dir("ntnt-sigint-");
-    let release = fs::File::create_new(dir.path().join("release")).unwrap();
-    release.lock().unwrap();
+    let gate = Gate::new();
     let fixture = std::env::current_exe().unwrap();
     let program = fixture.to_string_lossy();
     let code = format!(
@@ -202,7 +193,7 @@ print("registered")
 while true {{ sleep_ms(1000) }}
 "#,
         program_literal(&program),
-        program_literal(&dir.path().to_string_lossy())
+        program_literal(gate.path())
     );
     let mut run = system_fixture::Fixture::start(
         &code,
@@ -212,9 +203,8 @@ while true {{ sleep_ms(1000) }}
             ("NTNT_PROCESS_ALLOW", &program),
         ],
     );
-    let ready = dir.path().join("ready");
-    let deadline = Instant::now() + FIXTURE_HANG_GUARD;
-    while !ready.exists() || !run.stdout().lines().any(|line| line == "registered") {
+    let deadline = Instant::now() + process_gate::HANG_GUARD;
+    while !run.stdout().lines().any(|line| line == "registered") {
         assert!(
             run.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
             "fixture failed to start: {} {}",
@@ -223,29 +213,30 @@ while true {{ sleep_ms(1000) }}
         );
         std::thread::yield_now();
     }
-    // The lock is released on exit, even when a zombie still has a PID.
-    let live = fs::File::open(ready).unwrap();
-    assert!(matches!(live.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    let live = process_gate::ready(gate.path());
     // SAFETY: the CLI is our unreaped child, so its PID cannot be reused.
     assert_eq!(
         unsafe { libc::kill(run.child.id().try_into().unwrap(), libc::SIGINT) },
         0
     );
     assert_eq!(run.wait().code(), Some(130), "{}", run.stderr());
-    live.try_lock().expect("child survived NTNT SIGINT");
+    process_gate::wait_exit(&live);
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore]
 fn process_fixture_hold_lock() {
-    let root = std::path::PathBuf::from(std::env::args_os().next_back().unwrap());
-    let release = fs::File::open(root.join("release")).unwrap();
-    let live = fs::File::create_new(root.join("starting")).unwrap();
-    live.lock().unwrap();
-    fs::rename(root.join("starting"), root.join("ready")).unwrap();
-    // A failed test also releases this gate, so it cannot strand the fixture.
-    release.lock().unwrap();
+    process_gate::hold(std::path::Path::new(
+        &std::env::args_os().next_back().unwrap(),
+    ));
+}
+
+#[test]
+#[ignore]
+fn process_fixture_ready() {
+    process_gate::ready(std::path::Path::new(
+        &std::env::args_os().next_back().unwrap(),
+    ));
 }
 
 #[test]
@@ -257,41 +248,4 @@ fn process_fixture_print_args() {
     {
         println!("{argument}");
     }
-}
-
-#[test]
-#[ignore]
-fn process_fixture_sleep() {
-    std::thread::sleep(std::time::Duration::from_secs(10));
-}
-
-/// Exits once the file named after `--` exists, so a program can wait for a
-/// started fixture instead of sleeping.
-#[test]
-#[ignore]
-fn process_fixture_wait_for_file() {
-    let path = std::env::args()
-        .skip_while(|argument| argument != "--")
-        .nth(1)
-        .expect("path argument");
-    let deadline = Instant::now() + FIXTURE_HANG_GUARD;
-    while !std::path::Path::new(&path).exists() {
-        assert!(Instant::now() < deadline, "{path} never appeared");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Writes its PID to the marker named after `--`, then runs until killed.
-#[test]
-#[ignore]
-fn process_fixture_write_pid_and_sleep() {
-    let marker = std::env::args()
-        .skip_while(|argument| argument != "--")
-        .nth(1)
-        .expect("pid marker argument");
-    // Rename into place so a waiter never sees a partly written marker.
-    let partial = format!("{marker}.partial");
-    fs::write(&partial, std::process::id().to_string()).unwrap();
-    fs::rename(&partial, &marker).unwrap();
-    std::thread::sleep(FIXTURE_HANG_GUARD);
 }
