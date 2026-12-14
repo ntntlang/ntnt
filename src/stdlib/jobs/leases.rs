@@ -230,7 +230,8 @@ impl Keeper {
         // Freeze both local clocks before publishing the assignment. The
         // stale worker must lose at the store, not through local cancellation.
         #[cfg(test)]
-        if super::claim_tests::AFTER_CLAIM.get().is_some() {
+        if super::claim_tests::AFTER_CLAIM.get().is_some() || super::persistence_tests::controlled()
+        {
             self.freeze(sent);
             cancel.set_test_now(sent);
         }

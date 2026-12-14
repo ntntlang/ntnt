@@ -2134,7 +2134,7 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
 
     loop {
         #[cfg(test)]
-        if claim_tests::ACTIVATION.get().is_some() {
+        if claim_tests::ACTIVATION.get().is_some() || persistence_tests::finished_attempt() {
             break;
         }
         if is_current_task_cancelled() {

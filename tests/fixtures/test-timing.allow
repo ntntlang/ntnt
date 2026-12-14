@@ -45,7 +45,6 @@ src/stdlib/auth.rs::tests::test_redis_store_operation_gives_up_on_stalled_setup 
 src/stdlib/concurrent.rs::cancel_token_tests::already_expired_child_is_cancelled | wait_timeout 0s
 src/stdlib/concurrent.rs::cancel_token_tests::parent_expiry_propagates_through_child_chain | wait_timeout 0s
 src/stdlib/concurrent.rs::cancel_token_tests::poisoned_root_remains_cancelled | wait_timeout 0s
-src/stdlib/concurrent.rs::cancel_token_tests::root_timeout_and_cancellation_are_unchanged | wait_timeout 0.02s
 src/stdlib/concurrent.rs::cancel_token_tests::root_timeout_and_cancellation_are_unchanged | wait_timeout 0s
 src/stdlib/concurrent.rs::cancel_token_tests::root_timeout_and_cancellation_are_unchanged | wait_timeout 0s
 src/stdlib/concurrent.rs::cancel_token_tests::unobserved_expiry_rejects_late_renewal | wait_timeout 0s
@@ -91,9 +90,6 @@ src/stdlib/jobs.rs::tests::test_worker_loop_end_to_end | sleep std :: time :: Du
 src/stdlib/jobs/history_tests.rs::history_ttl_worker_terminal_paths | deadline 10s
 src/stdlib/jobs/history_tests.rs::history_ttl_worker_terminal_paths | sleep Duration :: from_millis (10)
 src/stdlib/jobs/lease_tests.rs::expired_child_stops_even_when_backend_cannot_renew | wait_timeout 0s
-src/stdlib/jobs/persistence_tests.rs::fault_case | sleep Duration :: from_millis (250)
-src/stdlib/jobs/persistence_tests.rs::wait_for | deadline 8s
-src/stdlib/jobs/persistence_tests.rs::wait_for | sleep Duration :: from_millis (10)
 src/stdlib/kv.rs::tests::open_gives_up_on_a_stalled_tls_handshake_at_the_default_deadline | with_default_connect_timeout 1s
 src/stdlib/kv.rs::tests::redis_close_drains_the_acquired_connection_without_replaying_a_write | set_read_timeout 30s
 src/stdlib/kv.rs::tests::redis_close_drains_the_acquired_connection_without_replaying_a_write | set_write_timeout 30s

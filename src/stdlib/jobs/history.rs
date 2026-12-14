@@ -179,7 +179,14 @@ impl Prepared {
         )
     }
     pub fn retry(&self, handle: &Value) -> Result<bool> {
-        retry_storage(&self.owner, || self.apply_owned(handle))
+        retry_storage(&self.owner, || {
+            let result = self.apply_owned(handle);
+            #[cfg(test)]
+            if result.is_err() {
+                super::persistence_tests::rejected(&self.next);
+            }
+            result
+        })
     }
 }
 

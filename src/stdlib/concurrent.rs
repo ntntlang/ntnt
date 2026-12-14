@@ -214,13 +214,11 @@ impl CancelToken {
                 return true;
             }
             let Some(deadline) = guard.deadline else {
+                let condvar = &self.condvar;
                 #[cfg(test)]
-                if let Some(probe) = &mut probe {
-                    probe.waiting(guard.now(), duration);
-                }
+                let condvar = cancel_token_tests::RootWait(condvar, probe);
                 // Preserve root waiting behavior, including spurious wakeups.
-                return self
-                    .condvar
+                return condvar
                     .wait_timeout_while(guard, duration, |state| !state.cancelled)
                     .map_or(true, |(g, _)| g.cancelled);
             };
@@ -260,6 +258,7 @@ impl CancelToken {
 mod cancel_token_tests {
     use super::*;
     use std::sync::mpsc;
+    use std::sync::{LockResult, WaitTimeoutResult};
 
     const HANG_GUARD: Duration = Duration::from_secs(60);
 
@@ -271,6 +270,23 @@ mod cancel_token_tests {
     enum Event {
         Waiting(Instant, Duration),
         Finished(bool),
+    }
+
+    // Observe the budget received by the condvar, not the caller's input.
+    pub(super) struct RootWait<'a>(pub(super) &'a Condvar, pub(super) Option<Probe>);
+
+    impl RootWait<'_> {
+        pub(super) fn wait_timeout_while<'a>(
+            mut self,
+            guard: MutexGuard<'a, CancelState>,
+            duration: Duration,
+            condition: impl FnMut(&mut CancelState) -> bool,
+        ) -> LockResult<(MutexGuard<'a, CancelState>, WaitTimeoutResult)> {
+            if let Some(probe) = &mut self.1 {
+                probe.waiting(guard.now(), duration);
+            }
+            self.0.wait_timeout_while(guard, duration, condition)
+        }
     }
 
     pub(super) struct Probe {
@@ -349,12 +365,15 @@ mod cancel_token_tests {
 
     #[test]
     fn root_timeout_and_cancellation_are_unchanged() {
-        let token = CancelToken::new();
+        let token = Arc::new(CancelToken::new());
         assert!(!token.is_cancelled());
         assert!(!token.wait_timeout(Duration::ZERO));
-        // No other thread can cancel this root; only its timeout can return.
-        assert!(!token.wait_timeout(Duration::from_millis(20)));
         let now = Instant::now();
+        token.set_test_now(now);
+        let budget = Duration::from_millis(20);
+        let waiter = Waiter::start(&token, now, budget);
+        waiter.expect(Event::Waiting(now, budget));
+        waiter.finish(false);
         assert!(!token.renew_deadline(now + HANG_GUARD));
         assert!(!token.is_cancelled());
         token.cancel();
