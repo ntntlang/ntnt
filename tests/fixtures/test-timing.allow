@@ -43,38 +43,11 @@ src/stdlib/auth.rs::tests::test_postgres_migrates_legacy_password_reset_tokens_w
 src/stdlib/auth.rs::tests::test_redis_store_init_gives_up_on_a_stalled_tls_handshake | with_default_connect_timeout 1s
 src/stdlib/auth.rs::tests::test_redis_store_operation_gives_up_on_stalled_setup | with_default_connect_timeout 1s
 src/stdlib/concurrent.rs::cancel_token_tests::already_expired_child_is_cancelled | wait_timeout 0s
-src/stdlib/concurrent.rs::cancel_token_tests::child_cancel_preserves_parent_and_sibling | deadline 5s
-src/stdlib/concurrent.rs::cancel_token_tests::child_cancel_preserves_parent_and_sibling | elapsed assertion start . elapsed () < Duration :: from_secs (1)
-src/stdlib/concurrent.rs::cancel_token_tests::child_cancel_preserves_parent_and_sibling | sleep Duration :: from_millis (20)
-src/stdlib/concurrent.rs::cancel_token_tests::child_cancel_preserves_parent_and_sibling | wait_timeout 2s
-src/stdlib/concurrent.rs::cancel_token_tests::child_deadline_cancels_sleep | deadline 0.04s
-src/stdlib/concurrent.rs::cancel_token_tests::child_deadline_cancels_sleep | elapsed assertion start . elapsed () < Duration :: from_secs (1)
-src/stdlib/concurrent.rs::cancel_token_tests::invalid_renewal_leaves_live_deadline_unchanged | deadline 5s
-src/stdlib/concurrent.rs::cancel_token_tests::parent_cancel_wakes_child_wait | deadline 5s
-src/stdlib/concurrent.rs::cancel_token_tests::parent_cancel_wakes_child_wait | elapsed assertion start . elapsed () < Duration :: from_millis (250)
-src/stdlib/concurrent.rs::cancel_token_tests::parent_cancel_wakes_child_wait | sleep Duration :: from_millis (20)
-src/stdlib/concurrent.rs::cancel_token_tests::parent_cancel_wakes_child_wait | wait_timeout 2s
-src/stdlib/concurrent.rs::cancel_token_tests::parent_expiry_propagates_through_child_chain | deadline 5s
-src/stdlib/concurrent.rs::cancel_token_tests::parent_expiry_propagates_through_child_chain | deadline 5s
 src/stdlib/concurrent.rs::cancel_token_tests::parent_expiry_propagates_through_child_chain | wait_timeout 0s
 src/stdlib/concurrent.rs::cancel_token_tests::poisoned_root_remains_cancelled | wait_timeout 0s
-src/stdlib/concurrent.rs::cancel_token_tests::renewal_extends_an_existing_wait | deadline 0.2s
-src/stdlib/concurrent.rs::cancel_token_tests::renewal_extends_an_existing_wait | sleep Duration :: from_millis (30)
-src/stdlib/concurrent.rs::cancel_token_tests::renewal_extends_an_existing_wait | wait_timeout 0.35s
-src/stdlib/concurrent.rs::cancel_token_tests::root_cancel_wakes_waiters | elapsed assertion start . elapsed () < Duration :: from_secs (1)
-src/stdlib/concurrent.rs::cancel_token_tests::root_cancel_wakes_waiters | sleep Duration :: from_millis (20)
-src/stdlib/concurrent.rs::cancel_token_tests::root_cancel_wakes_waiters | wait_timeout 2s
-src/stdlib/concurrent.rs::cancel_token_tests::root_timeout_and_cancellation_are_unchanged | elapsed assertion start . elapsed () >= Duration :: from_millis (20)
 src/stdlib/concurrent.rs::cancel_token_tests::root_timeout_and_cancellation_are_unchanged | wait_timeout 0.02s
 src/stdlib/concurrent.rs::cancel_token_tests::root_timeout_and_cancellation_are_unchanged | wait_timeout 0s
 src/stdlib/concurrent.rs::cancel_token_tests::root_timeout_and_cancellation_are_unchanged | wait_timeout 0s
-src/stdlib/concurrent.rs::cancel_token_tests::shortened_deadline_wakes_waiters_to_recalculate | deadline 0.04s
-src/stdlib/concurrent.rs::cancel_token_tests::shortened_deadline_wakes_waiters_to_recalculate | deadline 5s
-src/stdlib/concurrent.rs::cancel_token_tests::shortened_deadline_wakes_waiters_to_recalculate | elapsed assertion deadline . elapsed () < Duration :: from_secs (1)
-src/stdlib/concurrent.rs::cancel_token_tests::shortened_deadline_wakes_waiters_to_recalculate | sleep Duration :: from_millis (20)
-src/stdlib/concurrent.rs::cancel_token_tests::shortened_deadline_wakes_waiters_to_recalculate | wait_timeout 2s
-src/stdlib/concurrent.rs::cancel_token_tests::unobserved_expiry_rejects_late_renewal | deadline 0.02s
-src/stdlib/concurrent.rs::cancel_token_tests::unobserved_expiry_rejects_late_renewal | sleep Duration :: from_millis (40)
 src/stdlib/concurrent.rs::cancel_token_tests::unobserved_expiry_rejects_late_renewal | wait_timeout 0s
 src/stdlib/concurrent/structured_tests.rs::race_returns_before_uncooperative_loser_exits_and_discards_late_result | recv_timeout 5s
 src/stdlib/concurrent/structured_tests.rs::race_returns_before_uncooperative_loser_exits_and_discards_late_result | recv_timeout 5s

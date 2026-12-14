@@ -202,6 +202,8 @@ impl CancelToken {
     /// Returns true if cancelled, false if timeout elapsed.
     pub fn wait_timeout(&self, duration: Duration) -> bool {
         let started = Instant::now();
+        #[cfg(test)]
+        let mut probe = cancel_token_tests::PROBE.take();
         loop {
             let parent_cancelled = self.parent_is_cancelled();
             let mut guard = match self.inner.lock() {
@@ -212,13 +214,22 @@ impl CancelToken {
                 return true;
             }
             let Some(deadline) = guard.deadline else {
+                #[cfg(test)]
+                if let Some(probe) = &mut probe {
+                    probe.waiting(guard.now(), duration);
+                }
                 // Preserve root waiting behavior, including spurious wakeups.
                 return self
                     .condvar
                     .wait_timeout_while(guard, duration, |state| !state.cancelled)
                     .map_or(true, |(g, _)| g.cancelled);
             };
-            let remaining = duration.saturating_sub(started.elapsed());
+            let elapsed = started.elapsed();
+            #[cfg(test)]
+            let elapsed = probe
+                .as_ref()
+                .map_or(elapsed, |p| guard.now().duration_since(p.start));
+            let remaining = duration.saturating_sub(elapsed);
             if remaining.is_zero() {
                 return false;
             }
@@ -228,6 +239,15 @@ impl CancelToken {
             }
             // A plain timed wait lets renewal notifications recalculate the
             // deadline. Holding the state lock until waiting avoids lost wakes.
+            #[cfg(test)]
+            if let Some(probe) = &mut probe {
+                probe.waiting(guard.now(), wait);
+                // Manual ticks replace deadline wakeups, but parent cancellation
+                // has no notification path and must still use the real poll.
+                if self.parent.is_none() {
+                    wait = Duration::MAX;
+                }
+            }
             match self.condvar.wait_timeout(guard, wait) {
                 Ok((guard, _)) => drop(guard),
                 Err(_) => return true,
@@ -239,16 +259,103 @@ impl CancelToken {
 #[cfg(test)]
 mod cancel_token_tests {
     use super::*;
+    use std::sync::mpsc;
+
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    thread_local! {
+        pub(super) static PROBE: std::cell::Cell<Option<Probe>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Waiting(Instant, Duration),
+        Finished(bool),
+    }
+
+    pub(super) struct Probe {
+        pub(super) start: Instant,
+        last: Option<(Instant, Duration)>,
+        events: mpsc::Sender<Event>,
+    }
+
+    impl Probe {
+        // Report under the token lock: a cancelling or renewing thread cannot
+        // get past this point until the waiter releases it in the condvar.
+        pub(super) fn waiting(&mut self, now: Instant, wait: Duration) {
+            if self.last.replace((now, wait)) != Some((now, wait)) {
+                let _ = self.events.send(Event::Waiting(now, wait));
+            }
+        }
+    }
+
+    struct Waiter {
+        token: Arc<CancelToken>,
+        events: mpsc::Receiver<Event>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Waiter {
+        fn start(token: &Arc<CancelToken>, start: Instant, duration: Duration) -> Self {
+            let (tx, events) = mpsc::channel();
+            let child = token.clone();
+            let worker = thread::spawn(move || {
+                CURRENT_CANCEL_TOKEN.with(|cell| *cell.borrow_mut() = Some(child));
+                PROBE.set(Some(Probe {
+                    start,
+                    last: None,
+                    events: tx.clone(),
+                }));
+                let _ = tx.send(Event::Finished(sleep_cancellable(duration)));
+            });
+            Self {
+                token: token.clone(),
+                events,
+                worker: Some(worker),
+            }
+        }
+
+        fn expect(&self, event: Event) {
+            assert_eq!(self.events.recv_timeout(HANG_GUARD).unwrap(), event);
+        }
+
+        fn finish(mut self, cancelled: bool) {
+            self.expect(Event::Finished(cancelled));
+            self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    impl Drop for Waiter {
+        fn drop(&mut self) {
+            if self.worker.is_some() {
+                self.token.cancel();
+            }
+        }
+    }
+
+    #[test]
+    fn caller_budget_survives_a_wake() {
+        let start = Instant::now();
+        let budget = Duration::from_secs(2);
+        let token = child(None, start, budget * 2);
+        let waiter = Waiter::start(&token, start, budget);
+        waiter.expect(Event::Waiting(start, budget));
+        token.set_test_now(start + budget / 2);
+        waiter.expect(Event::Waiting(start + budget / 2, budget / 2));
+        token.set_test_now(start + budget);
+        waiter.finish(false);
+        assert!(!token.is_cancelled());
+    }
 
     #[test]
     fn root_timeout_and_cancellation_are_unchanged() {
         let token = CancelToken::new();
         assert!(!token.is_cancelled());
         assert!(!token.wait_timeout(Duration::ZERO));
-        let start = Instant::now();
+        // No other thread can cancel this root; only its timeout can return.
         assert!(!token.wait_timeout(Duration::from_millis(20)));
-        assert!(start.elapsed() >= Duration::from_millis(20));
-        assert!(!token.renew_deadline(Instant::now() + Duration::from_secs(1)));
+        let now = Instant::now();
+        assert!(!token.renew_deadline(now + HANG_GUARD));
         assert!(!token.is_cancelled());
         token.cancel();
         token.cancel();
@@ -259,18 +366,17 @@ mod cancel_token_tests {
     #[test]
     fn root_cancel_wakes_waiters() {
         let token = Arc::new(CancelToken::new());
-        let waiter = token.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            waiter.wait_timeout(Duration::from_secs(2))
-        });
-        ready_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(20));
         let start = Instant::now();
+        token.set_test_now(start);
+        // Only cancellation can finish the waits. The separate event receiver
+        // bounds a missing wake without letting the worker time out first.
+        let first = Waiter::start(&token, start, Duration::MAX);
+        first.expect(Event::Waiting(start, Duration::MAX));
+        let second = Waiter::start(&token, start, Duration::MAX);
+        second.expect(Event::Waiting(start, Duration::MAX));
         token.cancel();
-        assert!(handle.join().unwrap());
-        assert!(start.elapsed() < Duration::from_secs(1));
+        first.finish(true);
+        second.finish(true);
     }
 
     #[test]
@@ -285,151 +391,143 @@ mod cancel_token_tests {
         .is_err());
         assert!(token.is_cancelled());
         assert!(token.wait_timeout(Duration::ZERO));
-        assert!(!token.renew_deadline(Instant::now() + Duration::from_secs(1)));
+        assert!(!token.renew_deadline(Instant::now() + HANG_GUARD));
         token.cancel();
         assert!(token.is_cancelled());
     }
 
+    fn child(
+        parent: Option<Arc<CancelToken>>,
+        start: Instant,
+        lifetime: Duration,
+    ) -> Arc<CancelToken> {
+        let token = Arc::new(CancelToken::with_parent_deadline(parent, start + lifetime));
+        token.set_test_now(start);
+        token
+    }
+
     #[test]
     fn unobserved_expiry_rejects_late_renewal() {
-        let token =
-            CancelToken::with_parent_deadline(None, Instant::now() + Duration::from_millis(20));
-        thread::sleep(Duration::from_millis(40));
-        assert!(!token.renew_deadline(Instant::now() + Duration::from_secs(1)));
+        let start = Instant::now();
+        let lifetime = Duration::from_secs(1);
+        let token = child(None, start, lifetime);
+        token.set_test_now(start + lifetime);
+        // No is_cancelled() call before renewal: renewal must latch expiry itself.
+        assert!(!token.renew_deadline(start + lifetime * 2));
         assert!(token.is_cancelled());
         assert!(token.wait_timeout(Duration::ZERO));
-        assert!(!token.renew_deadline(Instant::now() + Duration::from_secs(2)));
+        assert!(!token.renew_deadline(start + lifetime * 3));
     }
 
     #[test]
     fn already_expired_child_is_cancelled() {
-        let token = CancelToken::with_parent_deadline(None, Instant::now());
+        let start = Instant::now();
+        let token = child(None, start, Duration::ZERO);
         assert!(token.is_cancelled());
         assert!(token.wait_timeout(Duration::ZERO));
-        assert!(!token.renew_deadline(Instant::now() + Duration::from_secs(1)));
+        assert!(!token.renew_deadline(start + Duration::from_secs(1)));
     }
 
     #[test]
     fn parent_cancel_wakes_child_wait() {
-        let parent = Arc::new(CancelToken::new());
-        let child = Arc::new(CancelToken::with_parent_deadline(
-            Some(parent.clone()),
-            Instant::now() + Duration::from_secs(5),
-        ));
-        let waiter = child.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            waiter.wait_timeout(Duration::from_secs(2))
-        });
-        ready_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(20));
         let start = Instant::now();
+        let parent = Arc::new(CancelToken::new());
+        let token = child(Some(parent.clone()), start, Duration::from_secs(5));
+        let waiter = Waiter::start(&token, start, Duration::from_secs(2));
+        let poll = Duration::from_millis(50);
+        waiter.expect(Event::Waiting(start, poll));
+        // No child notification or clock advance: only the parent changed.
         parent.cancel();
-        assert!(handle.join().unwrap());
-        // Polling is capped at 50ms; allow scheduler slack in the wall-clock test.
-        assert!(start.elapsed() < Duration::from_millis(250));
-        assert!(child.is_cancelled());
-        assert!(!child.renew_deadline(Instant::now() + Duration::from_secs(5)));
+        waiter.finish(true);
+        assert!(token.is_cancelled());
+        assert!(!token.renew_deadline(start + Duration::from_secs(5)));
     }
 
     #[test]
     fn child_cancel_preserves_parent_and_sibling() {
-        let parent = Arc::new(CancelToken::new());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let child = Arc::new(CancelToken::with_parent_deadline(
-            Some(parent.clone()),
-            deadline,
-        ));
-        let sibling = CancelToken::with_parent_deadline(Some(parent.clone()), deadline);
-        let waiter = child.clone();
-        let handle = thread::spawn(move || waiter.wait_timeout(Duration::from_secs(2)));
-        thread::sleep(Duration::from_millis(20));
         let start = Instant::now();
-        child.cancel();
-        assert!(handle.join().unwrap());
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(!child.renew_deadline(Instant::now() + Duration::from_secs(5)));
-        assert!(child.is_cancelled());
+        let parent = Arc::new(CancelToken::new());
+        let lifetime = Duration::from_secs(5);
+        let token = child(Some(parent.clone()), start, lifetime);
+        let sibling = child(Some(parent.clone()), start, lifetime);
+        let waiter = Waiter::start(&token, start, Duration::from_secs(2));
+        waiter.expect(Event::Waiting(start, Duration::from_millis(50)));
+        token.cancel();
+        waiter.finish(true);
+        assert!(!token.renew_deadline(start + lifetime));
+        assert!(token.is_cancelled());
         assert!(!parent.is_cancelled());
         assert!(!sibling.is_cancelled());
     }
 
     #[test]
     fn parent_expiry_propagates_through_child_chain() {
-        let parent = Arc::new(CancelToken::with_parent_deadline(None, Instant::now()));
-        let child = Arc::new(CancelToken::with_parent_deadline(
-            Some(parent),
-            Instant::now() + Duration::from_secs(5),
-        ));
-        let grandchild =
-            CancelToken::with_parent_deadline(Some(child), Instant::now() + Duration::from_secs(5));
-        assert!(!grandchild.renew_deadline(Instant::now() + Duration::from_secs(10)));
+        let start = Instant::now();
+        let parent = child(None, start, Duration::from_secs(1));
+        let middle = child(Some(parent.clone()), start, Duration::from_secs(5));
+        let grandchild = child(Some(middle), start, Duration::from_secs(5));
+        assert!(!grandchild.is_cancelled());
+        parent.set_test_now(start + Duration::from_secs(1));
+        assert!(!grandchild.renew_deadline(start + Duration::from_secs(10)));
         assert!(grandchild.is_cancelled());
         assert!(grandchild.wait_timeout(Duration::ZERO));
     }
 
     #[test]
     fn shortened_deadline_wakes_waiters_to_recalculate() {
-        let token = Arc::new(CancelToken::with_parent_deadline(
-            None,
-            Instant::now() + Duration::from_secs(5),
-        ));
-        let waiter = token.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            waiter.wait_timeout(Duration::from_secs(2))
-        });
-        ready_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(20));
-        let deadline = Instant::now() + Duration::from_millis(40);
-        assert!(token.renew_deadline(deadline));
-        assert!(handle.join().unwrap());
-        assert!(Instant::now() >= deadline);
-        assert!(deadline.elapsed() < Duration::from_secs(1));
+        let start = Instant::now();
+        let budget = Duration::from_secs(2);
+        let shorter = Duration::from_millis(40);
+        let token = child(None, start, Duration::from_secs(5));
+        let waiter = Waiter::start(&token, start, budget);
+        waiter.expect(Event::Waiting(start, budget));
+        assert!(token.renew_deadline(start + shorter));
+        // Only renewal can trigger this recalculation; do not tick first.
+        waiter.expect(Event::Waiting(start, shorter));
+        token.set_test_now(start + shorter);
+        waiter.finish(true);
     }
 
     #[test]
     fn invalid_renewal_leaves_live_deadline_unchanged() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let token = CancelToken::with_parent_deadline(None, deadline);
-        assert!(!token.renew_deadline(Instant::now()));
+        let start = Instant::now();
+        let lifetime = Duration::from_secs(5);
+        let token = child(None, start, lifetime);
+        assert!(!token.renew_deadline(start));
         assert!(!token.is_cancelled());
-        assert_eq!(token.inner.lock().unwrap().deadline, Some(deadline));
+        assert_eq!(token.inner.lock().unwrap().deadline, Some(start + lifetime));
     }
 
     #[test]
     fn renewal_extends_an_existing_wait() {
-        let original_deadline = Instant::now() + Duration::from_millis(200);
-        let token = Arc::new(CancelToken::with_parent_deadline(None, original_deadline));
-        let waiter = token.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            waiter.wait_timeout(Duration::from_millis(350))
-        });
-        ready_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(30));
-        assert!(token.renew_deadline(Instant::now() + Duration::from_secs(2)));
-        assert!(!handle.join().unwrap());
-        assert!(Instant::now() >= original_deadline);
+        let start = Instant::now();
+        let original = Duration::from_millis(200);
+        let budget = Duration::from_millis(350);
+        let token = child(None, start, original);
+        let waiter = Waiter::start(&token, start, budget);
+        waiter.expect(Event::Waiting(start, original));
+        assert!(token.renew_deadline(start + Duration::from_secs(2)));
+        waiter.expect(Event::Waiting(start, budget));
+        token.set_test_now(start + original);
+        waiter.expect(Event::Waiting(start + original, budget - original));
+        token.set_test_now(start + budget);
+        waiter.finish(false);
         assert!(!token.is_cancelled());
     }
 
     #[test]
     fn child_deadline_cancels_sleep() {
-        let token = Arc::new(CancelToken::with_parent_deadline(
-            None,
-            Instant::now() + Duration::from_millis(40),
-        ));
-        CURRENT_CANCEL_TOKEN.with(|cell| *cell.borrow_mut() = Some(token.clone()));
         let start = Instant::now();
-        let cancelled = sleep_cancellable(Duration::from_secs(2));
-        CURRENT_CANCEL_TOKEN.with(|cell| *cell.borrow_mut() = None);
-        assert!(cancelled);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(token.is_cancelled());
+        let lifetime = Duration::from_millis(40);
+        // Cancellation wins even when the caller's own budget expires on the same tick.
+        for budget in [lifetime, Duration::from_secs(2)] {
+            let token = child(None, start, lifetime);
+            let waiter = Waiter::start(&token, start, budget);
+            waiter.expect(Event::Waiting(start, lifetime));
+            token.set_test_now(start + lifetime);
+            waiter.finish(true);
+            assert!(token.is_cancelled());
+        }
     }
 }
 
