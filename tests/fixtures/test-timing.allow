@@ -1,7 +1,5 @@
 src/control_socket.rs::ownership_tests::client_deadline_and_stale_failure_are_distinct | elapsed assertion start . elapsed () < std :: time :: Duration :: from_secs (2)
 src/control_socket.rs::ownership_tests::client_deadline_and_stale_failure_are_distinct | elapsed assertion start . elapsed () >= timeout
-src/interpreter.rs::serve_wait_tests::worker_gets_a_request_after_losing_the_slot_it_was_woken_for | recv_timeout 2s
-src/interpreter.rs::serve_wait_tests::worker_gets_a_request_after_losing_the_slot_it_was_woken_for | sleep Duration :: from_millis (2)
 src/interpreter.rs::tests::assert_http_workers_exit | deadline 5s
 src/interpreter.rs::tests::assert_http_workers_exit | sleep std :: time :: Duration :: from_millis (10)
 src/interpreter.rs::tests::test_acknowledged_http_worker_exits_when_startup_aborts | recv_timeout 5s
@@ -13,17 +11,6 @@ src/interpreter.rs::tests::test_jobs_hot_reload_modified_file | sleep std :: tim
 src/interpreter.rs::tests::test_supervised_realtime_worker_restart_serves_only_the_committed_source | recv_timeout 5s
 src/interpreter.rs::tests::worker_get | sleep std :: time :: Duration :: from_millis (20)
 src/interpreter/source_provenance_tests.rs::upload_cannot_cross_a_body_policy_reload | timeout 30s
-src/interpreter/worker_failure_tests.rs::saturated_callbacks_recover_from_worker_loss_without_starving | sleep Duration :: from_millis (10)
-src/interpreter/worker_failure_tests.rs::wait_for | sleep Duration :: from_millis (10)
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | deadline 10s
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | deadline 10s
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | deadline 10s
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | sleep Duration :: from_millis (10)
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | sleep Duration :: from_millis (20)
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | sleep Duration :: from_millis (300)
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | timeout 10s
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | timeout 15s
-src/interpreter/worker_failure_tests.rs::worker_restarted_after_reload_takes_no_websocket_work | timeout 15s
 src/migrations/mod.rs::tests::the_outer_deadline_is_the_one_supplied | sleep deadline + Duration :: from_secs (1)
 src/migrations/mod.rs::tests::the_outer_deadline_is_the_one_supplied | sleep work
 src/migrations/postgres_tls.rs::tests::connector | shutdown_timeout 0.1s
@@ -358,42 +345,6 @@ tests/tcp_listener_tests.rs::stalled_reader_write_timeout_closes_stream_with_pre
 tests/tcp_listener_tests.rs::stalled_reader_write_timeout_closes_stream_with_prefix_count | deadline 3s
 tests/tcp_listener_tests.rs::tcp_bytes_eof_timeout_alias_and_independent_progress | connect_timeout 2s
 tests/tcp_listener_tests.rs::tcp_bytes_eof_timeout_alias_and_independent_progress | set_read_timeout 2s
-tests/websocket_endpoint_tests.rs::busy_callback_does_not_block_http_and_floods_are_refused | elapsed assertion started . elapsed () < Duration :: from_millis (1000)
-tests/websocket_endpoint_tests.rs::busy_callback_does_not_block_http_and_floods_are_refused | sleep Duration :: from_millis (200)
-tests/websocket_endpoint_tests.rs::busy_callback_does_not_block_http_and_floods_are_refused | timeout 10s
-tests/websocket_endpoint_tests.rs::callback_slots_scale_with_live_workers | elapsed assertion elapsed < Duration :: from_millis (2600)
-tests/websocket_endpoint_tests.rs::callback_slots_scale_with_live_workers | sleep Duration :: from_millis (300)
-tests/websocket_endpoint_tests.rs::close_frame | timeout 10s
-tests/websocket_endpoint_tests.rs::closed_socket_releases_its_source_before_on_close_returns | deadline 5s
-tests/websocket_endpoint_tests.rs::closed_socket_releases_its_source_before_on_close_returns | deadline 5s
-tests/websocket_endpoint_tests.rs::closed_socket_releases_its_source_before_on_close_returns | sleep Duration :: from_millis (10)
-tests/websocket_endpoint_tests.rs::closed_socket_releases_its_source_before_on_close_returns | sleep Duration :: from_millis (10)
-tests/websocket_endpoint_tests.rs::connect | timeout 10s
-tests/websocket_endpoint_tests.rs::connection_closes_at_its_lifetime_limit | deadline 5s
-tests/websocket_endpoint_tests.rs::connection_closes_at_its_lifetime_limit | elapsed assertion elapsed < Duration :: from_millis (3000)
-tests/websocket_endpoint_tests.rs::connection_closes_at_its_lifetime_limit | sleep Duration :: from_millis (20)
-tests/websocket_endpoint_tests.rs::development_reload_closes_open_sockets_and_new_ones_use_new_code | sleep Duration :: from_millis (1100)
-tests/websocket_endpoint_tests.rs::development_reload_never_runs_new_callbacks_on_old_state | deadline 5s
-tests/websocket_endpoint_tests.rs::development_reload_never_runs_new_callbacks_on_old_state | sleep Duration :: from_millis (1100)
-tests/websocket_endpoint_tests.rs::development_reload_never_runs_new_callbacks_on_old_state | sleep Duration :: from_millis (20)
-tests/websocket_endpoint_tests.rs::development_reload_never_runs_new_callbacks_on_old_state | sleep Duration :: from_millis (300)
-tests/websocket_endpoint_tests.rs::editing_a_route_file_in_place_closes_open_sockets | sleep Duration :: from_millis (1100)
-tests/websocket_endpoint_tests.rs::editing_a_route_file_in_place_closes_open_sockets | timeout 10s
-tests/websocket_endpoint_tests.rs::example_flow | timeout 10s
-tests/websocket_endpoint_tests.rs::example_flow | timeout 10s
-tests/websocket_endpoint_tests.rs::get_body | timeout 10s
-tests/websocket_endpoint_tests.rs::next_data | timeout 10s
-tests/websocket_endpoint_tests.rs::oversized_broadcast_closes_websocket_with_1009_but_still_reaches_sse | timeout 10s
-tests/websocket_endpoint_tests.rs::oversized_broadcast_closes_websocket_with_1009_but_still_reaches_sse | timeout 10s
-tests/websocket_endpoint_tests.rs::production_set_by_load_env_after_caching_dev_mode_still_requires_origins | deadline 10s
-tests/websocket_endpoint_tests.rs::production_set_by_load_env_after_caching_dev_mode_still_requires_origins | sleep Duration :: from_millis (20)
-tests/websocket_endpoint_tests.rs::released_callback_slot_wakes_an_idle_worker | elapsed assertion started . elapsed () < Duration :: from_millis (600)
-tests/websocket_endpoint_tests.rs::released_callback_slot_wakes_an_idle_worker | sleep Duration :: from_millis (150)
-tests/websocket_endpoint_tests.rs::socket_that_falls_behind_the_broadcast_is_closed_with_1013 | timeout 10s
-tests/websocket_endpoint_tests.rs::socket_that_falls_behind_the_broadcast_is_closed_with_1013 | timeout 15s
-tests/websocket_endpoint_tests.rs::stale_development_worker_never_mixes_old_and_new_code | deadline 10s
-tests/websocket_endpoint_tests.rs::stale_development_worker_never_mixes_old_and_new_code | timeout 10s
-tests/websocket_endpoint_tests.rs::timed_get | timeout 10s
 tests/websocket_refusal_framing_tests.rs::admission_refusal_has_fixed_length_without_changing_successful_upgrades | timeout 5s
 tests/websocket_refusal_framing_tests.rs::admission_refusal_has_fixed_length_without_changing_successful_upgrades | timeout 5s
 tests/websocket_refusal_framing_tests.rs::admission_refusal_has_fixed_length_without_changing_successful_upgrades | timeout 5s

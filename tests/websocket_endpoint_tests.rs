@@ -2,6 +2,7 @@
 #[path = "support/system_fixture.rs"]
 mod fixture;
 
+use fixture::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -15,6 +16,7 @@ type Socket =
 const APP: &str = r#"
 import { text, status, ws_endpoint, websocket, ws_send, ws_close } from "std/http/server"
 import { sleep_ms } from "std/concurrent"
+import { exists } from "std/fs"
 
 fn opened(conn, state) {
     ws_send(conn, "welcome")
@@ -35,14 +37,16 @@ fn counter(conn, message, state) {
         return state
     }
     if message["data"] == "slow" {
-        sleep_ms(1500)
+        print("SLOW_BEGIN")
+        while !exists("release-slow") { sleep_ms(10) }
+        print("SLOW_END")
     }
     let next = map { "count": state["count"] + 1 }
     ws_send(conn, message["data"] + ":" + str(next["count"]))
     return next
 }
 
-let counter_ws = ws_endpoint("counter", counter, map { "on_open": opened })
+let counter_ws = ws_endpoint("counter", counter, map { "on_open": opened, "callback_timeout_ms": 300000 })
 
 use_middleware(fn(req) {
     if req.path == "/private" {
@@ -73,40 +77,69 @@ async fn connect(addr: SocketAddr, path: &str, origin: Option<&str>) -> Result<S
             .headers_mut()
             .insert("origin", origin.parse().unwrap());
     }
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .expect("handshake timed out")
-    .map(|(socket, _)| socket)
+    tokio::time::timeout(HANG_GUARD, tokio_tungstenite::connect_async(request))
+        .await
+        .expect("handshake timed out")
+        .map(|(socket, _)| socket)
 }
 
-/// Next data message, skipping pings.
+/// Pings must not reset the watchdog for a missing data or close frame.
 async fn next_data(socket: &mut Socket) -> Message {
-    loop {
-        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
-            .await
-            .expect("no message within 10s")
-            .expect("socket ended")
-            .expect("socket error");
-        if !matches!(message, Message::Ping(_) | Message::Pong(_)) {
-            return message;
-        }
-    }
-}
-
-async fn close_frame(socket: &mut Socket) -> Option<(CloseCode, String)> {
-    let mut frame = None;
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(Ok(message)) = socket.next().await {
-            if let Message::Close(Some(close)) = message {
-                frame = Some((close.code, close.reason.to_string()));
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let message = socket
+                .next()
+                .await
+                .expect("socket ended")
+                .expect("socket error");
+            if !matches!(message, Message::Ping(_) | Message::Pong(_)) {
+                return message;
             }
         }
     })
-    .await;
-    frame
+    .await
+    .expect("missing WebSocket message")
+}
+
+async fn close_frame(socket: &mut Socket) -> Option<(CloseCode, String)> {
+    tokio::time::timeout(HANG_GUARD, async {
+        while let Some(Ok(message)) = socket.next().await {
+            if let Message::Close(Some(close)) = message {
+                // Flush tungstenite's automatic reply before waiting for on_close.
+                let _ = socket.flush().await;
+                return Some((close.code, close.reason.to_string()));
+            }
+        }
+        None
+    })
+    .await
+    .expect("missing close frame")
+}
+
+async fn marker(server: &fixture::Fixture, line: &str) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while !server.stdout().lines().any(|text| text == line) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {line}: {} {}", server.stdout(), server.stderr()));
+}
+
+fn release(server: &fixture::Fixture, name: &str) {
+    std::fs::write(server.dir.path().join(name), "").unwrap();
+}
+
+fn edit(path: &std::path::Path, source: String) {
+    let previous = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, source).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(previous + Duration::from_secs(2))
+        .unwrap();
+    assert!(std::fs::metadata(path).unwrap().modified().unwrap() > previous);
 }
 
 fn start(env: &[(&str, &str)]) -> (fixture::Fixture, SocketAddr) {
@@ -196,7 +229,12 @@ async fn denials_foreign_origins_and_late_registration_open_nothing() {
             other => panic!("expected 403 for {bad:?}, got {other:?}"),
         }
     }
-    let late = reqwest::get(format!("http://{addr}/late")).await.unwrap();
+    let late = reqwest::Client::new()
+        .get(format!("http://{addr}/late"))
+        .timeout(HANG_GUARD)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(late.status().as_u16(), 500);
     assert!(
         server
@@ -209,7 +247,7 @@ async fn denials_foreign_origins_and_late_registration_open_nothing() {
 
 #[tokio::test]
 async fn busy_callback_does_not_block_http_and_floods_are_refused() {
-    let (_server, addr) = start(&[("NTNT_WORKERS", "2")]);
+    let (server, addr) = start(&[("NTNT_WORKERS", "2")]);
     let origin = origin(addr);
     let mut socket = connect(addr, "/ws", Some(&origin)).await.unwrap();
     assert_eq!(
@@ -217,32 +255,19 @@ async fn busy_callback_does_not_block_http_and_floods_are_refused() {
         Message::Text("welcome".into())
     );
     socket.send(Message::Text("slow".into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    // One worker is always kept for HTTP while a callback runs.
-    let started = std::time::Instant::now();
-    let health = reqwest::get(format!("http://{addr}/health")).await.unwrap();
-    assert_eq!(health.text().await.unwrap(), "ok");
-    assert!(
-        started.elapsed() < Duration::from_millis(1000),
-        "HTTP waited {:?} behind a callback",
-        started.elapsed()
-    );
-    // While that callback runs, at most 4 messages may wait.
-    for i in 0..8 {
-        if socket.send(Message::Text(format!("f{i}"))).await.is_err() {
-            break;
-        }
+    marker(&server, "SLOW_BEGIN").await;
+    assert_eq!(get_body(addr, "/health").await, "ok");
+    // The running callback cannot drain the four waiting messages.
+    for i in 0..5 {
+        socket.send(Message::Text(format!("f{i}"))).await.unwrap();
     }
-    let mut code = None;
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(Ok(message)) = socket.next().await {
-            if let Message::Close(Some(frame)) = message {
-                code = Some(frame.code);
-            }
-        }
-    })
-    .await;
-    assert_eq!(code, Some(CloseCode::Policy));
+    assert_eq!(
+        close_frame(&mut socket).await,
+        Some((CloseCode::Policy, "too many unprocessed messages".into()))
+    );
+    assert!(!server.stdout().contains("SLOW_END"));
+    release(&server, "release-slow");
+    marker(&server, "SLOW_END").await;
 }
 
 #[tokio::test]
@@ -303,15 +328,15 @@ async fn sigterm_closes_open_sockets_with_going_away() {
 }
 
 /// GET `path` with a deadline on the whole request and body.
-async fn get_body(addr: SocketAddr, path: &'static str) -> String {
-    tokio::time::timeout(Duration::from_secs(10), async move {
+async fn get_body(addr: SocketAddr, path: &str) -> String {
+    tokio::time::timeout(HANG_GUARD, async move {
         reqwest::get(format!("http://{addr}{path}"))
             .await?
             .text()
             .await
     })
     .await
-    .expect("no response within 10s")
+    .expect("no response within the hang guard")
     .expect("request failed")
 }
 
@@ -325,7 +350,12 @@ fn closed(state, info) {
     print("CLOSED " + str(info["code"]) + " " + info["reason"])
 }
 let short = ws_endpoint("short", echo, map { "max_lifetime_ms": 1200, "on_close": closed })
-get("/ws", fn(req) { websocket(short) })
+let normal = ws_endpoint("normal", echo)
+get("/ws", fn(req) {
+    print("HANDSHAKE")
+    if (req.query_params["again"] ?? "0") == "1" { return websocket(normal) }
+    return websocket(short)
+})
 get("/health", fn(req) { text("ok") })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
 "#;
@@ -336,28 +366,21 @@ async fn connection_closes_at_its_lifetime_limit() {
     let addr = server.ready();
     let origin = origin(addr);
     let mut socket = connect(addr, "/ws", Some(&origin)).await.unwrap();
-    socket.send(Message::Text("hi".into())).await.unwrap();
-    assert_eq!(next_data(&mut socket).await, Message::Text("hi".into()));
-    let started = std::time::Instant::now();
+    // This connection has one job: reach expiry. No send must beat its timer.
     assert_eq!(
         close_frame(&mut socket).await,
         Some((CloseCode::Away, "connection lifetime reached".to_string()))
     );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(3000),
-        "closed after {elapsed:?}"
+    marker(&server, "CLOSED 1001 connection lifetime reached").await;
+    let mut again = connect(addr, "/ws?again=1", Some(&origin)).await.unwrap();
+    assert_eq!(
+        server
+            .stdout()
+            .lines()
+            .filter(|line| *line == "HANDSHAKE")
+            .count(),
+        2
     );
-    // on_close sees why, and a reconnect goes through the HTTP pipeline again.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !server
-        .stdout()
-        .contains("CLOSED 1001 connection lifetime reached")
-    {
-        assert!(std::time::Instant::now() < deadline, "{}", server.stdout());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut again = connect(addr, "/ws", Some(&origin)).await.unwrap();
     again.send(Message::Text("back".into())).await.unwrap();
     assert_eq!(next_data(&mut again).await, Message::Text("back".into()));
 }
@@ -407,13 +430,10 @@ async fn development_reload_closes_open_sockets_and_new_ones_use_new_code() {
     socket.send(Message::Text("a".into())).await.unwrap();
     assert_eq!(next_data(&mut socket).await, Message::Text("v1:a".into()));
 
-    // Make the change visible to mtime checks on coarse-grained filesystems.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    std::fs::write(
-        server.dir.path().join("fixture.tnt"),
-        RELOAD_APP_V1.replace("\"v1:\"", "\"v2:\""),
-    )
-    .unwrap();
+    edit(
+        &server.dir.path().join("fixture.tnt"),
+        RELOAD_APP_V1.replace("v1:", "v2:"),
+    );
     assert_eq!(get_body(addr, "/health").await, "ok");
 
     assert_eq!(
@@ -425,90 +445,6 @@ async fn development_reload_closes_open_sockets_and_new_ones_use_new_code() {
     let mut fresh = connect(addr, "/ws", Some(&origin)).await.unwrap();
     fresh.send(Message::Text("b".into())).await.unwrap();
     assert_eq!(next_data(&mut fresh).await, Message::Text("v2:b".into()));
-}
-
-const STATE_RELOAD_APP: &str = r#"
-import { text, ws_endpoint, websocket, ws_send } from "std/http/server"
-import { sleep_ms } from "std/concurrent"
-fn on_message(conn, message, state) {
-    if message["data"] == "slow" {
-        sleep_ms(1500)
-    }
-    print("MESSAGE v1 " + state["schema"] + " " + message["data"])
-    ws_send(conn, "v1:" + message["data"])
-    return state
-}
-fn on_close(state, info) {
-    print("CLOSE v1 " + state["schema"] + " " + str(info["code"]))
-}
-let live = ws_endpoint("live", on_message, map { "on_close": on_close })
-get("/ws", fn(req) { websocket(live, map { "state": map { "schema": "old" } }) })
-get("/health", fn(req) { text("ok") })
-listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-"#;
-
-#[tokio::test]
-async fn development_reload_never_runs_new_callbacks_on_old_state() {
-    // Development mode, one worker: the reload applies on the next request.
-    let mut server = fixture::Fixture::start(STATE_RELOAD_APP, &["run"], &[]);
-    let addr = server.ready();
-    let origin = origin(addr);
-    let mut old = connect(addr, "/ws", Some(&origin)).await.unwrap();
-    old.send(Message::Text("a".into())).await.unwrap();
-    assert_eq!(next_data(&mut old).await, Message::Text("v1:a".into()));
-
-    // Make the change visible to mtime checks on coarse-grained filesystems.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    // Hold the only worker in a slow callback and queue a message behind it.
-    // Then change the callbacks and the state shape, and send the request
-    // that reloads them: the worker takes that request first, so the queued
-    // message and the old socket's on_close would meet the new code.
-    old.send(Message::Text("slow".into())).await.unwrap();
-    old.send(Message::Text("queued".into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    std::fs::write(
-        server.dir.path().join("fixture.tnt"),
-        STATE_RELOAD_APP
-            .replace("v1", "v2")
-            .replace("\"old\"", "\"new\""),
-    )
-    .unwrap();
-    let health = tokio::spawn(get_body(addr, "/health"));
-    assert_eq!(
-        close_frame(&mut old).await,
-        Some((CloseCode::Restart, "server code reloaded".to_string())),
-        "{}",
-        server.stderr()
-    );
-    assert_eq!(health.await.unwrap(), "ok");
-
-    // A new connection gets the new code and state, on_close included.
-    let mut fresh = connect(addr, "/ws", Some(&origin)).await.unwrap();
-    fresh.send(Message::Text("b".into())).await.unwrap();
-    assert_eq!(next_data(&mut fresh).await, Message::Text("v2:b".into()));
-    fresh.close(None).await.unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !server.stdout().contains("CLOSE v2 new 1000") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{}\n{}",
-            server.stdout(),
-            server.stderr()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // The old connection's queued message and on_close were never run on the
-    // new code; the old on_close cannot run either, its code is gone.
-    let stdout = server.stdout();
-    assert!(!stdout.contains("v2 old"), "{stdout}");
-    assert!(!stdout.contains("CLOSE v1"), "{stdout}");
-    assert!(
-        server
-            .stderr()
-            .contains("on_close skipped: server code reloaded"),
-        "{}",
-        server.stderr()
-    );
 }
 
 const ROUTE_RELOAD_APP: &str = r#"
@@ -542,7 +478,7 @@ async fn editing_a_route_file_in_place_closes_open_sockets() {
     let addr = server.ready();
     let origin = origin(addr);
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(HANG_GUARD)
         .build()
         .unwrap();
     let get_page = || async {
@@ -560,8 +496,7 @@ async fn editing_a_route_file_in_place_closes_open_sockets() {
     assert_eq!(next_data(&mut socket).await, Message::Text("a".into()));
 
     // Edit the existing route file in place (its directory does not change).
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    std::fs::write(&page, route("route-v2")).unwrap();
+    edit(&page, route("route-v2"));
     assert_eq!(get_page().await, "route-v2", "{}", server.stderr());
     assert_eq!(
         close_frame(&mut socket).await,
@@ -573,6 +508,9 @@ async fn editing_a_route_file_in_place_closes_open_sockets() {
 
 const STALE_WORKER_APP: &str = r#"
 import { text, ws_endpoint, websocket, ws_send } from "std/http/server"
+import { exists } from "std/fs"
+import { sleep_ms } from "std/concurrent"
+let mut primary = true
 fn on_message(conn, message, state) {
     print("MESSAGE v1 " + state["schema"])
     ws_send(conn, "v1:" + state["schema"])
@@ -581,7 +519,15 @@ fn on_message(conn, message, state) {
 let live = ws_endpoint("live", on_message)
 get("/ws", fn(req) { websocket(live, map { "state": map { "schema": "old" } }) })
 get("/version", fn(req) { text("v1") })
+get("/hold", fn(req) {
+    let mut name = "v1-secondary"
+    if primary { name = "v1-primary" }
+    print("HOLD " + name)
+    while !exists("release-" + name) { sleep_ms(10) }
+    return text(name)
+})
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
+primary = false
 "#;
 
 #[tokio::test]
@@ -593,57 +539,42 @@ async fn stale_development_worker_never_mixes_old_and_new_code() {
     let addr = server.ready();
     let origin = origin(addr);
     let app = server.dir.path().join("fixture.tnt");
-    let previous = std::fs::metadata(&app).unwrap().modified().unwrap();
-    std::fs::write(
+    // Park both workers. Release only the primary for the reload and the
+    // fresh handshake, then only the stale secondary for the old handshake.
+    let holds = [
+        tokio::spawn(get_body(addr, "/hold")),
+        tokio::spawn(get_body(addr, "/hold")),
+    ];
+    marker(&server, "HOLD v1-primary").await;
+    marker(&server, "HOLD v1-secondary").await;
+    // listen returns during replay, so the reloaded primary must keep its role.
+    edit(
         &app,
         STALE_WORKER_APP
             .replace("v1", "v2")
-            .replace("\"old\"", "\"new\""),
-    )
-    .unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&app)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(previous + Duration::from_secs(2)))
-        .unwrap();
-    // Requests alternate between the workers; worker 0 reloads on its next one.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while get_body(addr, "/version").await != "v2" {
-        assert!(std::time::Instant::now() < deadline, "{}", server.stderr());
-    }
-    let mut replies = Vec::new();
-    for _ in 0..20 {
-        let mut socket = connect(addr, "/ws", Some(&origin)).await.unwrap();
-        let _ = socket.send(Message::Text("x".into())).await;
-        let frame = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                match socket.next().await {
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    other => return other,
-                }
-            }
-        })
-        .await
-        .expect("no frame within 10s");
-        match frame {
-            Some(Ok(Message::Text(reply))) => replies.push(reply),
-            // A socket that reached worker 1 closes before any callback runs.
-            Some(Ok(Message::Close(Some(close)))) => {
-                assert_eq!(close.code, CloseCode::Restart, "{}", close.reason)
-            }
-            other => panic!("unexpected {other:?}: {}", server.stderr()),
-        }
-        if replies.len() >= 4 {
-            break;
-        }
-    }
-    assert!(!replies.is_empty(), "no socket reached the reloaded worker");
-    assert!(
-        replies.iter().all(|reply| reply == "v2:new"),
-        "{replies:?}\n{}",
-        server.stdout()
+            .replace("\"old\"", "\"new\"")
+            .replace("\nprimary = false\n", "\n"),
     );
+    release(&server, "release-v1-primary");
+    assert_eq!(get_body(addr, "/version").await, "v2");
+    let mut fresh = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    fresh.send(Message::Text("x".into())).await.unwrap();
+    assert_eq!(next_data(&mut fresh).await, Message::Text("v2:new".into()));
+    let primary = tokio::spawn(get_body(addr, "/hold"));
+    marker(&server, "HOLD v2-primary").await;
+    release(&server, "release-v1-secondary");
+    let mut old = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    assert_eq!(
+        close_frame(&mut old).await,
+        Some((CloseCode::Restart, "server code reloaded".into()))
+    );
+    release(&server, "release-v2-primary");
+    assert_eq!(primary.await.unwrap(), "v2-primary");
+    for hold in holds {
+        hold.await.unwrap();
+    }
+    fresh.send(Message::Text("again".into())).await.unwrap();
+    assert_eq!(next_data(&mut fresh).await, Message::Text("v2:new".into()));
     let stdout = server.stdout();
     assert!(
         !stdout.contains("MESSAGE v2 old") && !stdout.contains("MESSAGE v1 new"),
@@ -695,7 +626,7 @@ listen(8080)
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
             .args(["test"])
             .arg(&app)
-            .args(["--get", path, "--port", "18198"])
+            .args(["--get", path, "--port", "0"])
             .env_remove("NTNT_ENV")
             .output()
             .unwrap();
@@ -735,31 +666,16 @@ listen(0, map { "readiness": "json", "host": "127.0.0.1" })
 "#,
     )
     .unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
-        .current_dir(dir.path())
-        .args(["run", "app.tnt"])
-        .env_remove("NTNT_ENV")
-        .env_remove("SITE_URL")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The fix makes startup fail at once; the bug lets the server run. Never
-    // wait on a server that started.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("server started without trusted origins in production");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let mut stderr = String::new();
-    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    let mut server = fixture::Fixture::start_with_command("", &[], |_| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"));
+        command
+            .current_dir(dir.path())
+            .args(["run", "app.tnt"])
+            .env_remove("SITE_URL");
+        command
+    });
+    let status = server.wait();
+    let stderr = server.stderr();
     assert!(!status.success(), "{stderr}");
     assert!(
         stderr.contains("set SITE_URL or pass the `origins` option"),
@@ -770,6 +686,7 @@ listen(0, map { "readiness": "json", "host": "127.0.0.1" })
 const SCHEDULING_APP: &str = r#"
 import { text, ws_endpoint, websocket, ws_send } from "std/http/server"
 import { sleep_ms } from "std/concurrent"
+import { exists } from "std/fs"
 fn echo(conn, message, state) {
     ws_send(conn, message["data"])
     return state
@@ -777,7 +694,8 @@ fn echo(conn, message, state) {
 let fast = ws_endpoint("fast", echo)
 get("/ws", fn(req) { websocket(fast) })
 get("/slow", fn(req) {
-    sleep_ms(1200)
+    print("HTTP_BEGIN")
+    while !exists("release-http") { sleep_ms(10) }
     return text("slow done")
 })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
@@ -788,67 +706,32 @@ async fn released_callback_slot_wakes_an_idle_worker() {
     // Two workers, one callback slot. When the slot holder takes a long HTTP
     // request it must hand the slot to the idle worker, so a callback runs
     // while that request is still in progress, without any other request.
-    // Which worker takes the request is up to the scheduler, so repeat:
-    // without the wakeup, each round has about an even chance of stalling.
+    // The scheduler test separately forces the slot-return and lost-wakeup orders.
     let mut server = fixture::Fixture::start(SCHEDULING_APP, &["run"], &[("NTNT_WORKERS", "2")]);
     let addr = server.ready();
     let origin = origin(addr);
     let mut socket = connect(addr, "/ws", Some(&origin)).await.unwrap();
     socket.send(Message::Text("warm".into())).await.unwrap();
     assert_eq!(next_data(&mut socket).await, Message::Text("warm".into()));
-    for round in 0..8 {
-        let slow = tokio::spawn(async move {
-            reqwest::get(format!("http://{addr}/slow"))
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap()
-        });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let started = std::time::Instant::now();
-        socket
-            .send(Message::Text(format!("r{round}")))
-            .await
-            .unwrap();
-        assert_eq!(
-            next_data(&mut socket).await,
-            Message::Text(format!("r{round}"))
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(600),
-            "round {round}: callback waited {:?} behind the slow request",
-            started.elapsed()
-        );
-        assert_eq!(slow.await.unwrap(), "slow done");
-    }
-}
-
-/// GET `path` with a deadline on the whole request and body, returning the
-/// body and how long it took.
-async fn timed_get(addr: SocketAddr, path: &str) -> (String, Duration) {
-    let started = std::time::Instant::now();
-    let body = tokio::time::timeout(Duration::from_secs(10), async {
-        reqwest::get(format!("http://{addr}{path}"))
-            .await?
-            .text()
-            .await
-    })
-    .await
-    .expect("no response within 10s")
-    .expect("request failed");
-    (body, started.elapsed())
+    let slow = tokio::spawn(get_body(addr, "/slow"));
+    marker(&server, "HTTP_BEGIN").await;
+    socket.send(Message::Text("during".into())).await.unwrap();
+    assert_eq!(next_data(&mut socket).await, Message::Text("during".into()));
+    release(&server, "release-http");
+    assert_eq!(slow.await.unwrap(), "slow done");
 }
 
 const PARALLEL_APP: &str = r#"
 import { text, ws_endpoint, websocket, ws_send } from "std/http/server"
 import { sleep_ms } from "std/concurrent"
+import { exists } from "std/fs"
 fn slow(conn, message, state) {
-    sleep_ms(1500)
+    print("BEGIN " + message["data"])
+    while !exists("release-both") { sleep_ms(10) }
     ws_send(conn, "done:" + message["data"])
     return state
 }
-let ep = ws_endpoint("slow", slow)
+let ep = ws_endpoint("slow", slow, map { "callback_timeout_ms": 300000 })
 get("/ws", fn(req) { websocket(ep) })
 get("/health", fn(req) { text("ok") })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
@@ -864,23 +747,14 @@ async fn callback_slots_scale_with_live_workers() {
     let origin = origin(addr);
     let mut a = connect(addr, "/ws", Some(&origin)).await.unwrap();
     let mut b = connect(addr, "/ws", Some(&origin)).await.unwrap();
-    let started = std::time::Instant::now();
     a.send(Message::Text("a".into())).await.unwrap();
     b.send(Message::Text("b".into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (body, waited) = timed_get(addr, "/health").await;
-    assert_eq!(body, "ok");
-    assert!(
-        waited < Duration::from_millis(800),
-        "HTTP waited {waited:?} behind callbacks"
-    );
+    marker(&server, "BEGIN a").await;
+    marker(&server, "BEGIN b").await;
+    assert_eq!(get_body(addr, "/health").await, "ok");
+    release(&server, "release-both");
     assert_eq!(next_data(&mut a).await, Message::Text("done:a".into()));
     assert_eq!(next_data(&mut b).await, Message::Text("done:b".into()));
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(2600),
-        "callbacks ran one after another ({elapsed:?}); expected two at once"
-    );
 }
 
 const BROADCAST_APP: &str = r#"
@@ -903,12 +777,7 @@ listen(0, map { "readiness": "json", "host": "127.0.0.1" })
 "#;
 
 async fn publish_n(addr: SocketAddr, n: usize, pad: usize) {
-    let body = reqwest::get(format!("http://{addr}/pub?n={n}&pad={}", "x".repeat(pad)))
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let body = get_body(addr, &format!("/pub?n={n}&pad={}", "x".repeat(pad))).await;
     assert_eq!(body, "true");
 }
 
@@ -968,7 +837,7 @@ fn closed(state, info) {
     while !exists("release-close") { sleep_ms(10) }
     print("SOURCE_CLOSE_END")
 }
-let live = ws_endpoint("live", on_message, map { "on_close": closed })
+let live = ws_endpoint("live", on_message, map { "on_close": closed, "callback_timeout_ms": 300000 })
 get("/ws", fn(req) { websocket(live, map { "source": feed }) })
 get("/probe", fn(req) {
     for n in 0..3 {
@@ -992,15 +861,7 @@ listen(0, map {
         assert_eq!(next_data(&mut socket).await, Message::Text("hi".into()));
         socket.close(None).await.unwrap();
         let _ = close_frame(&mut socket).await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !server.stdout().contains("SOURCE_CLOSE_BEGIN") {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{}",
-                server.stderr()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        marker(&server, "SOURCE_CLOSE_BEGIN").await;
         assert_eq!(
             get_body(addr, "/probe").await,
             "released",
@@ -1008,16 +869,8 @@ listen(0, map {
             server.stderr()
         );
         assert!(!server.stdout().contains("SOURCE_CLOSE_END"));
-        std::fs::write(server.dir.path().join("release-close"), "").unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !server.stdout().contains("SOURCE_CLOSE_END") {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{}",
-                server.stderr()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        release(&server, "release-close");
+        marker(&server, "SOURCE_CLOSE_END").await;
     }
 }
 
@@ -1049,7 +902,7 @@ listen(0, map {
         let mut server = fixture::Fixture::start(source, &["run"], &[("NTNT_WORKERS", workers)]);
         let addr = server.ready();
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
+            .timeout(HANG_GUARD)
             .build()
             .unwrap();
         let mut sse = http.get(format!("http://{addr}/sse")).send().await.unwrap();
@@ -1089,7 +942,7 @@ listen(0, map {
             }
             let expected = format!("data: {json}\n\n");
             let mut received = Vec::new();
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_GUARD, async {
                 while !received
                     .windows(expected.len())
                     .any(|w| w == expected.as_bytes())
@@ -1111,55 +964,25 @@ listen(0, map {
 }
 
 #[tokio::test]
-async fn socket_that_falls_behind_the_broadcast_is_closed_with_1013() {
+async fn healthy_sockets_receive_large_broadcasts_in_order() {
     let mut server = fixture::Fixture::start(BROADCAST_APP, &["run"], &[("NTNT_WORKERS", "2")]);
     let addr = server.ready();
-    let origin = origin(addr);
-    let mut healthy = connect(addr, "/ws", Some(&origin)).await.unwrap();
-    let mut slow = connect(addr, "/ws", Some(&origin)).await.unwrap();
-    for socket in [&mut healthy, &mut slow] {
-        socket.send(Message::Text("hi".into())).await.unwrap();
-        assert_eq!(next_data(socket).await, Message::Text("echo:hi".into()));
-    }
-    // Keep the healthy socket read in the background.
-    let (_tx, mut rx) = healthy.split();
-    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
-    let reader = tokio::spawn(async move {
-        while let Some(Ok(message)) = rx.next().await {
-            if let Message::Text(text) = message {
-                let _ = seen_tx.send(text);
-            }
-        }
-    });
-    // The slow socket reads nothing while many large events are published, so
-    // its owner blocks writing and the capacity-4 bus overtakes it.
-    let total = 120;
-    for n in 1..=total {
-        publish_n(addr, n, 48 * 1024).await;
-    }
-    let mut code = None;
-    let _ = tokio::time::timeout(Duration::from_secs(15), async {
-        while let Some(Ok(message)) = slow.next().await {
-            if let Message::Close(Some(frame)) = message {
-                code = Some(frame.code);
-            }
-        }
-    })
-    .await;
-    assert_eq!(code, Some(CloseCode::Again), "{}", server.stderr());
-    // The healthy socket received every event in order.
-    for n in 1..=total {
-        let text = tokio::time::timeout(Duration::from_secs(10), seen.recv())
-            .await
-            .expect("healthy socket stalled")
-            .expect("healthy socket closed");
-        assert!(
-            text.starts_with(&format!(r#"{{"n":{n},"#)),
-            "{n}: {}",
-            &text[..20]
+    let mut socket = connect(addr, "/ws", Some(&origin(addr))).await.unwrap();
+    socket.send(Message::Text("hi".into())).await.unwrap();
+    assert_eq!(
+        next_data(&mut socket).await,
+        Message::Text("echo:hi".into())
+    );
+    // Acknowledge each event rather than assuming the OS socket buffer size.
+    // The owner test separately holds one subscriber behind a full ring.
+    let pad = "x".repeat(48 * 1024);
+    for n in 1..=120 {
+        publish_n(addr, n, pad.len()).await;
+        assert_eq!(
+            next_data(&mut socket).await,
+            Message::Text(format!(r#"{{"n":{n},"pad":"{pad}"}}"#))
         );
     }
-    reader.abort();
 }
 
 /// Keep the example and its assets together, changing only listener options.
@@ -1218,7 +1041,7 @@ async fn example_flow(example: &Example) {
     let origin = origin(addr);
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
+        .timeout(HANG_GUARD)
         .build()
         .unwrap();
 
@@ -1294,13 +1117,10 @@ async fn example_flow(example: &Example) {
     request
         .headers_mut()
         .insert("cookie", cookie.parse().unwrap());
-    let (mut feed, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .expect("feed handshake timed out")
-    .unwrap();
+    let (mut feed, _) = tokio::time::timeout(HANG_GUARD, tokio_tungstenite::connect_async(request))
+        .await
+        .expect("feed handshake timed out")
+        .unwrap();
     assert_eq!(
         next_data(&mut feed).await,
         Message::Text("welcome demo@example.com".into())

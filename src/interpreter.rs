@@ -934,6 +934,10 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return output;
         }
+        #[cfg(test)]
+        if let Some(ready) = serve_wait_tests::REGISTERED.take() {
+            let _ = ready.send(());
+        }
         std::thread::park();
     }
 }
@@ -1040,7 +1044,6 @@ mod serve_wait_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::task::{Context, Wake, Waker};
-    use std::time::Duration;
 
     fn request() -> crate::stdlib::http_bridge::HandlerRequest {
         let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
@@ -1094,39 +1097,87 @@ mod serve_wait_tests {
         assert_eq!(methods, ["POST", "GET"]);
     }
 
+    thread_local! {
+        pub(super) static REGISTERED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    struct CountWakes(AtomicUsize);
+    impl Wake for CountWakes {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn worker_gets_a_request_after_losing_the_slot_it_was_woken_for() {
-        // The only test that uses the process-wide slot pool. With no live
-        // workers it holds one slot.
-        use crate::stdlib::websocket::{callback_channel, try_callback_slot};
-        let (_callback_tx, callback_rx) = callback_channel();
-        for _ in 0..100 {
-            let (http_tx, http_rx) = flume::unbounded();
-            // Hold the slot so the worker waits for HTTP or a returned slot.
-            let held = try_callback_slot().expect("the pool has a slot");
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let worker = {
-                let callback_rx = callback_rx.clone();
-                std::thread::spawn(move || {
-                    let work = next_serve_work(&http_rx, None, Some(&callback_rx), &mut 0);
-                    let _ = done_tx.send(matches!(work, ServeWork::Http(_)));
-                })
-            };
-            std::thread::sleep(Duration::from_millis(2));
-            // Returning the slot wakes the worker, but another worker takes
-            // the slot first; then a request arrives.
-            drop(held);
-            let taken = try_callback_slot();
-            http_tx
-                .send(super::WorkerRequest::Handle(Box::new(request()), None))
-                .unwrap();
-            let got_http = done_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("the waiting worker missed the request");
-            assert!(got_http);
-            drop(taken);
-            worker.join().unwrap();
+        use super::Either;
+        use crate::stdlib::websocket::{callback_channel, slot_tokens, try_callback_slot};
+        use crate::system_fixture::HANG_GUARD;
+        use std::task::Poll;
+
+        // The only test using the global pool. With no live workers there is
+        // one slot. Observe registration after polling, not just thread startup.
+        let waiting_worker = || {
+            let (http_tx, http) = flume::unbounded();
+            let (ready, registered) = std::sync::mpsc::channel();
+            let (finished, done) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let (_callback_tx, callback_rx) = callback_channel();
+                REGISTERED.set(Some(ready));
+                let work = next_serve_work(&http, None, Some(&callback_rx), &mut 0);
+                assert!(matches!(work, ServeWork::Http(_)));
+                finished.send(()).unwrap();
+            });
+            registered
+                .recv_timeout(HANG_GUARD)
+                .expect("worker not waiting");
+            move || {
+                http_tx
+                    .send(super::WorkerRequest::Handle(Box::new(request()), None))
+                    .unwrap();
+                done.recv_timeout(HANG_GUARD).expect("worker missed HTTP");
+                worker.join().unwrap();
+            }
+        };
+        let serve_http = waiting_worker();
+        assert!(slot_tokens().is_empty());
+        let idle = waiting_worker();
+        serve_http();
+        // The idle worker must take the returned slot without an HTTP wake.
+        let limit = std::time::Instant::now() + HANG_GUARD;
+        while !slot_tokens().is_empty() {
+            assert!(std::time::Instant::now() < limit, "no slot handoff");
+            std::thread::yield_now();
         }
+        idle();
+
+        // Drive the idle receive manually so a competitor takes the returned
+        // token after the wake but before the idle worker can run again.
+        let serve_http = waiting_worker();
+        let (idle_tx, idle) = flume::unbounded();
+        let wakes = Arc::new(CountWakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut next = std::pin::pin!(either_next(None, &idle, slot_tokens()));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        serve_http();
+        assert!(
+            wakes.0.swap(0, Ordering::SeqCst) > 0,
+            "slot did not wake the idle worker"
+        );
+        let _taken = try_callback_slot().expect("competing worker takes the returned slot");
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        idle_tx
+            .send(super::WorkerRequest::Handle(Box::new(request()), None))
+            .unwrap();
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(matches!(
+            next.as_mut().poll(&mut cx),
+            Poll::Ready(Either::Left(Ok(_)))
+        ));
     }
 
     #[test]
@@ -1135,15 +1186,6 @@ mod serve_wait_tests {
         // registered once per channel; re-polling a woken flume receive adds
         // another registration every time. Dropping a channel's last sender
         // wakes each registration once, so count those wakeups.
-        struct CountWakes(AtomicUsize);
-        impl Wake for CountWakes {
-            fn wake(self: Arc<Self>) {
-                self.wake_by_ref();
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
         let (primary_tx, primary_rx) = flume::unbounded::<u32>();
         let (http_tx, http_rx) = flume::unbounded::<u32>();
         let (slot_tx, slot_rx) = flume::unbounded::<()>();
