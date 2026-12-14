@@ -1,15 +1,44 @@
 use super::*;
-use std::time::{Duration, Instant};
+use crate::system_fixture::HANG_GUARD;
+use std::cell::RefCell;
+use std::sync::mpsc;
 
-fn wait_for(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !predicate() {
-        assert!(
-            Instant::now() < deadline,
-            "worker did not reach expected state"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+struct FaultGate {
+    rejected: mpsc::Sender<String>,
+    release: mpsc::Receiver<()>,
+    observed: bool,
+}
+
+thread_local! {
+    static GATE: RefCell<Option<FaultGate>> = const { RefCell::new(None) };
+}
+
+pub(super) fn controlled() -> bool {
+    GATE.with_borrow(Option::is_some)
+}
+
+// Stop after handling this attempt, before even a now-due retry can be claimed.
+pub(super) fn finished_attempt() -> bool {
+    GATE.with_borrow(|gate| gate.as_ref().is_some_and(|g| g.observed))
+}
+
+// Called after SQLite has rolled back and released its connection lock.
+pub(super) fn rejected(next: &kv::conditional::Snapshot) {
+    GATE.with_borrow_mut(|slot| {
+        let Some(gate) = slot else { return };
+        assert!(!gate.observed, "unexpected second storage failure");
+        let Value::Map(record) = next.value() else {
+            panic!("missing rejected job")
+        };
+        let Some(Value::String(status)) = record.get("status") else {
+            panic!("missing rejected status")
+        };
+        gate.observed = true;
+        gate.rejected.send(status.clone()).unwrap();
+        gate.release
+            .recv_timeout(HANG_GUARD)
+            .expect("fault not released");
+    });
 }
 
 fn fault_case(target: &str, competing_cancel: bool) {
@@ -20,7 +49,11 @@ fn fault_case(target: &str, competing_cancel: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fault.db");
     let source_file = dir.path().join("worker.tnt");
-    let path_literal = serde_json::to_string(path.to_str().unwrap()).unwrap();
+    // App handles use wall time. Their TTL sweeper must never see the queue's
+    // frozen-clock reservations or history as already expired.
+    let effects_path = dir.path().join("effects.db");
+    let effects = kv::open_scoped_kv(effects_path.to_str().unwrap()).unwrap();
+    let path_literal = serde_json::to_string(effects_path.to_str().unwrap()).unwrap();
     let body = if matches!(target, "dead" | "retrying") {
         "1 / 0"
     } else {
@@ -31,7 +64,7 @@ fn fault_case(target: &str, competing_cancel: bool) {
         r#"
 import {{ open, incr }} from "std/kv"
 let db=unwrap(open({path_literal}))
-job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, expires: 10) {{
+job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {{
  perform() {{ unwrap(incr(db,"runs"))
  {body} }}
  on_failure(error,attempt) {{ unwrap(incr(db,"failures")) }}
@@ -46,6 +79,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, e
     JOB_RUNTIME.set_source_file(source_file.to_str().unwrap().into());
     *JOB_RUNTIME.kv_url.lock().unwrap() = path.to_str().unwrap().into();
     let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+    kv::set_sqlite_test_time(&handle, 100);
     let EnqueueResult::Created(id) = enqueue_internal(
         "Fault",
         Value::Map(HashMap::new()),
@@ -73,7 +107,9 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, e
         Some(3600),
     )
     .unwrap();
+    // Only the expiry case should ever expire, even on a stalled worker.
     if target == "expired" {
+        record.insert("expires".into(), Value::Int(10));
         record.insert(
             "created_at".into(),
             Value::String("00000000000000000000".into()),
@@ -86,7 +122,15 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, e
     let cancel = Arc::new(CancelToken::new());
     let stop = cancel.clone();
     let info = extract_kv_handle_info(&handle).unwrap();
+    let (rejected, failure) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
     let worker = std::thread::spawn(move || {
+        GATE.set(Some(FaultGate {
+            rejected,
+            release,
+            observed: false,
+        }));
         CURRENT_CANCEL_TOKEN.with(|c| *c.borrow_mut() = Some(stop));
         worker_loop(
             info,
@@ -99,14 +143,24 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, e
             },
             None,
         );
+        done.send(()).unwrap();
     });
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        wait_for(|| matches!(kv::kv_get(&handle, &pending).unwrap(), Value::Unit));
+        assert_eq!(
+            failure.recv_timeout(HANG_GUARD).expect("no rejected write"),
+            target
+        );
+        assert!(matches!(
+            kv::kv_get(&handle, &pending).unwrap(),
+            Value::Unit
+        ));
         let ran = !matches!(target, "active" | "expired");
         if ran {
-            wait_for(|| matches!(kv::kv_get(&handle, "runs").unwrap(), Value::Int(1)));
+            assert!(matches!(
+                kv::kv_get(effects.value(), "runs").unwrap(),
+                Value::Int(1)
+            ));
         }
-        std::thread::sleep(Duration::from_millis(250));
         let Value::Map(blocked) = kv::kv_get(&handle, &key).unwrap() else {
             panic!()
         };
@@ -116,30 +170,38 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, e
             "write must still be blocked"
         );
         if competing_cancel {
-            cancel_job_by_id(&id, true).unwrap();
+            assert!(
+                matches!(cancel_job_by_id(&id, true).unwrap(), CancelResult::Cancelled { was_active } if was_active == ran)
+            );
         }
         if interrupted {
             cancel.cancel();
-            wait_for(|| matches!(kv::kv_get(&handle,&pending).unwrap(),Value::String(s) if s==id));
-        }
-        observer.execute_batch("DROP TRIGGER fault").unwrap();
-        let final_status = if interrupted {
-            "pending"
-        } else if competing_cancel {
-            "cancelled"
-        } else if target == "active" {
-            "completed"
         } else {
-            target
-        };
-        wait_for(
-            || matches!(kv::kv_get(&handle,&key).unwrap(),Value::Map(m) if matches!(m.get("status"),Some(Value::String(s)) if s==final_status)),
-        );
+            observer.execute_batch("DROP TRIGGER fault").unwrap();
+        }
     }));
-    cancel.cancel();
+    if outcome.is_err() {
+        cancel.cancel();
+    }
+    let _ = resume.send(());
+    finished
+        .recv_timeout(HANG_GUARD)
+        .expect("worker did not finish the attempt");
     worker.join().unwrap();
     outcome.unwrap();
-    // Stop the polling worker before inspecting its future queue entry.
+    let final_status = if interrupted {
+        assert!(matches!(kv::kv_get(&handle,&pending).unwrap(),Value::String(s) if s==id));
+        "pending"
+    } else if competing_cancel {
+        "cancelled"
+    } else if target == "active" {
+        "completed"
+    } else {
+        target
+    };
+    assert!(
+        matches!(kv::kv_get(&handle,&key).unwrap(),Value::Map(m) if matches!(m.get("status"),Some(Value::String(s)) if s==final_status))
+    );
     if target == "retrying" && !competing_cancel {
         let Value::Map(m) = kv::kv_get(&handle, &key).unwrap() else {
             panic!()
@@ -163,7 +225,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, e
         } else {
             1
         };
-    let runs = match kv::kv_get(&handle, "runs").unwrap() {
+    let runs = match kv::kv_get(effects.value(), "runs").unwrap() {
         Value::Int(n) => n,
         Value::Unit => 0,
         _ => panic!(),
@@ -172,7 +234,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60, e
         runs, expected_runs,
         "storage retries must not replay perform"
     );
-    let failures = match kv::kv_get(&handle, "failures").unwrap() {
+    let failures = match kv::kv_get(effects.value(), "failures").unwrap() {
         Value::Int(n) => n,
         Value::Unit => 0,
         _ => panic!(),
