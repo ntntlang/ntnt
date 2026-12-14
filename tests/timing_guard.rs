@@ -74,7 +74,17 @@ impl Bindings {
                     _ => return None,
                 };
                 match name.as_str() {
-                    "from_secs" | "from_secs_f32" | "from_secs_f64" | "new" => Some(n),
+                    "from_secs" | "from_secs_f32" | "from_secs_f64" => Some(n),
+                    "new" => {
+                        let Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Int(ns),
+                            ..
+                        }) = call.args.get(1)?
+                        else {
+                            return None;
+                        };
+                        Some(n + f64::from(ns.base10_parse::<u32>().ok()?) / 1e9)
+                    }
                     "from_millis" => Some(n / 1e3),
                     "from_micros" => Some(n / 1e6),
                     "from_nanos" => Some(n / 1e9),
@@ -231,6 +241,39 @@ impl<'ast> Visit<'ast> for Body<'_> {
         visit::visit_block(self, block);
         self.bindings = saved;
     }
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        // A plain block statement runs in sequence. Keep assignments to
+        // outer variables but restore names shadowed by declarations.
+        let syn::Stmt::Expr(Expr::Block(block), _) = stmt else {
+            return visit::visit_stmt(self, stmt);
+        };
+        let mut shadows = Vec::new();
+        for inner in &block.block.stmts {
+            let name = match inner {
+                syn::Stmt::Local(local) => binding_name(&local.pat),
+                syn::Stmt::Item(Item::Const(c)) => Some(c.ident.to_string()),
+                _ => None,
+            };
+            if let Some(name) = name {
+                shadows.push((
+                    self.bindings.durations.get(&name).copied(),
+                    self.bindings.elapsed.contains(&name),
+                    name,
+                ));
+            }
+            self.visit_stmt(inner);
+        }
+        for (duration, elapsed, name) in shadows.into_iter().rev() {
+            self.bindings.durations.remove(&name);
+            self.bindings.elapsed.remove(&name);
+            if let Some(d) = duration {
+                self.bindings.durations.insert(name.clone(), d);
+            }
+            if elapsed {
+                self.bindings.elapsed.insert(name);
+            }
+        }
+    }
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
         // Defining a closure does not execute it, even for an unbraced body.
         let saved = self.bindings.clone();
@@ -309,7 +352,7 @@ impl<'ast> Visit<'ast> for Body<'_> {
     }
 }
 
-fn module_path(scope: &str, child: &Path, attrs: &[Attribute]) -> PathBuf {
+fn module_path(scope: &str, child: &Path, attrs: &[Attribute], inline: bool) -> PathBuf {
     for attr in attrs.iter().filter(|a| a.path().is_ident("path")) {
         if let Meta::NameValue(n) = &attr.meta {
             if let Expr::Lit(syn::ExprLit {
@@ -328,6 +371,9 @@ fn module_path(scope: &str, child: &Path, attrs: &[Attribute]) -> PathBuf {
             }
         }
     }
+    if inline {
+        return child.to_owned();
+    }
     let flat = child.with_extension("rs");
     if flat.is_file() {
         flat
@@ -341,7 +387,7 @@ fn module_path(scope: &str, child: &Path, attrs: &[Attribute]) -> PathBuf {
 #[derive(Default)]
 struct Scan {
     sites: Sites,
-    files: BTreeSet<PathBuf>,
+    files: BTreeMap<PathBuf, bool>,
 }
 
 impl Scan {
@@ -354,12 +400,22 @@ impl Scan {
         let path = absolute
             .strip_prefix(root)
             .expect("module outside checkout");
-        if !self.files.insert(path.to_owned()) {
-            return;
+        let test = test || path.starts_with("tests");
+        match self.files.get(path) {
+            Some(true) => return,
+            Some(false) if !test => return,
+            Some(false) => {
+                // A second import under cfg(test) covers the whole file. Replace
+                // earlier inline findings rather than counting them twice.
+                let prefix = format!("{}::", path.to_str().unwrap().replace('\\', "/"));
+                self.sites.retain(|key, _| !key.starts_with(&prefix));
+            }
+            None => (),
         }
+        self.files.insert(path.to_owned(), test);
         let source =
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        self.source(path, &source, test || path.starts_with("tests"));
+        self.source(path, &source, test);
     }
 
     fn source(&mut self, path: &Path, source: &str, test: bool) {
@@ -368,7 +424,7 @@ impl Scan {
         let scope = path.to_str().unwrap().replace('\\', "/");
         let mut dir = path.parent().unwrap().to_owned();
         let stem = path.file_stem().unwrap().to_str().unwrap();
-        if !matches!(stem, "lib" | "main" | "mod" | "build") {
+        if dir != Path::new("tests") && !matches!(stem, "lib" | "main" | "mod" | "build") {
             dir.push(stem);
         }
         self.items(
@@ -436,7 +492,12 @@ impl Scan {
                 }
                 Item::Mod(m) => {
                     let enabled = test || test_only(&m.attrs);
-                    let child = dir.join(m.ident.to_string());
+                    let child = module_path(
+                        scope,
+                        &dir.join(m.ident.to_string()),
+                        &m.attrs,
+                        m.content.is_some(),
+                    );
                     if let Some((_, inner)) = &m.content {
                         self.items(
                             inner,
@@ -445,9 +506,8 @@ impl Scan {
                             &child,
                             vars.clone(),
                         );
-                    } else if !dir.starts_with("tests") {
-                        let path = module_path(scope, &child, &m.attrs);
-                        self.file(&path, enabled);
+                    } else {
+                        self.file(&child, enabled);
                     }
                 }
                 _ => (),
@@ -460,7 +520,13 @@ impl Scan {
             let entry = entry.unwrap();
             let path = entry.path();
             if entry.file_type().unwrap().is_dir() {
-                self.integration(&path);
+                let name = entry.file_name();
+                if name != "target"
+                    && name != "node_modules"
+                    && !name.to_string_lossy().starts_with('.')
+                {
+                    self.integration(&path);
+                }
             } else if path.extension().is_some_and(|e| e == "rs") {
                 self.file(&path, true);
             }
@@ -637,6 +703,39 @@ fn closure_assignments_do_not_change_the_callers_budget() {
 }
 
 #[test]
+fn duration_new_accounts_for_nanosecond_carry() {
+    let sites = findings(
+        "tests/a.rs",
+        r#"
+        fn probe() {
+            rx.recv_timeout(Duration::new(59, 1_000_000_000));
+            rx.recv_timeout(Duration::new(0, 1_000_000));
+            rx.recv_timeout(Duration::new(0, 2_000_000));
+        }
+    "#,
+    );
+    assert_eq!(sites.values().flatten().count(), 2, "{sites:?}");
+    assert!(sites.contains_key("tests/a.rs::probe | recv_timeout 0.001s"));
+    assert!(sites.contains_key("tests/a.rs::probe | recv_timeout 0.002s"));
+}
+
+#[test]
+fn straight_line_blocks_keep_outer_writes_but_not_shadows() {
+    let sites = findings(
+        "tests/a.rs",
+        r#"
+        fn probe() {
+            let mut budget = Duration::from_secs(60);
+            { budget = Duration::from_secs(1); }
+            { let budget = Duration::from_secs(60); rx.recv_timeout(budget); }
+            rx.recv_timeout(budget);
+        }
+    "#,
+    );
+    assert_eq!(sites["tests/a.rs::probe | recv_timeout 1s"], [6]);
+}
+
+#[test]
 fn mutable_budgets_follow_assignments() {
     let sites = findings(
         "tests/a.rs",
@@ -684,15 +783,21 @@ fn path_attributes_are_relative_to_the_declaring_module() {
     let item: syn::ItemMod = syn::parse_str(r#"#[path = "helper.rs"] mod other;"#).unwrap();
     let child = Path::new("src/example/checks/other");
     assert_eq!(
-        module_path("src/example.rs::checks", child, &item.attrs),
+        module_path("src/example.rs::checks", child, &item.attrs, false),
         Path::new("src/example/checks/helper.rs")
     );
     assert_eq!(
         module_path(
             "src/example.rs",
             Path::new("src/example/other"),
-            &item.attrs
+            &item.attrs,
+            false
         ),
         Path::new("src/helper.rs")
+    );
+    let inline: syn::ItemMod = syn::parse_str(r#"#[path = "other"] mod checks {}"#).unwrap();
+    assert_eq!(
+        module_path("src/lib.rs", Path::new("src/checks"), &inline.attrs, true),
+        Path::new("src/other")
     );
 }
