@@ -1,13 +1,15 @@
 //! DD-041 Slice A: Server-Sent Events through the real async server.
 #[path = "support/system_fixture.rs"]
 mod fixture;
+use fixture::HANG_GUARD;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const APP: &str = r#"
 import { text, status, sse } from "std/http/server"
-import { broadcast, publish } from "std/concurrent"
+import { broadcast, publish, sleep_ms } from "std/concurrent"
+import { exists } from "std/fs"
 let bus = broadcast("demo")
 use_middleware(fn(req) {
     if req.path == "/private" {
@@ -25,6 +27,10 @@ get("/events", fn(req) {
 get("/private", fn(req) { sse(bus) })
 get("/pub", fn(req) {
     let n = int(req.query_params["n"] ?? "0") ?? 0
+    if (req.query_params["hold"] ?? "") == "1" {
+        print("PUBLISH_HELD")
+        while !exists("release-publish") { sleep_ms(10) }
+    }
     let res = publish(bus, map { "n": n, "msg": "a\nb" }, map { "event": "tick", "id": n })
     return text(str(is_ok(res)))
 })
@@ -35,39 +41,55 @@ get("/bad", fn(req) {
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
 "#;
 
-fn open(addr: SocketAddr, path: &str, method: &str) -> TcpStream {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-    write!(s, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+fn request(addr: SocketAddr, path: &str, method: &str, close: bool) -> TcpStream {
+    let mut s = TcpStream::connect_timeout(&addr, HANG_GUARD).unwrap();
+    s.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    s.set_write_timeout(Some(HANG_GUARD)).unwrap();
+    let connection = if close { "Connection: close\r\n" } else { "" };
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{connection}\r\n"
+    )
+    .unwrap();
     s
 }
 
-fn read_until(s: &mut TcpStream, buf: &mut Vec<u8>, needle: &[u8], count: usize) {
-    let end = Instant::now() + Duration::from_secs(5);
+fn open(addr: SocketAddr, path: &str, method: &str) -> TcpStream {
+    request(addr, path, method, false)
+}
+
+fn read_until(s: &mut TcpStream, buf: &mut Vec<u8>, needle: &[u8]) {
+    let end = Instant::now() + HANG_GUARD;
     let mut chunk = [0u8; 8192];
-    while buf.windows(needle.len()).filter(|w| *w == needle).count() < count {
+    // An empty needle means a finite response. Bound the entire read, not
+    // just gaps between bytes: heartbeats must not mask a missing event.
+    while needle.is_empty() || !buf.windows(needle.len()).any(|w| w == needle) {
         assert!(
-            Instant::now() < end,
-            "timed out: {}",
-            String::from_utf8_lossy(buf)
+            Instant::now() < end && buf.len() < 1024 * 1024,
+            "incomplete HTTP response: {} bytes",
+            buf.len()
         );
         let n = s.read(&mut chunk).unwrap();
-        assert!(n > 0, "closed early: {}", String::from_utf8_lossy(buf));
+        if n == 0 {
+            assert!(
+                needle.is_empty(),
+                "closed early: {}",
+                String::from_utf8_lossy(buf)
+            );
+            return;
+        }
         buf.extend_from_slice(&chunk[..n]);
     }
 }
 
 fn get_body(addr: SocketAddr, path: &str) -> String {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    write!(
-        s,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut raw = String::new();
-    s.read_to_string(&mut raw).unwrap();
+    response(request(addr, path, "GET", true))
+}
+
+fn response(mut s: TcpStream) -> String {
+    let mut buf = Vec::new();
+    read_until(&mut s, &mut buf, b"");
+    let raw = String::from_utf8(buf).unwrap();
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
     if !head
         .to_ascii_lowercase()
@@ -92,19 +114,33 @@ fn get_body(addr: SocketAddr, path: &str) -> String {
 #[test]
 fn sse_delivers_cross_worker_events_with_fixed_headers_and_denials_open_nothing() {
     for workers in ["1", "4"] {
+        let outer = (HANG_GUARD * 10).as_secs().to_string();
         let mut server = fixture::Fixture::start(
             APP,
-            &["run"],
+            &["run", "--timeout", &outer],
             &[("NTNT_ENV", "production"), ("NTNT_WORKERS", workers)],
         );
         let addr = server.ready();
-        // Give secondary workers time to load before publishing from them.
-        std::thread::sleep(Duration::from_millis(500));
+        // Hold the publisher while subscribing: its worker cannot also be
+        // the worker serving any subscription, regardless of routing.
+        let held = (workers != "1").then(|| {
+            let publisher = request(addr, "/pub?n=1&hold=1", "GET", true);
+            let limit = Instant::now() + HANG_GUARD;
+            while !server.stdout().lines().any(|line| line == "PUBLISH_HELD") {
+                assert!(
+                    server.child.try_wait().unwrap().is_none() && Instant::now() < limit,
+                    "{}",
+                    server.stderr()
+                );
+                std::thread::yield_now();
+            }
+            publisher
+        });
         let mut clients: Vec<(TcpStream, Vec<u8>)> = (0..3)
             .map(|_| {
                 let mut s = open(addr, "/events", "GET");
                 let mut buf = Vec::new();
-                read_until(&mut s, &mut buf, b"retry: 1000\n\n", 1);
+                read_until(&mut s, &mut buf, b"retry: 1000\n\n");
                 (s, buf)
             })
             .collect();
@@ -122,17 +158,37 @@ fn sse_delivers_cross_worker_events_with_fixed_headers_and_denials_open_nothing(
             "app cannot fix length: {head}"
         );
 
-        for n in 1..=4 {
+        let first = match held {
+            Some(publisher) => {
+                // std/fs resolves exists() beside fixture.tnt, not in the test runner's CWD.
+                std::fs::write(server.dir.path().join("release-publish"), "").unwrap();
+                response(publisher)
+            }
+            None => get_body(addr, "/pub?n=1"),
+        };
+        assert!(first.ends_with("true"), "{first} {}", server.stderr());
+        for n in 2..=4 {
             let body = get_body(addr, &format!("/pub?n={n}"));
             assert!(body.ends_with("true"), "{body} {}", server.stderr());
         }
         for (s, buf) in &mut clients {
-            read_until(s, buf, b"event: tick\n", 4);
-            let text = String::from_utf8_lossy(buf);
-            assert!(
-                text.contains("event: tick\nid: 1\ndata: {\"msg\":\"a\\nb\",\"n\":1}\n\n"),
-                "workers={workers}: {text}"
-            );
+            let mut offset = 0;
+            for n in 1..=4 {
+                let frame =
+                    format!("event: tick\nid: {n}\ndata: {{\"msg\":\"a\\nb\",\"n\":{n}}}\n\n");
+                read_until(s, buf, frame.as_bytes());
+                let next = buf[offset..]
+                    .windows(b"event: ".len())
+                    .position(|w| w == b"event: ")
+                    .unwrap();
+                offset += next;
+                assert!(
+                    buf[offset..].starts_with(frame.as_bytes()),
+                    "workers={workers}: {}",
+                    String::from_utf8_lossy(buf)
+                );
+                offset += frame.len();
+            }
         }
         assert!(
             get_body(addr, "/bad").ends_with("true"),
@@ -143,12 +199,12 @@ fn sse_delivers_cross_worker_events_with_fixed_headers_and_denials_open_nothing(
         assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
         assert!(!denied.contains("text/event-stream"), "{denied}");
 
-        let mut head_req = open(addr, "/events", "HEAD");
+        let mut head_req = request(addr, "/events", "HEAD", true);
         let mut head_resp = Vec::new();
-        read_until(&mut head_req, &mut head_resp, b"\r\n\r\n", 1);
+        read_until(&mut head_req, &mut head_resp, b"");
         assert!(head_resp.starts_with(b"HTTP/1.1 200"));
         assert!(
-            head_resp.ends_with(b"\r\n\r\n"),
+            head_resp.windows(4).position(|w| w == b"\r\n\r\n") == Some(head_resp.len() - 4),
             "HEAD must not stream a body"
         );
     }
@@ -169,9 +225,9 @@ fn configured_stream_and_topic_limits_apply_across_workers_and_release_on_discon
     // A denial and HEAD must not consume the sole stream permit.
     assert!(get_body(addr, "/private").starts_with("HTTP/1.1 401"));
     let mut head = open(addr, "/events", "HEAD");
-    read_until(&mut head, &mut Vec::new(), b"\r\n\r\n", 1);
+    read_until(&mut head, &mut Vec::new(), b"\r\n\r\n");
     let mut first = open(addr, "/events", "GET");
-    read_until(&mut first, &mut Vec::new(), b"retry: 1000\n\n", 1);
+    read_until(&mut first, &mut Vec::new(), b"retry: 1000\n\n");
     for _ in 0..8 {
         let rejected = get_body(addr, "/events");
         assert!(rejected.starts_with("HTTP/1.1 503"), "{rejected}");
@@ -184,18 +240,18 @@ fn configured_stream_and_topic_limits_apply_across_workers_and_release_on_discon
     }
     drop(first);
     // Transport drop is asynchronous: retry only until its permit is released.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         let mut next = open(addr, "/events", "GET");
         let mut response = Vec::new();
-        read_until(&mut next, &mut response, b"\r\n\r\n", 1);
+        read_until(&mut next, &mut response, b"\r\n\r\n");
         if response.starts_with(b"HTTP/1.1 200") {
-            read_until(&mut next, &mut response, b"retry: 1000\n\n", 1);
+            read_until(&mut next, &mut response, b"retry: 1000\n\n");
             break;
         }
         assert!(response.starts_with(b"HTTP/1.1 503"));
         assert!(Instant::now() < deadline, "stream permit leaked");
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::yield_now();
     }
 }
 
@@ -228,26 +284,29 @@ listen(0, map {{ "readiness": "json", "host": "127.0.0.1", "realtime": map {{ "m
     }
 }
 
-#[test]
-fn configured_payload_budget_rejects_a_burst_and_is_released_on_disconnect() {
-    // The probe frame needs the entire byte budget, not leftover space that
-    // would allow a small publish to succeed even with leaked earlier frames.
-    let probe = "x".repeat(512 - b"data: \"\"\n\n".len());
+#[tokio::test]
+async fn configured_payload_budget_rejects_a_burst_and_is_released_on_disconnect() {
+    // Two 256-byte frames fill the budget. The next publish needs all 512
+    // bytes back, so even a single retained reference prevents success.
+    let payload = |bytes: usize| "x".repeat(bytes - b"data: \"\"\n\n".len());
     let source = APP.replace(
         "listen(0, map {",
         &format!(
             r#"
 get("/fill", fn(req) {{
-    for n in 0..100000 {{
+    for n in 0..2 {{
         let queued = publish(bus, "{}") otherwise {{ return text(err) }}
     }}
-    return text("budget was not enforced")
+    return text("queued")
 }})
-get("/probe", fn(req) {{ text(str(is_ok(publish(bus, "{}")))) }})
+get("/probe", fn(req) {{
+    let queued = publish(bus, "{}") otherwise {{ return text(err) }}
+    return text("queued")
+}})
 listen(0, map {{ "realtime": map {{ "max_event_bytes": 512, "max_payload_bytes": 512 }},
 "#,
-            "x".repeat(200),
-            probe
+            payload(256),
+            payload(512)
         ),
     );
     let mut server = fixture::Fixture::start(
@@ -256,25 +315,17 @@ listen(0, map {{ "realtime": map {{ "max_event_bytes": 512, "max_payload_bytes":
         &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "2")],
     );
     let addr = server.ready();
+    h2c::hold_burst_until_disconnect(addr).await;
+    // Reuse the full budget on a live HTTP/1.1 stream, not a no-subscriber no-op.
     let mut stream = open(addr, "/events", "GET");
-    read_until(&mut stream, &mut Vec::new(), b"retry: 1000\n\n", 1);
-    let response = get_body(addr, "/fill");
-    assert!(
-        response.contains("realtime payload budget exhausted"),
-        "{response}"
+    let mut response = Vec::new();
+    read_until(&mut stream, &mut response, b"retry: 1000\n\n");
+    assert!(get_body(addr, "/probe").ends_with("queued"));
+    read_until(
+        &mut stream,
+        &mut response,
+        format!("data: \"{}\"\n\n", payload(512)).as_bytes(),
     );
-    drop(stream);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if get_body(addr, "/probe").ends_with("true") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "payload budget leaked after disconnect"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[test]
@@ -314,7 +365,7 @@ fn invalid_realtime_options_and_incompatible_setup_fail_before_readiness() {
 
 #[cfg(unix)]
 #[test]
-fn sigterm_ends_open_and_stalled_streams_promptly() {
+fn sigterm_ends_open_and_stalled_streams_before_forced_drain() {
     let mut server = fixture::Fixture::start(
         APP,
         &["run"],
@@ -323,24 +374,48 @@ fn sigterm_ends_open_and_stalled_streams_promptly() {
     let addr = server.ready();
     let mut reading = open(addr, "/events", "GET");
     let mut buf = Vec::new();
-    read_until(&mut reading, &mut buf, b"retry: 1000\n\n", 1);
-    // A stalled client: never reads after the request.
-    let _stalled = open(addr, "/events", "GET");
-    std::thread::sleep(Duration::from_millis(200));
-
-    let signalled = Instant::now();
-    unsafe {
-        libc::kill(server.child.id() as libc::pid_t, libc::SIGTERM);
+    read_until(&mut reading, &mut buf, b"retry: 1000\n\n");
+    // Confirm the second stream is subscribed without draining any of it.
+    let stalled = open(addr, "/events", "GET");
+    let deadline = Instant::now() + HANG_GUARD;
+    let mut peek = [0; 8192];
+    loop {
+        let n = stalled.peek(&mut peek).unwrap();
+        assert!(
+            n > 0 && n < peek.len() && Instant::now() < deadline,
+            "missing stalled preamble"
+        );
+        if peek[..n]
+            .windows(b"retry: 1000\n\n".len())
+            .any(|w| w == b"retry: 1000\n\n")
+        {
+            break;
+        }
+        std::thread::yield_now();
     }
+    // SAFETY: this is our unreaped child; its PID cannot be reused.
+    assert_eq!(
+        unsafe { libc::kill(server.child.id().try_into().unwrap(), libc::SIGTERM) },
+        0
+    );
     let status = server.wait();
     assert!(status.success(), "{status:?} {}", server.stderr());
     assert!(
-        signalled.elapsed() < Duration::from_secs(5),
-        "streams must end on shutdown, not wait for the drain limit: {:?}",
-        signalled.elapsed()
+        !server.stderr().contains("shutdown drain exceeded"),
+        "{}",
+        server.stderr()
     );
-    let mut rest = Vec::new();
-    let _ = reading.read_to_end(&mut rest);
+    // A forced connection drop can produce EOF too. Both HTTP bodies must
+    // have sent the terminating chunk before the process exited.
+    for (mut stream, mut wire) in [(reading, buf), (stalled, Vec::new())] {
+        read_until(&mut stream, &mut wire, b"");
+        assert!(wire.starts_with(b"HTTP/1.1 200"));
+        assert!(
+            wire.ends_with(b"\r\n0\r\n\r\n"),
+            "incomplete SSE response: {}",
+            String::from_utf8_lossy(&wire)
+        );
+    }
 }
 
 #[test]
@@ -404,7 +479,6 @@ mod h2c {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::sync::mpsc;
 
@@ -716,11 +790,40 @@ mod h2c {
 
     /// Repeat `attempt` until it returns true. Only a hang reaches the guard.
     async fn eventually(what: &str, mut attempt: impl AsyncFnMut() -> bool) {
-        let deadline = Instant::now() + HANG_GUARD;
-        while !attempt().await {
-            assert!(Instant::now() < deadline, "{what}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(HANG_GUARD, async {
+            while !attempt().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    pub(super) async fn hold_burst_until_disconnect(addr: SocketAddr) {
+        // An unread TCP socket may accept the entire burst. An HTTP/2 stream
+        // with a 64-byte window cannot accept even the first 256-byte frame.
+        let gate = Gate::recording();
+        let mut connection = h2_connect(addr, 64, gate.clone(), None).await;
+        let mut stream = Sse::new(h2_get(&mut connection, addr, "/events").await);
+        assert_eq!(stream.next().await, Some(Frame::Retry));
+        assert_eq!(get_text(addr, "/fill").await, "queued");
+        eventually("stream never took its event", async || {
+            gate.has_read(b"data: \"x")
+        })
+        .await;
+        let exhausted = "realtime payload budget exhausted";
+        assert_eq!(get_text(addr, "/probe").await, exhausted);
+        drop(stream);
+        drop(connection);
+        eventually("payload budget leaked after disconnect", async || {
+            let reply = get_text(addr, "/probe").await;
+            if reply == "queued" {
+                return true;
+            }
+            assert_eq!(reply, exhausted);
+            false
+        })
+        .await;
     }
 
     fn start(source: &str) -> (fixture::Fixture, SocketAddr) {

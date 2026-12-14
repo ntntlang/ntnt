@@ -148,10 +148,6 @@ src/stdlib/postgres/pool_registry.rs::tests::warm_hit_is_not_blocked_by_an_unrel
 src/stdlib/postgres/pool_registry.rs::tests::warm_hit_is_not_blocked_by_an_unrelated_factory | recv_timeout 5s
 src/stdlib/postgres/pool_registry.rs::tests::warm_hit_is_not_blocked_by_an_unrelated_factory | recv_timeout 5s
 src/stdlib/rate_limit.rs::tests::check_timing | elapsed assertion single < 100.0
-src/stdlib/realtime.rs::tests::budget_pressure_evicts_stalled_subscribers_on_any_bus | sleep Duration :: from_millis (STALL_AGE_MS * 2)
-src/stdlib/realtime.rs::tests::eviction_spares_progressing_streams_and_stops_when_enough | sleep Duration :: from_millis (20)
-src/stdlib/realtime.rs::tests::eviction_spares_progressing_streams_and_stops_when_enough | sleep Duration :: from_millis (STALL_AGE_MS * 2)
-src/stdlib/realtime.rs::tests::long_idle_stream_that_just_received_is_not_stalled | sleep Duration :: from_millis (STALL_AGE_MS * 2)
 src/stdlib/redis_tls.rs::tests::connections_without_their_own_deadline_get_ten_seconds | with_default_connect_timeout 0.005s
 src/stdlib/secrets/socket.rs::tests::serve_responses | set_read_timeout 1s
 src/stdlib/secrets/socket.rs::tests::serve_responses | set_write_timeout 1s
@@ -262,20 +258,6 @@ tests/postgres_pool_lifecycle_tests.rs::Fixture::wait_names | sleep Duration :: 
 tests/postgres_pool_lifecycle_tests.rs::isolated | deadline 45s
 tests/postgres_pool_lifecycle_tests.rs::isolated | sleep Duration :: from_millis (10)
 tests/postgres_pool_lifecycle_tests.rs::postgres_pool_lifecycle_concurrent_admission | recv_timeout 10s
-tests/realtime_sse_tests.rs::configured_payload_budget_rejects_a_burst_and_is_released_on_disconnect | deadline 5s
-tests/realtime_sse_tests.rs::configured_payload_budget_rejects_a_burst_and_is_released_on_disconnect | sleep Duration :: from_millis (10)
-tests/realtime_sse_tests.rs::configured_stream_and_topic_limits_apply_across_workers_and_release_on_disconnect | deadline 5s
-tests/realtime_sse_tests.rs::configured_stream_and_topic_limits_apply_across_workers_and_release_on_disconnect | sleep Duration :: from_millis (10)
-tests/realtime_sse_tests.rs::get_body | connect_timeout 2s
-tests/realtime_sse_tests.rs::get_body | set_read_timeout 5s
-tests/realtime_sse_tests.rs::h2c::eventually | sleep Duration :: from_millis (10)
-tests/realtime_sse_tests.rs::open | connect_timeout 2s
-tests/realtime_sse_tests.rs::open | set_read_timeout 5s
-tests/realtime_sse_tests.rs::open | set_write_timeout 5s
-tests/realtime_sse_tests.rs::read_until | deadline 5s
-tests/realtime_sse_tests.rs::sigterm_ends_open_and_stalled_streams_promptly | elapsed assertion signalled . elapsed () < Duration :: from_secs (5)
-tests/realtime_sse_tests.rs::sigterm_ends_open_and_stalled_streams_promptly | sleep Duration :: from_millis (200)
-tests/realtime_sse_tests.rs::sse_delivers_cross_worker_events_with_fixed_headers_and_denials_open_nothing | sleep Duration :: from_millis (500)
 tests/realtime_worker_startup_tests.rs::realtime_listener_is_not_bound_while_a_worker_is_still_initializing | connect_timeout 0.1s
 tests/realtime_worker_startup_tests.rs::realtime_listener_is_not_bound_while_a_worker_is_still_initializing | deadline 5s
 tests/realtime_worker_startup_tests.rs::realtime_listener_is_not_bound_while_a_worker_is_still_initializing | sleep Duration :: from_millis (10)
