@@ -113,9 +113,10 @@ When replacing a timing dependency, delete the obsolete row reported by the test
 (one per occurrence). CI rejects additions. Existing polling and performance
 checks are included; an entry is a review target, not necessarily a bug.
 
-This is a syntax check, not a proof of determinism. Review indirect calls,
-computed budgets, macro expansions, and NTNT programs embedded in strings
-separately. Don't work around the check by hiding a wait behind another name.
+This is a syntax check, not a proof of determinism. It tracks simple straight-line
+assignments, not control flow. Review branches, indirect calls, computed budgets,
+macro expansions and NTNT programs embedded in strings separately. Don't work
+around the check by hiding a wait behind another name.
 
 ## macOS CI
 

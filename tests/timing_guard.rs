@@ -241,12 +241,14 @@ impl<'ast> Visit<'ast> for Body<'_> {
         visit::visit_block(self, block);
         self.bindings = saved;
     }
-    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
-        // A plain block statement runs in sequence. Keep assignments to
-        // outer variables but restore names shadowed by declarations.
-        let syn::Stmt::Expr(Expr::Block(block), _) = stmt else {
-            return visit::visit_stmt(self, stmt);
-        };
+    fn visit_expr_block(&mut self, block: &'ast syn::ExprBlock) {
+        // A break can skip a labeled block's final assignment. Inspect its
+        // contents without exporting the last value as unconditional.
+        if block.label.is_some() {
+            return visit::visit_expr_block(self, block);
+        }
+        // Plain blocks, including initializers, can update outer bindings.
+        // Restore only the names shadowed by declarations.
         let mut shadows = Vec::new();
         for inner in &block.block.stmts {
             let name = match inner {
@@ -729,10 +731,19 @@ fn straight_line_blocks_keep_outer_writes_but_not_shadows() {
             { budget = Duration::from_secs(1); }
             { let budget = Duration::from_secs(60); rx.recv_timeout(budget); }
             rx.recv_timeout(budget);
+            'setup: {
+                if ready { break 'setup; }
+                budget = Duration::from_secs(60);
+            }
+            rx.recv_timeout(budget);
+            budget = Duration::from_secs(60);
+            let _ = { budget = Duration::from_secs(2); };
+            rx.recv_timeout(budget);
         }
     "#,
     );
-    assert_eq!(sites["tests/a.rs::probe | recv_timeout 1s"], [6]);
+    assert_eq!(sites["tests/a.rs::probe | recv_timeout 1s"].len(), 2);
+    assert_eq!(sites["tests/a.rs::probe | recv_timeout 2s"].len(), 1);
 }
 
 #[test]
