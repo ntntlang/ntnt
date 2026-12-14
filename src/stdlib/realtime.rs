@@ -158,6 +158,10 @@ struct Slot {
 }
 
 fn monotonic_ms() -> u64 {
+    #[cfg(test)]
+    if let Ok(ms) = tests::EPOCH.try_with(|start| start.elapsed().as_millis() as u64) {
+        return ms;
+    }
     lazy_static::lazy_static! {
         static ref START: std::time::Instant = std::time::Instant::now();
     }
@@ -647,10 +651,7 @@ pub fn spec_from_response(map: &HashMap<String, Value>) -> Option<SseSpec> {
 
 /// A stream is stalled if it has unread events and has delivered nothing for
 /// this long. A healthy client keeps Hyper polling, so it keeps progressing.
-#[cfg(not(test))]
 const STALL_AGE_MS: u64 = 2_000;
-#[cfg(test)]
-const STALL_AGE_MS: u64 = 100;
 
 /// Under budget pressure, drop the receivers of stalled streams, oldest
 /// progress first, until `enough()` reports the pending publish fits. A
@@ -675,12 +676,16 @@ fn evict_stalled(mut enough: impl FnMut() -> bool) -> usize {
     };
     candidates.sort_by_key(|(last, _)| *last);
     let mut evicted = 0;
-    for (_, slot) in candidates {
+    for (observed, slot) in candidates {
         if enough() {
             break;
         }
         if let Ok(mut guard) = slot.rx.try_lock() {
-            if guard.as_ref().is_some_and(|rx| !rx.is_empty()) {
+            // Sorting is outside the receiver lock. A stream can deliver a
+            // frame during that gap and still have more events queued.
+            if slot.last_progress_ms.load(Ordering::Acquire) == observed
+                && guard.as_ref().is_some_and(|rx| !rx.is_empty())
+            {
                 *guard = None;
                 evicted += 1;
             }
@@ -793,9 +798,9 @@ async fn next_frame(
         return None;
     }
     let slot = Arc::clone(&s.rx);
+    let mut guard = slot.rx.lock().await;
     slot.last_progress_ms
         .store(monotonic_ms(), Ordering::Release);
-    let mut guard = slot.rx.lock().await;
     let Some(rx) = guard.as_mut() else {
         // Evicted while stalled: tell the client, then end.
         s.finished = true;
@@ -1145,123 +1150,152 @@ pub(crate) mod tests {
         assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"data: 5\n\n");
     }
 
-    #[tokio::test]
-    async fn budget_pressure_evicts_stalled_subscribers_on_any_bus() {
-        use futures_util::StreamExt;
-        let _serial = COUNTERS.lock().await;
-        let stalled_bus = match broadcast_value(&[
-            Value::String("test.stalled".into()),
-            map(&[("capacity", Value::Int(1024))]),
-        ])
-        .unwrap()
-        {
-            Value::Broadcast(bus) => bus,
-            _ => unreachable!(),
-        };
-        let spec = SseSpec {
-            bus: stalled_bus.clone(),
-            heartbeat: Duration::from_secs(60),
-            retry_ms: None,
-        };
-        let mut stalled = Box::pin(open_stream(&spec).unwrap());
-        stalled.next().await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(STALL_AGE_MS * 2)).await;
-        // Never poll `stalled` again: fill the budget through its bus.
-        let blob = Value::String("x".repeat(MAX_EVENT_BYTES - 64));
-        let mut published = 0;
-        for _ in 0..1024 {
-            match publish_value(&[Value::Broadcast(stalled_bus.clone()), blob.clone()]).unwrap() {
-                Value::EnumValue { variant, .. } if variant == "Ok" => published += 1,
-                other => panic!("publish failed under pressure: {other:?} after {published}"),
-            }
-        }
-        // Another bus can still publish, and the stalled stream was evicted.
-        let other = bus("test.other");
-        let ok = publish_value(&[Value::Broadcast(other), Value::Int(1)]).unwrap();
-        assert!(matches!(ok, Value::EnumValue { ref variant, .. } if variant == "Ok"));
-        assert!(stats().1 <= MAX_PAYLOAD_BUDGET);
-        let mut ended = false;
-        while let Some(frame) = stalled.next().await {
-            if frame.unwrap().starts_with(b"event: ntnt.overflow") {
-                ended = true;
-            }
-        }
-        assert!(ended, "evicted stream ends with an overflow event");
+    tokio::task_local! {
+        pub(super) static EPOCH: tokio::time::Instant;
     }
 
-    #[tokio::test]
-    async fn eviction_spares_progressing_streams_and_stops_when_enough() {
-        use futures_util::StreamExt;
+    async fn with_clock(test: impl std::future::Future<Output = ()>) {
         let _serial = COUNTERS.lock().await;
-        let open = |name: &str| {
+        EPOCH.scope(tokio::time::Instant::now(), test).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_after_selection_invalidates_stalled_candidate() {
+        use futures_util::{FutureExt, StreamExt};
+        with_clock(async {
             let spec = SseSpec {
-                bus: bus(name),
+                bus: bus("test.resumed"),
                 heartbeat: Duration::from_secs(60),
                 retry_ms: None,
             };
-            (spec.bus.clone(), Box::pin(open_stream(&spec).unwrap()))
-        };
-        let (old_bus, mut oldest) = open("test.evict.oldest");
-        oldest.next().await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let (newer_bus, mut newer) = open("test.evict.newer");
-        newer.next().await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(STALL_AGE_MS * 2)).await;
-        let (fresh_bus, mut fresh) = open("test.evict.fresh");
-        fresh.next().await.unwrap().unwrap();
-        for b in [&old_bus, &newer_bus, &fresh_bus] {
+            let mut stream = Box::pin(open_stream(&spec).unwrap());
+            stream.next().await.unwrap().unwrap();
             for n in 0..2 {
-                publish_value(&[Value::Broadcast(b.clone()), Value::Int(n)]).unwrap();
+                publish_value(&[Value::Broadcast(spec.bus.clone()), Value::Int(n)]).unwrap();
             }
-        }
-        // Enough after one eviction: only the oldest stalled stream goes.
-        let mut checks = 0;
-        assert_eq!(
-            evict_stalled(|| {
-                checks += 1;
-                checks > 1
-            }),
-            1
-        );
-        let ended = |frames: Vec<Bytes>| {
-            frames
-                .iter()
-                .any(|f| f.starts_with(b"event: ntnt.overflow"))
-        };
-        assert!(ended(oldest.by_ref().map(|f| f.unwrap()).collect().await));
-        // The newer stalled stream and the recently progressing one are intact.
-        assert_eq!(&newer.next().await.unwrap().unwrap()[..], b"data: 0\n\n");
-        assert_eq!(&fresh.next().await.unwrap().unwrap()[..], b"data: 0\n\n");
-        // Never enough: every stalled stream with a backlog is a candidate,
-        // but a stream that just progressed is not.
-        assert_eq!(evict_stalled(|| false), 0);
+            tokio::time::advance(Duration::from_millis(STALL_AGE_MS - 1)).await;
+            assert_eq!(evict_stalled(|| false), 0);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            // The budget check runs after gathering candidates, before taking
+            // the receiver lock. Deliver one event but leave another unread.
+            let mut resumed = false;
+            let evicted = evict_stalled(|| {
+                let frame = stream.next().now_or_never().unwrap().unwrap().unwrap();
+                assert_eq!(&frame[..], b"data: 0\n\n");
+                resumed = true;
+                false
+            });
+            assert!(resumed, "stream was not selected at the stall threshold");
+            assert_eq!(evicted, 0, "evicted a subscriber that resumed delivery");
+            assert_eq!(subscribers(&spec.bus), 1);
+            assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"data: 1\n\n");
+        })
+        .await;
     }
 
-    #[tokio::test]
-    async fn long_idle_stream_that_just_received_is_not_stalled() {
+    #[tokio::test(start_paused = true)]
+    async fn budget_pressure_evicts_stalled_subscribers_on_any_bus() {
         use futures_util::StreamExt;
-        let _serial = COUNTERS.lock().await;
-        let spec = SseSpec {
-            bus: bus("test.idle"),
-            heartbeat: Duration::from_secs(60),
-            retry_ms: None,
-        };
-        let mut stream = Box::pin(open_stream(&spec).unwrap());
-        stream.next().await.unwrap().unwrap();
-        // Waits idle past the stall age, then a burst arrives.
-        let waiting = tokio::spawn(async move {
-            let first = stream.next().await.unwrap().unwrap();
-            (stream, first)
-        });
-        tokio::time::sleep(Duration::from_millis(STALL_AGE_MS * 2)).await;
-        for n in 0..3 {
-            publish_value(&[Value::Broadcast(spec.bus.clone()), Value::Int(n)]).unwrap();
-        }
-        let (mut stream, first) = waiting.await.unwrap();
-        assert_eq!(&first[..], b"data: 0\n\n");
-        // Between polls, with unread events, it must not look stalled.
-        assert_eq!(evict_stalled(|| false), 0);
-        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"data: 1\n\n");
+        with_clock(async {
+            let baseline = stats();
+            let spec = SseSpec {
+                bus: bus("test.stalled"),
+                heartbeat: Duration::from_secs(60),
+                retry_ms: None,
+            };
+            let mut stalled = Box::pin(open_stream(&spec).unwrap());
+            stalled.next().await.unwrap().unwrap();
+            // Leave exactly one event's worth of capacity. The cross-bus
+            // publish must recover these bytes, not fit in spare capacity.
+            let bytes = encode_frame(&Value::Int(1), None, None).unwrap().len();
+            let charge = charge_payload(MAX_PAYLOAD_BUDGET - baseline.1 - bytes).unwrap();
+            let publish = |bus: &Arc<Bus>| {
+                publish_value(&[Value::Broadcast(bus.clone()), Value::Int(1)]).unwrap()
+            };
+            let other = bus("test.other");
+            assert!(
+                matches!(publish(&spec.bus), Value::EnumValue { variant, .. } if variant == "Ok")
+            );
+            assert_eq!(stats().1, MAX_PAYLOAD_BUDGET);
+            tokio::time::advance(Duration::from_millis(STALL_AGE_MS - 1)).await;
+            assert!(
+                matches!(publish(&other), Value::EnumValue { variant, .. } if variant == "Err")
+            );
+            assert_eq!(subscribers(&spec.bus), 1);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(matches!(publish(&other), Value::EnumValue { variant, .. } if variant == "Ok"));
+            assert_eq!(subscribers(&spec.bus), 0);
+            assert_eq!(stats().1, MAX_PAYLOAD_BUDGET - bytes);
+            assert_eq!(&stalled.next().await.unwrap().unwrap()[..], OVERFLOW);
+            assert!(stalled.next().await.is_none());
+            drop(charge);
+            assert_eq!(stats(), baseline);
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eviction_spares_progressing_streams_and_stops_when_enough() {
+        use futures_util::StreamExt;
+        with_clock(async {
+            let open = |name: &str| {
+                let spec = SseSpec {
+                    bus: bus(name),
+                    heartbeat: Duration::from_secs(60),
+                    retry_ms: None,
+                };
+                (spec.bus.clone(), Box::pin(open_stream(&spec).unwrap()))
+            };
+            let (old_bus, mut oldest) = open("test.evict.oldest");
+            oldest.next().await.unwrap().unwrap();
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let (newer_bus, mut newer) = open("test.evict.newer");
+            newer.next().await.unwrap().unwrap();
+            tokio::time::advance(Duration::from_millis(STALL_AGE_MS)).await;
+            let (fresh_bus, mut fresh) = open("test.evict.fresh");
+            fresh.next().await.unwrap().unwrap();
+            for b in [&old_bus, &newer_bus, &fresh_bus] {
+                for n in 0..2 {
+                    publish_value(&[Value::Broadcast(b.clone()), Value::Int(n)]).unwrap();
+                }
+            }
+            assert_eq!(evict_stalled(|| subscribers(&old_bus) == 0), 1);
+            assert_eq!(subscribers(&old_bus), 0);
+            assert_eq!(&oldest.next().await.unwrap().unwrap()[..], OVERFLOW);
+            assert!(oldest.next().await.is_none());
+            assert_eq!(&newer.next().await.unwrap().unwrap()[..], b"data: 0\n\n");
+            assert_eq!(&fresh.next().await.unwrap().unwrap()[..], b"data: 0\n\n");
+            assert_eq!(evict_stalled(|| false), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_idle_stream_that_just_received_is_not_stalled() {
+        use futures_util::{FutureExt, StreamExt};
+        with_clock(async {
+            let spec = SseSpec {
+                bus: bus("test.idle"),
+                heartbeat: Duration::from_secs(60),
+                retry_ms: None,
+            };
+            let mut stream = Box::pin(open_stream(&spec).unwrap());
+            stream.next().await.unwrap().unwrap();
+            // Poll into recv before advancing. Starting a task alone does not
+            // prove that the read predates the stall threshold.
+            let mut waiting = std::pin::pin!(stream.next());
+            assert!(waiting.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_millis(STALL_AGE_MS)).await;
+            for n in 0..3 {
+                publish_value(&[Value::Broadcast(spec.bus.clone()), Value::Int(n)]).unwrap();
+            }
+            assert_eq!(evict_stalled(|| false), 0, "receiver still being polled");
+            let first = waiting.await.unwrap().unwrap();
+            assert_eq!(&first[..], b"data: 0\n\n");
+            assert_eq!(evict_stalled(|| false), 0, "delivery must refresh progress");
+            assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"data: 1\n\n");
+        })
+        .await;
     }
 
     #[test]
