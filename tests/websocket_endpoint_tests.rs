@@ -1,6 +1,9 @@
 //! DD-041 Slice B: application WebSocket endpoints through `ntnt run`.
 #[path = "support/system_fixture.rs"]
 mod fixture;
+#[path = "support/websocket_reader.rs"]
+mod websocket_reader;
+use websocket_reader::{next_reply, read_in_background};
 
 use fixture::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
@@ -142,6 +145,17 @@ fn edit(path: &std::path::Path, source: String) {
     assert!(std::fs::metadata(path).unwrap().modified().unwrap() > previous);
 }
 
+// These requests deliberately hold a worker until the observer releases it.
+// Keep their server-side deadline outside the entire fixture watchdog.
+fn held_http(source: &str) -> fixture::Fixture {
+    let outer = (HANG_GUARD * 10).as_secs().to_string();
+    fixture::Fixture::start(
+        source,
+        &["run", "--timeout", &outer],
+        &[("NTNT_WORKERS", "2")],
+    )
+}
+
 fn start(env: &[(&str, &str)]) -> (fixture::Fixture, SocketAddr) {
     let mut server = fixture::Fixture::start(APP, &["run"], env);
     let addr = server.ready();
@@ -249,9 +263,10 @@ async fn denials_foreign_origins_and_late_registration_open_nothing() {
 async fn busy_callback_does_not_block_http_and_floods_are_refused() {
     let (server, addr) = start(&[("NTNT_WORKERS", "2")]);
     let origin = origin(addr);
-    let mut socket = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    let (mut socket, reader) = connect(addr, "/ws", Some(&origin)).await.unwrap().split();
+    let mut socket_replies = read_in_background(reader);
     assert_eq!(
-        next_data(&mut socket).await,
+        next_reply(&mut socket_replies).await,
         Message::Text("welcome".into())
     );
     socket.send(Message::Text("slow".into())).await.unwrap();
@@ -261,9 +276,10 @@ async fn busy_callback_does_not_block_http_and_floods_are_refused() {
     for i in 0..5 {
         socket.send(Message::Text(format!("f{i}"))).await.unwrap();
     }
-    assert_eq!(
-        close_frame(&mut socket).await,
-        Some((CloseCode::Policy, "too many unprocessed messages".into()))
+    let frame = next_reply(&mut socket_replies).await;
+    assert!(
+        matches!(frame, Message::Close(Some(ref f)) if f.code == CloseCode::Policy && f.reason == "too many unprocessed messages"),
+        "{frame:?}"
     );
     assert!(!server.stdout().contains("SLOW_END"));
     release(&server, "release-slow");
@@ -535,7 +551,7 @@ async fn stale_development_worker_never_mixes_old_and_new_code() {
     // Two development workers: only worker 0 reloads, so worker 1 keeps the
     // old code until it restarts. Old state must never reach the new
     // callbacks, and new state must never reach the old ones.
-    let mut server = fixture::Fixture::start(STALE_WORKER_APP, &["run"], &[("NTNT_WORKERS", "2")]);
+    let mut server = held_http(STALE_WORKER_APP);
     let addr = server.ready();
     let origin = origin(addr);
     let app = server.dir.path().join("fixture.tnt");
@@ -557,9 +573,13 @@ async fn stale_development_worker_never_mixes_old_and_new_code() {
     );
     release(&server, "release-v1-primary");
     assert_eq!(get_body(addr, "/version").await, "v2");
-    let mut fresh = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    let (mut fresh, reader) = connect(addr, "/ws", Some(&origin)).await.unwrap().split();
+    let mut fresh_replies = read_in_background(reader);
     fresh.send(Message::Text("x".into())).await.unwrap();
-    assert_eq!(next_data(&mut fresh).await, Message::Text("v2:new".into()));
+    assert_eq!(
+        next_reply(&mut fresh_replies).await,
+        Message::Text("v2:new".into())
+    );
     let primary = tokio::spawn(get_body(addr, "/hold"));
     marker(&server, "HOLD v2-primary").await;
     release(&server, "release-v1-secondary");
@@ -570,11 +590,15 @@ async fn stale_development_worker_never_mixes_old_and_new_code() {
     );
     release(&server, "release-v2-primary");
     assert_eq!(primary.await.unwrap(), "v2-primary");
-    for hold in holds {
-        hold.await.unwrap();
-    }
+    let [one, two] = holds;
+    let mut roles = [one.await.unwrap(), two.await.unwrap()];
+    roles.sort();
+    assert_eq!(roles, ["v1-primary", "v1-secondary"]);
     fresh.send(Message::Text("again".into())).await.unwrap();
-    assert_eq!(next_data(&mut fresh).await, Message::Text("v2:new".into()));
+    assert_eq!(
+        next_reply(&mut fresh_replies).await,
+        Message::Text("v2:new".into())
+    );
     let stdout = server.stdout();
     assert!(
         !stdout.contains("MESSAGE v2 old") && !stdout.contains("MESSAGE v1 new"),
@@ -707,16 +731,23 @@ async fn released_callback_slot_wakes_an_idle_worker() {
     // request it must hand the slot to the idle worker, so a callback runs
     // while that request is still in progress, without any other request.
     // The scheduler test separately forces the slot-return and lost-wakeup orders.
-    let mut server = fixture::Fixture::start(SCHEDULING_APP, &["run"], &[("NTNT_WORKERS", "2")]);
+    let mut server = held_http(SCHEDULING_APP);
     let addr = server.ready();
     let origin = origin(addr);
-    let mut socket = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    let (mut socket, reader) = connect(addr, "/ws", Some(&origin)).await.unwrap().split();
+    let mut socket_replies = read_in_background(reader);
     socket.send(Message::Text("warm".into())).await.unwrap();
-    assert_eq!(next_data(&mut socket).await, Message::Text("warm".into()));
+    assert_eq!(
+        next_reply(&mut socket_replies).await,
+        Message::Text("warm".into())
+    );
     let slow = tokio::spawn(get_body(addr, "/slow"));
     marker(&server, "HTTP_BEGIN").await;
     socket.send(Message::Text("during".into())).await.unwrap();
-    assert_eq!(next_data(&mut socket).await, Message::Text("during".into()));
+    assert_eq!(
+        next_reply(&mut socket_replies).await,
+        Message::Text("during".into())
+    );
     release(&server, "release-http");
     assert_eq!(slow.await.unwrap(), "slow done");
 }
@@ -745,16 +776,24 @@ async fn callback_slots_scale_with_live_workers() {
     let mut server = fixture::Fixture::start(PARALLEL_APP, &["run"], &[("NTNT_WORKERS", "3")]);
     let addr = server.ready();
     let origin = origin(addr);
-    let mut a = connect(addr, "/ws", Some(&origin)).await.unwrap();
-    let mut b = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    let (mut a, reader) = connect(addr, "/ws", Some(&origin)).await.unwrap().split();
+    let mut a_replies = read_in_background(reader);
+    let (mut b, reader) = connect(addr, "/ws", Some(&origin)).await.unwrap().split();
+    let mut b_replies = read_in_background(reader);
     a.send(Message::Text("a".into())).await.unwrap();
     b.send(Message::Text("b".into())).await.unwrap();
     marker(&server, "BEGIN a").await;
     marker(&server, "BEGIN b").await;
     assert_eq!(get_body(addr, "/health").await, "ok");
     release(&server, "release-both");
-    assert_eq!(next_data(&mut a).await, Message::Text("done:a".into()));
-    assert_eq!(next_data(&mut b).await, Message::Text("done:b".into()));
+    assert_eq!(
+        next_reply(&mut a_replies).await,
+        Message::Text("done:a".into())
+    );
+    assert_eq!(
+        next_reply(&mut b_replies).await,
+        Message::Text("done:b".into())
+    );
 }
 
 const BROADCAST_APP: &str = r#"

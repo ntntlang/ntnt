@@ -1,5 +1,7 @@
 //! Real HTTP/WebSocket worker-failure tests with an explicit native panic.
 //! This entire module and its builtins are absent from normal library/CLI builds.
+#[path = "../../tests/support/websocket_reader.rs"]
+mod websocket_reader;
 use super::{Interpreter, Value};
 use crate::system_fixture::{self as fixture, HANG_GUARD};
 use futures_util::{SinkExt, StreamExt};
@@ -8,6 +10,7 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use websocket_reader::{next_reply, read_in_background};
 
 /// How long a fixture waits for the test to remove one of its gate files. A
 /// gate can stay closed across many test steps, so this is far longer than a
@@ -154,9 +157,10 @@ async fn development_reload_never_runs_new_callbacks_on_old_state() {
     );
     let addr = server.ready();
     let origin = origin(addr);
-    let mut old = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    let (mut old, reader) = connect(addr, "/ws", Some(&origin)).await.unwrap().split();
+    let mut replies = read_in_background(reader);
     old.send(Message::Text("a".into())).await.unwrap();
-    assert_eq!(next_data(&mut old).await, Message::Text("v1:a".into()));
+    assert_eq!(next_reply(&mut replies).await, Message::Text("v1:a".into()));
 
     // Hold the only worker. A pong following the queued message proves that
     // the owner has read it; completion of the client's send does not.
@@ -167,17 +171,7 @@ async fn development_reload_never_runs_new_callbacks_on_old_state() {
     .await;
     old.send(Message::Text("queued".into())).await.unwrap();
     old.send(Message::Ping(vec![42])).await.unwrap();
-    tokio::time::timeout(HANG_GUARD, async {
-        loop {
-            match old.next().await.unwrap().unwrap() {
-                Message::Pong(bytes) if bytes == [42] => break,
-                Message::Ping(_) => continue,
-                other => panic!("expected pong: {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("owner did not read queued message");
+    assert_eq!(next_reply(&mut replies).await, Message::Pong(vec![42]));
     let app = server.dir.path().join("fixture.tnt");
     let previous = std::fs::metadata(&app).unwrap().modified().unwrap();
     std::fs::write(
@@ -201,16 +195,15 @@ async fn development_reload_never_runs_new_callbacks_on_old_state() {
     })
     .await;
     std::fs::write(server.dir.path().join("release-slow"), "").unwrap();
-    let mut frame = next_data(&mut old).await;
+    let mut frame = next_reply(&mut replies).await;
     if frame == Message::Text("v1:slow".into()) {
-        frame = next_data(&mut old).await;
+        frame = next_reply(&mut replies).await;
     }
     assert!(
         matches!(frame, Message::Close(Some(ref f)) if f.code == CloseCode::Restart && f.reason == "server code reloaded"),
         "{frame:?}: {}",
         server.stderr()
     );
-    let _ = old.flush().await;
     assert_eq!(health.await.unwrap(), "ok");
 
     // A new connection gets the new code and state, on_close included.
@@ -244,7 +237,7 @@ fn on_message(conn, message, state) {
     ws_send(conn, "v1:" + state["schema"])
     return state
 }
-let live = ws_endpoint("live", on_message)
+let live = ws_endpoint("live", on_message, map { "callback_timeout_ms": 300000 })
 get("/ws", fn(req) { websocket(live, map { "state": map { "schema": "old" } }) })
 get("/version", fn(req) { text("v1") })
 get("/admitted", fn(req) { text(str(test_admitted_callbacks())) })
@@ -274,7 +267,10 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
     // worker 0 busy, revert the file to v1 and crash worker 1: its restart
     // loads v1, which still matches the startup source. It must not run the
     // v1 callback on the v2 socket's state.
-    let mut server = start(RESTART_APP, &[("NTNT_WORKERS", "2")]);
+    let mut server = start(
+        RESTART_APP,
+        &[("NTNT_WORKERS", "2"), ("NTNT_TEST_TRACE_QUEUE", "1")],
+    );
     let addr = server.ready();
     let origin = origin(addr);
     let app = server.dir.path().join("fixture.tnt");
@@ -310,9 +306,13 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
     );
     release("v1-primary");
     assert_eq!(get_body(addr, "/version").await, "v2");
-    let mut fresh = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    let (mut fresh, reader) = connect(addr, "/ws", Some(&origin)).await.unwrap().split();
+    let mut replies = read_in_background(reader);
     fresh.send(Message::Text("x".into())).await.unwrap();
-    assert_eq!(next_data(&mut fresh).await, Message::Text("v2:new".into()));
+    assert_eq!(
+        next_reply(&mut replies).await,
+        Message::Text("v2:new".into())
+    );
     let hold = tokio::spawn(get_body(addr, "/hold"));
     wait_for(&server, "primary not held", |s| {
         s.stdout().contains("HOLD v2-primary")
@@ -320,9 +320,10 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
     .await;
     write(RESTART_APP, 4);
     release("v1-secondary");
-    for request in holds {
-        request.await.unwrap();
-    }
+    let [one, two] = holds;
+    let mut roles = [one.await.unwrap(), two.await.unwrap()];
+    roles.sort();
+    assert_eq!(roles, ["v1-primary", "v1-secondary"]);
     let _ = tokio::time::timeout(HANG_GUARD, reqwest::get(format!("http://{addr}/crash")))
         .await
         .expect("crash request stalled");
@@ -333,6 +334,14 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
     // An HTTP response proves the restarted secondary is serving, not just
     // loading. The primary cannot answer until we release it.
     assert_eq!(get_body(addr, "/version").await, "v1");
+    // A stale worker could dequeue and requeue the callback with its permit
+    // intact. Inspect its actual dispatch choice after the restart as well.
+    let output = server.stdout();
+    let (_, restarted) = output.rsplit_once("LOADED v1").unwrap();
+    assert!(
+        restarted.contains("STALE_WORKER 1 callbacks=false"),
+        "{output}"
+    );
     fresh.send(Message::Text("y".into())).await.unwrap();
     tokio::time::timeout(HANG_GUARD, async {
         while get_body(addr, "/admitted").await != "1" {
@@ -346,7 +355,10 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
     .await
     .expect("callback was not admitted");
     release("v2-primary");
-    assert_eq!(next_data(&mut fresh).await, Message::Text("v2:new".into()));
+    assert_eq!(
+        next_reply(&mut replies).await,
+        Message::Text("v2:new".into())
+    );
     assert_eq!(hold.await.unwrap(), "v2-primary");
     assert!(
         !server.stdout().contains("MESSAGE v1 new"),
@@ -542,29 +554,6 @@ listen(0, map { "readiness": "json", "host": "127.0.0.1" })
 primary = false
 print("SECONDARY_SETUP")
 "#;
-
-/// Messages from one socket, read in the background so it is always polled.
-fn read_in_background(
-    mut socket: futures_util::stream::SplitStream<Socket>,
-) -> tokio::sync::mpsc::UnboundedReceiver<Message> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(Ok(message)) = socket.next().await {
-            if !matches!(message, Message::Ping(_) | Message::Pong(_)) && tx.send(message).is_err()
-            {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-async fn next_reply(messages: &mut tokio::sync::mpsc::UnboundedReceiver<Message>) -> Message {
-    tokio::time::timeout(HANG_GUARD, messages.recv())
-        .await
-        .expect("no message within the hang guard")
-        .expect("socket ended")
-}
 
 /// Ids of the callbacks that have begun, in order.
 fn begun(server: &fixture::Fixture) -> Vec<String> {

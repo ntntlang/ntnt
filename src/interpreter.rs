@@ -11462,12 +11462,12 @@ impl Interpreter {
             // code: it serves HTTP but takes no WebSocket callbacks until restart.
             let current =
                 interpreter.code_generation == crate::stdlib::websocket::code_generation();
-            match next_serve_work(
-                &rx,
-                None,
-                callbacks.as_ref().filter(|_| current),
-                &mut http_in_row,
-            ) {
+            let eligible = callbacks.as_ref().filter(|_| current);
+            #[cfg(test)]
+            if !current && std::env::var_os("NTNT_TEST_TRACE_QUEUE").is_some() {
+                println!("STALE_WORKER {worker_id} callbacks={}", eligible.is_some());
+            }
+            match next_serve_work(&rx, None, eligible, &mut http_in_row) {
                 ServeWork::Http(handler_request) => {
                     interpreter.handle_http_work(handler_request, None, None);
                 }
