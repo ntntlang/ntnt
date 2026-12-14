@@ -40,8 +40,10 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 fn attempt_now() -> Instant {
     Instant::now()
 }
+#[cfg(not(test))]
+use libc::poll;
 #[cfg(test)]
-use tests::now as attempt_now;
+use tests::{now as attempt_now, poll};
 
 fn remaining_until(deadline: Instant) -> std::io::Result<Duration> {
     deadline
@@ -87,7 +89,7 @@ fn wait_ready(
             tests::read_wait(timeout_ms);
         }
         // SAFETY: one valid pollfd for a descriptor owned by `stream`.
-        match unsafe { libc::poll(&mut descriptor, 1, timeout_ms) } {
+        match unsafe { poll(&mut descriptor, 1, timeout_ms) } {
             0 => continue, // re-checks the deadline
             n if n > 0 => return Ok(()),
             _ => {
@@ -730,6 +732,27 @@ mod tests {
         static CLOCK: Clock;
         pub(super) static CONNECT_COST: Duration;
         static ON_READ_WAIT: RefCell<Box<dyn FnMut(libc::c_int)>>;
+        static SILENT_PEER: Cell<bool>;
+    }
+
+    // Observe the argument actually passed at the call site, not just the
+    // calculated budget. Only advance the silent peer's clock when the OS
+    // reports a timeout; an interrupted call must retry with the same budget.
+    pub(super) unsafe fn poll(
+        fds: *mut libc::pollfd,
+        count: libc::nfds_t,
+        ms: libc::c_int,
+    ) -> libc::c_int {
+        // SAFETY: forward wait_ready's live pollfd and count unchanged.
+        let ready = unsafe { libc::poll(fds, count, ms) };
+        if ready == 0 {
+            let _ = SILENT_PEER.try_with(|expired| {
+                assert_eq!(ms, 30);
+                assert!(!expired.replace(true), "polled again after timeout");
+                advance(Duration::from_millis(ms as u64));
+            });
+        }
+        ready
     }
 
     pub(super) fn now() -> Instant {
@@ -771,12 +794,13 @@ mod tests {
         timeout_ms: u64,
         steps: Vec<(i32, Duration, usize)>,
     ) -> std::result::Result<ProviderLookup, super::ProviderError> {
-        let path = socket_path("gated");
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("gated.sock");
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let provider = SocketSecretProvider {
             timeout: Duration::from_millis(timeout_ms),
-            ..provider(path.clone())
+            ..provider(path)
         };
         let mut agent = None;
         let mut reply = Vec::new();
@@ -818,7 +842,6 @@ mod tests {
                 },
             )
         });
-        std::fs::remove_file(path).unwrap();
         assert!(
             complete.get(),
             "lookup returned before the complete reply was queued"
@@ -840,28 +863,22 @@ mod tests {
         };
         assert_eq!(error.kind, ProviderErrorKind::Unavailable);
 
-        // The listener stays bound but never responds. No EOF or response can
-        // masquerade as expiry. The real poll must return before the next check.
-        let path = socket_path("silent");
-        let listener = UnixListener::bind(&path).unwrap();
+        // Keep the peer open until the actual poll times out. Neither an
+        // early EOF nor a deadline reached before the syscall can pass.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("silent.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
         let provider = SocketSecretProvider {
             timeout: Duration::from_millis(30),
-            ..provider(path.clone())
+            ..provider(path)
         };
         let result = frozen(|| {
-            let start = now();
-            let result = on_read_wait(
-                |ms| {
-                    assert_eq!(ms, 30);
-                    advance(Duration::from_millis(30));
-                },
-                || provider.lookup("API_KEY"),
-            );
-            assert_eq!(now(), start + provider.timeout);
-            result
+            SILENT_PEER.sync_scope(Cell::new(false), || {
+                let result = provider.lookup("API_KEY");
+                assert!(SILENT_PEER.with(Cell::get), "no socket timeout observed");
+                result
+            })
         });
-        drop(listener);
-        std::fs::remove_file(path).unwrap();
         assert!(matches!(result, Err(error) if error.kind == ProviderErrorKind::Unavailable));
     }
 
