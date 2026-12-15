@@ -782,14 +782,21 @@ mod tests {
             assert!(read_fixture_request(stream).ends_with("\r\n\r\n"));
             seen.take().expect("request replayed").send(()).unwrap();
             // A cancelled socket can report EOF or a reset depending on the OS.
-            match stream.read(&mut [0]) {
-                Ok(0) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                    ) => {}
-                result => panic!("expected probe disconnect, got {result:?}"),
+            loop {
+                use std::io::ErrorKind;
+                match stream.read(&mut [0]) {
+                    Ok(0) => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        break
+                    }
+                    result => panic!("expected probe disconnect, got {result:?}"),
+                }
             }
         });
         STALLED.set(Some(request));
