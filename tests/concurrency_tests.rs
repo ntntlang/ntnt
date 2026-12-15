@@ -1,8 +1,10 @@
 //! Integration tests for std/concurrent module
 //!
 //! Tests the full concurrency system: spawn, channels, schedules, cancellation.
-//! All timing-sensitive tests use sleep_ms from std/concurrent (cancellation-aware),
-//! NOT sleep from std/time.
+
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+use bounded_output::BoundedOutput;
 
 use std::fs;
 use std::io::Write;
@@ -34,28 +36,18 @@ fn run_ntnt_code(code: &str) -> (String, String, i32) {
 }
 
 fn run_ntnt_code_with_env(code: &str, env: &[(&str, &str)]) -> (String, String, i32) {
-    let test_file = unique_test_file("test");
+    let mut file = tempfile::Builder::new().suffix(".tnt").tempfile().unwrap();
+    writeln!(file, "{code}").expect("Failed to write test file");
+    let test_file = file.into_temp_path();
 
-    let mut file = fs::File::create(&test_file).expect("Failed to create test file");
-    writeln!(file, "{}", code).expect("Failed to write test file");
-    drop(file);
-
-    // Cargo selects the current profile, target directory and OS suffix.
-    let binary = env!("CARGO_BIN_EXE_ntnt");
-
-    // Run ntnt directly. The two-handle channel design (TxChannel/RxChannel) ensures
-    // recv() unblocks automatically when all sender clones drop — no external timeout
-    // wrapper needed to prevent zombie processes. This also makes tests portable
-    // across Linux, macOS, and Windows (no dependency on `timeout` from GNU coreutils).
-    let output = Command::new(binary)
-        .args(["run", &test_file])
+    // A broken channel handoff must fail the test, not strand the CLI.
+    let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .arg("run")
+        .arg(&test_file)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("NTNT_ENV", "development")
         .envs(env.iter().copied())
-        .output()
-        .expect("Failed to execute ntnt");
-
-    let _ = fs::remove_file(&test_file);
+        .bounded_output();
 
     (
         String::from_utf8_lossy(&output.stdout).to_string(),
@@ -522,36 +514,63 @@ print("len: " + str(len(results)))
     assert!(stdout.trim().contains("len: 0"), "stdout: {}", stdout);
 }
 
-#[test]
-fn test_parallel_failure_cancels_others() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+// Each sibling acknowledges entry before the test triggers failure or cancellation.
+// Dropping release_tx wakes both. The first recv may already be blocked when the
+// task is cancelled; the second always checks cancellation after the gate opens.
+fn assert_siblings_cancelled(operation: &str, expected_error: &str) {
+    let (stdout, stderr, code) = run_ntnt_code(&format!(
         r#"
-import { parallel, sleep_ms, channel, send, recv_timeout } from "std/concurrent"
+import {{ spawn, cancel_task, await_task, parallel, race, channel, send, recv }} from "std/concurrent"
 
 let [tx, rx] = channel()
-let result = parallel([
-    fn() { sleep_ms(50); 1 / 0 },
-    fn() { sleep_ms(500); send(tx, "late1"); "ok1" },
-    fn() { sleep_ms(500); send(tx, "late2"); "ok2" }
-])
+let [ready_tx, ready_rx] = channel()
+let [release_tx, release_rx] = channel()
+fn sibling(label) {{
+    send(ready_tx, true)
+    recv(release_rx)
+    recv(release_rx)
+    send(tx, label)
+    label
+}}
 
-match result {
-    Ok(v) => print("ok: " + str(v)),
-    Err(e) => print("err: " + str(e))
-}
+{operation}
 
-// Cancellation is cooperative — siblings are cancelled during sleep_ms,
-// so they never reach send(). Use a short timeout to confirm.
-let msg = recv_timeout(rx, 200)
-match msg {
-    None => print("no_send"),
-    Some(v) => print("sent: " + str(v))
-}
-"#,
+match result {{
+    Ok(_) => print("unexpected success"),
+    Err(e) => print(str(e))
+}}
+
+// A missed cancellation sends a label. Otherwise recv returns Unit only
+// after the last task-owned sender drops, however late that happens.
+release_tx = None
+tx = None
+let msg = recv(rx)
+print(typeof(msg) + ": " + str(msg))
+"#
+    ));
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let mut lines = stdout.lines();
+    assert!(
+        lines
+            .next()
+            .is_some_and(|line| line.ends_with(expected_error)),
+        "expected {expected_error}, got {stdout}"
     );
-    assert_eq!(code, 0);
-    assert!(stdout.contains("err:"), "stdout: {}", stdout);
-    assert!(stdout.contains("no_send"), "stdout: {}", stdout);
+    assert_eq!(lines.next(), Some("Unit: ()"), "stdout={stdout}");
+}
+
+#[test]
+fn test_parallel_failure_cancels_others() {
+    assert_siblings_cancelled(
+        r#"
+let result = parallel([
+    fn() { assert(recv(ready_rx)); assert(recv(ready_rx)); 1 / 0 },
+    fn() { sibling("a") },
+    fn() { sibling("b") }
+])
+"#,
+        "Division by zero",
+    );
 }
 
 #[test]
@@ -631,40 +650,29 @@ print(result)
     assert_ne!(code, 0, "race([]) should be a runtime error");
 }
 
+fn assert_parent_cancels_children(combinator: &str) {
+    assert_siblings_cancelled(
+        &format!(
+            r#"
+let task = spawn(fn() {{
+    {combinator}([
+        fn() {{ sibling("a") }},
+        fn() {{ sibling("b") }}
+    ])
+}})
+assert(recv(ready_rx))
+assert(recv(ready_rx))
+assert(cancel_task(task))
+let result = await_task(task)
+"#
+        ),
+        "Task cancelled",
+    );
+}
+
 #[test]
 fn test_race_parent_cancellation_cancels_children() {
-    let (stdout, _stderr, code) = run_ntnt_code(
-        r#"
-import { spawn, cancel_task, await_task, race, sleep_ms, channel, send, recv_timeout } from "std/concurrent"
-
-let [tx, rx] = channel()
-
-let task = spawn(fn() {
-    race([
-        fn() { sleep_ms(1000); send(tx, "a"); "a" },
-        fn() { sleep_ms(1000); send(tx, "b"); "b" }
-    ])
-})
-
-sleep_ms(100)
-cancel_task(task)
-
-let result = await_task(task)
-match result {
-    Ok(v) => print("ok: " + str(v)),
-    Err(e) => print("cancelled: " + str(e))
-}
-
-let msg = recv_timeout(rx, 1500)
-match msg {
-    None => print("children_cancelled"),
-    Some(v) => print("sent: " + str(v))
-}
-"#,
-    );
-    assert_eq!(code, 0);
-    assert!(stdout.contains("cancelled:"), "stdout: {}", stdout);
-    assert!(stdout.contains("children_cancelled"), "stdout: {}", stdout);
+    assert_parent_cancels_children("race");
 }
 
 // =============================================================================
@@ -1586,38 +1594,7 @@ print("no_limit")
 
 #[test]
 fn test_parallel_parent_cancellation_cancels_children() {
-    let (stdout, _stderr, code) = run_ntnt_code(
-        r#"
-import { spawn, cancel_task, await_task, parallel, sleep_ms, channel, send, recv_timeout } from "std/concurrent"
-
-let [tx, rx] = channel()
-
-let task = spawn(fn() {
-    parallel([
-        fn() { sleep_ms(1000); send(tx, "a"); "a" },
-        fn() { sleep_ms(1000); send(tx, "b"); "b" }
-    ])
-})
-
-sleep_ms(100)
-cancel_task(task)
-
-let result = await_task(task)
-match result {
-    Ok(v) => print("ok: " + str(v)),
-    Err(e) => print("cancelled: " + str(e))
-}
-
-let msg = recv_timeout(rx, 1500)
-match msg {
-    None => print("children_cancelled"),
-    Some(v) => print("sent: " + str(v))
-}
-"#,
-    );
-    assert_eq!(code, 0);
-    assert!(stdout.contains("cancelled:"), "stdout: {}", stdout);
-    assert!(stdout.contains("children_cancelled"), "stdout: {}", stdout);
+    assert_parent_cancels_children("parallel");
 }
 
 #[test]
