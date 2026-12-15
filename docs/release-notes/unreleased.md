@@ -2,9 +2,11 @@
 
 ## Building arrays in loops
 
-`rows = push(rows, item)` no longer copies every earlier row when `push` is the builtin and the item is a simple value such as a loop variable. This also works inside `if` and `else` branches, for both `push` and `rows = rows + [item]`. Earlier copies of `rows` keep their original contents.
+In a loop, `rows = push(rows, item)` can now append to a dense array without copying every earlier row. This works with the built-in `push` and simple items such as loop variables. Packed byte arrays still use ordinary `push`, which can copy the bytes. Earlier snapshots of `rows` keep their original contents.
 
-If creating the item calls a function, use `let item = make_row(record)` before the append to benefit from this optimization. An inline call still uses ordinary evaluation so its side effects happen in the same order.
+Both `push` and `rows = rows + [item]` can take the fast path inside `if` and `else` when the loop discards the `if` result. If a function returns the branch value, the assignment still produces the full array.
+
+`push(rows, make_row(record))` reads `rows` before calling `make_row`. If that call can change `rows`, keep it inline. Otherwise, you can compute `let item = make_row(record)` first, then use `rows = push(rows, item)`.
 
 ## Stopping a newly started HTTP server
 
