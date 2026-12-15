@@ -54,6 +54,10 @@ impl std::fmt::Debug for ChannelSender {
 /// Signature of a builtin that receives the interpreter.
 pub type ContextFn = fn(&mut Interpreter, &[Value]) -> Result<Value>;
 
+fn binary_secret_error() -> IntentError {
+    IntentError::type_error("Secret values cannot be used with binary operators".to_string())
+}
+
 /// Runtime values
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -695,13 +699,14 @@ impl Environment {
         }
     }
 
-    fn binding_is_array(&self, name: &str) -> bool {
-        if let Some(value) = self.values.get(name) {
-            matches!(value, Value::Array(_))
-        } else if let Some(ref parent) = self.parent {
-            parent.borrow().binding_is_array(name)
-        } else {
-            false
+    fn can_append(&self, name: &str, kind: ArrayAppend) -> bool {
+        match self.values.get(name) {
+            Some(Value::Array(array)) => kind == ArrayAppend::Add || array.dense_values().is_some(),
+            Some(_) => false,
+            None => self
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.borrow().can_append(name, kind)),
         }
     }
 
@@ -715,20 +720,32 @@ impl Environment {
         }
     }
 
-    fn append_to_array_binding(&mut self, name: &str, items: Vec<Value>) -> bool {
+    fn append_to_array_binding(
+        &mut self,
+        name: &str,
+        mut items: Array,
+        kind: ArrayAppend,
+    ) -> Result<bool> {
         let scope = self as *const Self as usize;
         if let Some(value) = self.values.get_mut(name) {
-            if let Value::Array(arr) = value {
-                let _mutation = cycles::bindings_changed(scope, None, &items);
-                arr.concat(items.into());
-                true
-            } else {
-                false
+            let Value::Array(arr) = value else {
+                return Ok(false);
+            };
+            // Only `+` is a binary operator. `push` can store opaque values.
+            // Check only the suffix on pushes so alternating push and + stays linear.
+            let clean = items.clean_for_add();
+            if kind == ArrayAppend::Add && (!clean || !arr.clean_for_add()) {
+                return Err(binary_secret_error());
             }
+            let _mutation = cycles::bindings_changed(scope, None, &items);
+            arr.concat(items);
+            Ok(true)
         } else if let Some(ref parent) = self.parent {
-            parent.borrow_mut().append_to_array_binding(name, items)
+            parent
+                .borrow_mut()
+                .append_to_array_binding(name, items, kind)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -1357,6 +1374,12 @@ fn convert_to_int(value: &Value) -> std::result::Result<Value, String> {
         Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
         other => Err(format!("Cannot convert {} to int", other.type_name())),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayAppend {
+    Add,
+    Push,
 }
 
 // Count completed optimized operations, not recognizer attempts. These fields
@@ -3877,16 +3900,7 @@ impl Interpreter {
                 arity: 2,
                 max_arity: 2,
                 requires: None,
-                func: |args| {
-                    if let Value::Array(mut arr) = args[0].clone() {
-                        arr.push(args[1].clone());
-                        Ok(Value::Array(arr))
-                    } else {
-                        Err(IntentError::type_error(
-                            "push() requires an array".to_string(),
-                        ))
-                    }
-                },
+                func: crate::stdlib::collections::push,
             },
         );
 
@@ -6905,38 +6919,7 @@ impl Interpreter {
                 condition,
                 then_branch,
                 else_branch,
-            } => {
-                let cond = self.eval_expression(condition)?;
-                // TypeMode gate (DD-009 Phase 4): Strict requires explicit Bool in if conditions.
-                // Warn logs a warning and continues; Forgiving uses is_truthy() silently.
-                if !matches!(cond, Value::Bool(_)) {
-                    match get_type_mode() {
-                        TypeMode::Strict => {
-                            return Err(IntentError::type_error(format!(
-                                "Non-boolean condition in if/while. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                cond.type_name()
-                            )));
-                        }
-                        TypeMode::Warn => {
-                            type_warn_dedup(
-                                &format!("non_bool_cond:{}", cond.type_name()),
-                                &format!(
-                                    "Non-boolean condition in if/while. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                    cond.type_name()
-                                ),
-                            );
-                        }
-                        TypeMode::Forgiving => {}
-                    }
-                }
-                if cond.is_truthy() {
-                    self.eval_tracked_block(then_branch)
-                } else if let Some(else_b) = else_branch {
-                    self.eval_tracked_block(else_b)
-                } else {
-                    Ok(Value::Unit)
-                }
-            }
+            } => self.eval_if(condition, then_branch, else_branch.as_ref(), false),
 
             Statement::While { condition, body } => {
                 loop {
@@ -7260,6 +7243,40 @@ impl Interpreter {
         }
     }
 
+    fn eval_if(
+        &mut self,
+        condition: &Expression,
+        then_branch: &Block,
+        else_branch: Option<&Block>,
+        control_context: bool,
+    ) -> Result<Value> {
+        let cond = self.eval_expression(condition)?;
+        if !matches!(cond, Value::Bool(_)) {
+            let message = || {
+                format!(
+                    "Non-boolean condition in if/while. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
+                    cond.type_name()
+                )
+            };
+            match get_type_mode() {
+                TypeMode::Strict => return Err(IntentError::type_error(message())),
+                TypeMode::Warn => {
+                    type_warn_dedup(&format!("non_bool_cond:{}", cond.type_name()), &message());
+                }
+                TypeMode::Forgiving => {}
+            }
+        }
+        let branch = if cond.is_truthy() {
+            Some(then_branch)
+        } else {
+            else_branch
+        };
+        match branch {
+            Some(block) => self.eval_block_inner(block, control_context),
+            None => Ok(Value::Unit),
+        }
+    }
+
     fn eval_statement_for_control(&mut self, stmt: &Statement) -> Result<Value> {
         match stmt {
             Statement::Located { line, col, stmt } => {
@@ -7268,6 +7285,12 @@ impl Interpreter {
                 self.eval_statement_for_control(stmt)
                     .map_err(|e| self.error_left_statement(e, *line))
             }
+            // Only a discarded if can discard the value of its chosen branch.
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => self.eval_if(condition, then_branch, else_branch.as_ref(), true),
             Statement::Expression(expr) => {
                 if self.try_eval_array_self_append_statement(expr)?
                     || self.try_eval_string_self_concat_statement(expr)?
@@ -7299,25 +7322,43 @@ impl Interpreter {
         let Expression::Identifier(target_name) = target.as_ref() else {
             return Ok(false);
         };
-        let Expression::Binary {
-            left,
-            operator: BinaryOp::Add,
-            right,
-        } = value.as_ref()
-        else {
-            return Ok(false);
+        let (elements, kind) = match value.as_ref() {
+            Expression::Binary {
+                left,
+                operator: BinaryOp::Add,
+                right,
+            } => {
+                let (Expression::Identifier(source), Expression::Array(items)) =
+                    (left.as_ref(), right.as_ref())
+                else {
+                    return Ok(false);
+                };
+                if source != target_name {
+                    return Ok(false);
+                }
+                (items.as_slice(), ArrayAppend::Add)
+            }
+            Expression::Call {
+                function,
+                arguments,
+            } => {
+                let (Expression::Identifier(name), [Expression::Identifier(source), item]) =
+                    (function.as_ref(), arguments.as_slice())
+                else {
+                    return Ok(false);
+                };
+                if name != "push" || source != target_name || !self.resolves_to_builtin_push() {
+                    return Ok(false);
+                }
+                (std::slice::from_ref(item), ArrayAppend::Push)
+            }
+            _ => return Ok(false),
         };
-        let Expression::Identifier(left_name) = left.as_ref() else {
-            return Ok(false);
-        };
-        let Expression::Array(elements) = right.as_ref() else {
-            return Ok(false);
-        };
-
-        if left_name != target_name || !Self::array_append_elements_are_side_effect_free(elements) {
-            return Ok(false);
-        }
-        if !self.environment.borrow().binding_is_array(target_name) {
+        if !self.environment.borrow().can_append(target_name, kind)
+            || !elements
+                .iter()
+                .all(|e| self.expression_is_side_effect_free(e))
+        {
             return Ok(false);
         }
 
@@ -7326,10 +7367,11 @@ impl Interpreter {
             items.push(self.eval_expression(element)?);
         }
 
-        let appended = self
-            .environment
-            .borrow_mut()
-            .append_to_array_binding(target_name, items);
+        let appended = self.environment.borrow_mut().append_to_array_binding(
+            target_name,
+            items.into(),
+            kind,
+        )?;
         if !appended {
             return Err(IntentError::runtime_error(
                 "array self-append fast path invariant failed: target binding is no longer an array",
@@ -7356,7 +7398,7 @@ impl Interpreter {
         }
         if !terms
             .iter()
-            .all(|term| Self::expression_is_side_effect_free(term))
+            .all(|term| self.expression_is_side_effect_free(term))
         {
             return Ok(false);
         }
@@ -7419,6 +7461,9 @@ impl Interpreter {
     }
 
     fn coerce_string_concat_rhs(value: Value) -> Result<String> {
+        if value.contains_secret() {
+            return Err(binary_secret_error());
+        }
         match value {
             Value::String(text) => Ok(text),
             other => match get_type_mode() {
@@ -7441,11 +7486,14 @@ impl Interpreter {
         }
     }
 
-    fn array_append_elements_are_side_effect_free(elements: &[Expression]) -> bool {
-        elements.iter().all(Self::expression_is_side_effect_free)
+    fn resolves_to_builtin_push(&self) -> bool {
+        matches!(self.environment.borrow().get("push"),
+            Some(Value::NativeFunction { name, arity: 2, max_arity: 2, requires: None, func })
+                if name == "push" && std::ptr::fn_addr_eq(func, crate::stdlib::collections::push as fn(&[Value]) -> Result<Value>)
+        )
     }
 
-    fn expression_is_side_effect_free(expr: &Expression) -> bool {
+    fn expression_is_side_effect_free(&self, expr: &Expression) -> bool {
         match expr {
             Expression::Integer(_)
             | Expression::Float(_)
@@ -7454,44 +7502,50 @@ impl Interpreter {
             | Expression::Unit
             | Expression::Identifier(_) => true,
             Expression::Unary { operand, .. } | Expression::Try(operand) => {
-                Self::expression_is_side_effect_free(operand)
+                self.expression_is_side_effect_free(operand)
             }
             Expression::Binary { left, right, .. } => {
-                Self::expression_is_side_effect_free(left)
-                    && Self::expression_is_side_effect_free(right)
+                self.expression_is_side_effect_free(left)
+                    && self.expression_is_side_effect_free(right)
             }
-            Expression::FieldAccess { object, .. } => Self::expression_is_side_effect_free(object),
+            Expression::FieldAccess { object, .. } => self.expression_is_side_effect_free(object),
             Expression::Index { object, index } => {
-                Self::expression_is_side_effect_free(object)
-                    && Self::expression_is_side_effect_free(index)
+                self.expression_is_side_effect_free(object)
+                    && self.expression_is_side_effect_free(index)
             }
-            Expression::Array(items) => items.iter().all(Self::expression_is_side_effect_free),
+            Expression::Array(items) => {
+                items.iter().all(|e| self.expression_is_side_effect_free(e))
+            }
             Expression::MapLiteral(entries) => entries.iter().all(|(key, value)| {
-                Self::expression_is_side_effect_free(key)
-                    && Self::expression_is_side_effect_free(value)
+                self.expression_is_side_effect_free(key)
+                    && self.expression_is_side_effect_free(value)
             }),
             Expression::Range { start, end, .. } => {
-                Self::expression_is_side_effect_free(start)
-                    && Self::expression_is_side_effect_free(end)
+                self.expression_is_side_effect_free(start)
+                    && self.expression_is_side_effect_free(end)
             }
             Expression::InterpolatedString(parts) => parts.iter().all(|part| match part {
                 StringPart::Literal(_) => true,
-                StringPart::Expr(expr) => Self::expression_is_side_effect_free(expr),
+                StringPart::Expr(expr) => self.expression_is_side_effect_free(expr),
             }),
-            Expression::StructLiteral { fields, .. } => fields
-                .iter()
-                .all(|(_, value)| Self::expression_is_side_effect_free(value)),
-            Expression::EnumVariant { arguments, .. } => {
-                arguments.iter().all(Self::expression_is_side_effect_free)
+            // A constructor can run arbitrary user code even if every field is a literal.
+            Expression::StructLiteral { name, fields } => {
+                !self.struct_invariants.contains_key(name)
+                    && fields
+                        .iter()
+                        .all(|(_, value)| self.expression_is_side_effect_free(value))
             }
+            Expression::EnumVariant { arguments, .. } => arguments
+                .iter()
+                .all(|e| self.expression_is_side_effect_free(e)),
             Expression::IfExpr {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                Self::expression_is_side_effect_free(condition)
-                    && Self::expression_is_side_effect_free(then_branch)
-                    && Self::expression_is_side_effect_free(else_branch)
+                self.expression_is_side_effect_free(condition)
+                    && self.expression_is_side_effect_free(then_branch)
+                    && self.expression_is_side_effect_free(else_branch)
             }
             Expression::Call { .. }
             | Expression::MethodCall { .. }
@@ -12011,9 +12065,7 @@ impl Interpreter {
 
     fn eval_binary_op(&self, op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
         if lhs.contains_secret() || rhs.contains_secret() {
-            return Err(IntentError::type_error(
-                "Secret values cannot be used with binary operators".to_string(),
-            ));
+            return Err(binary_secret_error());
         }
 
         // Handle EnumValue and handle type equality
@@ -13008,7 +13060,9 @@ mod tests {
         root.borrow_mut().define("alias".to_string(), alias);
 
         let mut child = Environment::with_parent(root.clone());
-        assert!(child.append_to_array_binding("rows", vec![Value::Int(3)]));
+        assert!(child
+            .append_to_array_binding("rows", vec![Value::Int(3)].into(), ArrayAppend::Add)
+            .unwrap());
 
         assert!(matches!(
             root.borrow().get("rows"),
@@ -13020,7 +13074,9 @@ mod tests {
             Some(Value::Array(ref values))
                 if matches!(values.to_vec().as_slice(), [Value::Int(1), Value::Int(2)])
         ));
-        assert!(!child.append_to_array_binding("missing", vec![Value::Int(4)]));
+        assert!(!child
+            .append_to_array_binding("missing", vec![Value::Int(4)].into(), ArrayAppend::Add)
+            .unwrap());
     }
 
     #[test]

@@ -115,7 +115,8 @@ fn escaped_capture_binding_mutators_invalidate_release_hints() {
             "set" => assert!(closure.borrow_mut().set("slot", callback.clone())),
             "append" => assert!(closure
                 .borrow_mut()
-                .append_to_array_binding("array", vec![callback.clone()])),
+                .append_to_array_binding("array", vec![callback.clone()].into(), ArrayAppend::Push)
+                .unwrap()),
             // Exercise recursive binding resolution without registering a new
             // scope (registration itself would invalidate the cached hints).
             "parent_set" | "parent_append" => {
@@ -123,7 +124,13 @@ fn escaped_capture_binding_mutators_invalidate_release_hints() {
                 if operation == "parent_set" {
                     assert!(child.set("slot", callback.clone()));
                 } else {
-                    assert!(child.append_to_array_binding("array", vec![callback.clone()]));
+                    assert!(child
+                        .append_to_array_binding(
+                            "array",
+                            vec![callback.clone()].into(),
+                            ArrayAppend::Add
+                        )
+                        .unwrap());
                 }
             }
             _ => unreachable!(),

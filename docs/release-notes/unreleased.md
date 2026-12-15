@@ -1,5 +1,11 @@
 # Unreleased
 
+## Building arrays in loops
+
+`rows = push(rows, item)` no longer copies every earlier row when `push` is the builtin and the item is a simple value such as a loop variable. This also works inside `if` and `else` branches, for both `push` and `rows = rows + [item]`. Earlier copies of `rows` keep their original contents.
+
+If creating the item calls a function, use `let item = make_row(record)` before the append to benefit from this optimization. An inline call still uses ordinary evaluation so its side effects happen in the same order.
+
 ## Stopping a newly started HTTP server
 
 On Unix, a supervisor could send SIGTERM as soon as it received `NTNT_READY` and stop the process before `on_shutdown` handlers ran. The HTTP server now listens for SIGTERM before it reports readiness, so an immediate stop follows the normal graceful shutdown path.

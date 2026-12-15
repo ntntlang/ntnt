@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Avoid copying the growing array on each `rows = push(rows, item)` in eligible loops, including conditional appends (#554).
 - Handle SIGTERM on Unix even if it arrives immediately after the HTTP listener reports readiness (#382).
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).

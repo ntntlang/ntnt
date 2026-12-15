@@ -25,6 +25,10 @@ python3 scripts/bench/run-benchmarks.py --duration 10s --runs 3 --connections 32
 Durations use `s` or `m` suffixes so wrk and the fallback runner measure the same window.
 Use the same command on `main` and on the performance branch, then compare the generated Markdown summaries.
 
+## Array append scaling
+
+Run `target/dev-release/ntnt run examples/perf/array_append_cli.tnt` with each build. It measures direct and conditional appends of a 45-field map at three list sizes. Compare repeated runs on the same machine; CI checks the interpreter path and resulting values, not elapsed milliseconds.
+
 ## Optional PostgreSQL routes
 
 DB routes are skipped unless both of these are true:

@@ -17,6 +17,19 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+// Both registrations use this function so the interpreter can recognize the
+// actual builtin, not a user or host function with the same name.
+pub(crate) fn push(args: &[Value]) -> crate::error::Result<Value> {
+    let Value::Array(arr) = &args[0] else {
+        return Err(IntentError::type_error(
+            "push() requires an array".to_string(),
+        ));
+    };
+    let mut result = arr.clone();
+    result.push(args[1].clone());
+    Ok(Value::Array(result))
+}
+
 /// Initialize the std/collections module
 pub fn init() -> HashMap<String, Value> {
     let mut module: HashMap<String, Value> = HashMap::new();
@@ -44,16 +57,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 2,
             max_arity: 2,
             requires: None,
-            func: |args| match &args[0] {
-                Value::Array(arr) => {
-                    let mut new_arr = arr.clone();
-                    new_arr.push(args[1].clone());
-                    Ok(Value::Array(new_arr))
-                }
-                _ => Err(IntentError::type_error(
-                    "push() requires an array".to_string(),
-                )),
-            },
+            func: push,
         },
     );
 

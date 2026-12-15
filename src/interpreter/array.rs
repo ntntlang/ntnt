@@ -15,7 +15,12 @@ thread_local! {
 }
 
 #[derive(Clone)]
-pub struct Array(Storage);
+pub struct Array {
+    storage: Storage,
+    // Only used by repeated `a = a + [...]`. A successful binary check covers
+    // the whole prefix; arbitrary mutable access must invalidate that proof.
+    checked_for_add: bool,
+}
 
 #[derive(Clone)]
 enum Storage {
@@ -28,13 +33,16 @@ enum Storage {
 
 impl Array {
     pub(crate) fn packed(bytes: Arc<Vec<u8>>) -> Self {
-        Self(Storage::Bytes {
-            bytes,
-            integers: INTEGERS.with(Rc::clone),
-        })
+        Self {
+            storage: Storage::Bytes {
+                bytes,
+                integers: INTEGERS.with(Rc::clone),
+            },
+            checked_for_add: true,
+        }
     }
     pub(crate) fn shared_bytes(&self) -> Option<&Arc<Vec<u8>>> {
-        match &self.0 {
+        match &self.storage {
             Storage::Bytes { bytes, .. } => Some(bytes),
             _ => None,
         }
@@ -45,7 +53,7 @@ impl Array {
     }
     /// Borrow packed data, or validate a dense list before allocating its bytes.
     pub(crate) fn checked_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
-        match &self.0 {
+        match &self.storage {
             Storage::Bytes { bytes, .. } => Some(std::borrow::Cow::Borrowed(bytes)),
             Storage::Dense(v) if self.is_byte_list() => Some(std::borrow::Cow::Owned(
                 v.iter().map(|v| byte(v).expect("validated byte")).collect(),
@@ -54,13 +62,13 @@ impl Array {
         }
     }
     pub(crate) fn dense_values(&self) -> Option<&[Value]> {
-        match &self.0 {
+        match &self.storage {
             Storage::Dense(v) => Some(v),
             _ => None,
         }
     }
     pub fn len(&self) -> usize {
-        match &self.0 {
+        match &self.storage {
             Storage::Dense(v) => v.len(),
             Storage::Bytes { bytes, .. } => bytes.len(),
         }
@@ -69,7 +77,7 @@ impl Array {
         self.len() == 0
     }
     pub fn get(&self, i: usize) -> Option<&Value> {
-        match &self.0 {
+        match &self.storage {
             Storage::Dense(v) => v.get(i),
             Storage::Bytes { bytes, integers } => bytes.get(i).map(|b| &integers[*b as usize]),
         }
@@ -87,36 +95,37 @@ impl Array {
         self.into_iter()
     }
     pub(crate) fn slice(&self, range: Range<usize>) -> Self {
-        match &self.0 {
+        match &self.storage {
             Storage::Dense(v) => Self::from(v[range].to_vec()),
             Storage::Bytes { bytes, .. } => Self::packed(Arc::new(bytes[range].to_vec())),
         }
     }
     pub(crate) fn make_dense(&mut self) -> &mut Vec<Value> {
-        if let Storage::Bytes { bytes, .. } = &self.0 {
-            self.0 = Storage::Dense(bytes.iter().map(|&b| Value::Int(b.into())).collect());
+        self.checked_for_add = false;
+        if let Storage::Bytes { bytes, .. } = &self.storage {
+            self.storage = Storage::Dense(bytes.iter().map(|&b| Value::Int(b.into())).collect());
         }
-        match &mut self.0 {
+        match &mut self.storage {
             Storage::Dense(v) => v,
             _ => unreachable!(),
         }
     }
     pub(crate) fn set(&mut self, i: usize, value: Value) {
-        if let (Storage::Bytes { bytes, .. }, Some(b)) = (&mut self.0, byte(&value)) {
+        if let (Storage::Bytes { bytes, .. }, Some(b)) = (&mut self.storage, byte(&value)) {
             Arc::make_mut(bytes)[i] = b;
         } else {
             self.make_dense()[i] = value;
         }
     }
     pub(crate) fn push(&mut self, value: Value) {
-        if let (Storage::Bytes { bytes, .. }, Some(b)) = (&mut self.0, byte(&value)) {
+        if let (Storage::Bytes { bytes, .. }, Some(b)) = (&mut self.storage, byte(&value)) {
             Arc::make_mut(bytes).push(b);
         } else {
             self.make_dense().push(value);
         }
     }
     pub(crate) fn pop(&mut self) -> Option<Value> {
-        match &mut self.0 {
+        match &mut self.storage {
             Storage::Dense(v) => v.pop(),
             Storage::Bytes { bytes, .. } => {
                 Arc::make_mut(bytes).pop().map(|b| Value::Int(b.into()))
@@ -124,18 +133,27 @@ impl Array {
         }
     }
     pub(crate) fn reverse(&mut self) {
-        match &mut self.0 {
+        match &mut self.storage {
             Storage::Dense(v) => v.reverse(),
             Storage::Bytes { bytes, .. } => Arc::make_mut(bytes).reverse(),
         }
     }
     pub(crate) fn sort_by(&mut self, mut cmp: impl FnMut(&Value, &Value) -> std::cmp::Ordering) {
-        match &mut self.0 {
+        match &mut self.storage {
             Storage::Dense(v) => v.sort_by(cmp),
             Storage::Bytes { bytes, integers } => Arc::make_mut(bytes)
                 .sort_by(|a, b| cmp(&integers[*a as usize], &integers[*b as usize])),
         }
     }
+    pub(super) fn clean_for_add(&mut self) -> bool {
+        if !self.checked_for_add {
+            self.checked_for_add = !self
+                .dense_values()
+                .is_some_and(|items| items.iter().any(Value::contains_secret));
+        }
+        self.checked_for_add
+    }
+
     pub(crate) fn concat(&mut self, other: Self) {
         if self.is_empty() {
             *self = other;
@@ -144,7 +162,8 @@ impl Array {
         if other.is_empty() {
             return;
         }
-        match (&mut self.0, other.0) {
+        self.checked_for_add &= other.checked_for_add;
+        match (&mut self.storage, other.storage) {
             (Storage::Dense(left), Storage::Dense(right)) => left.extend(right),
             (Storage::Bytes { bytes, .. }, Storage::Bytes { bytes: right, .. }) => {
                 Arc::make_mut(bytes).extend_from_slice(&right);
@@ -176,7 +195,10 @@ fn byte(value: &Value) -> Option<u8> {
 
 impl From<Vec<Value>> for Array {
     fn from(v: Vec<Value>) -> Self {
-        Self(Storage::Dense(v))
+        Self {
+            checked_for_add: v.is_empty(),
+            storage: Storage::Dense(v),
+        }
     }
 }
 impl FromIterator<Value> for Array {
@@ -229,7 +251,7 @@ impl IntoIterator for Array {
     type Item = Value;
     type IntoIter = Box<dyn DoubleEndedIterator<Item = Value>>;
     fn into_iter(self) -> Self::IntoIter {
-        match self.0 {
+        match self.storage {
             Storage::Dense(v) => Box::new(v.into_iter()),
             Storage::Bytes { bytes, .. } => {
                 Box::new((0..bytes.len()).map(move |i| Value::Int(bytes[i].into())))
