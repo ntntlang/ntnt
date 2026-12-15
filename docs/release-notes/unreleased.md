@@ -1,5 +1,9 @@
 # Unreleased
 
+## Stopping a newly started HTTP server
+
+On Unix, a supervisor could send SIGTERM as soon as it received `NTNT_READY` and stop the process before `on_shutdown` handlers ran. The HTTP server now listens for SIGTERM before it reports readiness, so an immediate stop follows the normal graceful shutdown path.
+
 ## SSE subscriber eviction
 
 Under payload pressure, a publisher could disconnect an SSE subscriber that had resumed reading while the publisher was deciding which streams to evict. The publisher now rechecks progress under the receiver lock. Streams that still have a backlog and have made no progress for two seconds remain eligible for eviction.
@@ -11,6 +15,8 @@ Under payload pressure, a publisher could disconnect an SSE subscriber that had 
 ## Interrupting a process launch
 
 If Ctrl-C arrived just as `std/process` started a child, `ntnt run` could exit before it knew to stop that child. Shutdown now waits for in-flight launches to register or fail before it collects the children to stop. New launches are refused once shutdown begins.
+
+On macOS, a child can exit between the last status check and the signal. If macOS reports a permission error, `std/process` now checks that the child has exited and no live group members remain before treating the signal as unnecessary. Shutdown still collects the exit status.
 
 ## Run HTTP Intent checks in parallel
 

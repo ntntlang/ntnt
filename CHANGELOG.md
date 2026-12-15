@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- Handle SIGTERM on Unix even if it arrives immediately after the HTTP listener reports readiness (#382).
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).
 - Prevent shutdown from missing a supervised child between launch and registration (#382).
+- Reap supervised children on macOS even if they exit between a status check and a termination signal (#382).
 - Initialize SQLite auth tables, indexes and legacy reset tokens in one transaction so failed setup leaves no partial schema (#382).
 
 ## 0.6.8

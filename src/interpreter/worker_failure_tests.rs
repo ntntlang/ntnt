@@ -99,6 +99,25 @@ impl<T> StartupReports<T> {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn sigterm_at_readiness_runs_shutdown_handler_once() {
+    let mut server = start(
+        r#"
+get("/", fn(req) { text("ok") })
+on_shutdown(fn() { print("SHUTDOWN_HANDLER_RAN") })
+listen(0, map { "fixture": true, "readiness": "json" })
+"#,
+        &[("NTNT_TEST_TERM_ON_READY", "1"), ("NTNT_WORKERS", "1")],
+    );
+    let status = server.wait();
+    let out = server.stdout();
+    assert_eq!(out.matches("NTNT_READY ").count(), 1, "{out}");
+    assert!(status.success(), "{status} {out} {}", server.stderr());
+    assert_eq!(out.matches("SHUTDOWN_HANDLER_RAN").count(), 1, "{out}");
+    assert!(!server.stderr().contains("shutdown drain exceeded"));
+}
+
 #[tokio::test]
 async fn realtime_listener_is_not_bound_while_a_worker_is_still_initializing() {
     // Primary setup runs before the one-topic policy is installed. Secondary

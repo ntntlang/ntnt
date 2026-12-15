@@ -986,6 +986,10 @@ fn kill_child(child: &mut Child) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn signal_process_group(child: &Child, signal: libc::c_int) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(before_signal) = tests::BEFORE_SIGNAL.take() {
+        before_signal(child, signal)?;
+    }
     let result = unsafe { libc::kill(-(child.id() as libc::pid_t), signal) };
     if result == 0 {
         Ok(())
@@ -1212,6 +1216,28 @@ fn try_status(process: &ProcessEntry) -> std::result::Result<Option<ExitStatus>,
     Ok(status)
 }
 
+// The caller holds the child lock and has not reaped the group leader.
+fn signal_child(child: &mut Child, force: bool) -> std::io::Result<bool> {
+    let result = if force {
+        kill_child(child)
+    } else {
+        terminate_child(child)
+    };
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &result {
+        // Darwin can return EPERM for an exiting group before the original
+        // kqueue receives NOTE_EXIT. A fresh watch can already see ESRCH.
+        // Never dismiss a denial for a live leader or a live descendant.
+        if error.raw_os_error() == Some(libc::EPERM)
+            && MacExitObserver::new(child)?.is_exited(child)?
+            && !exited_group_has_live_descendants(child)?
+        {
+            return Ok(false);
+        }
+    }
+    result.map(|()| true)
+}
+
 fn stop_and_reap(process: &ProcessEntry) -> std::result::Result<ExitStatus, String> {
     {
         let mut child = process
@@ -1225,7 +1251,7 @@ fn stop_and_reap(process: &ProcessEntry) -> std::result::Result<ExitStatus, Stri
             process.reaped.store(true, Ordering::Release);
             return Ok(status);
         }
-        terminate_child(&mut child)
+        signal_child(&mut child, false)
             .map_err(|error| format!("failed to terminate process: {error}"))?;
     }
     let deadline = Instant::now() + process.termination_grace;
@@ -1243,7 +1269,8 @@ fn stop_and_reap(process: &ProcessEntry) -> std::result::Result<ExitStatus, Stri
             if let Some(status) = cached_reaped_status(process, &mut child)? {
                 return Ok(status);
             }
-            kill_child(&mut child).map_err(|error| format!("failed to kill process: {error}"))?;
+            signal_child(&mut child, true)
+                .map_err(|error| format!("failed to kill process: {error}"))?;
             let status = child
                 .wait()
                 .map_err(|error| format!("failed to reap process: {error}"))?;
@@ -1831,20 +1858,13 @@ fn signal_from_args(args: &[Value], force: bool) -> Result<Value> {
             process.reaped.store(true, Ordering::Release);
             Ok(Value::ok(Value::Bool(false)))
         }
-        Ok(false) => {
-            let result = if force {
-                kill_child(&mut child)
-            } else {
-                terminate_child(&mut child)
-            };
-            match result {
-                Ok(()) => Ok(Value::ok(Value::Bool(true))),
-                Err(error) => Ok(Value::err(Value::String(format!(
-                    "failed to {} process: {error}",
-                    if force { "kill" } else { "terminate" }
-                )))),
-            }
-        }
+        Ok(false) => match signal_child(&mut child, force) {
+            Ok(sent) => Ok(Value::ok(Value::Bool(sent))),
+            Err(error) => Ok(Value::err(Value::String(format!(
+                "failed to {} process: {error}",
+                if force { "kill" } else { "terminate" }
+            )))),
+        },
         Err(error) => Ok(Value::err(Value::String(error))),
     }
 }
@@ -2025,7 +2045,12 @@ mod tests {
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static RUNTIME_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+    #[cfg(unix)]
+    type SignalGate = Box<dyn FnOnce(&Child, libc::c_int) -> std::io::Result<()>>;
+
     thread_local! {
+        #[cfg(unix)]
+        pub(super) static BEFORE_SIGNAL: std::cell::Cell<Option<SignalGate>> = const { std::cell::Cell::new(None) };
         pub(super) static NEXT_CLOCK: std::cell::Cell<Option<Arc<Clock>>> = const { std::cell::Cell::new(None) };
         pub(super) static ON_WAIT: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
     }
@@ -2826,6 +2851,105 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    fn held_child(runtime: &ProcessRuntime) -> (u64, Arc<ProcessEntry>, Gate, File) {
+        let gate = Gate::new();
+        let args = [
+            "--exact",
+            "stdlib::process::tests::fixture_hold",
+            "--ignored",
+            "--",
+            gate.path(),
+        ]
+        .map(str::to_owned);
+        let options = ProcessOptions {
+            stdout: OutputMode::Null,
+            stderr: OutputMode::Null,
+            ..ProcessOptions::run_defaults()
+        };
+        let (id, process) = runtime
+            .launch(|| spawn_process(&std::env::current_exe().unwrap(), &args, options))
+            .unwrap();
+        let live = process_gate::ready(gate.path());
+        (id, process, gate, live)
+    }
+
+    #[cfg(unix)]
+    fn exit_before_signal(process: &Arc<ProcessEntry>, mut gate: Gate, expected: libc::c_int) {
+        let observed = process.clone();
+        BEFORE_SIGNAL.set(Some(Box::new(move |child, signal| {
+            assert_eq!(signal, expected);
+            gate.release();
+            until("child exited before signal", || {
+                child_exit_is_pending(&observed, child)
+                    .unwrap()
+                    .then_some(())
+            });
+            // Shutdown uses the real syscall. Pin the explicit kill case to
+            // EPERM even if a future Darwin version accepts zombie signals.
+            if signal == libc::SIGKILL {
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            }
+            Ok(())
+        })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_reaps_a_child_exiting_between_status_and_signal() {
+        let runtime = ProcessRuntime::new();
+        let (id, process, gate, live) = held_child(&runtime);
+        exit_before_signal(&process, gate, libc::SIGTERM);
+        runtime.shutdown();
+        assert!(
+            BEFORE_SIGNAL.take().is_none(),
+            "did not reach the signal boundary"
+        );
+        wait_exit(&live);
+        let summary = terminal(&process).expect("exited child must be reaped");
+        assert_eq!(summary.exit_code, Some(0));
+        assert!(process.reaped.load(Ordering::Acquire));
+        assert!(runtime.get(id).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_denied_for_a_live_child_is_an_error() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, process, mut gate, live) = held_child(&RUNTIME);
+        for force in [false, true] {
+            BEFORE_SIGNAL.set(Some(Box::new(|_, _| {
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            })));
+            let result = signal_from_args(&[Value::ProcessHandle(id)], force).unwrap();
+            let (variant, error) = result_variant(result);
+            assert_eq!(variant, "Err");
+            assert!(error
+                .to_string()
+                .contains(&std::io::Error::from_raw_os_error(libc::EPERM).to_string()));
+            assert!(!process.reaped.load(Ordering::Acquire));
+        }
+        gate.release();
+        assert!(monitor_process(&process, true).unwrap().unwrap().success);
+        wait_exit(&live);
+        RUNTIME.remove(id);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kill_reports_false_when_the_child_exits_before_delivery() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, process, gate, live) = held_child(&RUNTIME);
+        exit_before_signal(&process, gate, libc::SIGKILL);
+        let result = kill_from_args(&[Value::ProcessHandle(id)]).unwrap();
+        assert!(BEFORE_SIGNAL.take().is_none());
+        assert!(matches!(result_variant(result), (variant, Value::Bool(false)) if variant == "Ok"));
+        assert!(monitor_process(&process, true).unwrap().unwrap().success);
+        assert!(process.reaped.load(Ordering::Acquire));
+        wait_exit(&live);
+        RUNTIME.remove(id);
+    }
+
     #[test]
     fn shutdown_during_launch_reaps_the_not_yet_registered_child() {
         let runtime = ProcessRuntime::new();
@@ -2871,6 +2995,14 @@ mod tests {
                 })
                 .unwrap()
         });
+        process
+            .terminal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("missing shutdown result")
+            .as_ref()
+            .expect("shutdown must finish the registered child");
         assert!(process.reaped.load(Ordering::Acquire));
         assert!(runtime.get(id).is_none());
     }

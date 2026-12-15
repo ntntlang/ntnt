@@ -1,17 +1,20 @@
 #[path = "support/system_fixture.rs"]
 mod fixture;
+use fixture::HANG_GUARD;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
-fn request(addr: SocketAddr, path: &str, method: &str) -> Vec<u8> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect_timeout(&addr, HANG_GUARD).unwrap();
     stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+}
+
+fn request(addr: SocketAddr, path: &str, method: &str) -> Vec<u8> {
+    let mut stream = connect(addr);
     write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -197,9 +200,7 @@ listen(0, map { "fixture": true, "readiness": "json" })
         ),
         ("POST", "Content-Length: 2\r\n\r\nxx", 413),
     ] {
-        let mut socket = TcpStream::connect_timeout(&addr, fixture::HANG_GUARD).unwrap();
-        socket.set_read_timeout(Some(fixture::HANG_GUARD)).unwrap();
-        socket.set_write_timeout(Some(fixture::HANG_GUARD)).unwrap();
+        let mut socket = connect(addr);
         write!(
             socket,
             "{line} /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}"
@@ -446,10 +447,7 @@ fn native_http_json_cas_and_no_send_email_capture() {
     let mut server = fixture::Fixture::start(source, &["run"], &[("NTNT_WORKERS", "1")]);
     let addr = server.ready();
     fn post(addr: SocketAddr, path: &str, body: &str) -> Vec<u8> {
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-        s.set_nonblocking(false).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut s = connect(addr);
         write!(s,"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         let mut response = Vec::new();
         s.take(65536).read_to_end(&mut response).unwrap();
@@ -497,6 +495,19 @@ fn native_http_json_cas_and_no_send_email_capture() {
     assert!(server.stdout().contains("CAPTURE "));
 }
 
+fn edit_source(path: &std::path::Path, contents: &str) {
+    // Make the change visible even on filesystems with coarse timestamps.
+    let previous = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, contents).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(previous + Duration::from_secs(2)))
+        .unwrap();
+    assert!(std::fs::metadata(path).unwrap().modified().unwrap() > previous);
+}
+
 #[test]
 fn readiness_once_across_hot_reload_and_port_override() {
     let source =
@@ -508,26 +519,24 @@ fn readiness_once_across_hot_reload_and_port_override() {
     );
     let addr = server.ready();
     assert_ne!(addr.port(), 1);
-    assert!(String::from_utf8_lossy(&request(addr, "/", "GET")).contains("hello"));
-    std::thread::sleep(Duration::from_millis(1100));
-    std::fs::write(
-        server.dir.path().join("fixture.tnt"),
-        source.replace("hello", "reloaded"),
-    )
-    .unwrap();
-    let end = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if String::from_utf8_lossy(&request(addr, "/", "GET")).contains("reloaded") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < end,
-            "hot reload deadline: {} {}",
-            server.stdout(),
-            server.stderr()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HANG_GUARD)
+        .build()
+        .unwrap();
+    let get = || {
+        let response = client.get(format!("http://{addr}/")).send().unwrap();
+        assert_eq!(response.status(), 200, "{}", server.stderr());
+        response.text().unwrap()
+    };
+    assert_eq!(get(), "hello");
+    edit_source(
+        &server.dir.path().join("fixture.tnt"),
+        &source.replace("hello", "reloaded"),
+    );
+    // The first request after the edit must see the new handler at the same address.
+    assert_eq!(get(), "reloaded", "{}", server.stderr());
     assert_eq!(server.stdout().matches("NTNT_READY ").count(), 1);
     let mut failed = fixture::Fixture::start(
         "listen(0, map { \"fixture\": true, \"readiness\": \"json\" })",
@@ -553,16 +562,7 @@ fn route_file_edited_in_place_keeps_the_prelude() {
     let addr = server.ready();
     let first = String::from_utf8_lossy(&request(addr, "/page", "GET")).into_owned();
     assert!(first.contains("route-v1"), "{first}\n{}", server.stderr());
-    // Edit in place and move the modification time forward, rather than
-    // sleeping past coarse filesystem timestamps.
-    let previous = std::fs::metadata(&page).unwrap().modified().unwrap();
-    std::fs::write(&page, route("route-v2")).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&page)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(previous + Duration::from_secs(2)))
-        .unwrap();
+    edit_source(&page, &route("route-v2"));
     let reloaded = String::from_utf8_lossy(&request(addr, "/page", "GET")).into_owned();
     assert!(
         reloaded.starts_with("HTTP/1.1 200") && reloaded.contains("route-v2"),
@@ -601,53 +601,64 @@ fn test_port_precedes_environment_override() {
 #[cfg(unix)]
 #[test]
 fn async_sigterm_drain_is_bounded_by_request_timeout_when_client_stops_reading() {
-    // A client that never reads a large response used to keep graceful
-    // shutdown waiting forever after SIGTERM.
+    // Hyper waits for a PING acknowledgement on graceful HTTP/2 shutdown.
+    // Withhold it until process exit. No request handler has to beat the same
+    // one-second budget, and the stall does not depend on TCP buffer sizes.
     let source = r#"
-import { text } from "std/http/server"
-import { repeat } from "std/string"
-let big = repeat("x", 16 * 1024 * 1024)
-get("/big", fn(req) { text(big) })
+get("/", fn(req) { text("ok") })
 on_shutdown(fn() { print("SHUTDOWN_HANDLER_RAN") })
-listen(0, map { "readiness": "json" })
+listen(0, map { "fixture": true, "readiness": "json" })
 "#;
     let mut server = fixture::Fixture::start(
         source,
         &["run", "--timeout", "1"],
         &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "1")],
     );
-    let addr = server.ready();
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    socket.set_recv_buffer_size(4096).unwrap();
-    socket.connect(&addr.into()).unwrap();
-    let mut stalled: TcpStream = socket.into();
+    let mut stalled = connect(server.ready());
     stalled
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
         .unwrap();
+    const SETTINGS: u8 = 4;
+    const ACK: u8 = 1;
     stalled
-        .set_write_timeout(Some(Duration::from_secs(3)))
+        .write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0])
         .unwrap();
-    write!(stalled, "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-    let mut first = [0u8; 64];
-    stalled.read_exact(&mut first).unwrap();
-    assert!(first.starts_with(b"HTTP/1.1 200"));
-    std::thread::sleep(Duration::from_millis(300));
-
-    let signalled = std::time::Instant::now();
-    unsafe {
-        libc::kill(server.child.id() as libc::pid_t, libc::SIGTERM);
+    // The peer's initial SETTINGS alone would not prove it read our preface.
+    let guard = std::time::Instant::now() + HANG_GUARD;
+    loop {
+        assert!(
+            std::time::Instant::now() < guard,
+            "no SETTINGS acknowledgement"
+        );
+        let mut header = [0; 9];
+        stalled.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        assert!(length <= 16_384);
+        stalled.read_exact(&mut vec![0; length]).unwrap();
+        if header[3] == SETTINGS {
+            assert_eq!(&header[5..], &[0; 4]);
+            if header[4] & ACK != 0 {
+                assert_eq!(length, 0);
+                break;
+            }
+            stalled
+                .write_all(&[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0])
+                .unwrap();
+        }
     }
+    // SAFETY: the process is our unreaped child; its PID cannot be reused.
+    let pid = server.child.id().try_into().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     let status = server.wait();
-    let elapsed = signalled.elapsed();
     assert!(status.success(), "{status:?} {}", server.stderr());
-    assert!(elapsed < Duration::from_secs(8), "drain took {elapsed:?}");
     assert!(
-        server.stderr().contains("shutdown drain exceeded 1s"),
+        server.stderr().contains("shutdown drain exceeded 1s;"),
         "{}",
         server.stderr()
     );
-    assert!(
-        server.stdout().contains("SHUTDOWN_HANDLER_RAN"),
+    assert_eq!(
+        server.stdout().matches("SHUTDOWN_HANDLER_RAN").count(),
+        1,
         "{}",
         server.stdout()
     );
