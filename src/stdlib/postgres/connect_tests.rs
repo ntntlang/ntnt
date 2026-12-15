@@ -1,0 +1,382 @@
+//! Exercise real pooled connections. The server controls protocol progress;
+//! the test advances only the clock that owns the connection deadline.
+use super::super::build_pool;
+use super::{runtime_tls, Manager, Pool};
+use crate::system_fixture::HANG_GUARD;
+use futures_util::FutureExt;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::advance;
+
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+const AUTH_OK: &[u8] = b"R\0\0\0\x08\0\0\0\0";
+const READY: &[u8] = b"Z\0\0\0\x05I";
+
+async fn controlled(test: impl std::future::Future<Output = ()>) {
+    // Inhibit Tokio auto-advance while the kernel services real sockets.
+    let (_done, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = tokio::task::spawn_blocking(move || wait.recv_timeout(HANG_GUARD));
+    tokio::select! {
+        _ = watchdog => panic!("PostgreSQL fixture stalled"),
+        _ = test => (),
+    }
+}
+
+async fn listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+async fn pool(peers: &[&TcpListener], options: &str) -> Pool {
+    let hosts = vec!["127.0.0.1"; peers.len()].join(",");
+    let ports = peers
+        .iter()
+        .map(|l| l.local_addr().unwrap().port().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let target = runtime_tls::resolve(&format!(
+        "host={hosts} port={ports} user=ntnt dbname=ntnt {options}"
+    ))
+    .unwrap();
+    let config = target.pool_config().unwrap();
+    let tls = target
+        .connector(runtime_tls::handshake_timeout(&config))
+        .await
+        .unwrap();
+    build_pool(config, tls).unwrap()
+}
+
+async fn startup(stream: &mut (impl AsyncRead + Unpin)) {
+    let length = stream.read_u32().await.unwrap();
+    assert!((8..4096).contains(&length));
+    assert_eq!(stream.read_u32().await.unwrap(), 196608);
+    let mut body = vec![0; length as usize - 8];
+    stream.read_exact(&mut body).await.unwrap();
+    assert!(body.windows(10).any(|w| w == b"user\0ntnt\0"));
+}
+
+async fn closed(stream: &mut TcpStream) {
+    use std::io::ErrorKind;
+    loop {
+        match stream.read(&mut [0]).await {
+            Ok(0) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+                ) =>
+            {
+                break
+            }
+            other => panic!("expected a closed socket, got {other:?}"),
+        }
+    }
+}
+
+// Poll the connection alongside the peer, never letting it finish early.
+async fn during<T>(
+    attempt: impl std::future::Future,
+    server: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::select! {
+        _ = attempt => panic!("connection ended before server checkpoint"),
+        result = server => result,
+    }
+}
+
+async fn accept(server: &TcpListener) -> TcpStream {
+    let mut stream = server.accept().await.unwrap().0;
+    startup(&mut stream).await;
+    stream
+}
+
+async fn ssl_request(server: &TcpListener) -> TcpStream {
+    let mut stream = server.accept().await.unwrap().0;
+    let mut first = [0; 8];
+    stream.read_exact(&mut first).await.unwrap();
+    assert_eq!(first, SSL_REQUEST);
+    stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_ssl_request_closes_and_releases_the_slot() {
+    controlled(async {
+        let server = listener().await;
+        let pool = pool(&[&server], "sslmode=require connect_timeout=2").await;
+        pool.resize(1);
+        for _ in 0..2 {
+            let attempt = pool.get();
+            tokio::pin!(attempt);
+            let mut stream = during(&mut attempt, ssl_request(&server)).await;
+            advance(Duration::from_secs(1)).await;
+            assert!(attempt.as_mut().now_or_never().is_none());
+            advance(Duration::from_secs(1)).await;
+            let error = attempt
+                .now_or_never()
+                .expect("still waiting for SSLRequest reply")
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("within 2s"), "{error}");
+            closed(&mut stream).await;
+            assert_eq!(pool.status().size, 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_progress_does_not_renew_the_default_deadline() {
+    controlled(async {
+        let server = listener().await;
+        let pool = pool(&[&server], "sslmode=disable").await;
+        let attempt = pool.get();
+        tokio::pin!(attempt);
+        let mut stream = during(&mut attempt, accept(&server)).await;
+        for byte in AUTH_OK {
+            advance(Duration::from_secs(1)).await;
+            stream.write_all(&[*byte]).await.unwrap();
+            assert!(attempt.as_mut().now_or_never().is_none());
+        }
+        advance(Duration::from_secs(1)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("still waiting for ReadyForQuery")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("within 10s"), "{error}");
+        closed(&mut stream).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_host_does_not_spend_the_next_hosts_budget() {
+    controlled(async {
+        let first = listener().await;
+        let second = listener().await;
+        let pool = pool(&[&first, &second], "sslmode=disable connect_timeout=3").await;
+        let attempt = pool.get();
+        tokio::pin!(attempt);
+        let mut stalled = during(&mut attempt, accept(&first)).await;
+        advance(Duration::from_secs(3)).await;
+        assert!(
+            attempt.as_mut().now_or_never().is_none(),
+            "pool exhausted all hosts at once"
+        );
+        closed(&mut stalled).await;
+        let mut peer = during(&mut attempt, accept(&second)).await;
+        advance(Duration::from_secs(2)).await;
+        peer.write_all(AUTH_OK).await.unwrap();
+        peer.write_all(READY).await.unwrap();
+        let client = attempt.await.expect("second host should connect");
+        assert!(!client.is_closed());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn tls_startup_uses_the_time_left_after_ssl_request() {
+    controlled(async {
+        let server = listener().await;
+        let pool = pool(&[&server], "sslmode=require connect_timeout=4").await;
+        let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
+        let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert.der().clone()], key.into())
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
+        let attempt = pool.get();
+        tokio::pin!(attempt);
+        let mut stream = during(&mut attempt, ssl_request(&server)).await;
+        advance(Duration::from_secs(3)).await;
+        stream.write_all(b"S").await.unwrap();
+        let mut transport = during(&mut attempt, async {
+            let mut transport = acceptor.accept(stream).await.unwrap();
+            startup(&mut transport).await;
+            transport
+        })
+        .await;
+        advance(Duration::from_secs(1)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("TLS reset the startup budget")
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("setup did not finish within 4s"),
+            "{error}"
+        );
+        closed(transport.get_mut().0).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookup_is_bounded_and_charged_to_the_first_address_only() {
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let target = runtime_tls::resolve(&format!(
+            "host=db.test port={port} user=ntnt dbname=ntnt sslmode=disable connect_timeout=3"
+        ))
+        .unwrap();
+        let manager = Manager::new(target.pool_config().unwrap(), None).unwrap();
+        let lookup = manager.connect_host(0, |_, _| std::future::pending());
+        tokio::pin!(lookup);
+        assert!(lookup.as_mut().now_or_never().is_none());
+        advance(Duration::from_secs(3)).await;
+        let error = lookup.now_or_never().expect("DNS hung").err().unwrap();
+        assert!(error.contains("lookup") && error.contains("3s"), "{error}");
+
+        let (release, ready) = tokio::sync::oneshot::channel();
+        let attempt = manager.connect_host(0, move |name, _| async move {
+            assert_eq!(name, "db.test");
+            ready.await.unwrap();
+            Ok(vec!["127.0.0.1".parse().unwrap(); 2])
+        });
+        tokio::pin!(attempt);
+        assert!(attempt.as_mut().now_or_never().is_none());
+        advance(Duration::from_secs(2)).await;
+        release.send(()).unwrap();
+        let mut first = during(&mut attempt, accept(&server)).await;
+        advance(Duration::from_secs(1)).await;
+        assert!(attempt.as_mut().now_or_never().is_none());
+        closed(&mut first).await;
+        let mut next = during(&mut attempt, accept(&server)).await;
+        advance(Duration::from_secs(2)).await;
+        next.write_all(AUTH_OK).await.unwrap();
+        next.write_all(READY).await.unwrap();
+        assert!(!attempt.await.unwrap().is_closed());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_handshake_keeps_the_tls_diagnostic_and_original_budget() {
+    controlled(async {
+        let server = listener().await;
+        let pool = pool(&[&server], "sslmode=require connect_timeout=3").await;
+        let attempt = pool.get();
+        tokio::pin!(attempt);
+        let mut stream = during(&mut attempt, ssl_request(&server)).await;
+        advance(Duration::from_secs(2)).await;
+        stream.write_all(b"S").await.unwrap();
+        let hello = during(&mut attempt, stream.read_u8()).await.unwrap();
+        assert_eq!(hello, 0x16);
+        advance(Duration::from_secs(1)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("handshake got a new budget")
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("did not complete the TLS handshake within 3s"),
+            "{error}"
+        );
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_dns_result_cannot_start_a_fresh_address_attempt() {
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let target = runtime_tls::resolve(&format!(
+            "host=db.test port={port} user=ntnt dbname=ntnt sslmode=disable connect_timeout=3"
+        ))
+        .unwrap();
+        let manager = Manager::new(target.pool_config().unwrap(), None).unwrap();
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let attempt = manager.connect_host(0, |_, _| async { recv.await.unwrap() });
+        tokio::pin!(attempt);
+        assert!(attempt.as_mut().now_or_never().is_none());
+        advance(Duration::from_secs(3)).await;
+        // The timer and the result are both ready on this poll. Neither
+        // address should be tried for a name that failed to resolve in time.
+        send.send(Ok(vec!["127.0.0.1".parse().unwrap(); 2]))
+            .unwrap();
+        let error = attempt
+            .now_or_never()
+            .expect("late DNS result started a connection")
+            .err()
+            .unwrap();
+        assert!(error.contains("lookup"), "{error}");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_check_shares_the_startup_deadline() {
+    controlled(async {
+        let server = listener().await;
+        let pool = pool(
+            &[&server],
+            "sslmode=disable target_session_attrs=read-write connect_timeout=3",
+        )
+        .await;
+        pool.resize(1);
+        let attempt = pool.get();
+        tokio::pin!(attempt);
+        let mut peer = during(&mut attempt, accept(&server)).await;
+        advance(Duration::from_secs(2)).await;
+        peer.write_all(AUTH_OK).await.unwrap();
+        peer.write_all(READY).await.unwrap();
+        let query = during(&mut attempt, async {
+            assert_eq!(peer.read_u8().await.unwrap(), b'Q');
+            let len = peer.read_u32().await.unwrap();
+            assert!((4..128).contains(&len));
+            let mut query = vec![0; len as usize - 4];
+            peer.read_exact(&mut query).await.unwrap();
+            query
+        })
+        .await;
+        assert_eq!(query, b"SHOW transaction_read_only\0");
+        advance(Duration::from_secs(1)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("session check got a fresh deadline")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("within 3s"), "{error}");
+        closed(&mut peer).await;
+        assert_eq!(pool.status().size, 0);
+    })
+    .await;
+}
+
+#[test]
+fn pinning_preserves_driver_settings_and_rejects_mismatched_lists() {
+    let mut source: tokio_postgres::Config =
+        "host=db.test hostaddr=127.0.0.1 port=6010 user=u dbname=d \
+        options='-c timezone=UTC' application_name=ntnt sslmode=require sslnegotiation=direct \
+        channel_binding=require target_session_attrs=read-only keepalives=0 keepalives_idle=31 \
+        keepalives_interval=12 keepalives_retries=3 tcp_user_timeout=9 connect_timeout=7"
+            .parse()
+            .unwrap();
+    source.password(b"fixture-only");
+    let pinned = super::single_endpoint(
+        &source,
+        &source.get_hosts()[0],
+        Some(source.get_hostaddrs()[0]),
+        6010,
+    );
+    assert!(
+        pinned == source,
+        "a driver option or the TLS identity was lost"
+    );
+    source.host("other.test");
+    assert!(Manager::new(source, None).is_err());
+    let bad_ports = "host=a,b port=1,2,3 user=u dbname=d".parse().unwrap();
+    assert!(Manager::new(bad_ports, None).is_err());
+}

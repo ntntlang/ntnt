@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bound PostgreSQL pool connection setup through startup, including TLS negotiation and session checks, without cutting off failover (#410).
 - Avoid copying the growing array on each `rows = push(rows, item)` in eligible loops, including conditional appends (#554).
 - Handle SIGTERM on Unix even if it arrives immediately after the HTTP listener reports readiness (#382).
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).

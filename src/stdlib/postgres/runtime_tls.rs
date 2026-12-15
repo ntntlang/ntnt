@@ -12,9 +12,9 @@
 //! `sslmode` selects `verify-full`, local hosts included. A TLS mode never falls
 //! back to plaintext, and errors never echo the connection string.
 //!
-//! A server that accepted TLS must finish the handshake within `connect_timeout`
-//! (10 seconds when unset), or the connection is closed with an error. A target
-//! given only as `hostaddr` is named by its address, so TLS verifies the IP.
+//! Each pool connection has a per-address setup budget, including TLS. The
+//! synchronous auth driver bounds the handshake separately. Both use the
+//! configured `connect_timeout` or 10 seconds. Address-only targets verify the IP.
 use crate::migrations::postgres_tls::{self, MakeRustls, Mode, Transport};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;

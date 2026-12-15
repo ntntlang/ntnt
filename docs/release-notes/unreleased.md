@@ -1,5 +1,11 @@
 # Unreleased
 
+## PostgreSQL connection deadlines
+
+A PostgreSQL server could accept a socket, then leave `std/db/postgres` waiting indefinitely for a TLS negotiation reply or a completed login. The pool now closes a stalled attempt and can try the next configured host or address. This covers the initial `connect()` and new connections opened later.
+
+Each address gets `connect_timeout` seconds (10 by default). Resolving a name uses part of its first address’s budget. A slow reply cannot restart the timer. This is not a query timeout or a limit on waiting for a pool slot. The synchronous `std/auth` store is unchanged.
+
 ## Building arrays in loops
 
 In a loop, `rows = push(rows, item)` can now append to a dense array without copying every earlier row. This works with the built-in `push` and simple items such as loop variables. Packed byte arrays still use ordinary `push`, which can copy the bytes. Earlier snapshots of `rows` keep their original contents.

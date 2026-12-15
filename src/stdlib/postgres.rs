@@ -13,16 +13,17 @@
 use crate::error::IntentError;
 use crate::interpreter::Value;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{ClientWrapper, Runtime};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::NoTls;
 
+mod connect;
 mod pool_registry;
+use connect::{Client, Pool};
 pub(crate) mod runtime_tls;
 use pool_registry::{PoolRegistry, SharedPool};
 
@@ -60,12 +61,12 @@ static TXN_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, Arc<TransactionEntry
 
 struct TransactionEntry {
     // Drop the checked-out client before releasing the registry-level lease.
-    client: tokio::sync::Mutex<deadpool_postgres::Client>,
+    client: tokio::sync::Mutex<Client>,
     _pool: Arc<SharedPool>,
 }
 
 impl std::ops::Deref for TransactionEntry {
-    type Target = tokio::sync::Mutex<deadpool_postgres::Client>;
+    type Target = tokio::sync::Mutex<Client>;
     fn deref(&self) -> &Self::Target {
         &self.client
     }
@@ -571,19 +572,32 @@ fn create_verified_pool_for(
     let pg_config = target
         .pool_config()
         .map_err(|e| sanitize_connection_error(&e, connection_string))?;
-    let manager_config = ManagerConfig {
-        recycling_method: RecyclingMethod::Fast,
-    };
-    // Every connection this pool opens, the verification below included, gives
-    // a server that accepted TLS this long to finish the handshake.
-    let handshake = runtime_tls::handshake_timeout(&pg_config);
-    let manager = match DB_RUNTIME
-        .block_on(target.connector(handshake))
-        .map_err(|e| sanitize_connection_error(&e, connection_string))?
-    {
-        Some(tls) => Manager::from_config(pg_config, tls, manager_config),
-        None => Manager::from_config(pg_config, NoTls, manager_config),
-    };
+    let tls = DB_RUNTIME
+        .block_on(target.connector(runtime_tls::handshake_timeout(&pg_config)))
+        .map_err(|e| sanitize_connection_error(&e, connection_string))?;
+    let pool =
+        build_pool(pg_config, tls).map_err(|e| sanitize_connection_error(&e, connection_string))?;
+
+    // Verify newly-created pools before caching them. Later connect(url) calls
+    // reuse the verified pool directly; deadpool's recycling handles stale clients.
+    DB_RUNTIME
+        .block_on(async {
+            match pool.get().await {
+                Ok(_client) => Ok(()),
+                Err(deadpool::managed::PoolError::Backend(e)) => Err(e),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .map_err(|e| sanitize_connection_error(&e, connection_string))?;
+
+    Ok(pool)
+}
+
+fn build_pool(
+    pg_config: tokio_postgres::Config,
+    tls: Option<crate::migrations::postgres_tls::MakeRustls>,
+) -> std::result::Result<Pool, String> {
+    let manager = connect::Manager::new(pg_config, tls)?;
     // Pool size: configurable via NTNT_DB_POOL_SIZE env var, default 5.
     // Each worker has its own process-local shared pools, so total connections =
     // num_workers × num_databases × pool_size. With 8 workers and 2 databases,
@@ -592,30 +606,14 @@ fn create_verified_pool_for(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
-    let pool = Pool::builder(manager)
+    Pool::builder(manager)
         .config(deadpool_postgres::PoolConfig {
             max_size: pool_max_size,
             ..Default::default()
         })
         .runtime(Runtime::Tokio1)
         .build()
-        .map_err(|e| sanitize_connection_error(&e.to_string(), connection_string))?;
-
-    // Verify newly-created pools before caching them. Later connect(url) calls
-    // reuse the verified pool directly; deadpool's recycling handles stale clients.
-    DB_RUNTIME
-        .block_on(async {
-            match pool.get().await {
-                Ok(_client) => Ok(()),
-                Err(deadpool_postgres::PoolError::Backend(e)) => {
-                    Err(runtime_tls::connect_error(&e))
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        })
-        .map_err(|e| sanitize_connection_error(&e, connection_string))?;
-
-    Ok(pool)
+        .map_err(|e| e.to_string())
 }
 
 fn register_pool_handle(pool: Arc<SharedPool>) -> Result<Value> {
@@ -805,7 +803,7 @@ fn is_cached_plan_stale_error(e: &tokio_postgres::Error) -> bool {
 }
 
 async fn pg_query_direct(
-    client: &deadpool_postgres::Client,
+    client: &ClientWrapper,
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
@@ -822,7 +820,7 @@ async fn pg_query_direct(
 }
 
 async fn pg_query_cached(
-    client: &deadpool_postgres::Client,
+    client: &ClientWrapper,
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
@@ -852,7 +850,7 @@ async fn pg_query_cached(
 }
 
 async fn pg_query_one_direct(
-    client: &deadpool_postgres::Client,
+    client: &ClientWrapper,
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
@@ -867,7 +865,7 @@ async fn pg_query_one_direct(
 }
 
 async fn pg_query_one_cached(
-    client: &deadpool_postgres::Client,
+    client: &ClientWrapper,
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
@@ -895,7 +893,7 @@ async fn pg_query_one_cached(
 }
 
 async fn pg_execute_direct(
-    client: &deadpool_postgres::Client,
+    client: &ClientWrapper,
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
@@ -909,7 +907,7 @@ async fn pg_execute_direct(
 }
 
 async fn pg_execute_cached(
-    client: &deadpool_postgres::Client,
+    client: &ClientWrapper,
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
@@ -1186,7 +1184,7 @@ fn pg_begin(conn: &Value) -> Result<Value> {
                             if rollback.is_err() {
                                 // Never recycle a connection whose rollback failed.
                                 if let Ok(entry) = Arc::try_unwrap(txn_client) {
-                                    drop(deadpool_postgres::Client::take(entry.client.into_inner()));
+                                    drop(Client::take(entry.client.into_inner()));
                                 }
                             }
                             return Ok(Value::err(Value::String(error.into())));
@@ -1303,11 +1301,14 @@ pub fn init() -> HashMap<String, Value> {
     // verify-full. sslrootcert without sslmode means verify-full, local hosts
     // included. TLS never falls back to plaintext, and the pool identity
     // includes the TLS policy.
-    // Trust is read when a pool is created; restart after changing it. A
-    // server that accepts TLS must finish the handshake within connect_timeout
-    // (10 seconds when unset), or the connection is closed with an Err. With
+    // Trust is read when a pool is created; restart after changing it. With
     // hostaddr and no host, the address is the TLS identity: verify-full then
     // needs a certificate for that IP address.
+    // Each new physical connection gets connect_timeout (10 seconds by default)
+    // per address for socket setup, TLS negotiation, startup and session checks.
+    // Host lookup counts against the first address. A stalled attempt is closed;
+    // later addresses and hosts get fresh budgets. This does not limit waiting
+    // for a free pool slot or running a query.
     // @param connection_string A PostgreSQL connection URI (e.g. "postgres://user:pass@localhost/mydb")
     // @returns Result::Ok containing a Connection map handle, or Result::Err with a description
     // @see_also close, query, execute, begin
@@ -1562,8 +1563,8 @@ mod temporal_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::connect::unopened_pool;
     use super::*;
-    use deadpool_postgres::Config;
 
     #[test]
     fn test_module_init() {
@@ -1638,14 +1639,7 @@ mod tests {
     fn close_during_inflight_operation_keeps_shared_pool_leased() {
         let registry = pool_registry::PoolRegistry::new(1);
         let pool = registry
-            .get_or_create(hash_pool_key("inflight"), || {
-                let mut cfg = Config::new();
-                cfg.host = Some("localhost".into());
-                cfg.user = Some("postgres".into());
-                cfg.dbname = Some("postgres".into());
-                cfg.create_pool(Some(Runtime::Tokio1), NoTls)
-                    .map_err(|_| "test pool".into())
-            })
+            .get_or_create(hash_pool_key("inflight"), unopened_pool)
             .unwrap();
         let handle = register_pool_handle(pool.clone()).unwrap();
         let Value::EnumValue { values, .. } = handle else {
@@ -1801,11 +1795,7 @@ mod tests {
 
     #[test]
     fn test_close_requires_matching_handle_token() {
-        let mut cfg = Config::new();
-        cfg.host = Some("localhost".to_string());
-        cfg.user = Some("postgres".to_string());
-        cfg.dbname = Some("postgres".to_string());
-        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
+        let pool = unopened_pool().unwrap();
 
         let id = CONNECTION_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         HANDLE_REGISTRY.lock().unwrap().insert(
@@ -1923,18 +1913,11 @@ mod tests {
         };
 
         DB_RUNTIME.block_on(async {
-            let mut cfg = Config::new();
-            cfg.url = Some(url);
-            cfg.manager = Some(ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            });
-            cfg.pool = Some(deadpool_postgres::PoolConfig {
-                max_size: 1,
-                ..Default::default()
-            });
-            let pool = cfg
-                .create_pool(Some(Runtime::Tokio1), NoTls)
-                .expect("test Postgres pool should be created");
+            let target = runtime_tls::resolve(&url).unwrap();
+            let config = target.pool_config().unwrap();
+            let tls = target.connector(runtime_tls::handshake_timeout(&config)).await.unwrap();
+            let pool = build_pool(config, tls).unwrap();
+            pool.resize(1);
             let client = pool.get().await.expect("test Postgres should connect");
             let sql = "SELECT value FROM ntnt_cached_plan_shape";
 

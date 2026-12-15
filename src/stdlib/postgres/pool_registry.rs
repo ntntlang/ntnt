@@ -10,7 +10,7 @@
 //! Only a registry-sole-owner pool can be evicted. The warm-hit clone and eviction
 //! decision are atomic under the same mutex; eviction explicitly closes deadpool.
 
-use deadpool_postgres::Pool;
+use super::connect::Pool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -198,18 +198,7 @@ impl Drop for Reservation<'_> {
 mod tests {
     use super::*;
 
-    fn unopened_pool() -> Result<Pool, String> {
-        let mut config = deadpool_postgres::Config::new();
-        config.host = Some("localhost".into());
-        config.user = Some("postgres".into());
-        config.dbname = Some("postgres".into());
-        config
-            .create_pool(
-                Some(deadpool_postgres::Runtime::Tokio1),
-                tokio_postgres::NoTls,
-            )
-            .map_err(|_| "test pool construction failed".into())
-    }
+    use super::super::connect::unopened_pool;
 
     fn key(name: &str) -> String {
         super::super::hash_pool_key(name)

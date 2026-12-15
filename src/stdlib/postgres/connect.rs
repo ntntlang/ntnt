@@ -1,0 +1,251 @@
+//! Apply connect_timeout to a physical connection, not to checkout or SQL.
+//! A timeout on deadpool's whole create future would also cancel later hosts.
+#[cfg(test)]
+#[path = "connect_tests.rs"]
+mod connect_tests;
+
+use super::runtime_tls;
+use crate::migrations::postgres_tls::MakeRustls;
+use deadpool::managed;
+use deadpool_postgres::{ClientWrapper, ConfigConnectImpl, Connect};
+use rand::seq::SliceRandom;
+use std::net::{IpAddr, ToSocketAddrs};
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
+use tokio_postgres::config::{Host, LoadBalanceHosts};
+use tokio_postgres::{Config, NoTls};
+
+pub(super) type Pool = managed::Pool<Manager>;
+pub(super) type Client = managed::Object<Manager>;
+
+pub(super) struct Manager {
+    config: Config,
+    tls: Option<MakeRustls>,
+    limit: Duration,
+}
+
+impl Manager {
+    pub(super) fn new(config: Config, tls: Option<MakeRustls>) -> Result<Self, String> {
+        // pool_config already supplies names for address-only connections.
+        let hosts = config.get_hosts().len();
+        let addresses = config.get_hostaddrs().len();
+        let ports = config.get_ports().len();
+        if hosts == 0 || (addresses != 0 && addresses != hosts) || (ports > 1 && ports != hosts) {
+            return Err("invalid PostgreSQL host, hostaddr or port count".into());
+        }
+        let limit = runtime_tls::handshake_timeout(&config);
+        Ok(Self { config, tls, limit })
+    }
+
+    fn deadline(&self) -> Result<Instant, String> {
+        Instant::now()
+            .checked_add(self.limit)
+            .ok_or_else(|| "PostgreSQL connect_timeout is too large".to_string())
+    }
+
+    async fn connect_host<F>(
+        &self,
+        index: usize,
+        lookup: impl FnOnce(String, u16) -> F,
+    ) -> Result<ClientWrapper, String>
+    where
+        F: std::future::Future<Output = Result<Vec<IpAddr>, String>>,
+    {
+        let host = &self.config.get_hosts()[index];
+        let ports = self.config.get_ports();
+        let port = ports.get(index).or(ports.first()).copied().unwrap_or(5432);
+        let mut deadline = self.deadline()?;
+        if let Some(ip) = self.config.get_hostaddrs().get(index) {
+            return self.attempt(host, Some(*ip), port, deadline).await;
+        }
+        let name = match host {
+            Host::Tcp(name) => name,
+            #[cfg(unix)]
+            Host::Unix(_) => return self.attempt(host, None, port, deadline).await,
+        };
+        if let Ok(ip) = name.parse::<IpAddr>() {
+            return self.attempt(host, Some(ip), port, deadline).await;
+        }
+        let late_lookup = || {
+            format!(
+                "PostgreSQL host lookup did not finish within {:?}",
+                self.limit
+            )
+        };
+        let mut addresses = timeout_at(deadline, lookup(name.clone(), port))
+            .await
+            .map_err(|_| late_lookup())??;
+        // A ready future wins a tie with Tokio's timer. Reject the whole
+        // stale result, not just its first address.
+        if Instant::now() >= deadline {
+            return Err(late_lookup());
+        }
+        if self.config.get_load_balance_hosts() == LoadBalanceHosts::Random {
+            addresses.shuffle(&mut rand::rng());
+        }
+        let mut last = "PostgreSQL host lookup returned no addresses".to_string();
+        for (i, ip) in addresses.into_iter().enumerate() {
+            // Charge lookup to the first address, not to each subsequent one.
+            if i != 0 {
+                deadline = self.deadline()?;
+            }
+            match self.attempt(host, Some(ip), port, deadline).await {
+                Ok(client) => return Ok(client),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    async fn attempt(
+        &self,
+        host: &Host,
+        ip: Option<IpAddr>,
+        port: u16,
+        deadline: Instant,
+    ) -> Result<ClientWrapper, String> {
+        let config = single_endpoint(&self.config, host, ip, port);
+        let expired = || {
+            format!(
+                "PostgreSQL connection setup did not finish within {:?}; the connection was closed",
+                self.limit
+            )
+        };
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        // Keep the driver in charge of socket options, TLS, startup and
+        // target_session_attrs. No connection task exists until it succeeds.
+        let connect = async {
+            let (client, task) = match &self.tls {
+                Some(tls) => {
+                    ConfigConnectImpl {
+                        tls: tls.clone().with_attempt_deadline(deadline),
+                    }
+                    .connect(&config)
+                    .await
+                }
+                None => ConfigConnectImpl { tls: NoTls }.connect(&config).await,
+            }
+            .map_err(|error| runtime_tls::connect_error(&error))?;
+            Ok::<_, String>(ClientWrapper::new(client, task))
+        };
+        let client = timeout_at(deadline, connect)
+            .await
+            .map_err(|_| expired())??;
+        // Tokio polls the inner future first. Do not publish a late success
+        // when the final reply and the deadline became ready together.
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        Ok(client)
+    }
+}
+
+impl managed::Manager for Manager {
+    type Type = ClientWrapper;
+    type Error = String;
+
+    async fn create(&self) -> Result<ClientWrapper, String> {
+        let mut order: Vec<_> = (0..self.config.get_hosts().len()).collect();
+        if self.config.get_load_balance_hosts() == LoadBalanceHosts::Random {
+            order.shuffle(&mut rand::rng());
+        }
+        let mut last = None;
+        for index in order {
+            match self.connect_host(index, resolve).await {
+                Ok(client) => return Ok(client),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.expect("validated nonempty PostgreSQL host list"))
+    }
+
+    async fn recycle(
+        &self,
+        client: &mut ClientWrapper,
+        _: &managed::Metrics,
+    ) -> managed::RecycleResult<String> {
+        // RecyclingMethod::Fast: no round trip or implicit SQL command.
+        if client.is_closed() {
+            return Err(managed::RecycleError::message("Connection closed"));
+        }
+        Ok(())
+    }
+}
+
+// The OS resolver is blocking. Hold the permit inside the job, even after
+// the caller times out. A late result carries addresses, never a live socket.
+async fn resolve(name: String, port: u16) -> Result<Vec<IpAddr>, String> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .expect("resolver semaphore is never closed");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        (name.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.map(|addr| addr.ip()).collect())
+    })
+    .await
+    .map_err(|_| "PostgreSQL resolver unavailable")?
+    .map_err(|_| "PostgreSQL host lookup failed".into())
+}
+
+// Config only appends hosts and ports. Rebuild from the parsed options rather
+// than re-parsing credentials or replacing the TLS identity with a resolved IP.
+fn single_endpoint(source: &Config, host: &Host, ip: Option<IpAddr>, port: u16) -> Config {
+    let mut config = Config::new();
+    match host {
+        Host::Tcp(name) => config.host(name),
+        #[cfg(unix)]
+        Host::Unix(path) => config.host_path(path),
+    };
+    if let Some(ip) = ip {
+        config.hostaddr(ip);
+    }
+    if let Some(user) = source.get_user() {
+        config.user(user);
+    }
+    if let Some(password) = source.get_password() {
+        config.password(password);
+    }
+    if let Some(dbname) = source.get_dbname() {
+        config.dbname(dbname);
+    }
+    if let Some(options) = source.get_options() {
+        config.options(options);
+    }
+    if let Some(name) = source.get_application_name() {
+        config.application_name(name);
+    }
+    if let Some(limit) = source.get_connect_timeout() {
+        config.connect_timeout(*limit);
+    }
+    if let Some(limit) = source.get_tcp_user_timeout() {
+        config.tcp_user_timeout(*limit);
+    }
+    if let Some(interval) = source.get_keepalives_interval() {
+        config.keepalives_interval(interval);
+    }
+    if let Some(retries) = source.get_keepalives_retries() {
+        config.keepalives_retries(retries);
+    }
+    config
+        .port(port)
+        .keepalives(source.get_keepalives())
+        .keepalives_idle(source.get_keepalives_idle())
+        .ssl_mode(source.get_ssl_mode())
+        .ssl_negotiation(source.get_ssl_negotiation())
+        .channel_binding(source.get_channel_binding())
+        .target_session_attrs(source.get_target_session_attrs());
+    config
+}
+
+#[cfg(test)]
+pub(super) fn unopened_pool() -> Result<Pool, String> {
+    let target =
+        runtime_tls::resolve("host=localhost user=postgres dbname=postgres sslmode=disable")?;
+    super::build_pool(target.pool_config()?, None)
+}
