@@ -484,6 +484,7 @@ impl Transport {
                 config: Arc::new(config),
                 negotiated: Arc::default(),
                 handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
+                attempt_deadline: None,
             }),
             description,
         ))
@@ -673,6 +674,7 @@ pub(crate) struct MakeRustls {
     negotiated: Arc<Mutex<NegotiatedTls>>,
     /// Bound on each handshake (each host or address tried gets its own).
     handshake_timeout: Duration,
+    attempt_deadline: Option<tokio::time::Instant>,
 }
 impl MakeRustls {
     pub(crate) fn negotiated(&self) -> NegotiatedTls {
@@ -680,6 +682,12 @@ impl MakeRustls {
             .negotiated
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    /// The pool's handshake shares the original attempt deadline. Using the
+    /// same timer boundary preserves the TLS-specific timeout diagnostic.
+    pub(crate) fn with_attempt_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.attempt_deadline = Some(deadline);
+        self
     }
     /// The same connector with another bound on each TLS handshake.
     pub(crate) fn with_handshake_timeout(mut self, limit: Duration) -> Self {
@@ -699,6 +707,7 @@ impl MakeTlsConnect<Socket> for MakeRustls {
             name,
             negotiated: self.negotiated.clone(),
             handshake_timeout: self.handshake_timeout,
+            attempt_deadline: self.attempt_deadline,
         })
     }
 }
@@ -707,6 +716,7 @@ pub(crate) struct RustlsConnect {
     name: ServerName<'static>,
     negotiated: Arc<Mutex<NegotiatedTls>>,
     handshake_timeout: Duration,
+    attempt_deadline: Option<tokio::time::Instant>,
 }
 impl TlsConnect<Socket> for RustlsConnect {
     type Stream = RustlsStream;
@@ -720,7 +730,11 @@ impl TlsConnect<Socket> for RustlsConnect {
             // On timeout the handshake, and with it the socket, is dropped: the
             // connection is discarded. Every TLS mode is the driver's `Require`,
             // so the error ends the attempt; nothing continues in plaintext.
-            let stream = tokio::time::timeout(limit, handshake)
+            let handshake = match self.attempt_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, handshake),
+                None => tokio::time::timeout(limit, handshake),
+            };
+            let stream = handshake
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, HandshakeTimedOut(limit)))??;
             let connection = stream.get_ref().1;

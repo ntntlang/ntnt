@@ -2147,6 +2147,7 @@ dependencies = [
  "colored",
  "crossbeam-channel",
  "ctrlc",
+ "deadpool",
  "deadpool-postgres",
  "encoding_rs",
  "flume",
