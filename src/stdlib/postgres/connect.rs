@@ -9,8 +9,11 @@ use crate::migrations::postgres_tls::MakeRustls;
 use deadpool::managed;
 use deadpool_postgres::{ClientWrapper, ConfigConnectImpl, Connect};
 use rand::seq::SliceRandom;
+use std::collections::HashMap;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::{timeout_at, Instant};
 use tokio_postgres::config::{Host, LoadBalanceHosts};
 use tokio_postgres::{Config, NoTls};
@@ -22,6 +25,7 @@ pub(super) struct Manager {
     config: Config,
     tls: Option<MakeRustls>,
     limit: Duration,
+    lookups: Arc<Semaphore>,
 }
 
 impl Manager {
@@ -34,7 +38,18 @@ impl Manager {
             return Err("invalid PostgreSQL host, hostaddr or port count".into());
         }
         let limit = runtime_tls::handshake_timeout(&config);
-        Ok(Self { config, tls, limit })
+        // Leave headroom for Tokio's millisecond rounding and for the
+        // driver's later relative timers, not just the initial checked_add.
+        if limit.as_secs() > i32::MAX as u64 {
+            return Err("PostgreSQL connect_timeout is too large".into());
+        }
+        let lookups = lookup_budget(config.get_hosts());
+        Ok(Self {
+            config,
+            tls,
+            limit,
+            lookups,
+        })
     }
 
     fn deadline(&self) -> Result<Instant, String> {
@@ -153,12 +168,27 @@ impl managed::Manager for Manager {
         }
         let mut last = None;
         for index in order {
-            match self.connect_host(index, resolve).await {
+            match self
+                .connect_host(index, |name, port| {
+                    resolve(self.lookups.clone(), move || {
+                        (name.as_str(), port)
+                            .to_socket_addrs()
+                            .map(|iter| iter.map(|addr| addr.ip()).collect())
+                    })
+                })
+                .await
+            {
                 Ok(client) => return Ok(client),
-                Err(error) => last = Some(error),
+                Err(error) => last = Some((index, error)),
             }
         }
-        Err(last.expect("validated nonempty PostgreSQL host list"))
+        let (index, error) = last.expect("validated nonempty PostgreSQL host list");
+        let count = self.config.get_hosts().len();
+        Err(if count == 1 {
+            error
+        } else {
+            format!("{error} (host {} of {count})", index + 1)
+        })
     }
 
     async fn recycle(
@@ -174,19 +204,41 @@ impl managed::Manager for Manager {
     }
 }
 
-// The OS resolver is blocking. Hold the permit inside the job, even after
-// the caller times out. A late result carries addresses, never a live socket.
-async fn resolve(name: String, port: u16) -> Result<Vec<IpAddr>, String> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
-    let permit = SLOTS
+// A pool may be discarded while its DNS calls are still running. Share the
+// budget across retries of the same host list (without storing credentials).
+// Weak entries disappear on the next admission after the final job finishes.
+fn lookup_budget(hosts: &[Host]) -> Arc<Semaphore> {
+    static TARGETS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
+        LazyLock::new(Mutex::default);
+    let key = super::hash_pool_key(&format!("{hosts:?}"));
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slots) = targets.get(&key).and_then(Weak::upgrade) {
+        return slots;
+    }
+    targets.retain(|_, slots| slots.strong_count() != 0);
+    let slots = Arc::new(Semaphore::new(8));
+    targets.insert(key, Arc::downgrade(&slots));
+    slots
+}
+
+// Acquire the local permit first: a saturated target cannot queue with a
+// global permit. Keep both in the actual OS job after caller cancellation.
+async fn resolve(
+    budget: Arc<Semaphore>,
+    lookup: impl FnOnce() -> std::io::Result<Vec<IpAddr>> + Send + 'static,
+) -> Result<Vec<IpAddr>, String> {
+    static SLOTS: Semaphore = Semaphore::const_new(32);
+    let local = budget
+        .acquire_owned()
+        .await
+        .expect("target resolver is never closed");
+    let shared = SLOTS
         .acquire()
         .await
         .expect("resolver semaphore is never closed");
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        (name.as_str(), port)
-            .to_socket_addrs()
-            .map(|iter| iter.map(|addr| addr.ip()).collect())
+        let _permits = (local, shared);
+        lookup()
     })
     .await
     .map_err(|_| "PostgreSQL resolver unavailable")?

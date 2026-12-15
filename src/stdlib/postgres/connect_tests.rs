@@ -355,6 +355,90 @@ async fn session_check_shares_the_startup_deadline() {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancelled_lookups_keep_their_slots_but_leave_room_for_other_pools() {
+    use super::{lookup_budget, resolve, Host};
+    controlled(async {
+        let hosts = [
+            Host::Tcp("held.test".into()),
+            Host::Tcp("failover.test".into()),
+        ];
+        let mut gates = Vec::new();
+        for _ in 0..8 {
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (finished, done) = tokio::sync::oneshot::channel();
+            let lookup = resolve(lookup_budget(&hosts), move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(HANG_GUARD).unwrap();
+                finished.send(()).unwrap();
+                Ok(vec![])
+            });
+            during(lookup, ready).await.unwrap(); // Drops the caller, not the blocking job.
+            gates.push((release, done));
+        }
+        let retry = lookup_budget(&hosts);
+        assert_eq!(retry.available_permits(), 0);
+        let unrelated = lookup_budget(&[Host::Tcp("healthy.test".into())]);
+        // Keep enough retries queued to exhaust the global cap if they took
+        // their global permits before waiting on their own target.
+        let mut queued = Vec::new();
+        for _ in 0..32 {
+            let mut lookup = Box::pin(resolve(retry.clone(), || panic!("target cap lost")));
+            assert!(lookup.as_mut().now_or_never().is_none());
+            queued.push(lookup);
+        }
+        assert!(resolve(unrelated, || Ok(vec![])).await.is_ok());
+        drop(queued);
+        for (release, done) in gates {
+            release.send(()).unwrap();
+            done.await.unwrap();
+        }
+        let _all = retry.acquire_many(8).await.unwrap();
+    })
+    .await;
+}
+
+#[test]
+fn oversized_connect_timeout_is_rejected_before_arming_driver_timers() {
+    let config = "host=db.test user=ntnt dbname=ntnt sslmode=disable connect_timeout=2147483648"
+        .parse()
+        .unwrap();
+    let error = Manager::new(config, None)
+        .err()
+        .expect("unsupported timeout was accepted");
+    assert_eq!(error, "PostgreSQL connect_timeout is too large");
+}
+
+#[tokio::test(start_paused = true)]
+async fn failover_errors_name_the_configured_position_not_the_target() {
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let target = runtime_tls::resolve(&format!(
+            "host=first.test,second.test hostaddr=127.0.0.1,127.0.0.1 port={port} \
+             user=ntnt dbname=ntnt sslmode=disable connect_timeout=2"
+        ))
+        .unwrap();
+        let pool = build_pool(target.pool_config().unwrap(), None).unwrap();
+        let attempt = pool.get();
+        tokio::pin!(attempt);
+        let mut first = during(&mut attempt, accept(&server)).await;
+        advance(Duration::from_secs(2)).await;
+        let mut second = during(&mut attempt, accept(&server)).await;
+        closed(&mut first).await;
+        advance(Duration::from_secs(2)).await;
+        let error = attempt.now_or_never().unwrap().err().unwrap().to_string();
+        closed(&mut second).await;
+        assert!(
+            error.contains("host 2 of 2") && error.contains("within 2s"),
+            "{error}"
+        );
+        assert!(!error.contains(".test") && !error.contains("127.0.0.1"));
+    })
+    .await;
+}
+
 #[test]
 fn pinning_preserves_driver_settings_and_rejects_mismatched_lists() {
     let mut source: tokio_postgres::Config =
