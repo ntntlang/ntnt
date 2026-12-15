@@ -2115,8 +2115,21 @@ pub(crate) async fn start_server_with_headers(
     let addr = listener
         .local_addr()
         .map_err(|e| IntentError::runtime_error(format!("Failed to inspect listener: {e}")))?;
+    // A supervisor may send SIGTERM as soon as it sees the ready line.
+    // Subscribe after a successful bind, before publishing any startup report.
+    let shutdown = match &test {
+        Some(listener) => Shutdown::Test(listener.shutdown.clone()),
+        None => Shutdown::live()?,
+    };
     if config.readiness {
         super::http_server::emit_readiness(addr)?;
+        #[cfg(all(test, unix))]
+        if std::env::var_os("NTNT_WORKER_FAULT_SOURCE").is_some()
+            && std::env::var_os("NTNT_TEST_TERM_ON_READY").is_some()
+        {
+            // SAFETY: target only this isolated test child, before the accept loop runs.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }
     }
     if let Some(startup) = &config.startup {
         startup
@@ -2149,13 +2162,7 @@ pub(crate) async fn start_server_with_headers(
         if test.middleware > 0 {
             println!("Middleware: {}", test.middleware);
         }
-        return serve_connections(
-            listener,
-            app,
-            config.request_timeout_secs,
-            Some(test.shutdown),
-        )
-        .await;
+        return serve_connections(listener, app, config.request_timeout_secs, shutdown).await;
     }
     // Show user-friendly URL (0.0.0.0 means all interfaces, so use localhost for display)
     let display_url = if addr.ip().is_unspecified() {
@@ -2181,7 +2188,7 @@ pub(crate) async fn start_server_with_headers(
     // connections, bounded by the request timeout; connections still open at
     // the deadline are spawned tasks that the caller cancels by shutting the
     // runtime down (see `run_async_http_server`).
-    serve_connections(listener, app, config.request_timeout_secs, None).await
+    serve_connections(listener, app, config.request_timeout_secs, shutdown).await
 }
 
 /// The router with every middleware layer, shared by the real server and tests.
@@ -2300,7 +2307,13 @@ pub async fn serve_on_listener(
         is_production,
         Default::default(),
     );
-    serve_connections(listener, app, config.request_timeout_secs, None).await
+    serve_connections(
+        listener,
+        app,
+        config.request_timeout_secs,
+        Shutdown::live()?,
+    )
+    .await
 }
 
 /// HTTP/2 concurrent streams allowed per connection.
@@ -2312,7 +2325,7 @@ async fn serve_connections(
     listener: tokio::net::TcpListener,
     app: Router,
     request_timeout_secs: u64,
-    test: Option<TestShutdown>,
+    shutdown: Shutdown,
 ) -> Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
@@ -2323,8 +2336,8 @@ async fn serve_connections(
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .max_send_buf_size(H2_MAX_SEND_BUF);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let upgrades_enabled = test.is_none();
-    let signal = shutdown_signal(test);
+    let upgrades_enabled = matches!(shutdown, Shutdown::Live { .. });
+    let signal = shutdown.wait();
     tokio::pin!(signal);
     loop {
         let (stream, remote) = tokio::select! {
@@ -2356,6 +2369,21 @@ async fn serve_connections(
         });
     }
     drop(listener);
+    if let Some(limit) = drain_connections(graceful, upgrades_enabled, request_timeout_secs).await {
+        eprintln!(
+            "[WARN] shutdown drain exceeded {}s; closing remaining connections",
+            limit.as_secs()
+        );
+    }
+    Ok(())
+}
+
+/// Return the configured limit if its timer wins the shutdown race.
+async fn drain_connections(
+    graceful: hyper_util::server::graceful::GracefulShutdown,
+    upgrades_enabled: bool,
+    request_timeout_secs: u64,
+) -> Option<Duration> {
     let drain = shutdown_drain_limit(request_timeout_secs);
     // Upgraded sockets leave Hyper's connection tracking, so also wait for
     // their owners to send close frames (shutdown already signalled them).
@@ -2366,15 +2394,9 @@ async fn serve_connections(
         }
     };
     tokio::select! {
-        _ = drained => {}
-        _ = tokio::time::sleep(drain) => {
-            eprintln!(
-                "[WARN] shutdown drain exceeded {}s; closing remaining connections",
-                drain.as_secs()
-            );
-        }
+        _ = drained => None,
+        _ = tokio::time::sleep(drain) => Some(drain),
     }
-    Ok(())
 }
 
 /// Maximum time graceful shutdown waits for in-flight connections.
@@ -2382,50 +2404,55 @@ fn shutdown_drain_limit(request_timeout_secs: u64) -> Duration {
     Duration::from_secs(request_timeout_secs.max(1))
 }
 
-/// Signal handler for graceful shutdown
-async fn shutdown_signal(test: Option<TestShutdown>) {
-    // Test listeners must not install process-wide signal handlers or tear
-    // down runtimes owned by the embedding process.
-    match test {
-        Some(TestShutdown::Client(mut done)) => {
-            let _ = done.changed().await;
-            return;
-        }
-        Some(TestShutdown::Flag(flag)) => {
-            // Existing Rust embedders signal with an AtomicBool, not a waker.
-            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+enum Shutdown {
+    Test(TestShutdown),
+    Live {
+        #[cfg(unix)]
+        terminate: tokio::signal::unix::Signal,
+    },
+}
+
+impl Shutdown {
+    fn live() -> Result<Self> {
+        Ok(Self::Live {
+            #[cfg(unix)]
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|error| {
+                    IntentError::runtime_error(format!("Failed to listen for SIGTERM: {error}"))
+                })?,
+        })
+    }
+
+    async fn wait(self) {
+        // Test listeners must not install process-wide signal handlers or tear
+        // down runtimes owned by the embedding process.
+        match self {
+            Self::Test(TestShutdown::Client(mut done)) => {
+                let _ = done.changed().await;
             }
-            return;
+            Self::Test(TestShutdown::Flag(flag)) => {
+                // Existing Rust embedders signal with an AtomicBool, not a waker.
+                while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            Self::Live {
+                #[cfg(unix)]
+                mut terminate,
+            } => {
+                #[cfg(unix)]
+                let terminate = terminate.recv();
+                #[cfg(not(unix))]
+                let terminate = std::future::pending::<()>();
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => result.expect("Failed to install Ctrl+C handler"),
+                    _ = terminate => {},
+                }
+                println!("\n🛑 Shutdown signal received, stopping server...");
+                crate::stdlib::shutdown_runtimes();
+            }
         }
-        None => {}
     }
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("Failed to install signal handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
-
-    println!("\n🛑 Shutdown signal received, stopping server...");
-
-    // Shutdown concurrency runtime — cancel all tasks and schedules (rule 28)
-    crate::stdlib::shutdown_runtimes();
 }
 
 // === Helper functions for creating NTNT response Values ===
@@ -2485,6 +2512,63 @@ mod send_file_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drain_bounds_an_unread_http1_response() {
+        use crate::system_fixture::HANG_GUARD;
+        use futures_util::FutureExt;
+        use hyper_util::rt::TokioIo;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // The response cannot fit in the transport. No OS send buffer or
+        // handler deadline can determine whether the writer is still active.
+        for (seconds, limit, resume) in [(0, 1, false), (1, 1, false), (3, 3, false), (3, 3, true)]
+        {
+            let (mut peer, stream) = tokio::io::duplex(256);
+            let service = hyper::service::service_fn(|_| async {
+                Ok::<_, std::convert::Infallible>(Response::new(Body::from(vec![b'x'; 4096])))
+            });
+            let connection = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service);
+            let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+            let writer = tokio::spawn(graceful.watch(connection));
+            peer.write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut first = [0; 64];
+            tokio::time::timeout(HANG_GUARD, peer.read_exact(&mut first))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(first.starts_with(b"HTTP/1.1 200"));
+
+            let limit = Duration::from_secs(limit);
+            let mut drain = Box::pin(drain_connections(graceful, false, seconds));
+            assert!(drain.as_mut().now_or_never().is_none());
+            let tick = Duration::from_millis(1);
+            tokio::time::advance(limit - tick).await;
+            assert!(drain.as_mut().now_or_never().is_none(), "early shutdown");
+            if resume {
+                let mut bytes = first.to_vec();
+                tokio::time::timeout(HANG_GUARD, peer.read_to_end(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(bytes.ends_with(&[b'x'; 4096]));
+                writer.await.unwrap().unwrap();
+                assert_eq!(drain.now_or_never(), Some(None));
+            } else {
+                tokio::time::advance(tick).await;
+                assert_eq!(drain.now_or_never(), Some(Some(limit)));
+                assert!(
+                    !writer.is_finished(),
+                    "the client never drained the response"
+                );
+                writer.abort();
+                assert!(writer.await.unwrap_err().is_cancelled());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_bridge_request_preserves_socket_peer_separately_from_forwarded_ip() {

@@ -136,19 +136,6 @@ tests/host_ca_trust_tests.rs::TlsFixture::new | sleep Duration :: from_millis (2
 tests/host_policy_tests.rs::HttpFixture::new | sleep Duration :: from_millis (2)
 tests/host_policy_tests.rs::run_cli | sleep Duration :: from_millis (10)
 tests/http_body_limit_tests.rs::wait_until | sleep std :: time :: Duration :: from_millis (5)
-tests/http_listen_options_tests.rs::async_sigterm_drain_is_bounded_by_request_timeout_when_client_stops_reading | elapsed assertion elapsed < Duration :: from_secs (8)
-tests/http_listen_options_tests.rs::async_sigterm_drain_is_bounded_by_request_timeout_when_client_stops_reading | set_read_timeout 3s
-tests/http_listen_options_tests.rs::async_sigterm_drain_is_bounded_by_request_timeout_when_client_stops_reading | set_write_timeout 3s
-tests/http_listen_options_tests.rs::async_sigterm_drain_is_bounded_by_request_timeout_when_client_stops_reading | sleep Duration :: from_millis (300)
-tests/http_listen_options_tests.rs::native_http_json_cas_and_no_send_email_capture | connect_timeout 2s
-tests/http_listen_options_tests.rs::native_http_json_cas_and_no_send_email_capture | set_read_timeout 3s
-tests/http_listen_options_tests.rs::native_http_json_cas_and_no_send_email_capture | set_write_timeout 3s
-tests/http_listen_options_tests.rs::readiness_once_across_hot_reload_and_port_override | deadline 3s
-tests/http_listen_options_tests.rs::readiness_once_across_hot_reload_and_port_override | sleep Duration :: from_millis (1100)
-tests/http_listen_options_tests.rs::readiness_once_across_hot_reload_and_port_override | sleep Duration :: from_millis (20)
-tests/http_listen_options_tests.rs::request | connect_timeout 2s
-tests/http_listen_options_tests.rs::request | set_read_timeout 3s
-tests/http_listen_options_tests.rs::request | set_write_timeout 3s
 tests/integer_division_tests.rs::assert_server_survives_integer_division_errors | timeout 3s
 tests/intent_studio_tests.rs::test_async_server_respects_listen_port_env_var | sleep Duration :: from_secs (2)
 tests/intent_studio_tests.rs::test_intent_studio_custom_ports | sleep Duration :: from_secs (2)
