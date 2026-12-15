@@ -3349,7 +3349,7 @@ mod tests {
         }
     }
 
-    fn read_fixture_request(stream: &mut impl Read) -> String {
+    pub(super) fn read_fixture_request(stream: &mut impl Read) -> String {
         let mut bytes = Vec::new();
         let mut buffer = [0; 4096];
         loop {
@@ -3409,7 +3409,7 @@ mod tests {
         }
     }
 
-    fn serve_connections(
+    pub(super) fn serve_connections(
         listener: TcpListener,
         mut done: tokio::sync::oneshot::Receiver<()>,
         mut serve: impl FnMut(TcpStream),
