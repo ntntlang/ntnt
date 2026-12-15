@@ -16,6 +16,8 @@ Under payload pressure, a publisher could disconnect an SSE subscriber that had 
 
 If Ctrl-C arrived just as `std/process` started a child, `ntnt run` could exit before it knew to stop that child. Shutdown now waits for in-flight launches to register or fail before it collects the children to stop. New launches are refused once shutdown begins.
 
+On macOS, a child can exit between the last status check and the signal. If macOS reports a permission error, `std/process` now checks that the child has exited and no live group members remain before treating the signal as unnecessary. Shutdown still collects the exit status.
+
 ## Run HTTP Intent checks in parallel
 
 Use `ntnt intent check server.intent --port 0` to let each app bind its own loopback port. The runner gets the port directly from the listening app, so parallel checks need no reserved port or fixed startup delay. Apps that explicitly request a non-loopback host cannot use this mode. The default remains 18081. Native-only checks and isolated journeys are unchanged.
