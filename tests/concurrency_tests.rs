@@ -399,45 +399,56 @@ let task = spawn(fn(x = 10) { x + 1 })
 // Try-await tests
 // =============================================================================
 
+// Each bounded CLI child owns just one task. Its first retained result is
+// durable evidence of publication, unlike a signal sent before the worker
+// returns. Reading task_stats neither peeks at nor consumes that result.
+fn check_try_await(steps: &str) {
+    let (stdout, stderr, code) = run_ntnt_code_with_env(
+        &format!(
+            r#"
+import {{ spawn, try_await, await_task, task_stats, channel, send, recv }} from "std/concurrent"
+fn wait_for_publication() {{
+    while task_stats().retained_results == 0 {{}}
+}}
+{steps}
+print("checked")
+"#
+        ),
+        // Pin the default history retention; a local override can disable it.
+        &[("NTNT_TASK_REMOVAL_TTL", "86400")],
+    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout.trim(), "checked", "stderr={stderr}");
+}
+
 #[test]
 fn test_try_await_pending() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+    check_try_await(
         r#"
-import { spawn, try_await, sleep_ms } from "std/concurrent"
-
-let task = spawn(fn() {
-    sleep_ms(5000)
-    42
-})
-let status = try_await(task)
-print(status["status"])
+let [tx, rx] = channel()
+let task = spawn(fn() { recv(rx) })
+// Peek immediately, even if the worker hasn't started yet. Only the caller
+// can supply the result, so a blocking peek cannot pass.
+let pending = try_await(task)
+assert(pending.status == "running")
+assert(is_none(pending.result))
+assert(send(tx, 42))
+assert(await_task(task) == Ok(42))
 "#,
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.trim().contains("running"),
-        "Should be running, got: {}",
-        stdout
     );
 }
 
 #[test]
 fn test_try_await_completed() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+    check_try_await(
         r#"
-import { spawn, try_await, sleep_ms } from "std/concurrent"
-
 let task = spawn(fn() { 42 })
-sleep_ms(200)
-let status = try_await(task)
-print(status["status"])
+wait_for_publication()
+let completed = try_await(task)
+assert(completed.status == "completed")
+assert(completed.result == Ok(42))
+assert(await_task(task) == Ok(42))
 "#,
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.trim().contains("completed"),
-        "Should be completed, got: {}",
-        stdout
     );
 }
 
@@ -1078,70 +1089,60 @@ print("threads: " + str(count))
 // Phase 1 hardening tests: try_await consumed/expired, handle types, select
 // =============================================================================
 
-// --- try_await returns "consumed" after await_task ---
-
 #[test]
 fn test_try_await_consumed_after_await() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+    check_try_await(
         r#"
-import { spawn, await_task, try_await, sleep_ms } from "std/concurrent"
-
 let task = spawn(fn() { 42 })
-let result = await_task(task)
-sleep_ms(50)
-let status = try_await(task)
-print("status: " + status["status"])
+assert(await_task(task) == Ok(42))
+let consumed = try_await(task)
+assert(consumed.status == "consumed")
+assert(is_none(consumed.result))
 "#,
-    );
-    assert_eq!(code, 0, "stderr: {}", _stderr);
-    assert!(
-        stdout.trim().contains("status: consumed"),
-        "try_await after await_task should return consumed, got: {}",
-        stdout
     );
 }
 
-// --- try_await returns proper status for running/completed/failed ---
-
 #[test]
 fn test_try_await_running_status() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+    check_try_await(
         r#"
-import { spawn, try_await, sleep_ms } from "std/concurrent"
-
+let [ready_tx, ready_rx] = channel()
+let [release_tx, release_rx] = channel()
 let task = spawn(fn() {
-    sleep_ms(500)
-    42
+    assert(send(ready_tx, true))
+    recv(release_rx)
 })
-let status = try_await(task)
-print("status: " + status["status"])
+assert(recv(ready_rx))
+let running = try_await(task)
+assert(running.status == "running")
+assert(is_none(running.result))
+assert(send(release_tx, 42))
+wait_for_publication()
+let completed = try_await(task)
+assert(completed.status == "completed")
+assert(completed.result == Ok(42))
+assert(await_task(task) == Ok(42))
 "#,
-    );
-    assert_eq!(code, 0, "stderr: {}", _stderr);
-    assert!(
-        stdout.trim().contains("status: running"),
-        "try_await on running task should return running, got: {}",
-        stdout
     );
 }
 
 #[test]
 fn test_try_await_completed_status() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+    check_try_await(
         r#"
-import { spawn, try_await, sleep_ms } from "std/concurrent"
-
-let task = spawn(fn() { 42 })
-sleep_ms(200)
-let status = try_await(task)
-print("status: " + status["status"])
+let task = spawn(fn() { "ready" })
+wait_for_publication()
+// Neither observation should consume the result. Only await_task does.
+for i in 0..2 {
+    let peek = try_await(task)
+    assert(peek.status == "completed")
+    assert(peek.result == Ok("ready"))
+}
+assert(await_task(task) == Ok("ready"))
+let consumed = try_await(task)
+assert(consumed.status == "consumed")
+assert(is_none(consumed.result))
 "#,
-    );
-    assert_eq!(code, 0, "stderr: {}", _stderr);
-    assert!(
-        stdout.trim().contains("status: completed"),
-        "try_await on completed task should return completed, got: {}",
-        stdout
     );
 }
 
