@@ -1,0 +1,29 @@
+// Run with: ./target/dev-release/ntnt run examples/perf/array_append_cli.tnt
+// Compare scaling, not absolute times. Construct the 45-field payload once.
+import { push } from "std/collections"
+import { monotonic_now } from "std/time"
+
+let mut event = map {}
+for i in 0..45 { event["field#{i}"] = "event value #{i}" }
+
+for n in [100, 200, 400] {
+    let mut direct = []
+    let mut conditional = []
+    let mut added = []
+    let start = monotonic_now()
+    for i in 0..n { direct = push(direct, event) }
+    let pushed = monotonic_now()
+    for i in 0..n {
+        if i >= 0 { conditional = push(conditional, event) }
+    }
+    let filtered = monotonic_now()
+    for i in 0..n {
+        if i >= 0 { added = added + [event] }
+    }
+    let finished = monotonic_now()
+    for rows in [direct, conditional, added] {
+        assert(len(rows) == n)
+        assert(rows[-1]["field44"] == "event value 44")
+    }
+    print("n=#{n} push_ms=#{pushed - start} if_push_ms=#{filtered - pushed} if_add_ms=#{finished - filtered}")
+}

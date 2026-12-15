@@ -32,6 +32,225 @@ rows
 }
 
 #[test]
+fn push_appends_to_the_same_binding_without_copying_the_prefix() {
+    for import in ["", r#"import { push } from "std/collections""#] {
+        let mut interpreter = Interpreter::new();
+        let result = run(
+            &mut interpreter,
+            &format!(
+                r#"
+{import}
+let mut rows = [42]
+let snapshot = rows
+for i in 0..512 {{ rows = push(rows, i) }}
+let result = [len(snapshot), snapshot[0], len(rows), rows[1], rows[-1]]
+result
+"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(result.to_string(), "[1, 42, 513, 0, 511]");
+        assert_eq!(interpreter.fast_path_hits.array_append, 512, "{import}");
+    }
+}
+
+#[test]
+fn push_preserves_shadowing_and_observable_evaluation_order() {
+    let mut interpreter = Interpreter::new();
+    let result = run(
+        &mut interpreter,
+        r#"
+let mut rows = [1]
+fn reset() { rows = [9]; return 2 }
+for i in 0..1 { rows = push(rows, reset()) }
+let saved = (rows = push(rows, 3))
+fn push(a, b) { return [b, a[0]] }
+for i in 0..1 { rows = push(rows, 4) }
+let result = [saved, rows]
+result
+"#,
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "[[1, 2, 3], [4, 1]]");
+    assert_eq!(interpreter.fast_path_hits.array_append, 0);
+}
+
+#[test]
+fn push_error_leaves_the_prior_array_untouched() {
+    let mut interpreter = Interpreter::new();
+    let result = run(
+        &mut interpreter,
+        "let mut a = [5]\nfor i in 0..1 { a = push(a, 1 / i) }",
+    );
+    assert!(matches!(result, Err(IntentError::DivisionByZero { .. })));
+    assert_eq!(
+        interpreter
+            .environment
+            .borrow()
+            .get("a")
+            .unwrap()
+            .to_string(),
+        "[5]"
+    );
+    assert_eq!(interpreter.fast_path_hits.array_append, 0);
+}
+
+#[test]
+fn discarded_if_branches_append_and_preserve_control_flow() {
+    let mut interpreter = Interpreter::new();
+    let result = run(
+        &mut interpreter,
+        r#"
+fn build() {
+    let mut rows = []
+    for i in 0..8 {
+        if i == 0 { continue }
+        if i == 4 { break }
+        if i == 1 {
+            rows = push(rows, i)
+        } else {
+            if i == 2 { rows = rows + [i] } else { rows = push(rows, i) }
+        }
+    }
+    while true { if true { return rows } }
+}
+build()
+"#,
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "[1, 2, 3]");
+    assert_eq!(interpreter.fast_path_hits.array_append, 3);
+}
+
+#[test]
+fn a_returned_if_keeps_its_assignment_values() {
+    let mut interpreter = Interpreter::new();
+    let result = run(
+        &mut interpreter,
+        r#"
+fn build(flag) {
+    let mut rows = [1]
+    if flag { rows = push(rows, 2) } else { rows = rows + [3] }
+}
+let result = [build(true), build(false)]
+result
+"#,
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "[[1, 2], [1, 3]]");
+    assert_eq!(interpreter.fast_path_hits.array_append, 0);
+}
+
+#[test]
+fn append_does_not_reorder_implicit_invariant_calls() {
+    let mut interpreter = Interpreter::new();
+    let result = run(
+        &mut interpreter,
+        r#"
+let mut rows = [1]
+fn reset() { rows = [9]; return true }
+struct Point { value: Int }
+impl Point { invariant reset() }
+for i in 0..1 { rows = push(rows, Point { value: 5 }) }
+for i in 0..1 { if true { rows = rows + [Point { value: 6 }] } }
+let result = [rows[0], rows[1].value, rows[2].value]
+result
+"#,
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "[1, 5, 6]");
+    assert_eq!(interpreter.fast_path_hits.array_append, 0);
+}
+
+#[test]
+fn push_uses_ordinary_dispatch_for_other_bindings_and_packed_bytes() {
+    let mut interp = Interpreter::new();
+    interp.define_variable("bytes".into(), Value::byte_array(vec![1]));
+    let result = run(
+        &mut interp,
+        "let mut a = bytes\nfor i in 0..1 { a = push(a, 2) }\na",
+    )
+    .unwrap();
+    assert_eq!(result.as_packed_bytes(), Some(&[1, 2][..]));
+    assert_eq!(
+        interp
+            .environment
+            .borrow()
+            .get("bytes")
+            .unwrap()
+            .as_packed_bytes(),
+        Some(&[1][..])
+    );
+    let result = run(
+        &mut interp,
+        "let mut dst = []\nlet src = [7]\nfor i in 0..1 { dst = push(src, 8) }\ndst",
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "[7, 8]");
+    let err = run(
+        &mut interp,
+        "let mut n = 4\nfor i in 0..1 { n = push(n, 5) }",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("push() requires an array"));
+    interp.define_variable(
+        "push".into(),
+        Value::NativeFunction {
+            name: "push".into(),
+            arity: 2,
+            max_arity: 2,
+            requires: None,
+            func: |_| Ok(Value::Int(7)),
+        },
+    );
+    let result = run(&mut interp, "for i in 0..1 { dst = push(dst, 9) }\ndst").unwrap();
+    assert!(matches!(result, Value::Int(7)));
+    assert_eq!(interp.fast_path_hits.array_append, 0);
+}
+
+#[test]
+fn discarded_branches_keep_binary_secret_checks_distinct_from_push() {
+    for (prepare, statement) in [
+        ("", "rows = rows + [hidden]"),
+        ("rows = push(rows, hidden)", "rows = rows + [7]"),
+        ("rows[0] = hidden", "rows = rows + [7]"),
+        ("", "text = text + hidden"),
+    ] {
+        let mut interp = Interpreter::new();
+        interp.define_variable(
+            "hidden".into(),
+            Value::some(Value::Secret(
+                SecretValue::new("SYNTHETIC", "fixture").unwrap(),
+            )),
+        );
+        run(
+            &mut interp,
+            &format!(
+                r#"
+let mut rows = []
+let mut text = ""
+for i in 0..1 {{ rows = rows + [i]; {prepare} }}
+"#
+            ),
+        )
+        .unwrap();
+        let before = interp.environment.borrow().get("rows").unwrap();
+        let error = run(
+            &mut interp,
+            &format!("for i in 0..1 {{ if true {{ {statement} }} }}"),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Secret values cannot be used with binary operators"));
+        assert_eq!(
+            interp.environment.borrow().get("rows").unwrap().to_string(),
+            before.to_string()
+        );
+    }
+}
+
+#[test]
 fn string_concat_dispatch_runs_on_parsed_loops_and_chains() {
     let mut interpreter = Interpreter::new();
     let result = run(

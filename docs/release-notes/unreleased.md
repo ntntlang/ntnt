@@ -1,5 +1,13 @@
 # Unreleased
 
+## Building arrays in loops
+
+In a loop, `rows = push(rows, item)` can now append to a dense array without copying every earlier row. This works with the built-in `push` and simple items such as loop variables. Packed byte arrays still use ordinary `push`, which can copy the bytes. Earlier snapshots of `rows` keep their original contents.
+
+Both `push` and `rows = rows + [item]` can take the fast path inside `if` and `else` when the loop discards the `if` result. If a function returns the branch value, the assignment still produces the full array.
+
+`push(rows, make_row(record))` reads `rows` before calling `make_row`. If that call can change `rows`, keep it inline. Otherwise, you can compute `let item = make_row(record)` first, then use `rows = push(rows, item)`.
+
 ## Stopping a newly started HTTP server
 
 On Unix, a supervisor could send SIGTERM as soon as it received `NTNT_READY` and stop the process before `on_shutdown` handlers ran. The HTTP server now listens for SIGTERM before it reports readiness, so an immediate stop follows the normal graceful shutdown path.
