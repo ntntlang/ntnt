@@ -1,11 +1,19 @@
 //! Real worker processes, isolated queues and directories; no process-global env mutation.
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+#[cfg(unix)]
+#[path = "support/control_backlog.rs"]
+mod control_backlog;
+
 #[cfg(unix)]
 mod unix {
+    use super::bounded_output::{BoundedOutput, DEADLINE as HANG_GUARD};
+    use super::control_backlog;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     const SOURCE: &str = "import { configure_queue } from \"std/jobs\"\nconfigure_queue(map { \"store\": \"sqlite::memory:\" })\njob Example on test { perform() { print(\"unused\") } }\n";
     fn command(dir: &Path) -> Command {
@@ -17,34 +25,6 @@ mod unix {
             .env_remove("NTNT_STRICT")
             .env("NTNT_ENV", "production");
         c
-    }
-    trait BoundedOutput {
-        fn bounded_output(&mut self) -> std::process::Output;
-    }
-    impl BoundedOutput for Command {
-        fn bounded_output(&mut self) -> std::process::Output {
-            let out = tempfile::tempfile().unwrap();
-            let err = tempfile::tempfile().unwrap();
-            let mut child = Worker(
-                self.stdout(out.try_clone().unwrap())
-                    .stderr(err.try_clone().unwrap())
-                    .spawn()
-                    .unwrap(),
-            );
-            wait_for(|| child.0.try_wait().unwrap().is_some());
-            use std::io::{Read, Seek};
-            let read = |mut file: fs::File| {
-                file.rewind().unwrap();
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).unwrap();
-                bytes
-            };
-            std::process::Output {
-                status: child.0.wait().unwrap(),
-                stdout: read(out),
-                stderr: read(err),
-            }
-        }
     }
     struct Worker(Child);
     impl Drop for Worker {
@@ -65,18 +45,26 @@ mod unix {
                     .unwrap(),
             )
         }
-        fn stop(&mut self) {
-            unsafe {
-                libc::kill(self.0.id() as i32, libc::SIGINT);
-            }
+        fn stop(&mut self) -> std::process::ExitStatus {
+            assert!(
+                self.0.try_wait().unwrap().is_none(),
+                "worker exited before SIGINT"
+            );
+            // This child is still unreaped, so its PID cannot have been reused.
+            assert_eq!(
+                unsafe { libc::kill(self.0.id().try_into().unwrap(), libc::SIGINT) },
+                0
+            );
             wait_for(|| self.0.try_wait().unwrap().is_some());
+            self.0.wait().unwrap()
         }
     }
+    #[track_caller]
     fn wait_for(mut predicate: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + HANG_GUARD;
         while !predicate() {
-            assert!(Instant::now() < deadline, "timed out");
-            std::thread::sleep(Duration::from_millis(30));
+            assert!(Instant::now() < deadline, "worker fixture stalled");
+            std::thread::yield_now();
         }
     }
     fn project() -> tempfile::TempDir {
@@ -165,7 +153,15 @@ mod unix {
                 })
                 .count()
         };
-        wait_for(|| sockets() == 3);
+        // A new slot can be visible before chmod, and a crashed worker leaves
+        // its old slot behind. Only responses from all three prove readiness.
+        let ready = || {
+            let out = command(d.path())
+                .args(["workers", "status"])
+                .args(args)
+                .bounded_output();
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Process 3 of 3")
+        };
         let output = |cmd: &[&str]| {
             let out = command(d.path())
                 .args(["workers"])
@@ -179,7 +175,7 @@ mod unix {
             );
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        wait_for(|| output(&["status"]).contains("Process 3 of 3"));
+        wait_for(ready);
         let scaled = output(&["scale", "normal", "3"]);
         assert!(scaled.contains("in each of 3 processes"), "{scaled}");
         // Per-process semantics: every process now runs 3 normal workers.
@@ -198,7 +194,7 @@ mod unix {
         b.0.wait().unwrap();
         assert!(output(&["status"]).contains("Process 2 of 2"));
         let mut d2 = Worker::start(d.path(), &args);
-        wait_for(|| output(&["status"]).contains("Process 3 of 3"));
+        wait_for(ready);
         assert_eq!(sockets(), 3);
         for w in [&mut a, &mut c, &mut d2] {
             w.stop();
@@ -227,11 +223,21 @@ mod unix {
         let mut a = Worker::start(d.path(), &args);
         let mut b = Worker::start(d.path(), &args);
         wait_for(|| a.0.try_wait().unwrap().is_some() || b.0.try_wait().unwrap().is_some());
-        assert_ne!(
-            a.0.try_wait().unwrap().is_some(),
-            b.0.try_wait().unwrap().is_some()
-        );
-        assert!(status(d.path(), &args));
+        // Losing the sidecar lock can happen before the winner even binds.
+        let (winner, loser) = if a.0.try_wait().unwrap().is_some() {
+            (&mut b, &mut a)
+        } else {
+            (&mut a, &mut b)
+        };
+        assert!(!loser.0.wait().unwrap().success());
+        wait_for(|| {
+            assert!(
+                winner.0.try_wait().unwrap().is_none(),
+                "both workers exited"
+            );
+            status(d.path(), &args)
+        });
+        assert!(winner.stop().success());
     }
 
     #[test]
@@ -329,7 +335,7 @@ mod unix {
                 .spawn()
                 .unwrap(),
         );
-        wait_for(|| d.path().join("chosen.sock").exists());
+        wait_for(|| status(d.path(), &["--control-socket", "chosen.sock"]));
         let result = command(elsewhere.path())
             .args([
                 "workers",
@@ -434,31 +440,46 @@ mod unix {
     }
 
     #[test]
-    fn trickling_client_does_not_delay_shutdown() {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
+    fn worker_shuts_down_with_an_open_control_client() {
+        use std::io::{ErrorKind, Read};
         let d = project();
         let path = d.path().join("slow.sock");
         let args = ["--control-socket", path.to_str().unwrap()];
         let mut worker = Worker::start(d.path(), &args);
         wait_for(|| status(d.path(), &args));
-        let mut stream = UnixStream::connect(&path).unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        stream.write_all(b"{").unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        let start = Instant::now();
-        worker.stop();
-        assert!(start.elapsed() < Duration::from_secs(3));
+        // The unit test gates cancellation inside the partial read. Here the
+        // worker can stop either before or after accepting the connection.
+        let mut stream = ntnt::control_socket::connect_client(&path, HANG_GUARD).unwrap();
+        assert!(worker.stop().success());
         assert!(!path.exists());
+        stream.set_nonblocking(true).unwrap();
+        wait_for(|| match stream.read(&mut [0]) {
+            Ok(0) => true,
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => true,
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => false,
+            other => panic!("unexpected reply to an idle client: {other:?}"),
+        });
     }
     #[test]
     fn embedded_async_options_override_env_and_fail_before_work() {
         let d = project();
         let elsewhere = project();
         let source = d.path().join("worker.tnt");
-        fs::write(&source, format!("{SOURCE}\nimport {{ work_async }} from \"std/jobs\"\nimport {{ sleep_ms }} from \"std/concurrent\"\nlet handles = work_async(map {{ \"control_socket\": \"async.sock\", \"concurrency\": 1 }})\nif typeof(handles) == \"Array\" {{ sleep_ms(60000) }}\n")).unwrap();
+        fs::write(
+            &source,
+            format!(
+                r#"{SOURCE}
+import {{ work_async }} from "std/jobs"
+import {{ exists }} from "std/fs"
+import {{ sleep_ms }} from "std/concurrent"
+let handles = work_async(map {{ "control_socket": "async.sock", "concurrency": 1 }})
+if typeof(handles) == "Array" {{
+    while !exists("release-host") {{ sleep_ms(10) }}
+}}
+"#
+            ),
+        )
+        .unwrap();
         let mut worker = Worker(
             command(elsewhere.path())
                 .args(["run", source.to_str().unwrap()])
@@ -540,7 +561,7 @@ while !exists("cancel-now") { sleep_ms(10) }
 cancel_task(handle)
 let result = try_await(handle)
 write_file("cancelled.txt", "done")
-sleep_ms(60000)
+while !exists("release-host") { sleep_ms(10) }
 "#,
         )
         .unwrap();
@@ -651,121 +672,45 @@ sleep_ms(60000)
     }
 
     #[test]
-    fn client_waits_for_live_listener_backlog_to_clear() {
-        use std::io::{Read, Write};
+    fn status_reaches_the_new_owner_after_a_full_listener_closes() {
         let d = project();
         let path = d.path().join("busy.sock");
-        let listener =
-            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-        let address = socket2::SockAddr::unix(&path).unwrap();
-        listener.bind(&address).unwrap();
-        listener.listen(1).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let mut pending = Vec::new();
-        let mut saturated = false;
-        for _ in 0..16 {
-            let stream =
-                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-            if stream
-                .connect_timeout(&address, Duration::from_millis(100))
-                .is_err()
-                || stream.peer_addr().is_err()
-            {
-                saturated = true;
-                break;
-            }
-            pending.push(stream);
-        }
-        assert!(
-            saturated && !pending.is_empty(),
-            "fixture must fill the real listen backlog"
-        );
-        listener.set_nonblocking(true).unwrap();
-        let listener: std::os::unix::net::UnixListener = listener.into();
-        let server = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(250));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            // Keep every accepted connection open and serve whichever one
-            // sends a request. The backlog fixtures never write, so this does
-            // not depend on accept order (closing the first N accepted
-            // connections could close the real client on macOS).
-            let mut accepted: Vec<std::os::unix::net::UnixStream> = Vec::new();
-            while Instant::now() < deadline {
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            stream.set_nonblocking(true).unwrap();
-                            accepted.push(stream);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => panic!("accept failed: {e}"),
-                    }
-                }
-                let mut request = [0; 256];
-                let mut index = 0;
-                while index < accepted.len() {
-                    match accepted[index].read(&mut request) {
-                        Ok(n) if n > 0 => {
-                            let mut stream = accepted.swap_remove(index);
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_write_timeout(Some(Duration::from_secs(1)))
-                                .unwrap();
-                            return stream.write_all(b"{\"bands\":[]}\n").is_ok();
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => index += 1,
-                        // Peer closed without a request.
-                        _ => {
-                            accepted.swap_remove(index);
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            false
-        });
+        let (listener, pending) = control_backlog::fill(&path);
+        drop(listener);
+        drop(pending);
+        assert!(path.exists(), "stale socket must still be present");
+
+        // The unit test controls the exact retry. Let an actual worker serve
+        // the CLI so the test thread never has to beat its response timeout.
+        let args = ["--control-socket", path.to_str().unwrap()];
+        let mut worker = Worker::start(d.path(), &args);
+        wait_for(|| status(d.path(), &args));
         let result = command(d.path())
-            .args([
-                "workers",
-                "status",
-                "--control-socket",
-                path.to_str().unwrap(),
-            ])
+            .args(["workers", "status"])
+            .args(args)
             .bounded_output();
-        let served = server.join().unwrap();
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(served, "client must receive the actual fixture response");
+        let table = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            table
+                .lines()
+                .any(|line| line.split_whitespace().take(2).eq(["normal", "2"])),
+            "{table}"
+        );
+        assert!(worker.stop().success());
+        assert!(!path.exists());
     }
 
     #[test]
     fn ambiguous_full_backlog_cannot_be_stolen() {
         let d = project();
         let path = d.path().join("backlog.sock");
-        let listener =
-            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-        listener
-            .bind(&socket2::SockAddr::unix(&path).unwrap())
-            .unwrap();
-        listener.listen(0).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_listener, _pending) = control_backlog::fill(&path);
         let inode = fs::metadata(&path).unwrap().ino();
-        let mut pending = Vec::new();
-        for _ in 0..16 {
-            let stream =
-                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-            stream.set_nonblocking(true).unwrap();
-            if stream
-                .connect(&socket2::SockAddr::unix(&path).unwrap())
-                .is_err()
-            {
-                break;
-            }
-            pending.push(stream);
-        }
         let mut worker = Worker::start(d.path(), &["--control-socket", path.to_str().unwrap()]);
         wait_for(|| worker.0.try_wait().unwrap().is_some());
         assert!(!worker.0.wait().unwrap().success());
@@ -776,6 +721,7 @@ sleep_ms(60000)
 #[cfg(windows)]
 #[test]
 fn windows_control_is_explicitly_unsupported() {
+    use bounded_output::BoundedOutput;
     use ntnt::control_socket::{resolve, start_control_socket, ControlOptions};
     let d = tempfile::tempdir().unwrap();
     let explicit = ControlOptions {
@@ -789,8 +735,7 @@ fn windows_control_is_explicitly_unsupported() {
     assert!(start_control_socket(&explicit).is_err());
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
         .args(["workers", "status"])
-        .output()
-        .unwrap();
+        .bounded_output();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported on Windows"));
 }

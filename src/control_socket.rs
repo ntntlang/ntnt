@@ -256,6 +256,27 @@ fn probe_live_endpoint(path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn socket_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Ok(now) = ownership_tests::CLOCK.try_with(ownership_tests::Clock::now) {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
+#[cfg(unix)]
+fn socket_wait(delay: std::time::Duration) {
+    #[cfg(test)]
+    if ownership_tests::CLOCK
+        .try_with(|clock| clock.wait(delay))
+        .is_ok()
+    {
+        return;
+    }
+    std::thread::sleep(delay);
+}
+
 /// Connect within one deadline, including temporary listen-backlog saturation.
 /// No request bytes are sent until an actual connection has been established.
 #[cfg(unix)]
@@ -264,8 +285,8 @@ pub fn connect_client(
     timeout: std::time::Duration,
 ) -> std::io::Result<std::os::unix::net::UnixStream> {
     use std::io::ErrorKind;
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now()
+    use std::time::Duration;
+    let deadline = socket_now()
         .checked_add(timeout)
         .ok_or_else(|| invalid("invalid connect timeout"))?;
     let address = socket2::SockAddr::unix(path)?;
@@ -296,7 +317,7 @@ pub fn connect_client(
                 // Close it and retry, without ever replaying a command. On macOS,
                 // retry ECONNREFUSED only when the independent probe proves live.
                 drop(socket);
-                std::thread::sleep(connect_remaining(deadline)?.min(Duration::from_millis(10)));
+                socket_wait(connect_remaining(deadline)?.min(Duration::from_millis(10)));
             }
             Err(e) => return Err(e),
         }
@@ -306,7 +327,7 @@ pub fn connect_client(
 #[cfg(unix)]
 fn connect_remaining(deadline: std::time::Instant) -> std::io::Result<std::time::Duration> {
     deadline
-        .checked_duration_since(std::time::Instant::now())
+        .checked_duration_since(socket_now())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| {
             std::io::Error::new(
@@ -620,15 +641,15 @@ fn run_accept_loop(
 #[cfg(unix)]
 fn handle_connection(mut stream: std::os::unix::net::UnixStream, cancel: &AtomicBool) {
     use std::io::{Read, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     if stream.set_nonblocking(true).is_err() {
         return;
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = socket_now() + Duration::from_secs(5);
     let mut line = Vec::new();
     let mut buf = [0; 1024];
     while line.len() < 65_536 && !line.contains(&b'\n') {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        if cancel.load(Ordering::Acquire) || socket_now() >= deadline {
             return;
         }
         let count = buf.len().min(65_536 - line.len());
@@ -636,7 +657,7 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, cancel: &Atomic
             Ok(0) => break,
             Ok(n) => line.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10))
+                socket_wait(Duration::from_millis(10))
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
             Err(_) => return,
@@ -660,12 +681,12 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, cancel: &Atomic
     };
     let response = format!("{response}\n");
     let mut remaining = response.as_bytes();
-    while !remaining.is_empty() && !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+    while !remaining.is_empty() && !cancel.load(Ordering::Acquire) && socket_now() < deadline {
         match stream.write(remaining) {
             Ok(0) => break,
             Ok(n) => remaining = &remaining[n..],
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10))
+                socket_wait(Duration::from_millis(10))
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
             Err(_) => break,
@@ -842,14 +863,80 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/control_backlog.rs"]
+mod control_backlog;
+
+#[cfg(all(test, unix))]
 mod ownership_tests {
     use super::*;
+    use crate::system_fixture::HANG_GUARD;
+    use std::cell::Cell;
+    use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    tokio::task_local! {
+        pub(super) static CLOCK: Clock;
+    }
+
+    // Each wait follows an actual refusal or WouldBlock. Release the peer
+    // synchronously at the last wait, without racing another thread.
+    pub(super) struct Clock {
+        now: Cell<Instant>,
+        guard: Instant,
+        waits: Cell<&'static [u64]>,
+        release: Cell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    impl Clock {
+        pub(super) fn now(&self) -> Instant {
+            assert!(
+                Instant::now() < self.guard,
+                "stalled control socket fixture"
+            );
+            self.now.get()
+        }
+
+        pub(super) fn wait(&self, delay: Duration) {
+            let (ms, rest) = self
+                .waits
+                .get()
+                .split_first()
+                .expect("unexpected socket wait");
+            assert_eq!(delay, Duration::from_millis(*ms));
+            self.now.set(self.now.get() + delay);
+            self.waits.set(rest);
+            if rest.is_empty() {
+                self.release.take().unwrap()();
+            }
+        }
+    }
+
+    fn with_waits<T>(
+        waits: &'static [u64],
+        release: impl FnOnce() + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let clock = Clock {
+            now: Cell::new(Instant::now()),
+            guard: Instant::now() + HANG_GUARD,
+            waits: Cell::new(waits),
+            release: Cell::new(Some(Box::new(release))),
+        };
+        CLOCK.sync_scope(clock, || {
+            let result = run();
+            CLOCK.with(|c| assert!(c.waits.get().is_empty(), "missing socket wait"));
+            result
+        })
+    }
+
     fn directory() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         d
     }
+
     #[test]
     fn client_deadline_and_stale_failure_are_distinct() {
         let d = directory();
@@ -860,19 +947,74 @@ mod ownership_tests {
             .bind(&socket2::SockAddr::unix(&path).unwrap())
             .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let timeout = std::time::Duration::from_millis(50);
-        let start = std::time::Instant::now();
+        // Bound but not listening: the independent probe proves this is a live endpoint.
+        let connect = || {
+            connect_client(&path, Duration::from_millis(25))
+                .unwrap_err()
+                .kind()
+        };
         assert_eq!(
-            connect_client(&path, timeout).unwrap_err().kind(),
-            std::io::ErrorKind::TimedOut
+            with_waits(&[10, 10, 5], || {}, connect),
+            ErrorKind::TimedOut
         );
-        assert!(start.elapsed() >= timeout);
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
         drop(socket);
         assert_eq!(
-            connect_client(&path, timeout).unwrap_err().kind(),
-            std::io::ErrorKind::ConnectionRefused
+            with_waits(&[], || {}, connect),
+            ErrorKind::ConnectionRefused
         );
+    }
+
+    #[test]
+    fn client_waits_for_live_listener_backlog_to_clear() {
+        for budget in [21, 20] {
+            let d = directory();
+            let path = d.path().join("busy.sock");
+            let (listener, pending) = control_backlog::fill(&path);
+            let drain = listener.try_clone().unwrap();
+            let result = with_waits(
+                &[10, 10],
+                move || {
+                    // No real client can be in the queue yet. Drain only the fillers.
+                    for _peer in &pending {
+                        drain.accept().unwrap();
+                    }
+                },
+                || connect_client(&path, Duration::from_millis(budget)),
+            );
+            if budget == 20 {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+                assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            } else {
+                let mut client = result.unwrap();
+                let (mut server, _) = listener.accept().unwrap();
+                server.set_nonblocking(false).unwrap();
+                server.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                client.set_write_timeout(Some(HANG_GUARD)).unwrap();
+                client.write_all(b"status").unwrap();
+                let mut request = [0; 6];
+                server.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"status");
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_a_partial_request_without_waiting_for_the_deadline() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        client.set_write_timeout(Some(HANG_GUARD)).unwrap();
+        client.write_all(b"{").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        with_waits(
+            &[10],
+            move || stop.store(true, Ordering::Release),
+            || {
+                handle_connection(server, &cancel);
+            },
+        );
+        // Still holding the write side open: only cancellation can end this read.
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
