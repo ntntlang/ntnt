@@ -1,5 +1,3 @@
-src/control_socket.rs::ownership_tests::client_deadline_and_stale_failure_are_distinct | elapsed assertion start . elapsed () < std :: time :: Duration :: from_secs (2)
-src/control_socket.rs::ownership_tests::client_deadline_and_stale_failure_are_distinct | elapsed assertion start . elapsed () >= timeout
 src/interpreter.rs::tests::test_jobs_hot_reload_modified_file | sleep std :: time :: Duration :: from_millis (50)
 src/interpreter.rs::tests::test_jobs_hot_reload_modified_file | sleep std :: time :: Duration :: from_millis (50)
 src/interpreter/source_provenance_tests.rs::upload_cannot_cross_a_body_policy_reload | timeout 30s
@@ -98,16 +96,6 @@ tests/auth_route_guard_tests.rs::wait_for_file | sleep Duration :: from_millis (
 tests/auth_route_guard_tests.rs::wait_for_output | sleep Duration :: from_millis (10)
 tests/cli_tests.rs::run_ntnt_with_deadline | sleep std :: time :: Duration :: from_millis (20)
 tests/cli_tests.rs::workers_flag_reaches_server_banner | deadline 15s
-tests/control_socket_tests.rs::unix::client_waits_for_live_listener_backlog_to_clear | connect_timeout 0.1s
-tests/control_socket_tests.rs::unix::client_waits_for_live_listener_backlog_to_clear | deadline 10s
-tests/control_socket_tests.rs::unix::client_waits_for_live_listener_backlog_to_clear | set_write_timeout 1s
-tests/control_socket_tests.rs::unix::client_waits_for_live_listener_backlog_to_clear | sleep Duration :: from_millis (10)
-tests/control_socket_tests.rs::unix::client_waits_for_live_listener_backlog_to_clear | sleep Duration :: from_millis (250)
-tests/control_socket_tests.rs::unix::trickling_client_does_not_delay_shutdown | elapsed assertion start . elapsed () < Duration :: from_secs (3)
-tests/control_socket_tests.rs::unix::trickling_client_does_not_delay_shutdown | set_write_timeout 1s
-tests/control_socket_tests.rs::unix::trickling_client_does_not_delay_shutdown | sleep Duration :: from_millis (100)
-tests/control_socket_tests.rs::unix::wait_for | deadline 15s
-tests/control_socket_tests.rs::unix::wait_for | sleep Duration :: from_millis (30)
 tests/db_catalog_cli.rs::stalled_authentication_is_bounded_and_credentials_are_redacted | elapsed assertion start . elapsed () < std :: time :: Duration :: from_secs (10)
 tests/db_catalog_cli.rs::stalled_authentication_is_bounded_and_credentials_are_redacted | recv_timeout 12s
 tests/db_catalog_postgres.rs::Probe::wait | sleep std :: time :: Duration :: from_millis (10)
