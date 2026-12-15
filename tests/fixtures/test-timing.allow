@@ -28,15 +28,6 @@ src/stdlib/concurrent.rs::cancel_token_tests::unobserved_expiry_rejects_late_ren
 src/stdlib/concurrent/structured_tests.rs::race_returns_before_uncooperative_loser_exits_and_discards_late_result | recv_timeout 5s
 src/stdlib/concurrent/structured_tests.rs::race_returns_before_uncooperative_loser_exits_and_discards_late_result | recv_timeout 5s
 src/stdlib/crypto.rs::tests::large_file_hash_cancellation_does_not_join_blocked_io | recv_timeout 30s
-src/stdlib/http/probe.rs::tests::Fixture::new | set_read_timeout 2s
-src/stdlib/http/probe.rs::tests::Fixture::new | set_write_timeout 2s
-src/stdlib/http/probe.rs::tests::Fixture::new | sleep Duration :: from_millis (1)
-src/stdlib/http/probe.rs::tests::blocked_resolution_returns_on_timeout_without_later_contact | recv_timeout 0.25s
-src/stdlib/http/probe.rs::tests::blocked_resolution_returns_on_timeout_without_later_contact | recv_timeout 2s
-src/stdlib/http/probe.rs::tests::blocked_resolution_returns_on_timeout_without_later_contact | sleep Duration :: from_millis (20)
-src/stdlib/http/probe.rs::tests::completion_timeout_is_independent_of_start_deadline | sleep Duration :: from_millis (150)
-src/stdlib/http/probe.rs::tests::delayed_socket_setup_expires_without_any_tcp_accept | sleep Duration :: from_millis (1)
-src/stdlib/http/probe.rs::tests::probe_returns_loopback_response_with_contact_timestamps | set_read_timeout 2s
 src/stdlib/http_server_async/send_file_tests.rs::body | timeout 10s
 src/stdlib/http_server_async/send_file_tests.rs::request | timeout 10s
 src/stdlib/jobs.rs::tests::test_band_isolation_worker_ignores_outside_range | sleep std :: time :: Duration :: from_millis (250)
