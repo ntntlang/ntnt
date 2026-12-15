@@ -4734,7 +4734,7 @@ import { channel, send, recv } from "std/concurrent"
 
 | Function | Description |
 |----------|-------------|
-| [`after`](#after) | Runs a zero-parameter handler function after a delay. Returns a Task handle. Delay can be milliseconds (Int) or a human-readable string ("5s", "1m", "500ms"). The delay is cancellation-aware (50ms slices). |
+| [`after`](#after) | Runs a zero-parameter handler function after a delay. Returns a Task handle. Delay can be milliseconds (Int) or a human-readable string ("5s", "1m", "500ms"). The delay is cancellation-aware. |
 | [`await_task`](#await_task) | Blocks until the task completes and consumes its result/error, releasing the serialized payload and heavy registry entry. Returns Ok(value) on success, Err(message) on failure or panic; the delivered value belongs to the caller. A compact consumed record remains for try_await subject to history age/count/byte limits. Invalid, expired or already-consumed handles raise a runtime error. |
 | [`broadcast`](#broadcast) | Get or create a named, process-local fan-out bus for Server-Sent Events. |
 | [`cancel_schedule`](#cancel_schedule) | Cancels a scheduled task. Sets the cancellation flag and removes from registry. Returns true if the schedule existed, false otherwise. |
@@ -4749,7 +4749,7 @@ import { channel, send, recv } from "std/concurrent"
 | [`schedule`](#schedule) | Runs a zero-parameter handler repeatedly at the given interval. Returns a Schedule handle. Interval can be milliseconds (Int) or a string ("5s", "1m"). Zero intervals are rejected. Each tick spawns a thread with catch_unwind; overlap prevention ensures a new tick won't start until the previous one finishes. Panics in tick execution are caught and logged — they don't kill the schedule. |
 | [`select`](#select) | Waits for the first available value from any of the given receiver handles. Returns a map with "status": "ok", "channel" (the RxChannel that fired), and "value" (the received value). On timeout: returns {"status": "timeout"}. If all channels are closed/disconnected: returns {"status": "closed"}. All return shapes include a "status" key for consistent pattern matching. This is a cancellation yield point. |
 | [`send`](#send) | Sends a value through a channel using the sender handle (first element of channel()). Returns false if the receiver has been closed (crossbeam Disconnected). Serializable types: Int, Float, Bool, String, Array, Map, Struct, Enum. |
-| [`sleep_ms`](#sleep_ms) | Pauses execution for specified milliseconds. This is a cancellation yield point: a cancelled task will exit during sleep_ms(). Uses 50ms slices internally. Note: sleep() from std/time is NOT cancellation-aware — use this for spawned tasks. |
+| [`sleep_ms`](#sleep_ms) | Pauses execution for the specified number of milliseconds. A task with a pending cancellation exits at a positive sleep_ms() call. Cancelling a sleeping task wakes it without waiting for the sleep to finish. Note: sleep() from std/time is NOT cancellation-aware — use this for spawned tasks. |
 | [`spawn`](#spawn) | Spawns a zero-parameter function as a background task. Returns a Task handle. The handler's closure environment is serialized for cross-thread use. Serializable capture types: Int, Float, Bool, String, Array, Map, Struct, Enum. The handler must have zero parameters (including no defaults). |
 | [`task_stats`](#task_stats) | Returns six process-local, nonnegative Int accounting fields in constant time: active_tasks, tracked_tasks, retained_results, retained_result_bytes, history_records, history_bytes. No IDs, payloads, errors or captures. active_tasks samples the existing capacity counter, including delayed work, workers and forgotten structured children until finalization. It can briefly straddle registry updates; do not derive it from the other counts. tracked_tasks includes running and completed heavy entries (also structured children), excluding compact history. retained_results counts unconsumed public outcomes, including failures/panics, not structured child results. Byte fields use existing estimated serialized/error and compact-history accounting, not process RSS, captures, channels or caller-owned results. Reads do not consume results, refresh inactivity, or trigger eviction; policy cleanup remains the existing reaper/completion/observation behavior. |
 | [`thread_count`](#thread_count) | Returns the number of available CPU threads. Useful for sizing parallel work. |
@@ -4762,7 +4762,7 @@ import { channel, send, recv } from "std/concurrent"
 after(delay: Int | String, handler: Function) -> Task
 ```
 
-Runs a zero-parameter handler function after a delay. Returns a Task handle. Delay can be milliseconds (Int) or a human-readable string ("5s", "1m", "500ms"). The delay is cancellation-aware (50ms slices).
+Runs a zero-parameter handler function after a delay. Returns a Task handle. Delay can be milliseconds (Int) or a human-readable string ("5s", "1m", "500ms"). The delay is cancellation-aware.
 
 **Parameters:**
 
@@ -5169,7 +5169,7 @@ send(tx, "hello")  // => true  // Send a string through the channel
 sleep_ms(ms: Int) -> Unit
 ```
 
-Pauses execution for specified milliseconds. This is a cancellation yield point: a cancelled task will exit during sleep_ms(). Uses 50ms slices internally. Note: sleep() from std/time is NOT cancellation-aware — use this for spawned tasks.
+Pauses execution for the specified number of milliseconds. A task with a pending cancellation exits at a positive sleep_ms() call. Cancelling a sleeping task wakes it without waiting for the sleep to finish. Note: sleep() from std/time is NOT cancellation-aware — use this for spawned tasks.
 
 **Parameters:**
 

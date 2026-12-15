@@ -269,6 +269,7 @@ mod cancel_token_tests {
     #[derive(Debug, PartialEq)]
     enum Event {
         Waiting(Instant, Duration),
+        ReceivePending,
         Finished(bool),
     }
 
@@ -313,6 +314,14 @@ mod cancel_token_tests {
 
     impl Waiter {
         fn start(token: &Arc<CancelToken>, start: Instant, duration: Duration) -> Self {
+            Self::start_with(token, start, move || sleep_cancellable(duration))
+        }
+
+        fn start_with(
+            token: &Arc<CancelToken>,
+            start: Instant,
+            operation: impl FnOnce() -> bool + Send + 'static,
+        ) -> Self {
             let (tx, events) = mpsc::channel();
             let child = token.clone();
             let worker = thread::spawn(move || {
@@ -322,7 +331,7 @@ mod cancel_token_tests {
                     last: None,
                     events: tx.clone(),
                 }));
-                let _ = tx.send(Event::Finished(sleep_cancellable(duration)));
+                let _ = tx.send(Event::Finished(operation()));
             });
             Self {
                 token: token.clone(),
@@ -396,6 +405,61 @@ mod cancel_token_tests {
         token.cancel();
         first.finish(true);
         second.finish(true);
+    }
+
+    // Only a completed, empty receive slice proves that recv got past the
+    // entry check. The sender stays live and silent until the waiter exits.
+    pub(super) fn receive_pending() {
+        if let Some(probe) = PROBE.take() {
+            let _ = probe.events.send(Event::ReceivePending);
+        }
+    }
+
+    fn was_cancelled(result: Result<Value>) -> bool {
+        matches!(result, Err(IntentError::RuntimeError { message, .. }) if message == "Task cancelled")
+    }
+
+    #[test]
+    fn sleep_ms_observes_cancellation_after_waiting() {
+        let runtime = ConcurrencyRuntime::new();
+        let token = Arc::new(CancelToken::new());
+        let id = runtime
+            .register_task_kind(token.clone(), TaskKind::Spawn)
+            .unwrap();
+        let now = Instant::now();
+        token.set_test_now(now);
+        // The probe reports the actual budget under the token lock. Only a
+        // cancellation should wake this sleep; HANG_GUARD bounds a lost wake.
+        let waiter =
+            Waiter::start_with(&token, now, || was_cancelled(concurrent_sleep_ms(i64::MAX)));
+        waiter.expect(Event::Waiting(now, Duration::from_millis(i64::MAX as u64)));
+        assert!(matches!(
+            runtime.cancel_task(id).unwrap(),
+            Value::Bool(true)
+        ));
+        waiter.finish(true);
+    }
+
+    #[test]
+    fn recv_observes_cancellation_after_waiting() {
+        let runtime = Arc::new(ConcurrencyRuntime::new());
+        let (sender, receiver) = runtime.create_channel().unwrap();
+        let channel = get_handle_id(&receiver, "RxChannel").unwrap();
+        let token = Arc::new(CancelToken::new());
+        let id = runtime
+            .register_task_kind(token.clone(), TaskKind::Spawn)
+            .unwrap();
+        let worker = runtime.clone();
+        let waiter = Waiter::start_with(&token, Instant::now(), move || {
+            was_cancelled(worker.recv(channel))
+        });
+        waiter.expect(Event::ReceivePending);
+        assert!(matches!(
+            runtime.cancel_task(id).unwrap(),
+            Value::Bool(true)
+        ));
+        waiter.finish(true);
+        drop(sender);
     }
 
     #[test]
@@ -1076,7 +1140,10 @@ impl ConcurrencyRuntime {
             check_cancellation()?;
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(serialized) => return Ok(serialized.to_value()),
-                Err(crossbeam::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam::RecvTimeoutError::Timeout) => {
+                    #[cfg(test)]
+                    cancel_token_tests::receive_pending();
+                }
                 Err(crossbeam::RecvTimeoutError::Disconnected) => return Ok(Value::Unit),
             }
         }
@@ -3799,7 +3866,7 @@ pub fn init() -> HashMap<String, Value> {
     // @signature after(delay: Int | String, handler: Function) -> Task
     // Runs a zero-parameter handler function after a delay. Returns a Task handle.
     // Delay can be milliseconds (Int) or a human-readable string ("5s", "1m", "500ms").
-    // The delay is cancellation-aware (50ms slices).
+    // The delay is cancellation-aware.
     // @param delay Delay in milliseconds (Int) or as a string interval
     // @param handler A zero-parameter function to run after the delay
     // @returns Task handle
@@ -3866,8 +3933,9 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt sleep_ms
     // @module std/concurrent
     // @signature sleep_ms(ms: Int) -> Unit
-    // Pauses execution for specified milliseconds. This is a cancellation yield point:
-    // a cancelled task will exit during sleep_ms(). Uses 50ms slices internally.
+    // Pauses execution for the specified number of milliseconds. A task with a
+    // pending cancellation exits at a positive sleep_ms() call. Cancelling a
+    // sleeping task wakes it without waiting for the sleep to finish.
     // Note: sleep() from std/time is NOT cancellation-aware — use this for spawned tasks.
     // @param ms Duration to sleep in milliseconds
     // @since v0.4.6
