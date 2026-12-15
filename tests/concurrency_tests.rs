@@ -445,32 +445,53 @@ print(status["status"])
 // Cancel tests
 // =============================================================================
 
+// Request cancellation before the task reaches the operation under test.
+// try_recv is nonblocking and not a cancellation point. Using recv for the
+// release gate could cancel the gate itself and never run the operation.
+fn cancel_before_operation(operation: &str, expected: &str) {
+    let (stdout, stderr, code) = run_ntnt_code(&format!(
+        r#"
+import {{ spawn, cancel_task, await_task, try_await, channel, send, recv, try_recv, sleep_ms }} from "std/concurrent"
+
+let [ready_tx, ready_rx] = channel()
+let [go_tx, go_rx] = channel()
+let [tx, rx] = channel()
+assert(send(tx, 17))
+let task = spawn(fn() {{
+    assert(send(ready_tx, true))
+    while is_none(try_recv(go_rx)) {{}}
+    print("released")
+    {operation}
+    42
+}})
+assert(recv(ready_rx))
+assert(cancel_task(task))
+assert(try_await(task)["status"] == "running")
+assert(send(go_tx, true))
+match await_task(task) {{
+    Ok(v) => print("ok: " + str(v)),
+    Err(e) => print(str(e))
+}}
+print(try_await(task)["status"])
+// A cancelled recv must not consume the queued message.
+assert(unwrap(try_recv(rx)) == 17)
+"#
+    ));
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        ["released", expected, "consumed"]
+    );
+}
+
 #[test]
 fn test_cancel_task() {
-    let (stdout, _stderr, code) = run_ntnt_code(
-        r#"
-import { spawn, cancel_task, await_task, sleep_ms } from "std/concurrent"
+    // A cancellation request is not forced termination: without another
+    // yield point the worker still publishes its normal result.
+    cancel_before_operation("", "ok: 42");
 
-let task = spawn(fn() {
-    sleep_ms(10000)
-    42
-})
-sleep_ms(100)
-cancel_task(task)
-let result = await_task(task)
-// Display auto-unwraps Result::Err to "error: ..."
-match result {
-    Ok(val) => print("ok: " + str(val)),
-    Err(e) => print("cancelled: " + str(e))
-}
-"#,
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("cancelled:"),
-        "Cancelled task should return Err, got: {}",
-        stdout
-    );
+    // Cancellation must win even if a message is immediately available.
+    cancel_before_operation("recv(rx)", "Runtime error: Task cancelled");
 }
 
 // =============================================================================
@@ -1027,29 +1048,8 @@ match result {
 
 #[test]
 fn test_sleep_ms_cancellation_aware() {
-    let (stdout, _stderr, code) = run_ntnt_code(
-        r#"
-import { spawn, cancel_task, await_task, sleep_ms } from "std/concurrent"
-
-let task = spawn(fn() {
-    sleep_ms(10000)
-    "completed"
-})
-sleep_ms(100)
-cancel_task(task)
-let result = await_task(task)
-match result {
-    Ok(val) => print("ok: " + str(val)),
-    Err(e) => print("cancelled: " + str(e))
-}
-"#,
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("cancelled:"),
-        "Cancelled sleep_ms task should fail, got: {}",
-        stdout
-    );
+    // The request is already pending. No timer has to beat the caller.
+    cancel_before_operation("sleep_ms(1)", "Runtime error: Task cancelled");
 }
 
 // =============================================================================
@@ -1345,31 +1345,29 @@ print("status: " + result["status"])
 
 #[test]
 fn test_cancel_task_unblocks_recv() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+    // With no message, keep the sender live until the worker exits. The
+    // unit test also forces the order where recv already waited for data.
+    let (stdout, stderr, code) = run_ntnt_code(
         r#"
-import { spawn, cancel_task, await_task, channel, recv, sleep_ms } from "std/concurrent"
-
+import { spawn, cancel_task, await_task, channel, send, recv } from "std/concurrent"
 let [tx, rx] = channel()
-// Task blocks on recv() with no sender ever sending
+let [ready_tx, ready_rx] = channel()
 let task = spawn(fn() {
-    let msg = recv(rx)
-    "got: " + str(msg)
+    assert(send(ready_tx, true))
+    recv(rx)
+    "received"
 })
-sleep_ms(200)
-cancel_task(task)
-let result = await_task(task)
-match result {
-    Ok(val) => print("ok: " + str(val)),
-    Err(e) => print("cancelled: " + str(e))
+assert(recv(ready_rx))
+assert(cancel_task(task))
+match await_task(task) {
+    Ok(v) => print(v),
+    Err(e) => print(str(e))
 }
+assert(send(tx, 17))
 "#,
     );
-    assert_eq!(code, 0, "stderr: {}", _stderr);
-    assert!(
-        stdout.contains("cancelled:"),
-        "Cancelled task blocked on recv() should return Err, got: {}",
-        stdout
-    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout.trim(), "Runtime error: Task cancelled");
 }
 
 // --- Channel closing mid-select unblocks and returns from remaining channels ---

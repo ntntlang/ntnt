@@ -3119,7 +3119,7 @@ These functions check the cooperative cancellation flag:
 ```ntnt
 import { sleep_ms, thread_count } from "std/concurrent"
 
-sleep_ms(1000)         // Cancellation-aware sleep (50ms slices)
+sleep_ms(1000)         // Cancelling the task interrupts the sleep
 let cpus = thread_count()  // Available CPU threads
 ```
 
