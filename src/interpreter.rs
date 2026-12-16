@@ -1563,6 +1563,8 @@ pub struct Interpreter {
     request_timeout_secs: u64,
     /// Execution mode controls how server-related functions behave
     execution_mode: ExecutionMode,
+    // A partial reload may prepare handlers, never change listener admission.
+    reloading_handlers: bool,
     http_worker_phase: Option<HttpWorkerPhase>,
     block_replay: BlockReplay,
     /// Route namespace to canonical key in loaded_modules. Keep the export
@@ -1877,6 +1879,7 @@ impl Interpreter {
             imported_files: HashMap::new(),
             request_timeout_secs: 30,
             execution_mode: ExecutionMode::Normal,
+            reloading_handlers: false,
             http_worker_phase: None,
             block_replay: BlockReplay::Off,
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
@@ -2017,6 +2020,14 @@ impl Interpreter {
     }
 
     fn has_runtime_capability(&self, cap: RuntimeCapability) -> bool {
+        if self.reloading_handlers
+            && matches!(
+                cap,
+                RuntimeCapability::HttpServer | RuntimeCapability::HttpConfig
+            )
+        {
+            return false;
+        }
         self.execution_mode.has(cap)
             || (self.execution_mode == ExecutionMode::Worker
                 && self.http_worker_phase == Some(HttpWorkerPhase::Serving)
@@ -2044,6 +2055,11 @@ impl Interpreter {
         // Arity doesn't match → fall through to normal dispatch
         if args.len() < arity_min || args.len() > arity_max {
             return None;
+        }
+        if self.reloading_handlers && name != "libs" {
+            return Some(Err(IntentError::runtime_error(format!(
+                "{name} cannot reconfigure a running server during a partial reload"
+            ))));
         }
         // Lifecycle actions handle their own mode gate in ordinary execution.
         if self.native_test_entry.is_some()
@@ -3345,10 +3361,19 @@ impl Interpreter {
     /// Check if any lib module file has changed, and reload if so.
     /// Returns true if any lib modules were reloaded.
     fn check_and_reload_lib_modules(&mut self) -> bool {
-        if !self.server_state.hot_reload
-            || (self.lib_module_files.is_empty()
-                && self.libs_directories.is_empty()
-                && self.watched_local_libs.is_empty())
+        if !self.server_state.hot_reload {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.reloading_handlers, true);
+        let changed = self.reload_changed_libraries();
+        self.reloading_handlers = previous;
+        changed
+    }
+
+    fn reload_changed_libraries(&mut self) -> bool {
+        if self.lib_module_files.is_empty()
+            && self.libs_directories.is_empty()
+            && self.watched_local_libs.is_empty()
         {
             return false;
         }
@@ -3573,8 +3598,12 @@ impl Interpreter {
     // aliases across temporary deletion rather than borrowing another root's.
     fn retain_route_owners(&mut self, groups: &[RouteGlobals]) {
         if let Some(last) = groups.last() {
-            // Preserve newly registered names, but do not reassign an existing
-            // alias to another root while its owning file is absent.
+            // Empty mounts have no existing resolution to preserve. For a live
+            // mount do not let a later libs() call shadow one of its builtins.
+            if !last.files.is_empty() {
+                self.lib_modules
+                    .retain(|name, _| !self.builtin_bindings.contains_key(name));
+            }
             self.lib_modules.extend(last.modules.clone());
         }
     }
@@ -3614,7 +3643,7 @@ impl Interpreter {
         if let Some(dir_path) = self.routes_dir.clone() {
             let previous_server_state = self.server_state.clone();
             let previous_middleware_files = self.middleware_files.clone();
-            let previous_lib_modules = self.lib_modules.clone();
+            let previous_reload = self.before_reload();
             let previous_globals = std::mem::take(&mut self.route_globals);
             self.retain_route_owners(&previous_globals);
             self.server_state.clear_routes_and_middleware();
@@ -3630,7 +3659,7 @@ impl Interpreter {
                     // keep the old timestamps so the edit is retried.
                     self.server_state = previous_server_state;
                     self.middleware_files = previous_middleware_files;
-                    self.lib_modules = previous_lib_modules;
+                    self.reject_reload(previous_reload);
                     self.route_globals = previous_globals;
                     cycles::collect(true);
                     eprintln!("[hot-reload] Error reloading: {}", e);
@@ -3737,7 +3766,7 @@ impl Interpreter {
         // index-out-of-bounds panic on the next request (ntnt-findings #64).
         let previous_server_state = self.server_state.clone();
         let previous_middleware_files = self.middleware_files.clone();
-        let previous_lib_modules = self.lib_modules.clone();
+        let previous_reload = self.before_reload();
         let previous_globals = std::mem::take(&mut self.route_globals);
         self.retain_route_owners(&previous_globals);
         self.server_state.clear_routes_and_middleware();
@@ -3760,7 +3789,7 @@ impl Interpreter {
                 // rates together), so the index stays consistent with routes.
                 self.server_state = previous_server_state;
                 self.middleware_files = previous_middleware_files;
-                self.lib_modules = previous_lib_modules;
+                self.reject_reload(previous_reload);
                 self.route_globals = previous_globals;
                 cycles::collect(true);
                 false
@@ -6629,10 +6658,13 @@ impl Interpreter {
         // Declarations and cached exports must commit together. New imports
         // from a rejected setup must run their declarations again on retry.
         let previous = self.before_reload();
+        let was_reloading = std::mem::replace(&mut self.reloading_handlers, true);
+        let evaluated = self.process_route_file(std::path::Path::new(&file), &pattern, parent);
+        self.reloading_handlers = was_reloading;
         let EvaluatedRoutes {
             handlers,
             imports: file_imports,
-        } = match self.process_route_file(std::path::Path::new(&file), &pattern, parent) {
+        } = match evaluated {
             Ok(handlers) => handlers,
             Err(e) => {
                 self.reject_reload(previous);
@@ -10519,17 +10551,13 @@ impl Interpreter {
         variant: &str,
         arms: &[MatchArm],
     ) -> Result<()> {
-        // A same-named declaration cannot describe this value if it does not
-        // declare its variant. Builtin Some/None and Ok/Err stay builtin in
-        // imported helpers even if the calling file shadows Option or Result.
+        // Consult lexical definitions before caller fallbacks. A declaration
+        // without this variant cannot describe the matched value. Custom
+        // Option/Result definitions can also declare Some, None, Ok or Err.
         let local = self.environment.borrow().enclosing_types();
-        let builtin = matches!(
-            (enum_name, variant),
-            ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
-        );
         let variants = local
             .iter()
-            .chain(self.active_route_enums.iter().rev().filter(|_| !builtin))
+            .chain(self.active_route_enums.iter().rev())
             .filter_map(|defs| defs.enums.get(enum_name))
             .find(|variants| variants.iter().any(|v| v.name == variant))
             .or_else(|| self.enums.get(enum_name));
@@ -12772,6 +12800,11 @@ impl Interpreter {
     ) -> Result<Value> {
         use crate::ast::ServerDirective;
 
+        if self.reloading_handlers {
+            return Err(IntentError::runtime_error(
+                "A server block requires full application setup",
+            ));
+        }
         if self.execution_mode != ExecutionMode::Normal && self.block_replay != BlockReplay::Pending
         {
             return Ok(Value::Unit);
