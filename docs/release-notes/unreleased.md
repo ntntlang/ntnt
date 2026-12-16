@@ -6,6 +6,8 @@ With `routes("routes")`, each worker used to copy every sibling `lib/` module's 
 
 In development, editing a shared library reruns setup for the route files that share its namespace, including pages you haven’t visited since the edit. Keep one-time side effects out of route setup. If a route fails to parse or initialize, its previous handler keeps its working library bindings. Reloads reclaim discarded scopes once nothing uses them. Live callbacks keep their captures, and the allocator can reuse freed memory without returning it to the OS immediately.
 
+A partial file reload keeps the registered paths, methods and rate policies fixed. Removing a handler makes its slot return 404 until the handler is restored. Restart to register a new method or change route ownership or rates.
+
 ## PostgreSQL connection deadlines
 
 A PostgreSQL server could accept a socket, then leave `std/db/postgres` or the `std/auth` session store waiting indefinitely for a TLS negotiation reply or a completed login. Both now close a stalled attempt and can try the next configured host or address. For the pool, this covers the initial `connect()` and new connections opened later. The auth store applies it to the connection each operation opens; an operation that cannot connect in time returns the error and is not retried.
