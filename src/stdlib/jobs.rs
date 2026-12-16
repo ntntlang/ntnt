@@ -1158,9 +1158,11 @@ fn enqueue_internal_with_def(
         .map(|tq| tq.is_some())
         .unwrap_or(false);
 
+    if let (true, Some(BatchMember::Dynamic(id))) = (in_test_mode, member) {
+        kv::job_leases::batch::validate_capture(&JOB_RUNTIME.get_or_init_kv()?, id)?;
+    }
+
     // Generate job_id early so we can use it as the atomic dedup claim value.
-    // Internal callers (e.g., batch callback firing) may pass a deterministic override
-    // to keep callback job IDs stable and dedup-safe across retries.
     let job_id = override_job_id
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -7793,6 +7795,38 @@ pub(crate) mod tests {
             assert!(result.is_err(), "Non-map item should error");
             let err = format!("{}", result.unwrap_err());
             assert!(err.contains("args[1]"), "Error should identify index");
+        });
+    }
+
+    #[test]
+    fn test_mode_validates_dynamic_batches_before_capture() {
+        with_temp_kv("capture.db", |kv| {
+            JOB_RUNTIME
+                .register_job(test_job_def("Part", "default"))
+                .unwrap();
+            *JOB_RUNTIME.test_queue.lock().unwrap() = Some(Vec::new());
+            let add = || enqueue_to_sealed_batch("capture", "Part", Value::Map(HashMap::new()));
+            assert!(add().unwrap_err().to_string().contains("not found"));
+            for status in ["open", "complete", "sealed"] {
+                let meta = build_batch_meta("capture", "test", "0", status, 1, 1);
+                kv::kv_set(kv, "jobs:batch:capture", &Value::Map(meta), None).unwrap();
+                if status != "sealed" {
+                    assert!(add().is_err());
+                }
+            }
+            init_batch_counters(kv, "capture", 1);
+            kv::kv_set(kv, "jobs:batch:capture:closed", &Value::Bool(true), None).unwrap();
+            assert!(add().unwrap_err().to_string().contains("closing"));
+            kv::kv_del(kv, "jobs:batch:capture:closed").unwrap();
+            let id = add().unwrap();
+            let captured = JOB_RUNTIME.test_queue.lock().unwrap().take().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].id, id);
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:capture:counter:pending").unwrap(),
+                Value::Int(1)
+            ));
+            assert!(kv::kv_list(kv, Some("jobs:data:")).unwrap().is_empty());
         });
     }
 

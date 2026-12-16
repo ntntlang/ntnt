@@ -88,6 +88,33 @@ pub(super) enum Decision {
     Reject(&'static str),
 }
 
+fn open_batch(store: &mut Store<'_>, root: &str) -> R<std::result::Result<Record, &'static str>> {
+    let Some(Value::Map(meta)) = store.read_value(root)? else {
+        return Ok(Err("not found or invalid"));
+    };
+    match text(&meta, "status") {
+        Some("sealing" | "sealed") => (),
+        Some("complete") => return Ok(Err("is complete")),
+        _ => return Ok(Err("cannot accept jobs outside sealing or sealed state")),
+    }
+    if store.flag(&format!("{root}:closed"))?
+        || counter(store, &format!("{root}:counter:pending"), None)? == 0
+    {
+        return Ok(Err("is closing"));
+    }
+    Ok(Ok(meta))
+}
+
+/// Testing mode captures the job in memory, but still checks the same batch
+/// the application named. It must not reserve a durable counter or unique key.
+pub(crate) fn validate_capture(handle: &Value, id: &str) -> Result<()> {
+    change(handle, |store| {
+        store.fence = true;
+        open_batch(store, &format!("jobs:batch:{id}")).map(|result| result.map(|_| ()))
+    })?
+    .map_err(|why| IntentError::runtime_error(format!("batch '{id}' {why}")))
+}
+
 impl Admission<'_> {
     pub(crate) fn commit(&self, handle: &Value) -> Result<Option<String>> {
         let decision = change(handle, |store| self.stage(store)).map_err(|e| {
@@ -131,21 +158,10 @@ impl Admission<'_> {
         if store.flag(&done)? {
             return Ok(Decision::Reject("job is already complete"));
         }
-        let Some(Value::Map(mut meta)) = store.read_value(&root)? else {
-            return Ok(Decision::Reject("not found or invalid"));
+        let mut meta = match open_batch(store, &root)? {
+            Ok(meta) => meta,
+            Err(why) => return Ok(Decision::Reject(why)),
         };
-        match text(&meta, "status") {
-            Some("sealing" | "sealed") => (),
-            Some("complete") => return Ok(Decision::Reject("is complete")),
-            _ => {
-                return Ok(Decision::Reject(
-                    "cannot accept jobs outside sealing or sealed state",
-                ))
-            }
-        }
-        if store.flag(&closed)? {
-            return Ok(Decision::Reject("is closing"));
-        }
         if let Some((key, _)) = self.unique {
             match store.read_value(key)? {
                 Some(Value::String(owner)) => {
@@ -162,9 +178,6 @@ impl Admission<'_> {
             }
         }
         let remaining = counter(store, &pending, None)?;
-        if remaining == 0 {
-            return Ok(Decision::Reject("is closing"));
-        }
         let count = counter(store, &total, meta.get("total"))?;
         let increment = |n: i64| n.checked_add(1).map(Value::Int).ok_or_else(|| err(()));
         meta.insert("pending".into(), increment(remaining)?);
