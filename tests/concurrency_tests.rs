@@ -757,72 +757,75 @@ match result {
 }
 
 #[test]
-fn test_after_cancel_before_execution() {
-    let (stdout, _stderr, code) = run_ntnt_code(
+fn test_after_cancel_during_execution() {
+    // The pre-delivery order is driven by a manual timer in timer_tests.
+    // Here a real CLI callback must have entered before we request cancellation.
+    let (stdout, stderr, code) = run_ntnt_code(
         r#"
-import { after, cancel_task, await_task } from "std/concurrent"
-
-let task = after(5000, fn() { "should not run" })
-cancel_task(task)
-let result = await_task(task)
-match result {
-    Ok(val) => print("ok: " + str(val)),
-    Err(e) => print("cancelled: " + str(e))
-}
+import { after, cancel_task, await_task, channel, send, recv } from "std/concurrent"
+let [started, entry] = channel()
+let [release, gate] = channel()
+let task = after(1, fn() {
+    assert(send(started, true))
+    recv(gate)
+    // The first recv might have blocked before cancellation. This one must
+    // check the token after release, even if the gate has disconnected.
+    recv(gate)
+    "unexpected"
+})
+assert(recv(entry))
+assert(cancel_task(task))
+release = None
+print(await_task(task))
 "#,
     );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("cancelled:"),
-        "Cancelled after should return Err, got: {}",
-        stdout
-    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout.trim(), "error: Runtime error: Task cancelled");
 }
 
 // =============================================================================
 // Schedule tests
 // =============================================================================
 
+// Each invocation takes one command. The caller only supplies the second
+// after the first reply, so neither callback count nor ordering depends on
+// the timer's rate. The bounded CLI runner is the only hang guard.
+fn check_schedule(callback: &str, expected: [&str; 2]) {
+    let (stdout, stderr, code) = run_ntnt_code(&format!(
+        r#"
+import {{ schedule, cancel_schedule, channel, send, recv }} from "std/concurrent"
+let [commands, input] = channel()
+let [events, output] = channel()
+let timer = schedule(1, fn() {{
+    let tick = recv(input)
+    if typeof(tick) == "Int" {{
+        {callback}
+    }}
+}})
+for n in 1..3 {{
+    assert(send(commands, n))
+    print(recv(output))
+}}
+assert(cancel_schedule(timer))
+assert(!cancel_schedule(timer))
+// A callback may already be waiting for another command. Release it and
+// wait for the timer and every in-flight callback to drop their senders.
+commands = None
+events = None
+print(typeof(recv(output)))
+"#
+    ));
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [expected[0], expected[1], "Unit"],
+        "stderr={stderr}"
+    );
+}
+
 #[test]
 fn test_schedule_runs_multiple_ticks() {
-    let (stdout, _stderr, code) = run_ntnt_code(
-        r#"
-import { schedule, cancel_schedule, sleep_ms, channel, send, recv_timeout } from "std/concurrent"
-
-let [tx, rx] = channel()
-let sched = schedule(100, fn() {
-    send(tx, "tick")
-})
-
-sleep_ms(600)
-cancel_schedule(sched)
-
-let mut ticks = 0
-
-fn drain() {
-    let result = recv_timeout(rx, 50)
-    match result {
-        Some(v) => {
-            ticks = ticks + 1
-            drain()
-        }
-        None => {}
-    }
-}
-drain()
-print("ticks: " + str(ticks))
-"#,
-    );
-    assert_eq!(code, 0);
-    // Should have at least 2 ticks (rule 36: assert >= 2, not exact count)
-    let tick_count: i32 = stdout
-        .trim()
-        .lines()
-        .find(|l| l.starts_with("ticks: "))
-        .and_then(|l| l.strip_prefix("ticks: "))
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    assert!(tick_count >= 2, "Expected >= 2 ticks, got {}", tick_count);
+    check_schedule("send(events, tick)", ["1", "2"]);
 }
 
 #[test]
@@ -893,25 +896,18 @@ let sched = schedule(0, fn() { print("tick") })
 
 #[test]
 fn test_schedule_error_resilience() {
-    // Schedule tick errors (1/0) should not kill the schedule (rule 35)
-    let (stdout, _stderr, code) = run_ntnt_code(
+    check_schedule(
         r#"
-import { schedule, cancel_schedule, sleep_ms } from "std/concurrent"
-
-let sched = schedule(100, fn() {
-    let x = 1 / 0
-})
-
-sleep_ms(350)
-cancel_schedule(sched)
-print("schedule survived errors")
+        if tick == 1 {
+            let failure = try { 1 / 0 }
+            send(events, str(failure))
+            // Propagate the error out of this invocation, not just to the test.
+            unwrap(failure)
+        } else {
+            send(events, "recovered")
+        }
 "#,
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("schedule survived errors"),
-        "Schedule should survive tick errors, got: {}",
-        stdout
+        ["error: Division by zero", "recovered"],
     );
 }
 
