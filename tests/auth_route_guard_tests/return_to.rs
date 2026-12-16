@@ -311,6 +311,8 @@ fn assert_no_destination(text: &str, place: &str) {
 fn signed_out_visitor_returns_to_the_exact_requested_target() {
     let app = App::start(true);
     for (target, encoded, handler_output) in [
+        ("/reports/42", "/reports/42", "report 42 query="),
+        ("/reports/42?", "/reports/42%3F", "report 42 query="),
         (
             PAGE,
             ENCODED_PAGE,

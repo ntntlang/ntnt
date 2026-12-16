@@ -53,9 +53,14 @@ fn request_return_to(request: &Value, config: &AuthConfig) -> Option<String> {
     if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
         return None;
     }
+    // The bridge exposes an empty query for both `/x` and `/x?`. Use the
+    // URL only to distinguish them, never as the source of a redirect host.
+    let trailing_query = matches!(map.get("url"), Some(Value::String(url)) if url.ends_with('?'));
     match map.get("query") {
         None | Some(Value::Unit) => safe_return_to(path, Some(config)),
-        Some(Value::String(q)) if q.is_empty() => safe_return_to(path, Some(config)),
+        Some(Value::String(q)) if q.is_empty() && !trailing_query => {
+            safe_return_to(path, Some(config))
+        }
         Some(Value::String(q)) if path.len() + q.len() < MAX_RETURN_TO_BYTES => {
             safe_return_to(&format!("{path}?{q}"), Some(config))
         }
