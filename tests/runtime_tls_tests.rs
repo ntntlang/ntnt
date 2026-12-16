@@ -892,8 +892,8 @@ fn setup_stalling_redis_server(
     (port, seen)
 }
 
-/// The child below waits out the 10-second default for each of the two setup
-/// replies redis reads; this hang guard is ten times that wait.
+/// The child below waits out the 10-second default deadline for the whole
+/// connection attempt; this hang guard is twenty times that wait.
 const DEFAULT_DEADLINE_HANG_GUARD: Duration = Duration::from_secs(200);
 
 /// `open()` sets no deadline of its own, so it gets the 10-second default: a
@@ -911,10 +911,7 @@ fn kv_open_gives_up_when_setup_stalls_after_the_tls_handshake() {
         DEFAULT_DEADLINE_HANG_GUARD,
     );
     assert!(output.contains("Failed to connect to Redis"), "{output}");
-    assert!(
-        output.contains("timed out: no answer within 10s"),
-        "{output}"
-    );
+    assert!(output.contains("did not finish within 10s"), "{output}");
     assert!(!output.contains("read:"), "{output}");
     assert_eq!(next(&seen), SetupStall::Unanswered("CLIENT".into()));
     assert_eq!(next(&seen), SetupStall::ClosedByClient);
