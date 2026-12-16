@@ -9456,7 +9456,7 @@ retry_job(job_id: String) -> Result<Bool, String>
 
 Re-queue a failed or dead job for another attempt.
 
-Resets the job's status to pending, clears its attempts counter and error fields, and creates a new pending key so the worker picks it up. Returns Ok(true) on success, Ok(false) if the job's current status does not allow retry (only "failed" and "dead" are retryable).
+Resets the job's status to pending and clears its attempts and errors. A retry already in backoff keeps its scheduled time. Returns Ok(true) on success, Ok(false) unless the status is retrying, failed or dead.
 
 **Parameters:**
 

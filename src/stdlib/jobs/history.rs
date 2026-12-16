@@ -96,7 +96,7 @@ impl Prepared {
         };
         let owner = field("id");
         let status = field("status");
-        let pending = if matches!(status.as_str(), "pending" | "scheduled" | "retrying") {
+        let mut pending = if matches!(status.as_str(), "pending" | "scheduled" | "retrying") {
             Some(field("pending_key"))
                 .filter(|k| k.starts_with("jobs:pending:") && k.ends_with(&format!(":{owner}")))
         } else {
@@ -115,6 +115,24 @@ impl Prepared {
             let key = field("dedup_key");
             if key.starts_with("jobs:unique:") {
                 remove.push(key);
+            }
+        }
+        // Only an explicit schedule can delay a claim. Put it in a separate
+        // subrange of the existing index, including on legacy deferral. A
+        // manual retry after backoff keeps its new, immediate ordering key.
+        if let (Some(k), Some(Value::String(when))) = (&mut pending, data.get("scheduled_at")) {
+            if let Some((prefix, timestamp)) = k
+                .strip_suffix(&format!(":{owner}"))
+                .and_then(|s| s.rsplit_once(':'))
+            {
+                if !timestamp.starts_with('s')
+                    && when.len() >= 20
+                    && when.bytes().all(|b| b.is_ascii_digit())
+                    && (timestamp <= when.as_str() || when > &super::timestamp_key())
+                {
+                    *k = format!("{prefix}:s{when}:{owner}");
+                    data.insert("pending_key".into(), Value::String(k.clone()));
+                }
             }
         }
         if matches!(
