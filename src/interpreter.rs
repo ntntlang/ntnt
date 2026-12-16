@@ -455,15 +455,21 @@ impl fmt::Display for Value {
     }
 }
 
+/// A closure may outlive a module reload. Keep its local validation rules
+/// with the scope that defined it, not just the worker's latest definitions.
+#[derive(Debug, Clone, Default)]
+struct ModuleTypes {
+    enums: HashMap<String, Vec<EnumVariant>>,
+    invariants: HashMap<String, Vec<Expression>>,
+}
+
 /// Environment for variable bindings
 #[derive(Debug, Clone)]
 pub struct Environment {
     values: HashMap<String, Value>,
     mutable_vars: std::collections::HashSet<String>,
     parent: Option<Rc<RefCell<Environment>>>,
-    // Keep a file route's enum definitions with its lexical generation.
-    // An edited route must not change exhaustiveness in a live sibling.
-    route_enums: Option<Rc<HashMap<String, Vec<EnumVariant>>>>,
+    module_types: Option<Rc<ModuleTypes>>,
     /// Source file of a module scope, set once by the file loader that
     /// creates it (`module_scope`); `None` for every other scope. Read only
     /// to name the file of a runtime error's line (#412).
@@ -482,7 +488,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: None,
             origin: None,
-            route_enums: None,
+            module_types: None,
         }
     }
 
@@ -501,7 +507,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
-            route_enums: None,
+            module_types: None,
         }
     }
 
@@ -514,7 +520,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
-            route_enums: None,
+            module_types: None,
         }
     }
 
@@ -705,11 +711,15 @@ impl Environment {
         }
     }
 
-    fn enclosing_route_enums(&self) -> Option<Rc<HashMap<String, Vec<EnumVariant>>>> {
-        if let Some(enums) = &self.route_enums {
-            return Some(enums.clone());
+    fn enclosing_types(&self) -> Option<Rc<ModuleTypes>> {
+        if self.origin.is_some() {
+            return self.module_types.clone();
         }
-        self.parent.as_ref()?.borrow().enclosing_route_enums()
+        self.parent.as_ref()?.borrow().enclosing_types()
+    }
+
+    fn local_types(&mut self) -> &mut ModuleTypes {
+        Rc::make_mut(self.module_types.get_or_insert_with(Default::default))
     }
 
     fn is_route_scope(&self) -> bool {
@@ -1454,6 +1464,20 @@ struct RouteGlobals {
     env: Rc<RefCell<Environment>>,
 }
 
+// Export values remain in the module cache. Snapshot only the metadata that
+// nested imports and declarations can change before a reload has committed.
+struct ReloadState {
+    imports: HashMap<String, std::time::SystemTime>,
+    libs: HashMap<String, std::time::SystemTime>,
+    local_roots: usize,
+    enums: HashMap<String, Vec<EnumVariant>>,
+    structs: HashMap<String, Vec<Field>>,
+    aliases: HashMap<String, TypeExpr>,
+    invariants: HashMap<String, Vec<Expression>>,
+    implementations: HashMap<String, Vec<String>>,
+    traits: HashMap<String, TraitInfo>,
+}
+
 /// The Intent interpreter
 pub struct Interpreter {
     #[cfg(test)]
@@ -1474,7 +1498,7 @@ pub struct Interpreter {
     /// Enum type definitions (name -> variants with their field types)
     enums: HashMap<String, Vec<EnumVariant>>,
     /// File-route enum definitions in effect while calling imported helpers.
-    active_route_enums: Option<Rc<HashMap<String, Vec<EnumVariant>>>>,
+    active_route_enums: Option<Rc<ModuleTypes>>,
     /// Type aliases (alias -> target type expression)
     type_aliases: HashMap<String, TypeExpr>,
     /// Struct invariants
@@ -1546,6 +1570,9 @@ pub struct Interpreter {
     builtin_bindings: HashMap<String, Value>,
     /// Directories loaded via libs() or lib/ discovery (for hot-reload rescans)
     libs_directories: Vec<std::path::PathBuf>,
+    // Route-local libs() participates in change detection, not in the
+    // implicit namespaces of subsequent registrations.
+    watched_local_libs: Vec<std::path::PathBuf>,
     /// Directories loaded via libs() that should inject exports flat
     libs_flat_directories: Vec<std::path::PathBuf>,
     /// Tracks which lib files were loaded via libs() (flat injection)
@@ -1853,6 +1880,7 @@ impl Interpreter {
             lib_module_files: HashMap::new(),
             builtin_bindings: HashMap::new(),
             libs_directories: Vec::new(),
+            watched_local_libs: Vec::new(),
             libs_flat_directories: Vec::new(),
             libs_flat_files: std::collections::HashSet::new(),
             lib_injected_names: HashMap::new(),
@@ -2701,10 +2729,15 @@ impl Interpreter {
         }
 
         let canonical_dir = Self::canonicalize_path(&base_dir);
-        if !self.libs_directories.iter().any(|d| d == &canonical_dir) {
-            self.libs_directories.push(canonical_dir.clone());
-        }
         let route_local = self.environment.borrow().is_route_scope();
+        let roots = if route_local {
+            &mut self.watched_local_libs
+        } else {
+            &mut self.libs_directories
+        };
+        if !roots.contains(&canonical_dir) {
+            roots.push(canonical_dir.clone());
+        }
         // Track membership, including an empty directory. A new nested file
         // can override a flat export without changing a known file's mtime.
         if route_local {
@@ -3201,6 +3234,7 @@ impl Interpreter {
         self.lib_modules.clear();
         self.lib_module_files.clear();
         self.libs_directories.clear();
+        self.watched_local_libs.clear();
         self.libs_flat_directories.clear();
         self.libs_flat_files.clear();
         self.lib_injected_names.clear();
@@ -3258,11 +3292,48 @@ impl Interpreter {
         )
     }
 
+    fn before_reload(&self) -> ReloadState {
+        ReloadState {
+            imports: self.imported_module_mtimes.clone(),
+            libs: self.lib_module_files.clone(),
+            local_roots: self.watched_local_libs.len(),
+            enums: self.enums.clone(),
+            structs: self.structs.clone(),
+            aliases: self.type_aliases.clone(),
+            invariants: self.struct_invariants.clone(),
+            implementations: self.trait_implementations.clone(),
+            traits: self.trait_definitions.clone(),
+        }
+    }
+
+    fn reject_reload(&mut self, old: ReloadState) {
+        for key in self
+            .imported_module_mtimes
+            .keys()
+            .chain(self.lib_module_files.keys())
+        {
+            if !old.imports.contains_key(key) && !old.libs.contains_key(key) {
+                self.loaded_modules.remove(key);
+            }
+        }
+        self.imported_module_mtimes = old.imports;
+        self.lib_module_files = old.libs;
+        self.watched_local_libs.truncate(old.local_roots);
+        self.enums = old.enums;
+        self.structs = old.structs;
+        self.type_aliases = old.aliases;
+        self.struct_invariants = old.invariants;
+        self.trait_implementations = old.implementations;
+        self.trait_definitions = old.traits;
+    }
+
     /// Check if any lib module file has changed, and reload if so.
     /// Returns true if any lib modules were reloaded.
     fn check_and_reload_lib_modules(&mut self) -> bool {
         if !self.server_state.hot_reload
-            || (self.lib_module_files.is_empty() && self.libs_directories.is_empty())
+            || (self.lib_module_files.is_empty()
+                && self.libs_directories.is_empty()
+                && self.watched_local_libs.is_empty())
         {
             return false;
         }
@@ -3271,7 +3342,7 @@ impl Interpreter {
 
         // Rescan all libs directories to detect new/deleted files
         let mut current_files: Vec<std::path::PathBuf> = Vec::new();
-        for dir in &self.libs_directories {
+        for dir in self.libs_directories.iter().chain(&self.watched_local_libs) {
             if let Ok(files) = Self::collect_tnt_files(dir) {
                 current_files.extend(files);
             }
@@ -3324,6 +3395,8 @@ impl Interpreter {
 
         // Later files can import earlier ones. Stage their cache entries in
         // order, but don't publish namespaces or advance mtimes until all load.
+        let previous = self.before_reload();
+        let previous_imports = self.imported_files.clone();
         let removed: Vec<_> = deleted_files
             .iter()
             .filter_map(|file| self.loaded_modules.remove_entry(file))
@@ -3347,6 +3420,8 @@ impl Interpreter {
                             self.loaded_modules.remove(&key);
                         }
                     }
+                    self.reject_reload(previous);
+                    self.imported_files = previous_imports;
                     cycles::collect(true);
                     return false;
                 }
@@ -3471,17 +3546,20 @@ impl Interpreter {
         }
         // Setup and handlers must see the same generation. A rejected file
         // keeps its last good scope; successful siblings no longer pin it.
-        // Replace from the end so a changed method count never invalidates
-        // the still-pending ranges in this batch.
-        let mut pending: Vec<_> = refresh
-            .into_iter()
-            .flat_map(|(files, env)| files.into_iter().map(move |indices| (indices, env.clone())))
-            .collect();
-        pending.sort_unstable_by_key(|(file, _)| std::cmp::Reverse(file.start));
-        for (indices, parent) in pending {
-            self.reload_route_file(indices, &parent);
+        for (files, parent) in refresh {
+            for indices in files {
+                self.reload_route_file(indices, &parent);
+            }
         }
         true
+    }
+
+    // Rediscovery reloads the last routes() mount. Preserve its original
+    // aliases across temporary deletion rather than borrowing another root's.
+    fn retain_route_owners(&mut self, groups: &[RouteGlobals]) {
+        if let Some(last) = groups.iter().max_by_key(|g| g.files.last().map(|f| f.end)) {
+            self.lib_modules.clone_from(&last.modules);
+        }
     }
 
     /// Check if any middleware file has changed, and reload if so.
@@ -3521,6 +3599,7 @@ impl Interpreter {
             let previous_middleware_files = self.middleware_files.clone();
             let previous_lib_modules = self.lib_modules.clone();
             let previous_globals = std::mem::take(&mut self.route_globals);
+            self.retain_route_owners(&previous_globals);
             self.server_state.clear_routes_and_middleware();
             self.middleware_files.clear();
 
@@ -3643,6 +3722,7 @@ impl Interpreter {
         let previous_middleware_files = self.middleware_files.clone();
         let previous_lib_modules = self.lib_modules.clone();
         let previous_globals = std::mem::take(&mut self.route_globals);
+        self.retain_route_owners(&previous_globals);
         self.server_state.clear_routes_and_middleware();
 
         // Re-discover routes from the directory
@@ -6498,8 +6578,7 @@ impl Interpreter {
         let Some(file) = source.file_path.clone() else {
             return false;
         };
-        let template = route.clone();
-        let pattern = template.pattern.clone();
+        let pattern = route.pattern.clone();
         let read_mtime = std::fs::metadata(&file)
             .and_then(|m| m.modified())
             .ok()
@@ -6526,41 +6605,12 @@ impl Interpreter {
         }
         // Declarations and cached exports must commit together. New imports
         // from a rejected setup must run their declarations again on retry.
-        let imports = self.imported_module_mtimes.clone();
-        let libs = self.lib_module_files.clone();
-        let roots = self.libs_directories.len();
-        let types = (
-            self.enums.clone(),
-            self.structs.clone(),
-            self.type_aliases.clone(),
-            self.struct_invariants.clone(),
-            self.trait_implementations.clone(),
-            self.trait_definitions.clone(),
-        );
+        let previous = self.before_reload();
         let handlers = match self.process_route_file(std::path::Path::new(&file), &pattern, parent)
         {
             Ok(handlers) => handlers,
             Err(e) => {
-                (
-                    self.enums,
-                    self.structs,
-                    self.type_aliases,
-                    self.struct_invariants,
-                    self.trait_implementations,
-                    self.trait_definitions,
-                ) = types;
-                for key in self
-                    .imported_module_mtimes
-                    .keys()
-                    .chain(self.lib_module_files.keys())
-                {
-                    if !imports.contains_key(key) && !libs.contains_key(key) {
-                        self.loaded_modules.remove(key);
-                    }
-                }
-                self.imported_module_mtimes = imports;
-                self.lib_module_files = libs;
-                self.libs_directories.truncate(roots);
+                self.reject_reload(previous);
                 for (key, exports) in stale {
                     self.loaded_modules.insert(key, exports);
                 }
@@ -6583,59 +6633,48 @@ impl Interpreter {
         {
             return false;
         }
-        let same_methods = registered
-            .iter()
-            .map(|(route, _, _)| &route.method)
-            .eq(handlers.iter().map(|h| &h.0));
-        let mut replacements = Vec::new();
-        for (offset, (method, _, handler, _, imports, options)) in handlers.into_iter().enumerate()
-        {
-            let current = self
-                .server_state
-                .route_rates
-                .get(&(method.clone(), pattern.clone()))
-                .copied();
-            if !same_methods && !self.server_state.has_route(&method, &pattern) {
-                if let Some(rate) = options.rate {
-                    self.server_state
-                        .set_parsed_route_rate(&method, &pattern, rate);
+        // Partial reload can replace handlers, not transfer a route or its
+        // admission policy after the listener has already matched a request.
+        // Keep the original slot watchable even when the last method disappears.
+        for index in indices {
+            let method = self.server_state.routes[index].0.method.clone();
+            if let Some((_, _, handler, _, imports, options)) =
+                handlers.iter().find(|h| h.0 == method)
+            {
+                let current = self
+                    .server_state
+                    .route_rates
+                    .get(&(method.clone(), pattern.clone()))
+                    .copied();
+                if current != options.rate {
+                    eprintln!("[hot-reload] {method} {pattern}: rate limit change takes effect after restart");
                 }
-            } else if current != options.rate {
-                eprintln!(
-                    "[hot-reload] {method} {pattern}: rate limit change takes effect after restart"
+                self.server_state.update_route_handler_at(
+                    index,
+                    handler.clone(),
+                    imports.clone(),
+                    read_mtime,
                 );
-            }
-            if same_methods {
-                let index = indices.start + offset;
-                self.server_state
-                    .update_route_handler_at(index, handler, imports, read_mtime);
                 self.server_state.routes[index].0.body = options.body;
             } else {
-                let mut route = template.clone();
-                route.method = method;
-                route.body = options.body;
-                let source = crate::stdlib::http_server::RouteSource {
-                    file_path: Some(file.clone()),
-                    mtime: read_mtime,
-                    imported_files: imports,
+                let removed = Value::NativeFunction {
+                    name: "<removed route>".to_owned(),
+                    arity: 1,
+                    max_arity: 1,
+                    requires: None,
+                    func: |_| {
+                        Ok(crate::stdlib::http_server::create_error_response(
+                            404,
+                            "Not Found",
+                        ))
+                    },
                 };
-                replacements.push((route, handler, source));
-            }
-        }
-        if !same_methods {
-            let count = replacements.len();
-            self.server_state
-                .replace_file_routes(indices.clone(), replacements);
-            for group in &mut self.route_globals {
-                for span in &mut group.files {
-                    if span.start == indices.start {
-                        span.end = span.start + count;
-                    } else if span.start >= indices.end {
-                        span.start = span.start - indices.len() + count;
-                        span.end = span.end - indices.len() + count;
-                    }
-                }
-                group.files.retain(|span| !span.is_empty());
+                self.server_state.update_route_handler_at(
+                    index,
+                    removed,
+                    HashMap::new(),
+                    read_mtime,
+                );
             }
         }
         println!("[hot-reload] Reloaded: {file}");
@@ -7251,6 +7290,12 @@ impl Interpreter {
 
                 // Store invariants for this type
                 if !invariants.is_empty() {
+                    let mut env = self.environment.borrow_mut();
+                    if env.origin.is_some() {
+                        env.local_types()
+                            .invariants
+                            .insert(type_name.clone(), invariants.clone());
+                    }
                     self.struct_invariants
                         .insert(type_name.clone(), invariants.clone());
                 }
@@ -7267,12 +7312,16 @@ impl Interpreter {
                 attributes: _,
                 type_params: _,
             } => {
-                if self.environment.borrow().is_route_scope() {
+                {
                     let mut env = self.environment.borrow_mut();
-                    let enums = env.route_enums.get_or_insert_with(Default::default);
-                    Rc::make_mut(enums).insert(name.clone(), variants.clone());
-                } else {
-                    self.enums.insert(name.clone(), variants.clone());
+                    if env.origin.is_some() {
+                        env.local_types()
+                            .enums
+                            .insert(name.clone(), variants.clone());
+                    }
+                    if !env.is_route_scope() {
+                        self.enums.insert(name.clone(), variants.clone());
+                    }
                 }
 
                 // Create constructors for each variant
@@ -7783,6 +7832,11 @@ impl Interpreter {
             // A constructor can run arbitrary user code even if every field is a literal.
             Expression::StructLiteral { name, fields } => {
                 !self.struct_invariants.contains_key(name)
+                    && !self
+                        .environment
+                        .borrow()
+                        .enclosing_types()
+                        .is_some_and(|t| t.invariants.contains_key(name))
                     && fields
                         .iter()
                         .all(|(_, value)| self.expression_is_side_effect_free(value))
@@ -10432,11 +10486,11 @@ impl Interpreter {
 
     /// Check exhaustiveness of match arms against an enum type
     fn check_exhaustiveness(&self, enum_name: &str, arms: &[MatchArm]) -> Result<()> {
-        let local = self.environment.borrow().enclosing_route_enums();
+        let local = self.environment.borrow().enclosing_types();
         let variants = match local
             .as_ref()
-            .and_then(|defs| defs.get(enum_name))
-            .or_else(|| self.active_route_enums.as_ref()?.get(enum_name))
+            .and_then(|defs| defs.enums.get(enum_name))
+            .or_else(|| self.active_route_enums.as_ref()?.enums.get(enum_name))
             .or_else(|| self.enums.get(enum_name))
         {
             Some(v) => v,
@@ -10577,7 +10631,10 @@ impl Interpreter {
                     )));
                 }
                 self.call_depth += 1;
-                let route_enums = closure.borrow().route_enums.clone();
+                let route_enums = closure
+                    .borrow()
+                    .enclosing_types()
+                    .filter(|defs| !defs.enums.is_empty());
                 let previous = route_enums.map(|defs| self.active_route_enums.replace(defs));
                 let result = if self.native_test_entry.is_some() {
                     let previous_file = self.current_file.clone();
@@ -12215,7 +12272,12 @@ impl Interpreter {
     /// Check struct invariants after construction or mutation
     fn check_struct_invariants(&mut self, struct_name: &str, struct_val: &Value) -> Result<()> {
         // Look up invariants for this struct type
-        let invariants = match self.struct_invariants.get(struct_name) {
+        let local = self.environment.borrow().enclosing_types();
+        let invariants = match local
+            .as_ref()
+            .and_then(|types| types.invariants.get(struct_name))
+            .or_else(|| self.struct_invariants.get(struct_name))
+        {
             Some(inv) => inv.clone(),
             None => return Ok(()), // No invariants defined
         };
