@@ -4,13 +4,17 @@
 //!
 //! Every case runs the real CLI with an explicit environment; this test process
 //! never mutates its own environment.
+#[path = "support/http_peer.rs"]
+mod http_peer;
+#[path = "support/system_fixture.rs"]
+mod system_fixture;
+
+use http_peer::{read_fixture_request, serve_connections};
 use std::fs::File;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -90,63 +94,61 @@ fn env_mode_warnings(stderr: &str) -> Vec<&str> {
 /// Loopback HTTP server that counts contacts and answers each with a marker body.
 struct HttpFixture {
     port: u16,
-    stop: Arc<AtomicBool>,
-    contacts: Arc<AtomicUsize>,
-    worker: Option<JoinHandle<()>>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    worker: JoinHandle<usize>,
 }
 
 impl HttpFixture {
     fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let contacts = Arc::new(AtomicUsize::new(0));
-        let (stopped, accepted) = (stop.clone(), contacts.clone());
-        let worker = thread::spawn(move || {
-            while !stopped.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut socket, _)) => {
-                        accepted.fetch_add(1, Ordering::AcqRel);
-                        socket.set_nonblocking(false).unwrap();
-                        // Hang guard only; a client always sends its request at once.
-                        socket
-                            .set_read_timeout(Some(Duration::from_secs(60)))
-                            .unwrap();
-                        let mut request = Vec::new();
-                        let mut buffer = [0; 1024];
-                        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-                            match socket.read(&mut buffer) {
-                                Ok(0) | Err(_) => break,
-                                Ok(read) => request.extend_from_slice(&buffer[..read]),
-                            }
-                        }
-                        let _ = socket.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nfixture-body!",
-                        );
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(error) => panic!("HTTP fixture accept: {error}"),
-                }
-            }
-        });
+        let (stop, done) = tokio::sync::oneshot::channel();
         Self {
             port,
             stop,
-            contacts,
-            worker: Some(worker),
+            worker: count_contacts(listener, done),
         }
     }
 
     /// Stops the server after the client process has exited and returns how
-    /// many connections it accepted.
-    fn finish(mut self) -> usize {
-        self.stop.store(true, Ordering::Release);
-        self.worker.take().unwrap().join().unwrap();
-        self.contacts.load(Ordering::Acquire)
+    /// many connections it accepted, including any still queued in the kernel.
+    fn finish(self) -> usize {
+        let _ = self.stop.send(());
+        self.worker.join().unwrap()
     }
+}
+
+fn count_contacts(
+    listener: TcpListener,
+    done: tokio::sync::oneshot::Receiver<()>,
+) -> JoinHandle<usize> {
+    thread::spawn(move || {
+        let mut contacts = 0;
+        serve_connections(listener, done, |mut socket| {
+            contacts += 1;
+            let _ = read_fixture_request(&mut socket);
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nfixture-body!",
+            );
+        });
+        contacts
+    })
+}
+
+#[test]
+fn http_fixture_counts_a_connection_queued_before_stop() {
+    // The policy cases read zero contacts as "never contacted". Queue a
+    // request and stop before the fixture first polls its listener: only the
+    // shutdown drain can count it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .write_all(b"GET /policy HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let (stop, done) = tokio::sync::oneshot::channel();
+    stop.send(()).unwrap();
+    assert_eq!(count_contacts(listener, done).join().unwrap(), 1);
 }
 
 /// NTNT source that writes `dotenv` contents, loads it and fetches the fixture.

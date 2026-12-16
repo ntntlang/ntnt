@@ -8,6 +8,9 @@ pub mod config;
 pub mod contracts;
 pub mod control_socket;
 pub mod error;
+#[cfg(test)]
+#[path = "../tests/support/http_peer.rs"]
+mod http_peer;
 pub mod ial;
 pub mod intent;
 pub mod intent_studio_server;

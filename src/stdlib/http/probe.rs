@@ -392,7 +392,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{read_fixture_request, serve_connections};
+    use crate::http_peer::{read_fixture_request, serve_connections};
     use crate::interpreter::Value;
     use crate::stdlib::send_deadline::SendDeadline;
     use crate::system_fixture::HANG_GUARD;
