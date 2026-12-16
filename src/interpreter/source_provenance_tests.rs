@@ -218,6 +218,58 @@ fn failed_route_scan_restores_the_shared_library_scope() {
     assert_eq!(call_page(&mut interp, "/b"), 12);
 }
 
+#[test]
+fn sibling_route_directories_keep_one_current_library_parent() {
+    let (dir, mut interp) = route_app();
+    let second = dir.path().join("second");
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(second.join("d.tnt"), "fn get(req) { data.count() }").unwrap();
+    interp
+        .load_file_based_routes(second.to_str().unwrap())
+        .unwrap();
+    interp
+        .load_libs_from_directory(dir.path().join("lib").to_str().unwrap())
+        .unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 8 }");
+    interp.refresh_http_routes("GET", "/d", &routes);
+    assert_eq!(call_page(&mut interp, "/d"), 8);
+    assert_eq!(call_page(&mut interp, "/a"), 8);
+    let owner = |path| {
+        let handler = interp.server_state.find_route("GET", path).unwrap().0;
+        Environment::resolve_owned(capture(&handler), "data")
+            .unwrap()
+            .0
+    };
+    assert!(Rc::ptr_eq(&owner("/a"), &owner("/d")));
+}
+
+#[test]
+fn same_named_libraries_in_different_roots_do_not_cross_on_reload() {
+    let (dir, mut interp) = route_app();
+    let second = dir.path().join("second");
+    let pages = second.join("routes");
+    let data = second.join("lib/data.tnt");
+    std::fs::create_dir_all(&pages).unwrap();
+    std::fs::create_dir_all(second.join("lib")).unwrap();
+    std::fs::write(&data, "fn count() { 88 }").unwrap();
+    std::fs::write(pages.join("d.tnt"), "fn get(req) { data.count() }").unwrap();
+    interp
+        .load_file_based_routes(pages.to_str().unwrap())
+        .unwrap();
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+    assert_eq!(call_page(&mut interp, "/d"), 88);
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 8 }");
+    interp.refresh_http_routes("GET", "/d", &routes);
+    assert_eq!(call_page(&mut interp, "/d"), 88);
+    assert_eq!(call_page(&mut interp, "/a"), 8);
+    edit(&data, "fn count() { 99 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 8);
+    assert_eq!(call_page(&mut interp, "/d"), 99);
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");
