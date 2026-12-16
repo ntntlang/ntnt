@@ -1928,11 +1928,9 @@ When admitting a new target at capacity, the registry closes the least-recently-
 
 Every TLS mode requires TLS from the server: a server that refuses TLS is an error (`The server does not accept TLS connections. No plaintext fallback was attempted.`), never a plaintext retry. Errors never echo the connection string. Client certificates (`sslcert`/`sslkey`) are not supported, and TLS over a Unix socket is rejected (PostgreSQL serves sockets in plaintext). The shared pool's identity includes the TLS policy, so the same server reached with a different `sslmode` or CA file gets its own pool. Trust is read when a pool (or the auth store) is first opened; restart after changing the CA store or the `sslrootcert` file.
 
-For `std/db/postgres`, `connect_timeout` is the per-address connection budget in seconds (10 if unset or zero). A name lookup counts against the first address. Opening the socket, the SSLRequest exchange, TLS, startup, authentication and any `target_session_attrs` check share the remaining time. This covers both initial pool verification and later physical connections. A stalled attempt is discarded; each remaining address or host gets a fresh budget. Total failover time can therefore exceed `connect_timeout`. This setting does not bound waiting for a free pool slot or executing SQL. Positive `connect_timeout` values must fit a signed 32-bit count of seconds. When several hosts fail, the error identifies the last host by its position in the configured list, not its name.
+For `std/db/postgres` and the PostgreSQL auth store, `connect_timeout` is the per-address connection budget in seconds (10 if unset or zero). A name lookup counts against the first address. Opening the socket, the SSLRequest exchange, TLS, startup, authentication and any `target_session_attrs` check share the remaining time. This covers initial pool verification, later physical pool connections and the connection each auth-store operation opens; closing that connection afterwards waits at most the same budget. A stalled attempt is closed; each remaining address or host gets a fresh budget. When the last one fails, the call returns the error and nothing is retried. Total failover time can therefore exceed `connect_timeout`. This setting does not bound waiting for a free pool slot or executing SQL. Positive `connect_timeout` values must fit a signed 32-bit count of seconds. When several hosts fail, the error identifies the last host by its position in the configured list, not its name.
 
-Pool DNS lookups have 32 worker slots per process, at most 8 for one configured host list. A lookup that outlives the caller keeps its slots until the operating system returns. Waiting for a slot consumes the lookup budget; a late answer cannot start a connection.
-
-The separate synchronous PostgreSQL auth store still bounds the TLS handshake after the server accepts TLS, not the entire startup exchange. If a handshake stalls, the diagnostic names the configured bound and no plaintext fallback is attempted.
+PostgreSQL DNS lookups, for pools and the auth store alike, have 32 worker slots per process, at most 8 for one configured host list. A lookup that outlives the caller keeps its slots until the operating system returns. Waiting for a slot consumes the lookup budget; a late answer cannot start a connection.
 
 A target given only as an address (`hostaddr=10.0.0.5`, no `host`) is named by that address: `verify-full` needs a certificate for the IP address (an IP SAN), exactly as `host=10.0.0.5` would. When both are set, `host` names the certificate and `hostaddr` only decides where to connect.
 
@@ -3220,7 +3218,7 @@ job SendEmail on emails (retry: 5, backoff: "exponential") {
 | `timeout` | Int | none | Seconds — post-execution elapsed check |
 | `priority` | String or Int | `"normal"` (50) | `"critical"` (5), `"high"` (25), `"normal"` (50), `"low"` (85), or raw 0-99 |
 | `rate` | String | none | Rate limit: `"100/minute"`, `"5/second"`, `"1000/hour"` |
-| `concurrency` | Int | none | Max simultaneous instances of this job type |
+| `concurrency` | Int | none | Max simultaneous instances of this job type, held by execution leases (see [Durable Claims](#durable-claims-and-crash-recovery)) |
 | `unique` | Int | none | Dedup window in seconds (SHA-256 hash of type + args) |
 | `expires` | Int | none | Seconds — job skipped if older than this when claimed |
 
@@ -3377,7 +3375,7 @@ ntnt worker server.tnt --queues emails,payments # Specific queues
 
 **CLI — Observability & Management:**
 ```bash
-ntnt jobs status server.tnt                              # Counts by status
+ntnt jobs status server.tnt                              # Counts, due work, lag, expired claims
 ntnt jobs list server.tnt                                # List all jobs (newest first)
 ntnt jobs list server.tnt --status=dead --limit=20       # Filter by status
 ntnt jobs list server.tnt --queue=emails --format=json   # Filter by queue, JSON output
@@ -3486,17 +3484,39 @@ reading up to 64 due lease-index entries per pass, not scanning job history:
 `job_status`, `list_jobs`, and CLI `jobs inspect/list/status` expose these states.
 Inspection performs one bounded refresh if ownership changes; a sustained race
 returns an explicit retry error rather than silently omitting uncertain jobs.
+`ntnt jobs status` also shows **due work**: queued jobs due now and the oldest
+wait since eligibility (scheduled or retry time, not creation), plus expired
+claims awaiting recovery, split into unstarted claims and executions that will
+need reconciliation. It reads up to 256 due lease-index entries in one
+consistent read at one sample of the store clock, and recovers nothing.
+Incomplete reads print `at least N` or `unknown`.
 `retry_job` rejects unknown outcomes. Reconcile downstream effects before any
 manual replay; explicit force-cancellation can archive the job, but cannot undo
 an effect. A general reconciliation/replay API and idempotency policy are not
-part of this first slice. Existing semaphore TTL and batch-finalization crash
-windows are not redesigned; recovery does not replay batch callbacks.
+part of this first slice. Batch-finalization crash windows are not redesigned;
+recovery does not replay batch callbacks.
+
+**Concurrency slots** belong to execution leases. An attempt takes a slot of
+its job type after it is authorized to execute, and lease renewal keeps the
+slot for as long as the job runs. The worker frees it when the job body
+returns. If the worker dies or loses its lease, the slot frees when the lease
+expires, at most `lease_seconds` after its last renewal; the attempt still
+becomes `outcome_unknown` and is never replayed. A refused attempt is requeued
+without extending any lease, and an attempt that lost its lease cannot free a
+slot another attempt now holds. The limit counts jobs with a live lease: a body
+that ignores cancellation and keeps running after its lease is lost no longer
+counts, and force-cancelling a running job frees its slot at once. If the store
+cannot read or update a type's slot record, no job of that type runs; each
+requeued attempt emits a `job.concurrency_error` event with the job, type and
+error.
 
 **Upgrade:** stop/drain old workers before starting upgraded workers. Existing
 ready jobs are eligible (queued legacy `failed` jobs normalize to pending when
 deferred); old `active` records without a lease are shown read-only
 as `outcome_unknown` and are never automatically replayed. There is no history
-backfill. Inspection does not start workers or perform recovery.
+backfill. Inspection does not start workers or perform recovery. Workers older
+than lease-owned concurrency slots count slots in `jobs:concurrency:<type>`,
+which upgraded workers ignore, so a mixed fleet enforces each limit per version.
 
 **Durability:** use file-backed SQLite (not `:memory:`) or Redis/Valkey with
 persistence and a `noeviction` policy appropriate to the required loss window.
@@ -3530,7 +3550,7 @@ clear_jobs()
 
 ### Priority Queues and Worker Bands
 
-Each priority band gets its own independent thread pool. Critical jobs don't compete with low-priority jobs for workers.
+Each priority band gets its own independent thread pool. Within a band, workers choose the highest priority (lowest number) among jobs that are due. A scheduled job or a retry in backoff keeps its priority, but does not block other work before its scheduled time. Manually requeuing a retry resets its attempts without shortening that wait. A plain enqueue is immediately eligible even if the producer's clock runs ahead of the worker's. Use `scheduled_at` for the not-before time; `pending_key` is an opaque internal ordering key.
 
 ```ntnt
 job ResetPassword on auth (priority: "critical") {

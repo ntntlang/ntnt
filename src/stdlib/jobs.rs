@@ -5,7 +5,8 @@
 //! ## KV Key Layout
 //!
 //! ```text
-//! jobs:pending:<priority>:<zero-padded-timestamp>:<id>   →  job ID (queue ordering key)
+//! jobs:pending:<priority>:<timestamp>:<id>               →  job ID (immediate, ordered by enqueue time)
+//! jobs:pending:<priority>:s<timestamp>:<id>              →  job ID (explicit not-before)
 //! jobs:data:<id>                                          →  full job data map (type, queue, payload, status, etc.)
 //! jobs:lease:<id>                                        →  durable ownership and execution phase
 //! jobs:lease_due                                         →  bounded recovery index (backend-specific)
@@ -15,8 +16,9 @@
 //! Priority is a 2-digit zero-padded integer (00-99). Lower = higher priority.
 //! Named priorities: critical=05, high=25, normal=50 (default), low=85.
 //! `list(kv, "jobs:pending:")` returns keys in lexicographic order.
-//! Zero-padded timestamps sort correctly for FIFO ordering within a band.
-//! Priority is strict. On Redis, when several workers are claiming at once,
+//! Workers compare the heads of the immediate and scheduled subranges by
+//! zero-padded timestamp within each priority. Only `s` keys have a time gate.
+//! Priority is strict among due jobs. On Redis, when several workers are claiming at once,
 //! claims pick among the oldest jobs of the head priority band instead of all
 //! racing for the single oldest one, so start order within a band is
 //! approximately (not strictly) FIFO under contention.
@@ -58,7 +60,11 @@ mod lease_tests;
 mod leases;
 #[cfg(test)]
 mod persistence_tests;
+mod status;
+#[cfg(test)]
+mod status_tests;
 use history::HistoryRetention;
+pub use status::{job_status_snapshot, DueWork, JobStatusSnapshot, RecoveryBacklog};
 
 // ============================================================================
 // Job Runtime — global singleton (mirrors ConcurrencyRuntime pattern)
@@ -89,11 +95,8 @@ impl BandConfig {
 
     /// Ceiling key for kv_claim: upper bound of this band's priority range.
     ///
-    /// NOTE: With priority-prefixed keys, a single ceiling cannot gate both priority
-    /// AND timestamp (a future job at priority 15 sorts below priority 39 ceiling
-    /// regardless of timestamp). The ceiling restricts to the band's priority range
-    /// only. Future-scheduled jobs are filtered by the defense-in-depth `scheduled_at`
-    /// check in worker_loop (log + re-enqueue + sleep).
+    /// This bounds priority only. The claim selector checks the timestamp
+    /// within each priority before taking ownership.
     pub fn ceiling_key(&self) -> String {
         format!("jobs:pending:{:02}:~", self.max_priority)
     }
@@ -1899,27 +1902,57 @@ fn reenqueue_job(
     }
 }
 
-/// RAII guard that decrements the concurrency counter on drop.
+/// Retry momentary store contention for a slot operation. `wait` pauses
+/// before the next attempt and returns true to give up instead.
+fn retry_slot_contention<T>(
+    mut wait: impl FnMut() -> bool,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    loop {
+        match operation() {
+            Err(error) if kv::conditional::is_contention_error(&error) && !wait() => {}
+            result => return result,
+        }
+    }
+}
+
+const SLOT_CONTENTION_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The concurrency slot an executing attempt holds. Its lease keeps it: a
+/// crashed attempt's slot frees once that lease is lost. Dropping the guard
+/// frees it at once, because the job body has returned by then.
 struct ConcurrencyGuard {
     kv_handle: Value,
-    counter_key: Option<String>,
+    /// Job type, job ID and claim token of the holder.
+    slot: Option<(String, String, String)>,
 }
 
 impl ConcurrencyGuard {
-    /// Manually release the concurrency slot (e.g., before a long sleep).
-    /// After calling this, drop() becomes a no-op.
+    /// Free the slot now (e.g., before a long sleep). After this, drop() is a
+    /// no-op. A cancelled worker still frees it: its lease can outlive the
+    /// attempt. Best effort, for about a second of contention: an entry left
+    /// behind stops counting when its lease ends.
     fn release(&mut self) {
-        if let Some(ref ck) = self.counter_key.take() {
-            let _ = kv::kv_incr(&self.kv_handle, ck, -1);
+        if let Some((job_type, id, token)) = self.slot.take() {
+            let mut waits = 0;
+            let _ = retry_slot_contention(
+                || {
+                    waits += 1;
+                    if waits > 40 {
+                        return true;
+                    }
+                    std::thread::sleep(SLOT_CONTENTION_RETRY);
+                    false
+                },
+                || kv::job_leases::release_slot(&self.kv_handle, &job_type, &id, &token),
+            );
         }
     }
 }
 
 impl Drop for ConcurrencyGuard {
     fn drop(&mut self) {
-        if let Some(ref ck) = self.counter_key {
-            let _ = kv::kv_incr(&self.kv_handle, ck, -1);
-        }
+        self.release();
     }
 }
 
@@ -2169,7 +2202,6 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
         }
 
         // Compute floor and ceiling for this band's priority range.
-        // ceiling filters out future-scheduled jobs; floor restricts to band's min priority.
         let floor = band.floor_key();
         let ceiling = band.ceiling_key();
 
@@ -2253,6 +2285,7 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
         };
         let mut _lease_scope = keeper.attach(&claim, sent, policy);
         let job_id = claim.id;
+        let claim_token = claim.token;
         let data_key = format!("jobs:data:{job_id}");
         let mut expected = Some(claim.snapshot);
         let mut job_data = claim.data;
@@ -2281,9 +2314,8 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
             }
         }
 
-        // Defense-in-depth: the ceiling filter should prevent future jobs from being
-        // claimed, but verify at runtime in case the invariant is violated (manual KV
-        // edit, clock skew, enqueue bug). Re-enqueue and skip rather than execute early.
+        // Check the primary record too: the clock can move backwards after
+        // selection, and older manual retries could carry an earlier queue key.
         if let Some(Value::String(scheduled_at)) = job_data.get("scheduled_at") {
             let now_ts = timestamp_key();
             if scheduled_at.as_str() > now_ts.as_str() {
@@ -2294,13 +2326,13 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
                         (
                             "reason",
                             Value::String(format!(
-                                "future scheduled_at {} (now {}); ceiling filter bypassed",
+                                "future scheduled_at {} (now {}); deferring execution",
                                 scheduled_at, now_ts
                             )),
                         ),
                     ],
                 );
-                // Re-enqueue: use stored pending_key, or reconstruct from scheduled_at
+                // The prepared write aligns an early key with scheduled_at.
                 reenqueue_job(
                     &kv_handle,
                     &mut expected,
@@ -2513,65 +2545,84 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
             }
         }
 
-        // Concurrency limit: atomic counter semaphore via kv_incr.
-        let has_concurrency_limit =
-            if let Some(JobOptionValue::Int(max_slots)) = def.options.get("concurrency") {
-                let max = (*max_slots).max(1);
-                let counter_key = format!("jobs:concurrency:{}", job_type);
-                match kv::kv_incr(&kv_handle, &counter_key, 1) {
-                    Ok(new_count) => {
-                        // Refresh TTL on every acquire so counter self-heals after SIGKILL/OOM.
-                        let _ = kv::kv_expire(&kv_handle, &counter_key, 310);
-                        if new_count > max {
-                            let _ = kv::kv_incr(&kv_handle, &counter_key, -1);
-                            reenqueue_job(
-                                &kv_handle,
-                                &mut expected,
-                                &job_data,
-                                &job_id,
-                                &mut _lease_scope,
-                            );
-                            emit_job_event(
-                                "job.concurrency_limited",
-                                &[
-                                    ("job_id", Value::String(job_id.clone())),
-                                    ("type", Value::String(job_type.clone())),
-                                    ("max", Value::Int(max)),
-                                    ("current", Value::Int(new_count)),
-                                ],
-                            );
-                            if sleep_or_break(std::time::Duration::from_millis(500)) {
-                                break;
-                            }
-                            continue;
-                        }
-                        true
-                    }
-                    Err(_) => {
-                        if reenqueue_and_backoff(
-                            &kv_handle,
-                            &mut expected,
-                            &job_data,
-                            &job_id,
-                            std::time::Duration::from_millis(500),
-                            &mut _lease_scope,
-                        ) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
+        // Concurrency limit: a slot owned by this attempt's execution lease.
+        // Renewal keeps it for as long as the job runs; another worker can
+        // count it free only after that lease is lost.
         let mut concurrency_guard = ConcurrencyGuard {
             kv_handle: kv_handle.clone(),
-            counter_key: if has_concurrency_limit {
-                Some(format!("jobs:concurrency:{}", job_type))
-            } else {
-                None
-            },
+            slot: None,
         };
+        if let Some(JobOptionValue::Int(max_slots)) = def.options.get("concurrency") {
+            let max = (*max_slots).max(1);
+            let limit = usize::try_from(max).unwrap_or(usize::MAX);
+            // The attempt's lease token ends this wait if the lease is lost.
+            let acquired = retry_slot_contention(
+                || sleep_cancellable(SLOT_CONTENTION_RETRY),
+                || {
+                    kv::job_leases::acquire_slot(
+                        &kv_handle,
+                        &job_type,
+                        &job_id,
+                        &claim_token,
+                        limit,
+                    )
+                },
+            );
+            match acquired {
+                Ok(kv::job_leases::Slot::Acquired) => {
+                    concurrency_guard.slot =
+                        Some((job_type.clone(), job_id.clone(), claim_token.clone()));
+                }
+                Ok(kv::job_leases::Slot::Full(active)) => {
+                    reenqueue_job(
+                        &kv_handle,
+                        &mut expected,
+                        &job_data,
+                        &job_id,
+                        &mut _lease_scope,
+                    );
+                    emit_job_event(
+                        "job.concurrency_limited",
+                        &[
+                            ("job_id", Value::String(job_id.clone())),
+                            ("type", Value::String(job_type.clone())),
+                            ("max", Value::Int(max)),
+                            ("current", Value::Int(active as i64)),
+                        ],
+                    );
+                    if sleep_or_break(std::time::Duration::from_millis(500)) {
+                        break;
+                    }
+                    continue;
+                }
+                // The lease ended before execution. Recovery classifies the
+                // attempt; this worker can no longer write it.
+                Ok(kv::job_leases::Slot::Lost) => continue,
+                // Fail closed: no job of this type runs without a slot, so
+                // say why it keeps being requeued.
+                Err(error) => {
+                    emit_job_event(
+                        "job.concurrency_error",
+                        &[
+                            ("job_id", Value::String(job_id.clone())),
+                            ("type", Value::String(job_type.clone())),
+                            ("error", Value::String(error.to_string())),
+                        ],
+                    );
+                    if reenqueue_and_backoff(
+                        &kv_handle,
+                        &mut expected,
+                        &job_data,
+                        &job_id,
+                        std::time::Duration::from_millis(500),
+                        &mut _lease_scope,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
 
         // Rate limit: sliding window counter via kv_incr.
         // Uses weighted average of current + previous window to smooth boundary bursts.
@@ -3523,6 +3574,7 @@ pub struct DeleteJobsOpts {
 }
 
 /// Job status counts for the status summary
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobStatusCounts {
     pub pending: u64,
     pub scheduled: u64,
@@ -3534,6 +3586,9 @@ pub struct JobStatusCounts {
     pub dead: u64,
     pub cancelled: u64,
     pub expired: u64,
+    /// Listed records that could not be read, or whose lease could not be
+    /// read. Included in `total` only.
+    pub unreadable: u64,
     pub total: u64,
 }
 
@@ -3777,45 +3832,7 @@ pub fn delete_jobs_filtered(opts: DeleteJobsOpts) -> Result<i64> {
 
 /// Get job status counts across all jobs.
 pub fn job_status_counts() -> Result<JobStatusCounts> {
-    let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-    let data_keys = kv::kv_list(&kv_handle, Some("jobs:data:"))?;
-
-    let mut counts = JobStatusCounts {
-        pending: 0,
-        scheduled: 0,
-        active: 0,
-        claimed: 0,
-        outcome_unknown: 0,
-        completed: 0,
-        retrying: 0,
-        dead: 0,
-        cancelled: 0,
-        expired: 0,
-        total: data_keys.len() as u64,
-    };
-
-    for key in &data_keys {
-        if let Ok(Value::Map(mut data)) = kv::kv_get(&kv_handle, key) {
-            leases::inspect(&kv_handle, &mut data)?;
-            if let Some(Value::String(s)) = data.get("status") {
-                match s.as_str() {
-                    "pending" => counts.pending += 1,
-                    "scheduled" => counts.scheduled += 1,
-                    "active" => counts.active += 1,
-                    "claimed" => counts.claimed += 1,
-                    "outcome_unknown" => counts.outcome_unknown += 1,
-                    "completed" => counts.completed += 1,
-                    "retrying" => counts.retrying += 1,
-                    "dead" => counts.dead += 1,
-                    "cancelled" => counts.cancelled += 1,
-                    "expired" => counts.expired += 1,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    Ok(counts)
+    Ok(job_status_snapshot()?.counts)
 }
 
 // ============================================================================
@@ -4346,8 +4363,10 @@ pub fn init() -> HashMap<String, Value> {
     // Advanced lease_seconds accepts integers 10..86400; renewal uses one-third
     // of the duration capped at 30 seconds. Configure before starting workers.
     // Expired unstarted claims recover automatically; authorized executions
-    // become outcome_unknown with no TTL or automatic replay. Upgrade workers
-    // together; old active jobs without leases are shown as outcome_unknown.
+    // become outcome_unknown with no TTL or automatic replay. A job's
+    // concurrency slot lasts as long as its lease, so a crashed worker's slot
+    // frees when that lease expires. Upgrade workers together; old active
+    // jobs without leases are shown as outcome_unknown.
     // A Redis/Valkey store uses the std/kv open() URL rules: redis:// and
     // valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against
     // the host CA store (chain and host name), with no plaintext fallback.
@@ -5445,10 +5464,9 @@ pub fn init() -> HashMap<String, Value> {
     // @signature retry_job(job_id: String) -> Result<Bool, String>
     // Re-queue a failed or dead job for another attempt.
     //
-    // Resets the job's status to pending, clears its attempts counter and
-    // error fields, and creates a new pending key so the worker picks it up.
-    // Returns Ok(true) on success, Ok(false) if the job's current status
-    // does not allow retry (only "failed" and "dead" are retryable).
+    // Resets the job's status to pending and clears its attempts and errors.
+    // A retry already in backoff keeps its scheduled time. Returns Ok(true)
+    // on success, Ok(false) unless the status is retrying, failed or dead.
     // @param job_id The ID of the job to retry
     // @returns Ok(true) if the job was re-queued, Ok(false) if the status is not retryable
     // @example retry_job("abc123") ~ "Re-queue a failed job"
@@ -7561,6 +7579,53 @@ pub(crate) mod tests {
             }
         }
 
+        /// Hold the worker at the first wait after `id` was written again: its
+        /// write ID changes on every requeue or completion. A contended claim
+        /// can wait before it reaches the job.
+        fn wait_idle_rewritten(
+            &self,
+            module: &HashMap<String, Value>,
+            id: &str,
+            before: &HashMap<String, Value>,
+        ) -> HashMap<String, Value> {
+            let write_id = |data: &HashMap<String, Value>| match data.get("_job_write_id") {
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let limit = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
+            loop {
+                self.idle
+                    .recv_timeout(crate::system_fixture::HANG_GUARD)
+                    .expect("worker never finished a claim pass");
+                let data = job_record(module, id);
+                if write_id(&data) != write_id(before) {
+                    return data;
+                }
+                assert!(
+                    std::time::Instant::now() < limit,
+                    "worker never handled {id}"
+                );
+                self.resume();
+            }
+        }
+
+        fn resume(&self) {
+            self.resume.as_ref().unwrap().send(()).unwrap();
+        }
+
+        /// Release each wait for more work until `done` holds. A contended
+        /// claim waits before the worker reaches its job.
+        fn drive_until(&self, what: &str, mut done: impl FnMut() -> bool) {
+            let limit = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
+            while !done() {
+                if self.idle.try_recv().is_ok() {
+                    self.resume();
+                }
+                assert!(std::time::Instant::now() < limit, "never {what}");
+                std::thread::yield_now();
+            }
+        }
+
         /// Cancel before releasing the worker, so its wait returns at once.
         fn stop(mut self) {
             self.cancel.cancel();
@@ -7614,7 +7679,11 @@ pub(crate) mod tests {
             matches!(kv::kv_get(&handle, pending).unwrap(), Value::String(owner) if owner == id),
             "queue entry {pending} no longer names {id}"
         );
-        assert!(kv::job_leases::get(&handle, id).unwrap().is_none());
+        let lease = lease_tests::retry_local_busy("queued job inspection", || {
+            kv::job_leases::get(&handle, id)
+        })
+        .unwrap();
+        assert!(lease.is_none());
     }
 
     #[test]
@@ -8151,10 +8220,23 @@ pub(crate) mod tests {
 
     #[test]
     fn test_scheduled_job_not_claimed_by_worker() {
+        scheduled_job_does_not_block_due_work(false);
+    }
+
+    #[test]
+    fn old_retry_with_an_early_key_does_not_block_due_work() {
+        scheduled_job_does_not_block_due_work(true);
+    }
+
+    fn scheduled_job_does_not_block_due_work(legacy_retry: bool) {
         with_clean_runtime(|| {
-            // Register a job
+            // The scheduled key sorts first even though the other job is due.
             JOB_RUNTIME
-                .register_job(test_job_def("FutureJob", "default"))
+                .register_job(test_job_def_with_opts(
+                    "FutureJob",
+                    "default",
+                    HashMap::from([("priority".into(), JobOptionValue::Int(10))]),
+                ))
                 .unwrap();
 
             // Configure in-memory SQLite
@@ -8190,8 +8272,30 @@ pub(crate) mod tests {
                 _ => panic!("Expected Ok"),
             };
 
-            // An eligible control at the same priority sorts ahead of the
-            // future job, so the worker runs it and then reaches the future job.
+            // A pre-upgrade manual retry kept scheduled_at but replaced the
+            // pending key with an immediate one. Recreate the persisted pair.
+            if legacy_retry {
+                let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+                let mut data = job_record(&module, &job_id);
+                let key = format!("jobs:pending:10:00000000000000000000:{job_id}");
+                let Some(Value::String(old)) =
+                    data.insert("pending_key".into(), Value::String(key.clone()))
+                else {
+                    panic!()
+                };
+                data.insert("status".into(), Value::String("pending".into()));
+                kv::kv_del(&handle, &old).unwrap();
+                kv::kv_set(&handle, &key, &Value::String(job_id.clone()), None).unwrap();
+                kv::kv_set(
+                    &handle,
+                    &format!("jobs:data:{job_id}"),
+                    &Value::Map(data),
+                    None,
+                )
+                .unwrap();
+            }
+
+            // A single worker must reach priority 50 without claiming priority 10.
             JOB_RUNTIME
                 .register_job(test_job_def("DueJob", "default"))
                 .unwrap();
@@ -8206,10 +8310,14 @@ pub(crate) mod tests {
             });
             worker.wait_idle_after(&module, &control);
             assert_status(&job_record(&module, &control), "completed");
-            // enqueue_at sets status to "scheduled" (not "pending")
-            assert_still_queued(&module, &job_id, "scheduled");
+            let expected = if legacy_retry { "pending" } else { "scheduled" };
+            assert_still_queued(&module, &job_id, expected);
             worker.stop();
-            assert_still_queued(&module, &job_id, "scheduled");
+            assert_still_queued(&module, &job_id, expected);
+            let expected_key = format!("jobs:pending:10:s{future_ts:020}:{job_id}");
+            assert!(
+                matches!(job_record(&module, &job_id).get("pending_key"), Some(Value::String(k)) if k == &expected_key)
+            );
         });
     }
 
@@ -9532,46 +9640,100 @@ pub(crate) mod tests {
 
     // ── Concurrency Limit Tests ───────────────────────────────────────────────
 
+    /// A running job keeps its slot for as long as its lease is live, however
+    /// long that is, and frees it when its attempt ends. The rival's refused
+    /// attempts run on the store's test clock; the owner never finishes on
+    /// its own.
     #[test]
-    fn test_concurrency_counter_acquire() {
-        with_temp_kv("ntnt_concurrency_counter_test.db", |kv| {
-            let counter_key = "jobs:concurrency:SendEmail";
-            let c1 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            let c2 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            let c3 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            assert_eq!(c1, 1);
-            assert_eq!(c2, 2);
-            assert_eq!(c3, 3);
+    fn test_live_slot_owner_keeps_capacity_until_its_attempt_ends() {
+        with_clean_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let marks = dir.path().join("marks.txt");
+            let source_file = dir.path().join("slots.tnt");
+            let source = format!(
+                r#"
+import {{ append_file }} from "std/fs"
+import {{ channel, recv }} from "std/concurrent"
+job Limited on default (retry: 0, concurrency: 1) {{
+    perform(name: String, hold: Bool) {{
+        unwrap(append_file({marks}, name + "\n"))
+        if hold {{
+            let [open, held] = channel()
+            recv(held)
+        }}
+    }}
+}}
+"#,
+                marks = serde_json::to_string(marks.to_str().unwrap()).unwrap()
+            );
+            std::fs::write(&source_file, &source).unwrap();
+            let ast = crate::parser::Parser::new(crate::lexer::Lexer::new(&source).collect())
+                .parse()
+                .unwrap();
+            crate::interpreter::Interpreter::new().eval(&ast).unwrap();
+            JOB_RUNTIME.set_source_file(source_file.to_str().unwrap().into());
+            *JOB_RUNTIME.kv_url.lock().unwrap() =
+                dir.path().join("jobs.db").to_str().unwrap().into();
+            *JOB_RUNTIME.lease_policy.write().unwrap() = leases::Policy {
+                duration_ms: 3_600_000,
+            };
+            let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+            // Ahead of every enqueue time, so both jobs are due on this clock.
+            let start = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + 60;
+            kv::set_sqlite_test_time(&handle, start);
+            let module = init();
+            let enqueue = |name: &str, hold: bool| match get_fn(&module, "enqueue")(&[
+                Value::String("Limited".into()),
+                Value::Map(HashMap::from([
+                    ("name".to_string(), Value::String(name.into())),
+                    ("hold".to_string(), Value::Bool(hold)),
+                ])),
+            ])
+            .unwrap()
+            {
+                Value::EnumValue { values, .. } => match &values[0] {
+                    Value::String(id) => id.clone(),
+                    other => panic!("expected a job ID, got {other:?}"),
+                },
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            let band = |name: &str| BandConfig {
+                name: name.into(),
+                min_priority: 0,
+                max_priority: 99,
+                concurrency: 1,
+                poll_interval_ms: 50,
+            };
+            enqueue("A", true);
+            let owner = IdleWorker::start(band("owner"));
+            owner.drive_until("recorded A", || {
+                std::fs::read_to_string(&marks).is_ok_and(|text| text == "A\n")
+            });
+            let b = enqueue("B", false);
+            let rival = IdleWorker::start(band("rival"));
+            let refused = rival.wait_idle_rewritten(&module, &b, &job_record(&module, &b));
+            assert_still_queued(&module, &b, "pending");
 
-            let c4 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            assert_eq!(c4, 4, "Counter increments atomically");
-            let c4_rollback = kv::kv_incr(kv, counter_key, -1).unwrap();
-            assert_eq!(c4_rollback, 3, "Rollback restores count");
-        });
-    }
+            // Older releases kept slots in a counter whose TTL lapsed 310
+            // seconds after its last refresh, even with the owner still running.
+            kv::set_sqlite_test_time(&handle, start + 311);
+            rival.resume();
+            rival.wait_idle_rewritten(&module, &b, &refused);
+            assert_still_queued(&module, &b, "pending");
+            assert_eq!(std::fs::read_to_string(&marks).unwrap(), "A\n");
 
-    #[test]
-    fn test_concurrency_counter_release() {
-        with_temp_kv("ntnt_concurrency_release_test.db", |kv| {
-            let counter_key = "jobs:concurrency:ProcessVideo";
-            kv::kv_incr(kv, counter_key, 1).unwrap();
-            kv::kv_incr(kv, counter_key, 1).unwrap();
-
-            let after = kv::kv_incr(kv, counter_key, -1).unwrap();
-            assert_eq!(after, 1, "Release should decrement counter");
-
-            let after2 = kv::kv_incr(kv, counter_key, -1).unwrap();
-            assert_eq!(after2, 0, "All slots released");
-        });
-    }
-
-    #[test]
-    fn test_concurrency_counter_per_job_type() {
-        with_temp_kv("ntnt_concurrency_pertype_test.db", |kv| {
-            let c1 = kv::kv_incr(kv, "jobs:concurrency:SendEmail", 1).unwrap();
-            let c2 = kv::kv_incr(kv, "jobs:concurrency:ProcessVideo", 1).unwrap();
-            assert_eq!(c1, 1);
-            assert_eq!(c2, 1, "Different job type starts at 1, independent");
+            // Stopping the owner ends its attempt and frees the slot at once.
+            owner.stop();
+            rival.resume();
+            rival.wait_idle_after(&module, &b);
+            assert_status(&job_record(&module, &b), "completed");
+            assert_eq!(std::fs::read_to_string(&marks).unwrap(), "A\nB\n");
+            rival.stop();
+            JOB_RUNTIME.reset();
         });
     }
 

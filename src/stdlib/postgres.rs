@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
+pub(crate) mod blocking;
 mod connect;
 mod pool_registry;
 use connect::{Client, Pool};

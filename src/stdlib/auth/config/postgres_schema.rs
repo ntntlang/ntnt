@@ -2,6 +2,7 @@
 //! Keep these required shapes in sync with config.rs bootstrap SQL. Object names
 //! alone are insufficient: wrong columns or missing uniqueness can break auth safety.
 use super::postgres_schema_error;
+use crate::stdlib::postgres::blocking::GenericClient;
 
 type Column = (&'static str, &'static str, bool, Option<&'static str>);
 const COLUMNS: &[(&str, &[Column])] = &[
@@ -201,7 +202,7 @@ fn incompatible(object: &str) -> String {
 }
 
 pub(super) fn validate(
-    client: &mut impl postgres::GenericClient,
+    client: &mut impl GenericClient,
     oauth_return_to: bool,
 ) -> Result<(), String> {
     let optional: &[(&str, &[Column])] = if oauth_return_to {

@@ -203,7 +203,7 @@ fn postgres_schema_error(action: &str, error: &postgres::Error) -> String {
 }
 
 fn ensure_postgres_table(
-    client: &mut impl postgres::GenericClient,
+    client: &mut impl GenericClient,
     table: &str,
     sql: &str,
 ) -> std::result::Result<(), String> {
@@ -220,7 +220,7 @@ fn ensure_postgres_table(
 }
 
 fn ensure_postgres_column(
-    client: &mut impl postgres::GenericClient,
+    client: &mut impl GenericClient,
     table: &str,
     column: &str,
     sql: &str,
@@ -238,7 +238,7 @@ fn ensure_postgres_column(
 }
 
 fn ensure_postgres_index(
-    client: &mut impl postgres::GenericClient,
+    client: &mut impl GenericClient,
     table: &str,
     index: &str,
     sql: &str,

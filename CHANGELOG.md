@@ -3,11 +3,15 @@
 ## Unreleased
 
 - Bound PostgreSQL pool connection setup through startup, including TLS negotiation and session checks, without cutting off failover (#410).
+- Give std/auth PostgreSQL store connections the same per-address deadline, including name lookup and login, instead of bounding only the TLS handshake (#410).
 - Avoid copying the growing array on each `rows = push(rows, item)` in eligible loops, including conditional appends (#554).
 - Count `ping()` and ICMP `traceroute()` replies only if they are read before the timeout. Near the end of a timeout, a wait could lose its limit and count a late reply (#382).
+- Keep scheduled jobs and retries in backoff from blocking lower-priority work that is due in the same worker band.
 - Handle SIGTERM on Unix even if it arrives immediately after the HTTP listener reports readiness (#382).
+- Tie each job `concurrency` slot to its job's execution lease. A killed worker's slot frees when its lease expires, even while other jobs of that type keep retrying, and a long-running job keeps its slot. Stop older workers before starting upgraded ones (#209).
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).
+- Show due work in `ntnt jobs status`: queued jobs due now, the oldest wait since eligibility rather than creation, and expired claims that recovery has not processed yet, all at one sample of the store clock. Incomplete reads are shown as lower bounds.
 - Prevent shutdown from missing a supervised child between launch and registration (#382).
 - Reap supervised children on macOS even if they exit between a status check and a termination signal (#382).
 - Add opt-in `return_to_requested_url`: after sign-in, return a visitor to the local page and query they requested. The destination is bound to one sign-in attempt and never sent to the identity provider. `sign_in_url` and `safe_return_to` pass and check destinations for custom guards, sign-in pages and magic links (#545).
