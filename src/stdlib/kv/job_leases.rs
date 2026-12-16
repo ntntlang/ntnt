@@ -239,39 +239,99 @@ const CLAIM_CONTENTION_WINDOW_MS: i64 = 1_000;
 static LAST_CLAIM_CONTENTION_MS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(i64::MIN / 2);
 
+// Ready keys sort by priority first, then by zero-padded nanoseconds. When
+// the head is in the future the entire priority can be skipped with one seek.
+// At most 100 priorities, regardless of the size of the scheduled backlog.
+fn sqlite_ready_candidate(
+    conn: &Connection,
+    floor: &str,
+    ceiling: &str,
+    expires_after: i64,
+    cutoff: &str,
+) -> R<Option<String>> {
+    let mut query = conn
+        .prepare_cached(
+            "SELECT key FROM _kv WHERE key LIKE 'jobs:pending:%' AND key>=? AND key<=?
+             AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT 1",
+        )
+        .map_err(err)?;
+    let mut lower = std::borrow::Cow::Borrowed(floor);
+    loop {
+        let key: Option<String> = query
+            .query_row(params![lower.as_ref(), ceiling, expires_after], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(err)?;
+        let Some(ref candidate) = key else {
+            return Ok(None);
+        };
+        let Some((priority, rest)) = candidate
+            .strip_prefix("jobs:pending:")
+            .and_then(|s| s.split_once(':'))
+        else {
+            return Ok(key);
+        };
+        if priority.len() != 2
+            || !priority.bytes().all(|b| b.is_ascii_digit())
+            || !rest.split_once(':').is_some_and(|(ts, _)| ts > cutoff)
+        {
+            return Ok(key);
+        }
+        // ';' immediately follows ':' in the byte ordering used by both stores.
+        lower = std::borrow::Cow::Owned(format!("jobs:pending:{priority};"));
+    }
+}
+
 fn ready_candidate(
     conn: &mut redis::Connection,
     floor: &str,
     ceiling: &str,
     spread: usize,
+    cutoff: &str,
 ) -> R<Option<String>> {
     const RETRY: &str = "__ntnt_ready_retry__";
     let script = redis::Script::new(
         r#"
-            -- Read only as many members as a claim can use. Stale members
-            -- are rare (claims remove their own), so a full window of them
-            -- returns RETRY and the caller reads the next window.
-            local candidates = redis.call('ZRANGEBYLEX', KEYS[1], ARGV[1], ARGV[2], 'LIMIT', 0, ARGV[6])
-            local spread = tonumber(ARGV[4])
-            if spread > 1 and #candidates > 1 then
-                -- Any indexed member of the first member's priority band is
-                -- priority-correct: nothing sorts ahead of that band. Probe one
-                -- random member instead of EXISTS-checking the whole window.
-                local band = string.match(candidates[1], '^jobs:pending:[^:]*:')
-                local width = 1
-                for i = 2, math.min(#candidates, spread) do
-                    if string.match(candidates[i], '^jobs:pending:[^:]*:') ~= band then break end
+            -- Seek past whole future priorities inside one round trip. Compare
+            -- padded strings: nanosecond timestamps lose precision as Lua numbers.
+            local lower, cutoff = ARGV[1], ARGV[7]
+            local candidates, band
+            while true do
+                candidates = redis.call('ZRANGEBYLEX', KEYS[1], lower, ARGV[2], 'LIMIT', 0, ARGV[6])
+                if #candidates == 0 then return {} end
+                local ts
+                band, ts = string.match(candidates[1], '^(jobs:pending:%d%d):([^:]*):')
+                if not band or ts <= cutoff then break end
+                lower = '[' .. band .. ';'
+            end
+            -- Neither the contention spread nor the stale-member fallback may
+            -- select a future key. Keep the old single-key path for legacy keys.
+            if tonumber(ARGV[4]) == 1 and redis.call('EXISTS', candidates[1]) == 1 then
+                return {candidates[1]}
+            end
+            local width = 1
+            if band then
+                for i = 2, #candidates do
+                    local priority, ts = string.match(candidates[i], '^(jobs:pending:%d%d):([^:]*):')
+                    if priority ~= band or ts > cutoff then break end
                     width = i
                 end
-                local pick = candidates[(tonumber(ARGV[5]) % width) + 1]
+            end
+            local spread = math.min(width, tonumber(ARGV[4]))
+            if spread > 1 then
+                local pick = candidates[(tonumber(ARGV[5]) % spread) + 1]
                 if redis.call('EXISTS', pick) == 1 then return {pick} end
                 redis.call('ZREM', KEYS[1], pick)
             end
-            for _, key in ipairs(candidates) do
+            for i = 1, width do
+                local key = candidates[i]
                 if redis.call('EXISTS', key) == 1 then return {key} end
                 redis.call('ZREM', KEYS[1], key)
             end
-            if #candidates == tonumber(ARGV[6]) then return {ARGV[3]} end
+            -- We pruned every eligible member in this window. Seek again if
+            -- there could be other priorities or a further window of due jobs.
+            if width < #candidates or width == tonumber(ARGV[6]) then return {ARGV[3]} end
             return {}
         "#,
     );
@@ -284,6 +344,7 @@ fn ready_candidate(
             .arg(spread.max(1))
             .arg(rand::random::<u32>())
             .arg(CLAIM_WINDOW)
+            .arg(cutoff)
             .invoke(conn)?;
         match result.first().map(String::as_str) {
             Some(RETRY) => continue,
@@ -553,6 +614,26 @@ impl<'a> Store<'a> {
             })
         }
     }
+    fn due_candidate(
+        &mut self,
+        floor: &str,
+        ceiling: &str,
+        cutoff: &str,
+        spread: usize,
+    ) -> R<Option<String>> {
+        if let Some(conn) = self.sql {
+            sqlite_ready_candidate(conn, floor, ceiling, self.expiry_clock.now(), cutoff)
+        } else {
+            ready_candidate(
+                self.redis.as_deref_mut().unwrap(),
+                floor,
+                ceiling,
+                spread,
+                cutoff,
+            )
+        }
+    }
+
     fn read(&mut self, key: &str) -> R<Option<Snapshot>> {
         if let Some(conn) = self.sql {
             return conditional::sql_read(conn, key, self.expiry_clock).map_err(err);
@@ -937,14 +1018,11 @@ pub(crate) fn claim(
         if attempts > 1 {
             LAST_CLAIM_CONTENTION_MS.store(local, std::sync::atomic::Ordering::Relaxed);
         }
-        let candidate: Option<String> = if let Some(conn) = store.sql {
-            conn.query_row("SELECT key FROM _kv WHERE key LIKE 'jobs:pending:%' AND key>=? AND key<=? AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT 1", params![floor, ceiling, store.expiry_clock.now()], |r| r.get(0)).optional().map_err(err)?
-        } else {
-            let conn = store.redis.as_deref_mut().unwrap();
-            let spread = if contended { CLAIM_SPREAD } else { 1 };
-            ready_candidate(conn, floor, ceiling, spread)?
-        };
-        let Some(pending_key) = candidate else {
+        // Scheduling uses the worker's nanosecond clock, not the backend's
+        // lease/expiry clock. Both selectors use the same inclusive cutoff.
+        let cutoff = crate::stdlib::jobs::timestamp_key();
+        let spread = if contended { CLAIM_SPREAD } else { 1 };
+        let Some(pending_key) = store.due_candidate(floor, ceiling, &cutoff, spread)? else {
             return Ok(None);
         };
         // One round trip for everything the claim reads, plus server time.
@@ -1271,6 +1349,95 @@ mod tests {
         kv_set(handle, &pending, &Value::String(id.clone()), None).unwrap();
         (id, pending)
     }
+
+    fn due_claim_contract(handle: &Value) {
+        let enqueue = |id: &str, priority: u8, when: u64, status: &str| {
+            let ts = format!("{when:020}");
+            let key = format!("jobs:pending:{priority:02}:{ts}:{id}");
+            let data = Value::Map(HashMap::from([
+                ("id".into(), Value::String(id.into())),
+                ("status".into(), Value::String(status.into())),
+                ("pending_key".into(), Value::String(key.clone())),
+                ("scheduled_at".into(), Value::String(ts)),
+                ("attempts".into(), Value::Int(0)),
+            ]));
+            kv_set(handle, &data_key(id), &data, None).unwrap();
+            kv_set(handle, &key, &Value::String(id.into()), None).unwrap();
+            key
+        };
+        // A window of delayed work must not hide a due job in a later priority.
+        // The only eligible member of priority 50 must win even under contention.
+        let future = i64::MAX as u64;
+        enqueue("outside", 9, 0, "pending");
+        for n in 0..=CLAIM_WINDOW {
+            enqueue(&format!("future-{n}"), 10, future, "scheduled");
+        }
+        for priority in 11..49 {
+            enqueue(
+                &format!("deferred-{priority}"),
+                priority,
+                future,
+                "scheduled",
+            );
+        }
+        let retry = enqueue("backoff", 49, future, "retrying");
+        enqueue("later", 50, future, "scheduled");
+        enqueue("first", 50, 1, "scheduled");
+        enqueue("second", 51, 0, "pending");
+        enqueue("excluded", 52, 0, "pending");
+        let next = || {
+            claim(
+                handle,
+                "jobs:pending:10:",
+                "jobs:pending:51:~",
+                "worker",
+                60_000,
+            )
+            .unwrap()
+            .map(|c| c.id)
+        };
+        assert_eq!(next().as_deref(), Some("first"));
+        assert_eq!(next().as_deref(), Some("second"));
+        assert_eq!(next(), None);
+        for id in ["future-0", "later", "backoff", "outside", "excluded"] {
+            assert!(get(handle, id).unwrap().is_none());
+            let data = state(handle, id);
+            assert!(matches!(data.get("attempts"), Some(Value::Int(0))));
+            let pending = text(&data, "pending_key").unwrap();
+            assert!(
+                matches!(kv_get(handle, pending).unwrap(), Value::String(owner) if owner == id)
+            );
+        }
+        // Use the real selectors with an explicit boundary. Adjacent nanoseconds
+        // at this magnitude are indistinguishable as floating-point numbers.
+        let select = |now: u64| {
+            let cutoff = format!("{now:020}");
+            transaction(handle, |store| {
+                store.due_candidate(
+                    "jobs:pending:49:",
+                    "jobs:pending:49:~",
+                    &cutoff,
+                    CLAIM_SPREAD,
+                )
+            })
+            .unwrap()
+        };
+        assert_eq!(select(future - 1), None);
+        assert_eq!(select(future), Some(retry));
+    }
+
+    #[test]
+    fn sqlite_claim_skips_future_priorities() {
+        due_claim_contract(&open_kv("sqlite::memory:").unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_claim_skips_future_priorities() {
+        let (_, handle) = redis_fixture();
+        due_claim_contract(&handle);
+    }
+
     fn take(handle: &Value) -> Claim {
         claim(
             handle,
@@ -2133,14 +2300,26 @@ mod tests {
             kv_set(&handle, &key, &Value::String(format!("later-{n}")), None).unwrap();
         }
         let oldest = conditional::redis_call(&handle, |conn| {
-            ready_candidate(conn, "jobs:pending:00:", "jobs:pending:99:~", 1)
+            ready_candidate(
+                conn,
+                "jobs:pending:00:",
+                "jobs:pending:99:~",
+                1,
+                "0000000004",
+            )
         })
         .unwrap();
         assert_eq!(oldest.as_deref(), Some("jobs:pending:04:0000000000:head-0"));
         let mut seen = std::collections::HashSet::new();
         for _ in 0..200 {
             let pick = conditional::redis_call(&handle, |conn| {
-                ready_candidate(conn, "jobs:pending:00:", "jobs:pending:99:~", CLAIM_SPREAD)
+                ready_candidate(
+                    conn,
+                    "jobs:pending:00:",
+                    "jobs:pending:99:~",
+                    CLAIM_SPREAD,
+                    "0000000004",
+                )
             })
             .unwrap()
             .unwrap();

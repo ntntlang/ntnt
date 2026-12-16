@@ -3486,7 +3486,7 @@ clear_jobs()
 
 ### Priority Queues and Worker Bands
 
-Each priority band gets its own independent thread pool. Critical jobs don't compete with low-priority jobs for workers.
+Each priority band gets its own independent thread pool. Within a band, workers choose the highest priority (lowest number) among jobs that are due. A scheduled job or a retry in backoff keeps its priority, but does not block other work before its scheduled time. Manually requeuing a retry resets its attempts without shortening that wait.
 
 ```ntnt
 job ResetPassword on auth (priority: "critical") {

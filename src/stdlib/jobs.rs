@@ -16,7 +16,7 @@
 //! Named priorities: critical=05, high=25, normal=50 (default), low=85.
 //! `list(kv, "jobs:pending:")` returns keys in lexicographic order.
 //! Zero-padded timestamps sort correctly for FIFO ordering within a band.
-//! Priority is strict. On Redis, when several workers are claiming at once,
+//! Priority is strict among due jobs. On Redis, when several workers are claiming at once,
 //! claims pick among the oldest jobs of the head priority band instead of all
 //! racing for the single oldest one, so start order within a band is
 //! approximately (not strictly) FIFO under contention.
@@ -89,11 +89,8 @@ impl BandConfig {
 
     /// Ceiling key for kv_claim: upper bound of this band's priority range.
     ///
-    /// NOTE: With priority-prefixed keys, a single ceiling cannot gate both priority
-    /// AND timestamp (a future job at priority 15 sorts below priority 39 ceiling
-    /// regardless of timestamp). The ceiling restricts to the band's priority range
-    /// only. Future-scheduled jobs are filtered by the defense-in-depth `scheduled_at`
-    /// check in worker_loop (log + re-enqueue + sleep).
+    /// This bounds priority only. The claim selector checks the timestamp
+    /// within each priority before taking ownership.
     pub fn ceiling_key(&self) -> String {
         format!("jobs:pending:{:02}:~", self.max_priority)
     }
@@ -2169,7 +2166,6 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
         }
 
         // Compute floor and ceiling for this band's priority range.
-        // ceiling filters out future-scheduled jobs; floor restricts to band's min priority.
         let floor = band.floor_key();
         let ceiling = band.ceiling_key();
 
@@ -2281,9 +2277,8 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
             }
         }
 
-        // Defense-in-depth: the ceiling filter should prevent future jobs from being
-        // claimed, but verify at runtime in case the invariant is violated (manual KV
-        // edit, clock skew, enqueue bug). Re-enqueue and skip rather than execute early.
+        // Check the primary record too: the clock can move backwards after
+        // selection, and older manual retries could carry an earlier queue key.
         if let Some(Value::String(scheduled_at)) = job_data.get("scheduled_at") {
             let now_ts = timestamp_key();
             if scheduled_at.as_str() > now_ts.as_str() {
@@ -2294,13 +2289,13 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
                         (
                             "reason",
                             Value::String(format!(
-                                "future scheduled_at {} (now {}); ceiling filter bypassed",
+                                "future scheduled_at {} (now {}); deferring execution",
                                 scheduled_at, now_ts
                             )),
                         ),
                     ],
                 );
-                // Re-enqueue: use stored pending_key, or reconstruct from scheduled_at
+                // The prepared write aligns an early key with scheduled_at.
                 reenqueue_job(
                     &kv_handle,
                     &mut expected,
@@ -5445,10 +5440,9 @@ pub fn init() -> HashMap<String, Value> {
     // @signature retry_job(job_id: String) -> Result<Bool, String>
     // Re-queue a failed or dead job for another attempt.
     //
-    // Resets the job's status to pending, clears its attempts counter and
-    // error fields, and creates a new pending key so the worker picks it up.
-    // Returns Ok(true) on success, Ok(false) if the job's current status
-    // does not allow retry (only "failed" and "dead" are retryable).
+    // Resets the job's status to pending and clears its attempts and errors.
+    // A retry already in backoff keeps its scheduled time. Returns Ok(true)
+    // on success, Ok(false) unless the status is retrying, failed or dead.
     // @param job_id The ID of the job to retry
     // @returns Ok(true) if the job was re-queued, Ok(false) if the status is not retryable
     // @example retry_job("abc123") ~ "Re-queue a failed job"
@@ -8151,10 +8145,23 @@ pub(crate) mod tests {
 
     #[test]
     fn test_scheduled_job_not_claimed_by_worker() {
+        scheduled_job_does_not_block_due_work(false);
+    }
+
+    #[test]
+    fn old_retry_with_an_early_key_does_not_block_due_work() {
+        scheduled_job_does_not_block_due_work(true);
+    }
+
+    fn scheduled_job_does_not_block_due_work(legacy_retry: bool) {
         with_clean_runtime(|| {
-            // Register a job
+            // The scheduled key sorts first even though the other job is due.
             JOB_RUNTIME
-                .register_job(test_job_def("FutureJob", "default"))
+                .register_job(test_job_def_with_opts(
+                    "FutureJob",
+                    "default",
+                    HashMap::from([("priority".into(), JobOptionValue::Int(10))]),
+                ))
                 .unwrap();
 
             // Configure in-memory SQLite
@@ -8190,8 +8197,30 @@ pub(crate) mod tests {
                 _ => panic!("Expected Ok"),
             };
 
-            // An eligible control at the same priority sorts ahead of the
-            // future job, so the worker runs it and then reaches the future job.
+            // A pre-upgrade manual retry kept scheduled_at but replaced the
+            // pending key with an immediate one. Recreate the persisted pair.
+            if legacy_retry {
+                let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+                let mut data = job_record(&module, &job_id);
+                let key = format!("jobs:pending:10:00000000000000000000:{job_id}");
+                let Some(Value::String(old)) =
+                    data.insert("pending_key".into(), Value::String(key.clone()))
+                else {
+                    panic!()
+                };
+                data.insert("status".into(), Value::String("pending".into()));
+                kv::kv_del(&handle, &old).unwrap();
+                kv::kv_set(&handle, &key, &Value::String(job_id.clone()), None).unwrap();
+                kv::kv_set(
+                    &handle,
+                    &format!("jobs:data:{job_id}"),
+                    &Value::Map(data),
+                    None,
+                )
+                .unwrap();
+            }
+
+            // A single worker must reach priority 50 without claiming priority 10.
             JOB_RUNTIME
                 .register_job(test_job_def("DueJob", "default"))
                 .unwrap();
@@ -8206,10 +8235,14 @@ pub(crate) mod tests {
             });
             worker.wait_idle_after(&module, &control);
             assert_status(&job_record(&module, &control), "completed");
-            // enqueue_at sets status to "scheduled" (not "pending")
-            assert_still_queued(&module, &job_id, "scheduled");
+            let expected = if legacy_retry { "pending" } else { "scheduled" };
+            assert_still_queued(&module, &job_id, expected);
             worker.stop();
-            assert_still_queued(&module, &job_id, "scheduled");
+            assert_still_queued(&module, &job_id, expected);
+            let expected_key = format!("jobs:pending:10:{future_ts:020}:{job_id}");
+            assert!(
+                matches!(job_record(&module, &job_id).get("pending_key"), Some(Value::String(k)) if k == &expected_key)
+            );
         });
     }
 

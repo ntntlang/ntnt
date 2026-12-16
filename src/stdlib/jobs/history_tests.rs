@@ -79,6 +79,28 @@ fn conditional_contract(handle: &Value) {
     assert!(release(handle, unique, "new-owner").unwrap());
 }
 
+#[test]
+fn manual_retry_does_not_index_a_delayed_job_ahead_of_due_work() {
+    with_store("sqlite::memory:", |handle| {
+        let when = format!("{:020}", i64::MAX);
+        let key = format!("jobs:pending:05:{when}:waiting");
+        let mut waiting = data("waiting", "retrying");
+        waiting.insert("priority".into(), Value::Int(5));
+        waiting.insert("scheduled_at".into(), Value::String(when));
+        waiting.insert("pending_key".into(), Value::String(key.clone()));
+        history::save(handle, "jobs:data:waiting", waiting).unwrap();
+        assert!(matches!(
+            retry_job_by_id("waiting").unwrap(),
+            RetryResult::Requeued(_)
+        ));
+        let Value::Map(job) = kv::kv_get(handle, "jobs:data:waiting").unwrap() else {
+            panic!()
+        };
+        assert!(matches!(job.get("pending_key"), Some(Value::String(actual)) if actual == &key));
+        assert!(matches!(kv::kv_get(handle, &key).unwrap(), Value::String(id) if id == "waiting"));
+    });
+}
+
 fn expiry_contract(handle: &Value, failed_ttl: i64, expire_history: impl FnOnce()) {
     conditional_contract(handle);
     for (state, ttl) in [

@@ -20,6 +20,10 @@ Operating systems count socket timeouts in whole microseconds, or milliseconds o
 
 A reply now counts only if it is read before the timeout. When less than a millisecond remains, the wait is limited to one millisecond and can end slightly after the timeout, but anything read after the timeout ends the attempt as a timeout instead of counting. With no time left, the probe stops without waiting.
 
+## Scheduled jobs and retries
+
+A single worker could repeatedly claim and put back tomorrow’s high-priority job while today’s lower-priority work waited. SQLite and Redis/Valkey workers now choose the highest priority **among jobs that are due** in their band. A retry still waiting for its backoff cannot block a ready job either. Existing queues need no migration.
+
 ## Stopping a newly started HTTP server
 
 On Unix, a supervisor could send SIGTERM as soon as it received `NTNT_READY` and stop the process before `on_shutdown` handlers ran. The HTTP server now listens for SIGTERM before it reports readiness, so an immediate stop follows the normal graceful shutdown path.

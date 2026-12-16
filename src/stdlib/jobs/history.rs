@@ -96,7 +96,7 @@ impl Prepared {
         };
         let owner = field("id");
         let status = field("status");
-        let pending = if matches!(status.as_str(), "pending" | "scheduled" | "retrying") {
+        let mut pending = if matches!(status.as_str(), "pending" | "scheduled" | "retrying") {
             Some(field("pending_key"))
                 .filter(|k| k.starts_with("jobs:pending:") && k.ends_with(&format!(":{owner}")))
         } else {
@@ -115,6 +115,23 @@ impl Prepared {
             let key = field("dedup_key");
             if key.starts_with("jobs:unique:") {
                 remove.push(key);
+            }
+        }
+        // Manual retries retain scheduled_at. Align the queue key here so
+        // the same atomic write repairs older, prematurely indexed retries
+        // when a worker defers them. Never advance a later key.
+        if let (Some(k), Some(Value::String(when))) = (&mut pending, data.get("scheduled_at")) {
+            if let Some((prefix, timestamp)) = k
+                .strip_suffix(&format!(":{owner}"))
+                .and_then(|s| s.rsplit_once(':'))
+            {
+                if timestamp < when.as_str()
+                    && when.len() >= 20
+                    && when.bytes().all(|b| b.is_ascii_digit())
+                {
+                    *k = format!("{prefix}:{when}:{owner}");
+                    data.insert("pending_key".into(), Value::String(k.clone()));
+                }
             }
         }
         if matches!(
