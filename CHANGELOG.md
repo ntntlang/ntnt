@@ -4,7 +4,7 @@
 
 - Bound PostgreSQL pool connection setup through startup, including TLS negotiation and session checks, without cutting off failover (#410).
 - Avoid copying the growing array on each `rows = push(rows, item)` in eligible loops, including conditional appends (#554).
-- End each `ping()` and ICMP `traceroute()` wait when its time is up. Near the end of a timeout, a wait could lose its limit and count a late reply (#382).
+- Count `ping()` and ICMP `traceroute()` replies only if they are read before the timeout. Near the end of a timeout, a wait could lose its limit and count a late reply (#382).
 - Handle SIGTERM on Unix even if it arrives immediately after the HTTP listener reports readiness (#382).
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).

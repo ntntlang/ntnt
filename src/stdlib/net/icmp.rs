@@ -713,6 +713,8 @@ fn wait_for_icmp_event(
         socket
             .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
             .map_err(|err| probe_socket_unavailable(label, err))?;
+        #[cfg(test)]
+        tests::reach(tests::Point::Wait, socket);
         let mut buffer = [MaybeUninit::<u8>::uninit(); 2048];
         let (len, from) = match socket.recv_from(&mut buffer) {
             Ok(received) => received,
@@ -722,6 +724,11 @@ fn wait_for_icmp_event(
             }
             Err(err) => return Err(probe_io_failure(label, err)),
         };
+        // The rounded-up wait, delivery or scheduling can carry the read past
+        // the deadline. Only a datagram read before it counts.
+        if now() >= deadline {
+            return Ok(None);
+        }
         let received_elapsed = sent_at.elapsed();
         let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len) };
         let source = from.as_socket().map(|addr| addr.ip()).unwrap_or(target_ip);
@@ -1311,6 +1318,8 @@ mod tests {
         Send,
         /// Before each receive budget is computed.
         Receive,
+        /// After the receive timeout is installed, before the blocking read.
+        Wait,
     }
 
     pub(super) fn frozen_now() -> Option<Instant> {
@@ -1513,6 +1522,7 @@ mod tests {
                 fixture.send_to(&packet[..len], from).unwrap();
                 queued(socket, &packet[..len]);
             }
+            Point::Wait => {}
         });
         let mut pending = Some(&guard);
         let result = run_native_ping(
@@ -1571,8 +1581,14 @@ mod tests {
     fn ping_start_deadline_does_not_extend_global_timeout() {
         // Admission stays open throughout. Only the 150 ms ping budget, which
         // time spent before the send also uses, can end the probe. A matching
-        // reply queued at the receive checkpoint shows where receiving stops.
-        for (receive_at, received) in [(149, 1), (150, 0)] {
+        // reply queued at the receive checkpoint shows where receiving stops,
+        // including when the wait itself spends the last nanosecond.
+        let tick = Duration::from_nanos(1);
+        for (receive_at, spent, received) in [
+            (Duration::from_millis(149), Duration::ZERO, 1),
+            (Duration::from_millis(150) - tick, tick, 0),
+            (Duration::from_millis(150), Duration::ZERO, 0),
+        ] {
             let (socket, peer) = udp_pair();
             peer.set_read_timeout(Some(HANG_GUARD)).unwrap();
             TEST_ECHO_SOCKET.with(|slot| {
@@ -1588,6 +1604,8 @@ mod tests {
             let fixture = peer.try_clone().unwrap();
             let sends = Rc::new(Cell::new(0));
             let sent = sends.clone();
+            let waits = Rc::new(Cell::new(0));
+            let waited = waits.clone();
             let mut receives = 0;
             let _control = Control::install(move |point, socket| match point {
                 Point::Send => {
@@ -1603,12 +1621,16 @@ mod tests {
                     let mut packet = [0u8; 128];
                     let (len, from) = fixture.recv_from(&mut packet).unwrap();
                     assert_eq!(u16::from_be_bytes([packet[6], packet[7]]), 1);
-                    advance(Duration::from_millis(receive_at - 100));
-                    start_clock.store(receive_at as i64, Ordering::SeqCst);
+                    advance(receive_at - Duration::from_millis(100));
+                    start_clock.store(receive_at.as_millis() as i64, Ordering::SeqCst);
                     admission.check().unwrap();
                     packet[0] = 0;
                     fixture.send_to(&packet[..len], from).unwrap();
                     queued(socket, &packet[..len]);
+                }
+                Point::Wait => {
+                    waited.set(waited.get() + 1);
+                    advance(spent);
                 }
             });
             let mut pending = Some(&guard);
@@ -1622,9 +1644,18 @@ mod tests {
             )
             .unwrap();
             assert_eq!(sends.get(), 1, "no retries");
+            let budget_left = receive_at < Duration::from_millis(150);
+            assert_eq!(
+                waits.get(),
+                usize::from(budget_left),
+                "waited at {receive_at:?}"
+            );
             assert_drained(&peer);
             assert_eq!(result.sent, 1);
-            assert_eq!(result.received, received, "reply at {receive_at} ms");
+            assert_eq!(
+                result.received, received,
+                "reply queued at {receive_at:?}, read after {spent:?} more"
+            );
             assert!(pending.is_none());
             assert!(guard.check().is_ok(), "admission was still open");
         }
@@ -1692,48 +1723,56 @@ mod tests {
     }
 
     #[test]
-    fn ping_receive_never_disables_socket_timeout_at_budget_end() {
+    fn ping_receive_counts_only_replies_read_before_the_deadline() {
         // socket2 truncates timeouts to OS units (microseconds on Unix,
-        // milliseconds on Windows), and a zero timeout blocks forever.
-        let (socket, peer) = udp_pair();
-        let client = socket.local_addr().unwrap().as_socket().unwrap();
-        let installed = Rc::new(Cell::new(None));
-        let observed = installed.clone();
-        let mut receives = 0;
-        let _control = Control::install(move |point, socket| {
-            assert_eq!(point, Point::Receive);
-            receives += 1;
-            match receives {
-                // Leave less than any OS timeout unit. A queued unrelated
-                // datagram ends this receive at once, however it is bounded.
-                1 => {
-                    advance(Duration::from_millis(150) - Duration::from_nanos(500));
-                    peer.send_to(b"unrelated", client).unwrap();
-                    queued(socket, b"unrelated");
+        // milliseconds on Windows) and treats zero as no limit. A 1 ns
+        // remainder therefore waits up to the 1 ms floor, which can outlast
+        // the deadline. A reply counts only if it is read before then.
+        for (spent, counted) in [(Duration::ZERO, true), (Duration::from_nanos(1), false)] {
+            let (socket, peer) = udp_pair();
+            let client = socket.local_addr().unwrap().as_socket().unwrap();
+            let installed = Rc::new(Cell::new(None));
+            let observed = installed.clone();
+            let mut receives = 0;
+            let _control = Control::install(move |point, socket| match point {
+                Point::Receive => {
+                    receives += 1;
+                    assert_eq!(receives, 1, "receive continued after its deadline");
+                    advance(Duration::from_millis(150) - Duration::from_nanos(1));
                 }
-                2 => {
+                Point::Wait => {
                     observed.set(Some(socket.read_timeout().unwrap()));
-                    advance(Duration::from_millis(1));
+                    // A matching reply for identifier 7, sequence 1.
+                    let reply = [0, 0, 0, 0, 0, 7, 0, 1];
+                    peer.send_to(&reply, client).unwrap();
+                    queued(socket, &reply);
+                    // The time this wait used, however the OS rounded it.
+                    advance(spent);
                 }
-                _ => panic!("receive continued after its budget"),
-            }
-        });
-        let deadline = frozen_now().unwrap() + Duration::from_millis(150);
-        let event = wait_for_icmp_event(
-            PING_LABEL,
-            &socket,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            7,
-            1,
-            deadline,
-            Instant::now(),
-        );
-        assert!(event.unwrap().is_none());
-        let installed = installed.get().expect("second receive checkpoint");
-        assert!(
-            installed.is_some_and(|timeout| !timeout.is_zero()),
-            "a positive remainder disabled the receive timeout: {installed:?}"
-        );
+                Point::Send => panic!("no send in this fixture"),
+            });
+            let deadline = frozen_now().unwrap() + Duration::from_millis(150);
+            let event = wait_for_icmp_event(
+                PING_LABEL,
+                &socket,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                7,
+                1,
+                deadline,
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(
+                matches!(event, Some(IcmpProbeEvent::Reply(_))),
+                counted,
+                "reply read after the wait spent {spent:?}: {event:?}"
+            );
+            let installed = installed.get().expect("wait checkpoint");
+            assert!(
+                installed.is_some_and(|timeout| !timeout.is_zero()),
+                "a positive remainder disabled the receive timeout: {installed:?}"
+            );
+        }
     }
 
     #[test]

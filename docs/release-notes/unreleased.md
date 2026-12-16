@@ -16,7 +16,9 @@ Both `push` and `rows = rows + [item]` can take the fast path inside `if` and `e
 
 ## Ping timeouts
 
-Operating systems count socket timeouts in whole microseconds, or milliseconds on Windows, and treat zero as no limit. When less than one unit of a `ping()` or ICMP `traceroute()` timeout remained, the next wait could have no limit at all. It lasted until another ICMP packet arrived and could count a reply that came after the timeout. A wait now ends when its time is up, and a shorter remainder waits at most one millisecond.
+Operating systems count socket timeouts in whole microseconds, or milliseconds on Windows, and treat zero as no limit. When less than one unit of a `ping()` or ICMP `traceroute()` timeout remained, the next wait could have no limit at all. It lasted until another ICMP packet arrived and could count a reply that came after the timeout.
+
+A reply now counts only if it is read before the timeout. When less than a millisecond remains, the wait is limited to one millisecond and can end slightly after the timeout, but anything read after the timeout ends the attempt as a timeout instead of counting. With no time left, the probe stops without waiting.
 
 ## Stopping a newly started HTTP server
 
