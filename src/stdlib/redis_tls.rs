@@ -250,6 +250,8 @@ impl<T: Clone> Flight<T> {
 
 type Resolve = Box<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 type Resolved = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
+/// The lookup running for each host name and port.
+type Flights = HashMap<(String, u16), Arc<Flight<Resolved>>>;
 
 /// Host name lookups. The system resolver cannot be interrupted, so a lookup
 /// runs on a helper thread and callers wait for it until their deadlines.
@@ -258,7 +260,7 @@ type Resolved = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
 /// a thread each. A finished lookup is not cached.
 struct Lookups {
     resolve: Resolve,
-    flights: Mutex<HashMap<(String, u16), Arc<Flight<Resolved>>>>,
+    flights: Mutex<Flights>,
 }
 
 static LOOKUPS: LazyLock<Lookups> = LazyLock::new(|| {
