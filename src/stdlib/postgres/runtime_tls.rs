@@ -12,13 +12,11 @@
 //! `sslmode` selects `verify-full`, local hosts included. A TLS mode never falls
 //! back to plaintext, and errors never echo the connection string.
 //!
-//! Each pool connection has a per-address setup budget, including TLS. The
-//! synchronous auth driver bounds the handshake separately. Both use the
-//! configured `connect_timeout` or 10 seconds. Address-only targets verify the IP.
+//! Each pool and auth-store connection has a per-address setup budget, TLS
+//! included: the configured `connect_timeout` or 10 seconds. Address-only
+//! targets verify the IP.
 use crate::migrations::postgres_tls::{self, MakeRustls, Mode, Transport};
-use sha2::{Digest, Sha256};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_postgres::config::{Host, SslMode};
 use zeroize::Zeroizing;
@@ -228,45 +226,6 @@ pub(crate) fn connect_error(error: &tokio_postgres::Error) -> String {
         Some(diagnostic) => format!("TLS: {}", diagnostic.message),
         None => error.to_string(),
     }
-}
-
-/// A synchronous connection's parsed configuration and connector.
-struct Prepared {
-    config: postgres::Config,
-    tls: Option<MakeRustls>,
-}
-
-/// Open a synchronous client (the auth store) under the runtime TLS policy.
-/// The configuration and trust anchors are resolved once per connection string,
-/// so a request does not re-read `sslrootcert`; restart after changing trust.
-/// A TLS handshake gets `handshake_timeout`: the sync driver waits for the
-/// connection with no deadline of its own beyond `connect_timeout` on the socket.
-pub(crate) fn connect_sync(connection_string: &str) -> Result<postgres::Client, String> {
-    let prepared = prepared(connection_string)?;
-    let connected = match &prepared.tls {
-        None => prepared.config.connect(postgres::NoTls),
-        Some(tls) => prepared.config.connect(tls.clone()),
-    };
-    connected.map_err(|error| connect_error(&error))
-}
-
-fn prepared(connection_string: &str) -> Result<Arc<Prepared>, String> {
-    // One slot: the auth store uses one connection string per process.
-    static LAST: Mutex<Option<([u8; 32], Arc<Prepared>)>> = Mutex::new(None);
-    let digest: [u8; 32] = Sha256::digest(connection_string.as_bytes()).into();
-    if let Some((key, prepared)) = &*LAST.lock().unwrap_or_else(|e| e.into_inner()) {
-        if *key == digest {
-            return Ok(prepared.clone());
-        }
-    }
-    let target = resolve(connection_string)?;
-    let config = target.driver_config()?;
-    let prepared = Arc::new(Prepared {
-        tls: target.connector_blocking(handshake_timeout(&config))?,
-        config: config.into(),
-    });
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest, prepared.clone()));
-    Ok(prepared)
 }
 
 #[cfg(test)]

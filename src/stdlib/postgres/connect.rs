@@ -1,5 +1,6 @@
 //! Apply connect_timeout to a physical connection, not to checkout or SQL.
 //! A timeout on deadpool's whole create future would also cancel later hosts.
+//! The pool and the auth store's blocking sessions both connect here.
 #[cfg(test)]
 #[path = "connect_tests.rs"]
 mod connect_tests;
@@ -14,12 +15,15 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 use tokio_postgres::config::{Host, LoadBalanceHosts};
 use tokio_postgres::{Config, NoTls};
 
 pub(super) type Pool = managed::Pool<Manager>;
 pub(super) type Client = managed::Object<Manager>;
+/// A connected session and the task that drives its socket.
+pub(super) type Session = (tokio_postgres::Client, JoinHandle<()>);
 
 pub(super) struct Manager {
     config: Config,
@@ -58,11 +62,43 @@ impl Manager {
             .ok_or_else(|| "PostgreSQL connect_timeout is too large".to_string())
     }
 
+    /// One physical connection: each configured host in order (or shuffled
+    /// with load_balance_hosts=random), each address with its own budget.
+    pub(super) async fn connect(&self) -> Result<Session, String> {
+        let mut order: Vec<_> = (0..self.config.get_hosts().len()).collect();
+        if self.config.get_load_balance_hosts() == LoadBalanceHosts::Random {
+            order.shuffle(&mut rand::rng());
+        }
+        let mut last = None;
+        for index in order {
+            match self
+                .connect_host(index, |name, port| {
+                    resolve(self.lookups.clone(), move || {
+                        (name.as_str(), port)
+                            .to_socket_addrs()
+                            .map(|iter| iter.map(|addr| addr.ip()).collect())
+                    })
+                })
+                .await
+            {
+                Ok(session) => return Ok(session),
+                Err(error) => last = Some((index, error)),
+            }
+        }
+        let (index, error) = last.expect("validated nonempty PostgreSQL host list");
+        let count = self.config.get_hosts().len();
+        Err(if count == 1 {
+            error
+        } else {
+            format!("{error} (host {} of {count})", index + 1)
+        })
+    }
+
     async fn connect_host<F>(
         &self,
         index: usize,
         lookup: impl FnOnce(String, u16) -> F,
-    ) -> Result<ClientWrapper, String>
+    ) -> Result<Session, String>
     where
         F: std::future::Future<Output = Result<Vec<IpAddr>, String>>,
     {
@@ -105,7 +141,7 @@ impl Manager {
                 deadline = self.deadline()?;
             }
             match self.attempt(host, Some(ip), port, deadline).await {
-                Ok(client) => return Ok(client),
+                Ok(session) => return Ok(session),
                 Err(error) => last = error,
             }
         }
@@ -118,7 +154,7 @@ impl Manager {
         ip: Option<IpAddr>,
         port: u16,
         deadline: Instant,
-    ) -> Result<ClientWrapper, String> {
+    ) -> Result<Session, String> {
         let config = single_endpoint(&self.config, host, ip, port);
         let expired = || {
             format!(
@@ -132,7 +168,7 @@ impl Manager {
         // Keep the driver in charge of socket options, TLS, startup and
         // target_session_attrs. No connection task exists until it succeeds.
         let connect = async {
-            let (client, task) = match &self.tls {
+            match &self.tls {
                 Some(tls) => {
                     ConfigConnectImpl {
                         tls: tls.clone().with_attempt_deadline(deadline),
@@ -142,18 +178,18 @@ impl Manager {
                 }
                 None => ConfigConnectImpl { tls: NoTls }.connect(&config).await,
             }
-            .map_err(|error| runtime_tls::connect_error(&error))?;
-            Ok::<_, String>(ClientWrapper::new(client, task))
+            .map_err(|error| runtime_tls::connect_error(&error))
         };
-        let client = timeout_at(deadline, connect)
+        let (client, task) = timeout_at(deadline, connect)
             .await
             .map_err(|_| expired())??;
         // Tokio polls the inner future first. Do not publish a late success
         // when the final reply and the deadline became ready together.
         if Instant::now() >= deadline {
+            task.abort();
             return Err(expired());
         }
-        Ok(client)
+        Ok((client, task))
     }
 }
 
@@ -162,33 +198,8 @@ impl managed::Manager for Manager {
     type Error = String;
 
     async fn create(&self) -> Result<ClientWrapper, String> {
-        let mut order: Vec<_> = (0..self.config.get_hosts().len()).collect();
-        if self.config.get_load_balance_hosts() == LoadBalanceHosts::Random {
-            order.shuffle(&mut rand::rng());
-        }
-        let mut last = None;
-        for index in order {
-            match self
-                .connect_host(index, |name, port| {
-                    resolve(self.lookups.clone(), move || {
-                        (name.as_str(), port)
-                            .to_socket_addrs()
-                            .map(|iter| iter.map(|addr| addr.ip()).collect())
-                    })
-                })
-                .await
-            {
-                Ok(client) => return Ok(client),
-                Err(error) => last = Some((index, error)),
-            }
-        }
-        let (index, error) = last.expect("validated nonempty PostgreSQL host list");
-        let count = self.config.get_hosts().len();
-        Err(if count == 1 {
-            error
-        } else {
-            format!("{error} (host {} of {count})", index + 1)
-        })
+        let (client, task) = self.connect().await?;
+        Ok(ClientWrapper::new(client, task))
     }
 
     async fn recycle(
