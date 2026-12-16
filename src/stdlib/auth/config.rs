@@ -795,7 +795,7 @@ fn init_postgres_sessions(url: &str) -> std::result::Result<(), String> {
 }
 
 fn purge_legacy_redis_password_reset_keys(
-    conn: &mut redis::Connection,
+    conn: &mut crate::stdlib::redis_io::Connection,
 ) -> std::result::Result<(), String> {
     for pattern in [
         "ntnt:local_password_reset:*",

@@ -2285,7 +2285,7 @@ fn store_local_identity_redis(identity: &LocalIdentity) -> std::result::Result<(
 }
 
 fn store_local_identity_redis_with_connection(
-    conn: &mut redis::Connection,
+    conn: &mut crate::stdlib::redis_io::Connection,
     identity: &LocalIdentity,
 ) -> std::result::Result<(), String> {
     let lookup_key =
@@ -2564,7 +2564,7 @@ fn store_local_one_time_token_redis(
 // Parameters map one-to-one onto the Lua script's KEYS and ARGV.
 #[allow(clippy::too_many_arguments)]
 fn invoke_redis_password_reset_consume_script(
-    conn: &mut redis::Connection,
+    conn: &mut crate::stdlib::redis_io::Connection,
     token_key: &str,
     identity_key: &str,
     credential_key: &str,
@@ -2913,7 +2913,7 @@ mod tests {
     }
 
     #[cfg(feature = "redis-tests")]
-    fn redis_test_connection() -> Option<redis::Connection> {
+    fn redis_test_connection() -> Option<crate::stdlib::redis_io::Connection> {
         let url = std::env::var("NTNT_REDIS_TEST_URL")
             .or_else(|_| std::env::var("REDIS_URL"))
             .unwrap_or_else(|_| "redis://localhost:6379".to_string());
@@ -2971,7 +2971,7 @@ mod tests {
 
     #[cfg(feature = "redis-tests")]
     fn cleanup_redis_local_auth_keys(
-        conn: &mut redis::Connection,
+        conn: &mut crate::stdlib::redis_io::Connection,
         identity: &LocalIdentity,
         selectors: &[&str],
     ) {

@@ -184,10 +184,110 @@ pub(crate) fn set_sqlite_test_time(handle: &Value, now: i64) {
 
 /// Wrapper for Redis connection
 pub struct RedisKV {
-    conn: redis::Connection,
+    conn: crate::stdlib::redis_io::Connection,
     // At most one pending reconnect per store; a stalled AUTH/SELECT handshake
     // must not block workers or spawn another connector on every retry.
     reconnecting: bool,
+    /// The connect deadline the store was opened with, reused to reconnect.
+    connect_timeout: Duration,
+}
+
+/// The handle's Redis/Valkey store, locked for one operation. A connection
+/// whose exchange failed or timed out is closed and never used again (its
+/// command may have run), so the failed call is not retried. Instead one
+/// background connector replaces it (see [`start_reconnect`]): until it has,
+/// calls fail at once, and later calls use the new connection.
+struct RedisOp<'a> {
+    handle: &'a Value,
+    shared: &'a Arc<Mutex<RedisKV>>,
+    store: std::sync::MutexGuard<'a, RedisKV>,
+}
+
+impl<'a> RedisOp<'a> {
+    fn lock(shared: &'a Arc<Mutex<RedisKV>>, handle: &'a Value) -> Result<Self> {
+        let store = shared
+            .lock()
+            .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+        let mut op = Self {
+            handle,
+            shared,
+            store,
+        };
+        if op.store.reconnecting || op.reconnect_if_broken() {
+            return Err(IntentError::runtime_error(
+                "Redis connection lost; reconnecting in the background, try again",
+            ));
+        }
+        Ok(op)
+    }
+
+    /// Start replacing a broken connection; whether it was broken.
+    fn reconnect_if_broken(&mut self) -> bool {
+        if !self.store.conn.is_broken() {
+            return false;
+        }
+        let timeout = self.store.connect_timeout;
+        start_reconnect(self.handle, self.shared, &mut self.store, timeout);
+        true
+    }
+}
+
+impl std::ops::Deref for RedisOp<'_> {
+    type Target = RedisKV;
+    fn deref(&self) -> &RedisKV {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for RedisOp<'_> {
+    fn deref_mut(&mut self) -> &mut RedisKV {
+        &mut self.store
+    }
+}
+
+impl Drop for RedisOp<'_> {
+    fn drop(&mut self) {
+        if !self.store.reconnecting {
+            self.reconnect_if_broken();
+        }
+    }
+}
+
+/// Replace `store`'s broken connection on a background thread, unless one is
+/// already being replaced: one pending connector per store, which always
+/// finishes within `timeout`, so a later call can try again. The new
+/// connection uses the handle's URL, with the same scheme mapping and TLS
+/// verification as `open()`.
+fn start_reconnect(
+    handle: &Value,
+    shared: &Arc<Mutex<RedisKV>>,
+    store: &mut RedisKV,
+    timeout: Duration,
+) {
+    let Value::Map(map) = handle else { return };
+    let Some(Value::String(url)) = map.get("_url") else {
+        return;
+    };
+    if store.reconnecting {
+        return;
+    }
+    let url = url.clone();
+    let shared = Arc::clone(shared);
+    store.reconnecting = true;
+    let spawned = std::thread::Builder::new()
+        .name("ntnt-redis-reconnect".into())
+        .spawn(move || {
+            let result = crate::stdlib::redis_tls::connect(&url, timeout);
+            if let Ok(mut store) = shared.lock() {
+                if let Ok(conn) = result {
+                    store.conn = conn;
+                }
+                store.reconnecting = false;
+            }
+        });
+    if spawned.is_err() {
+        store.reconnecting = false;
+    }
 }
 
 /// Get current Unix timestamp
@@ -766,7 +866,7 @@ impl RedisKV {
         Self::connect(url, crate::stdlib::redis_tls::default_connect_timeout())
     }
 
-    /// Create a connection that must be ready (TCP, TLS and setup) within `timeout`.
+    /// Create a connection that must be ready (lookup, TCP, TLS and setup) within `timeout`.
     pub(crate) fn new_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
         Self::connect(url, timeout)
     }
@@ -774,17 +874,18 @@ impl RedisKV {
     fn connect(url: &str, timeout: std::time::Duration) -> Result<Self> {
         // valkey:// and valkeys:// map to the redis crate's redis:// and rediss://;
         // TLS URLs verify the server against the host CA store.
-        let client = crate::stdlib::redis_tls::client(url).map_err(|e| {
+        let target = crate::stdlib::redis_tls::target(url).map_err(|e| {
             IntentError::runtime_error(format!("Failed to create Redis client: {}", e))
         })?;
 
-        let conn = crate::stdlib::redis_tls::connection(&client, timeout).map_err(|e| {
+        let conn = crate::stdlib::redis_tls::open(&target, timeout).map_err(|e| {
             IntentError::runtime_error(format!("Failed to connect to Redis: {}", e))
         })?;
 
         Ok(RedisKV {
             conn,
             reconnecting: false,
+            connect_timeout: timeout,
         })
     }
 
@@ -1313,9 +1414,7 @@ fn native_counter_delta(handle: &Value, key: &str, amount: i64) -> Result<Value>
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.incr(key, amount)
         }
     };
@@ -1391,9 +1490,13 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // (SSL_CERT_FILE / SSL_CERT_DIR select a private CA) and be valid for the
     // URL's host name. There is no unverified mode (#insecure is rejected) and
     // no plaintext fallback. Trust is read once per process.
-    // Connecting waits at most 10 seconds for each answer from the server (the
-    // TCP connect, the TLS handshake and the setup commands), so a server that
-    // stops answering makes open() fail with a timeout instead of hanging.
+    // A Redis/Valkey connection must be ready within 10 seconds (the host name
+    // lookup, TCP connect, TLS handshake and setup commands), and each later
+    // command must be sent and fully answered within 10 seconds. A server that
+    // stops answering, or answers a byte at a time, fails the call with a
+    // timeout instead of hanging it. The timed-out command is not retried (it
+    // may have run); the connection is closed and the store reconnects in the
+    // background, so calls fail until it has and later calls work again.
     // @param url Connection string: file path for SQLite, redis://, rediss://, valkey:// or valkeys:// URL for Redis/Valkey
     // @returns Result containing the KV store handle or an error message
     // @example open("cache.db") ~ "Open SQLite KV store"
@@ -1533,9 +1636,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.get(&key)?
                     }
                 };
@@ -1610,9 +1711,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.get(&key)?
                     }
                 };
@@ -1695,9 +1794,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.get(&key)?
                     }
                 };
@@ -1772,9 +1869,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.get(&key)?
                     }
                 };
@@ -1869,9 +1964,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.get(&key)?
                     }
                 };
@@ -1952,9 +2045,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.set(&key, value, ttl)?;
                     }
                 }
@@ -2076,9 +2167,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.del(&key)?
                     }
                 };
@@ -2132,9 +2221,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.has(&key)?
                     }
                 };
@@ -2195,9 +2282,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.list(prefix.as_deref())?
                     }
                 };
@@ -2263,9 +2348,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.expire(&key, seconds)?
                     }
                 };
@@ -2319,9 +2402,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.ttl(&key)?
                     }
                 };
@@ -2370,9 +2451,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = RedisOp::lock(&kv_arc, &args[0])?;
                         kv.flush()?;
                     }
                 }
@@ -2596,9 +2675,7 @@ pub fn kv_set(handle: &Value, key: &str, value: &Value, ttl: Option<i64>) -> Res
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.set(key, value, ttl)?;
         }
     }
@@ -2618,9 +2695,7 @@ pub fn kv_get(handle: &Value, key: &str) -> Result<Value> {
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.get(key)?
         }
     };
@@ -2640,9 +2715,7 @@ pub fn kv_del(handle: &Value, key: &str) -> Result<bool> {
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.del(key)
         }
     }
@@ -2661,9 +2734,7 @@ pub fn kv_list(handle: &Value, prefix: Option<&str>) -> Result<Vec<String>> {
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.list(prefix)
         }
     }
@@ -2698,9 +2769,7 @@ pub fn kv_claim(
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.claim(prefix, floor, ceiling)
         }
     }
@@ -2722,9 +2791,7 @@ pub fn kv_set_nx(handle: &Value, key: &str, value: &Value, ttl: Option<i64>) -> 
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.set_nx(key, value, ttl)
         }
     }
@@ -2743,9 +2810,7 @@ pub fn kv_incr(handle: &Value, key: &str, amount: i64) -> Result<i64> {
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.incr(key, amount)
         }
     }
@@ -2764,9 +2829,7 @@ pub fn kv_expire(handle: &Value, key: &str, seconds: i64) -> Result<bool> {
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.expire(key, seconds)
         }
     }
@@ -2789,9 +2852,7 @@ pub fn kv_ttl(handle: &Value, key: &str) -> Result<Option<i64>> {
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = RedisOp::lock(&kv_arc, handle)?;
             kv.ttl(key)
         }
     }
@@ -2861,7 +2922,7 @@ mod tests {
             "{event:?}"
         );
         assert!(error.contains("Failed to connect to Redis"), "{error}");
-        assert!(error.contains("timed out: no answer within 1s"), "{error}");
+        assert!(error.contains("did not finish within 1s"), "{error}");
         let event = server.next();
         assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
     }
@@ -2878,12 +2939,76 @@ mod tests {
             matches!(event, Event::Stalled { first: b'*', .. }),
             "{event:?}"
         );
-        assert!(
-            error.contains("timed out: no answer within 1.5s"),
-            "{error}"
-        );
+        assert!(error.contains("did not finish within 1.5s"), "{error}");
         let event = server.next();
         assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
+    }
+
+    /// A command whose reply trickles past its deadline fails, its connection
+    /// is closed, and the store reconnects in the background: the next call
+    /// works on a new connection, and the failed command is never sent again.
+    #[test]
+    fn a_timed_out_command_is_not_replayed_and_a_later_call_reconnects() {
+        use crate::stdlib::redis_io::{clock, Wait};
+        use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
+        let mut server = stand_in::start(
+            vec![
+                Plan::Trickle {
+                    after_setup: true,
+                    reply: None,
+                },
+                Plan::Serve,
+            ],
+            None,
+        );
+        let url = format!("redis://127.0.0.1:{}/0", server.port);
+        // Reconnecting gets the hang guard, so only the stand-in decides it.
+        let owned = open_owned_kv(&url, HANG_GUARD).unwrap();
+        let handle = owned.value().clone();
+        let gate = server.gate();
+        // The test clock moves a second per read, releasing a byte each time.
+        let error = clock::controlled(
+            move |wait| {
+                if wait != Wait::Read {
+                    return Duration::ZERO;
+                }
+                let _ = gate.send(());
+                Duration::from_secs(1)
+            },
+            || kv_incr(&handle, "counter", 1),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no complete answer within 10s"), "{error}");
+        let event = server.next();
+        assert!(
+            matches!(event, Event::Trickling { connection: 0, ref command } if command == "EVALSHA"),
+            "{event:?}"
+        );
+        let event = server.next();
+        assert!(
+            matches!(
+                event,
+                Event::Trickled {
+                    connection: 0,
+                    closed_by_client: true,
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
+        conditional::wait_for_reconnect(&handle);
+        assert!(matches!(kv_get(&handle, "counter").unwrap(), Value::Unit));
+        drop(owned);
+        let Event::Served {
+            connection: 1,
+            commands,
+            ..
+        } = server.next()
+        else {
+            panic!("the reconnected store did not close")
+        };
+        assert_eq!(commands, ["CLIENT", "CLIENT", "GET"]);
     }
 
     #[test]
@@ -3053,12 +3178,11 @@ mod tests {
         let store = open_public_kv(&url).unwrap();
         let bounded_connection = |handle: &Value| {
             let shared = get_redis_kv(handle).unwrap();
-            let timeout = Some(Duration::from_secs(30));
-            {
-                let store = shared.lock().unwrap();
-                store.conn.set_read_timeout(timeout).unwrap();
-                store.conn.set_write_timeout(timeout).unwrap();
-            }
+            shared
+                .lock()
+                .unwrap()
+                .conn
+                .set_command_timeout(redis_test_server::HANG_GUARD);
             shared
         };
         let old = bounded_connection(&store);
@@ -3073,6 +3197,7 @@ mod tests {
         let Event::Served {
             connection: 0,
             commands,
+            ..
         } = server.next()
         else {
             panic!("old connection not closed")
@@ -3083,6 +3208,7 @@ mod tests {
         let Event::Served {
             connection: 1,
             commands,
+            ..
         } = server.next()
         else {
             panic!("replacement not closed")

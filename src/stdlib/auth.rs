@@ -655,23 +655,22 @@ fn auth_postgres_client(url: &str) -> std::result::Result<postgres::Client, Stri
 
 /// Every auth-store Redis/Valkey connection: rediss:// and valkeys:// use TLS
 /// verified against the host CA store; redis:// and valkey:// are plaintext.
-/// Each wait for the server while connecting (TCP, TLS and setup) is bounded
-/// by the default deadline; the host name lookup and the attempt as a whole are
-/// not (#410).
-fn auth_redis_connection(url: &str) -> std::result::Result<redis::Connection, String> {
-    let client =
-        crate::stdlib::redis_tls::client(url).map_err(|e| format!("Redis client error: {}", e))?;
-    crate::stdlib::redis_tls::connection(
-        &client,
-        crate::stdlib::redis_tls::default_connect_timeout(),
-    )
-    .map_err(|e| format!("Redis connection error: {}", e))
+/// The whole attempt (host name lookup, TCP, TLS and setup) has the default
+/// connect deadline, and each command the default command deadline (#410).
+/// Each operation connects afresh, so a failed connection is never reused.
+fn auth_redis_connection(
+    url: &str,
+) -> std::result::Result<crate::stdlib::redis_io::Connection, String> {
+    let target =
+        crate::stdlib::redis_tls::target(url).map_err(|e| format!("Redis client error: {}", e))?;
+    crate::stdlib::redis_tls::open(&target, crate::stdlib::redis_tls::default_connect_timeout())
+        .map_err(|e| format!("Redis connection error: {}", e))
 }
 
 /// A connection to the initialized Redis auth store. The URL is copied and its
 /// lock released before connecting, so one operation's slow connect never
 /// holds up the others.
-fn redis_store_connection() -> std::result::Result<redis::Connection, String> {
+fn redis_store_connection() -> std::result::Result<crate::stdlib::redis_io::Connection, String> {
     let url = REDIS_URL
         .lock()
         .unwrap()
@@ -3291,10 +3290,12 @@ pub fn init() -> HashMap<String, Value> {
     // PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode
     // honored; without it, verify-full unless every host is local). rediss:// and
     // valkeys:// use TLS verified against the host CA store; redis:// and
-    // valkey:// are plaintext. TLS never falls back to plaintext. Each Redis or
-    // Valkey store connection waits at most 10 seconds for each answer from the
-    // server (TCP connect, TLS handshake, setup), so a store that stops
-    // answering fails the operation with a timeout instead of hanging it.
+    // valkey:// are plaintext. TLS never falls back to plaintext. A Redis or
+    // Valkey store connection must be ready within 10 seconds (host name lookup,
+    // TCP connect, TLS handshake, setup), and each command must be sent and
+    // fully answered within 10 seconds, so a store that stops answering, or
+    // answers a byte at a time, fails the operation with a timeout instead of
+    // hanging it.
     // Built-in presets: "consumer", "admin", "internal", "strict".
     // Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions,
     // refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure,
@@ -9729,7 +9730,7 @@ mod tests {
             .expect("the auth store was still connecting at the hang guard")
             .unwrap_err();
         assert!(error.contains("Failed to connect to Redis"), "{error}");
-        assert!(error.contains("timed out: no answer within 1s"), "{error}");
+        assert!(error.contains("did not finish within 1s"), "{error}");
         let event = server.next();
         assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
         assert!(REDIS_URL.lock().unwrap().is_none());
@@ -9774,10 +9775,77 @@ mod tests {
             .recv_timeout(HANG_GUARD)
             .expect("the auth store was still connecting at the hang guard")
             .unwrap_err();
-        assert!(error.contains("timed out: no answer within 1s"), "{error}");
+        assert!(error.contains("did not finish within 1s"), "{error}");
         let event = server.next();
         assert!(
             matches!(event, Event::ClosedByClient { connection: 1 }),
+            "{event:?}"
+        );
+        reset_auth_test_state();
+    }
+
+    /// A reply that keeps coming a byte at a time fails the operation at the
+    /// command deadline instead of holding the request; its connection closes.
+    #[test]
+    fn test_redis_store_operation_gives_up_on_a_trickled_reply() {
+        use crate::stdlib::redis_io::{clock, Wait};
+        use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
+        let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+        reset_auth_test_state();
+        // Connection 0 initializes the store; the operation's reply trickles.
+        let mut server = stand_in::start(
+            vec![
+                Plan::Serve,
+                Plan::Trickle {
+                    after_setup: true,
+                    reply: None,
+                },
+            ],
+            None,
+        );
+        init_test_auth(SessionStore::Redis(format!(
+            "redis://127.0.0.1:{}/0",
+            server.port
+        )));
+        let event = server.next();
+        assert!(
+            matches!(event, Event::Served { connection: 0, .. }),
+            "{event:?}"
+        );
+        let gate = server.gate();
+        // The test clock moves a second per read, releasing a byte each time.
+        let lookup = in_background(move || {
+            clock::controlled(
+                move |wait| {
+                    if wait != Wait::Read {
+                        return std::time::Duration::ZERO;
+                    }
+                    let _ = gate.send(());
+                    std::time::Duration::from_secs(1)
+                },
+                || get_auth_challenge_record("trickled"),
+            )
+        });
+        let event = server.next();
+        assert!(
+            matches!(event, Event::Trickling { connection: 1, ref command } if command == "GET"),
+            "{event:?}"
+        );
+        let error = lookup
+            .recv_timeout(HANG_GUARD)
+            .expect("the auth store was still reading at the hang guard")
+            .unwrap_err();
+        assert!(error.contains("no complete answer within 10s"), "{error}");
+        let event = server.next();
+        assert!(
+            matches!(
+                event,
+                Event::Trickled {
+                    connection: 1,
+                    closed_by_client: true,
+                    ..
+                }
+            ),
             "{event:?}"
         );
         reset_auth_test_state();
@@ -9821,7 +9889,7 @@ mod tests {
         assert!(matches!(found, Ok(None)), "{found:?}");
         let event = server.next();
         assert!(
-            matches!(event, Event::Served { connection: 2, ref commands } if commands.last().map(String::as_str) == Some("GET")),
+            matches!(event, Event::Served { connection: 2, ref commands, .. } if commands.last().map(String::as_str) == Some("GET")),
             "{event:?}"
         );
         // The stalled connect was still open, waiting, until this release.

@@ -1,6 +1,7 @@
 //! Durable job ownership. Ready removal, primary state, lease and due index
 //! share one transaction; expiry never makes executing work replayable.
 use super::*;
+use crate::stdlib::redis_io::Connection as RedisConnection;
 use conditional::{wait, wait_now, Snapshot};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,7 @@ pub(super) fn remove_ready(tx: &mut redis::Pipeline, key: &str) {
 /// prune stale members, and fencing on the shared key made every worker
 /// process conflict with every other one (#228). Ownership is fenced by the
 /// per-job keys each transaction watches instead.
-pub(super) fn check_ready_index_type(conn: &mut redis::Connection) -> R<()> {
+pub(super) fn check_ready_index_type(conn: &mut RedisConnection) -> R<()> {
     let kind: String = redis::cmd("TYPE").arg(READY).query(conn)?;
     if kind != "none" && kind != "zset" {
         return Err(redis::RedisError::from((
@@ -52,7 +53,7 @@ pub(super) fn check_ready_index_type(conn: &mut redis::Connection) -> R<()> {
     Ok(())
 }
 
-fn ready_index_initialized(conn: &mut redis::Connection) -> R<bool> {
+fn ready_index_initialized(conn: &mut RedisConnection) -> R<bool> {
     // One round trip on the per-claim fast path. The script avoids ZSCORE's
     // WRONGTYPE error so a wrong type reports as TypeError, as before.
     let (exists, kind, sentinel): (bool, String, bool) = redis::Script::new(
@@ -85,7 +86,7 @@ fn ready_index_initialized(conn: &mut redis::Connection) -> R<bool> {
     Ok(false)
 }
 
-pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
+pub(super) fn ensure_ready_index(conn: &mut RedisConnection) -> R<()> {
     if ready_index_initialized(conn)? {
         return Ok(());
     }
@@ -240,7 +241,7 @@ static LAST_CLAIM_CONTENTION_MS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(i64::MIN / 2);
 
 fn ready_candidate(
-    conn: &mut redis::Connection,
+    conn: &mut RedisConnection,
     floor: &str,
     ceiling: &str,
     spread: usize,
@@ -433,7 +434,7 @@ return 1
 struct Store<'a> {
     sql: Option<&'a Connection>,
     expiry_clock: ExpiryClock,
-    redis: Option<&'a mut redis::Connection>,
+    redis: Option<&'a mut RedisConnection>,
     writes: redis::Pipeline,
     index_checked: bool,
     ready_checked: bool,
@@ -449,7 +450,7 @@ struct Store<'a> {
     fence: bool,
 }
 impl<'a> Store<'a> {
-    fn new(sql: Option<&'a Connection>, redis: Option<&'a mut redis::Connection>) -> Self {
+    fn new(sql: Option<&'a Connection>, redis: Option<&'a mut RedisConnection>) -> Self {
         Self {
             sql,
             expiry_clock: ExpiryClock::default(),
@@ -470,7 +471,7 @@ impl<'a> Store<'a> {
             ..Self::new(Some(conn), None)
         }
     }
-    fn redis(conn: &'a mut redis::Connection) -> Self {
+    fn redis(conn: &'a mut RedisConnection) -> Self {
         Self::new(None, Some(conn))
     }
     /// Read any uncached keys (and optionally the server clock, sampled after
@@ -1180,7 +1181,7 @@ pub(super) fn sql_transition(
 /// script that re-checks every value read and applies all writes or none.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn redis_write(
-    conn: &mut redis::Connection,
+    conn: &mut RedisConnection,
     key: &str,
     expected: Option<&Snapshot>,
     next: &Snapshot,

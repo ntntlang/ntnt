@@ -103,14 +103,14 @@ rust_decimal = { version = "1.43", features = ["db-postgres", "db-tokio-postgres
 chrono = "0.4"
 tzdb = { version = "0.7.3", default-features = false }
 
-# Redis/Valkey KV store. `tls-rustls` (rustls without default features, so the
-# ring provider only; no async runtime integration) serves rediss:// and valkeys://.
-# tls-rustls-webpki-roots (it implies tls-rustls) compiles out redis's per-connection
-# load of the OS CA store, which fails every rediss:// connect on one entry rustls
-# cannot parse. Its bundled roots are never used: src/stdlib/redis_tls.rs always
-# supplies the host CA store, and redis uses those roots instead of the bundle.
-# The 0.29.5 floor drops the unmaintained rustls-pemfile dependency while
-# retaining connect timeouts for TLS and setup commands as well as TCP.
+# Redis/Valkey KV store. NTNT opens every connection itself, TLS included
+# (src/stdlib/redis_io.rs, with the host CA store), so that one deadline bounds
+# a whole connect or command; redis parses URLs, encodes commands and parses
+# replies. Its parser accepts rediss:// only with a TLS feature, so the feature
+# stays. tls-rustls-webpki-roots (it implies tls-rustls) also compiles out
+# redis's per-connection load of the OS CA store, should its own connect ever
+# be used; the bundled roots are not used. The 0.29.5 floor drops the
+# unmaintained rustls-pemfile dependency.
 redis = { version = "0.29.5", features = ["tls-rustls-webpki-roots"] }
 
 # JWT for auth

@@ -14,6 +14,14 @@ Both `push` and `rows = rows + [item]` can take the fast path inside `if` and `e
 
 `push(rows, make_row(record))` reads `rows` before calling `make_row`. If that call can change `rows`, keep it inline. Otherwise, you can compute `let item = make_row(record)` first, then use `rows = push(rows, item)`.
 
+## Redis and Valkey deadlines
+
+A Redis or Valkey server could hold `std/kv`, job stores or the auth session store by answering a byte at a time while connecting, and a command could wait for its reply indefinitely. The first `rediss://` connection could also wait on the host name lookup or the host CA store without a limit.
+
+A connection attempt must now finish within 10 seconds (or a job worker's shorter budget), including the host name lookup, the first read of the host CA store, TCP, TLS and setup. Each address of a host name gets its own budget; the first also pays for the lookup. A `rediss://` or `valkeys://` name is now resolved by NTNT too, and every address must present a certificate for the URL's host name. A command and its whole reply must finish within 10 seconds (1 second for job-state commands).
+
+When a deadline passes, the call fails and its connection is closed and never reused. NTNT does not resend the command, because it may already have run; job-state writes keep retrying only their prepared, idempotent mutation. A `std/kv` store then reconnects in the background, and calls fail until it is back. Earlier releases kept a failed connection, so a store whose connection had dropped stayed broken until it was reopened. A command that legitimately takes longer, such as `FLUSHDB` on a very large database, now fails as well.
+
 ## Ping timeouts
 
 Operating systems count socket timeouts in whole microseconds, or milliseconds on Windows, and treat zero as no limit. When less than one unit of a `ping()` or ICMP `traceroute()` timeout remained, the next wait could have no limit at all. It lasted until another ICMP packet arrived and could count a reply that came after the timeout.

@@ -5,11 +5,15 @@
 //! (the trust NTNT's other TLS clients use, including `SSL_CERT_FILE` and
 //! `SSL_CERT_DIR`) and the certificate must be valid for the URL's host name.
 //! There is no unverified mode, and a TLS URL never falls back to plaintext.
-//! Every connection has a deadline covering TCP, TLS and the setup commands
-//! (see [`connection`]). Errors never echo the URL, which may hold a password.
+//! A connection attempt has one deadline, covering everything it waits for
+//! (see [`open`]); commands then have deadlines of their own (see
+//! [`redis_io`]). Errors never echo the URL, which may hold a password.
+use crate::stdlib::redis_io::{self, clock, Connection, Deadline, Wait};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Accepted schemes and the redis crate's name for each.
@@ -45,196 +49,337 @@ pub(crate) fn normalize(url: &str) -> String {
     url.to_string()
 }
 
-/// A client for `url`. TLS URLs trust exactly the host CA store, read once per
-/// process; restart after changing it. The last client is reused, so a store
-/// that connects per operation does not rebuild its trust anchors each time.
-pub(crate) fn client(url: &str) -> Result<redis::Client, String> {
-    static LAST: Mutex<Option<([u8; 32], redis::Client)>> = Mutex::new(None);
-    let key: [u8; 32] = Sha256::digest(url.as_bytes()).into();
-    if let Some((cached, client)) = &*LAST.lock().unwrap_or_else(|e| e.into_inner()) {
-        if *cached == key {
-            return Ok(client.clone());
-        }
-    }
-    let client = client_with_roots(url, host_roots_pem)?;
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, client.clone()));
-    Ok(client)
+/// A parsed Redis/Valkey URL: where to connect and how to set up the session.
+pub(crate) struct Target {
+    host: String,
+    port: u16,
+    /// For TLS URLs, the name every address's certificate must be valid for:
+    /// the URL's host as written.
+    tls: Option<rustls::pki_types::ServerName<'static>>,
+    redis: redis::RedisConnectionInfo,
 }
 
-/// [`client`] with the PEM trust anchors for TLS URLs supplied by `roots`.
-fn client_with_roots(
-    url: &str,
-    roots: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<redis::Client, String> {
+/// `url`, parsed. The last URL is kept, so a store that connects per operation
+/// does not parse it each time.
+pub(crate) fn target(url: &str) -> Result<Arc<Target>, String> {
+    static LAST: Mutex<Option<([u8; 32], Arc<Target>)>> = Mutex::new(None);
+    let key: [u8; 32] = Sha256::digest(url.as_bytes()).into();
+    if let Some((cached, target)) = &*lock(&LAST) {
+        if *cached == key {
+            return Ok(Arc::clone(target));
+        }
+    }
+    let target = Arc::new(parse(url)?);
+    *lock(&LAST) = Some((key, Arc::clone(&target)));
+    Ok(target)
+}
+
+fn parse(url: &str) -> Result<Target, String> {
     let info = redis::IntoConnectionInfo::into_connection_info(normalize(url).as_str())
         .map_err(|error| format!("Invalid Redis URL: {error}"))?;
-    match &info.addr {
-        redis::ConnectionAddr::TcpTls { insecure: true, .. } => Err(
+    let (host, port, tls) = match info.addr {
+        redis::ConnectionAddr::TcpTls { insecure: true, .. } => return Err(
             "TLS certificate verification cannot be disabled: remove #insecure from the rediss:// or valkeys:// URL, or use redis:// for plaintext.".to_string(),
         ),
-        // Supplied roots replace redis's default store, so verification uses
-        // exactly the host CA store. The webpki-roots feature only keeps redis
-        // from loading the OS store again on every connect (see Cargo.toml).
-        redis::ConnectionAddr::TcpTls { .. } => {
-            crate::stdlib::tls_trust::ensure_default_rustls_provider();
-            redis::Client::build_with_tls(
-                info,
-                redis::TlsCertificates {
-                    client_tls: None,
-                    root_cert: Some(roots()?),
-                },
-            )
-            .map_err(|error| format!("Invalid Redis TLS configuration: {error}"))
+        redis::ConnectionAddr::TcpTls { host, port, .. } => {
+            let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| {
+                "Invalid Redis TLS configuration: the URL's host is not a valid TLS server name"
+                    .to_string()
+            })?;
+            (host, port, Some(name))
         }
-        _ => redis::Client::open(info).map_err(|error| format!("Invalid Redis URL: {error}")),
-    }
-}
-
-/// The host CA store as PEM for the redis crate, encoded once per process.
-fn host_roots_pem() -> Result<Vec<u8>, String> {
-    static PEM: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
-    PEM.get_or_init(|| crate::stdlib::tls_trust::host_trust().map(|trust| pem(&trust.certificates)))
-        .clone()
-}
-
-fn pem(certificates: &[rustls::pki_types::CertificateDer<'_>]) -> Vec<u8> {
-    use base64::Engine;
-    let mut pem = String::new();
-    for certificate in certificates {
-        pem.push_str("-----BEGIN CERTIFICATE-----\n");
-        let encoded = base64::engine::general_purpose::STANDARD.encode(certificate.as_ref());
-        for line in encoded.as_bytes().chunks(64) {
-            // Base64 output is ASCII, so every chunk is valid UTF-8.
-            pem.push_str(std::str::from_utf8(line).unwrap_or_default());
-            pem.push('\n');
+        redis::ConnectionAddr::Tcp(host, port) => (host, port, None),
+        redis::ConnectionAddr::Unix(_) => {
+            return Err("Invalid Redis URL: Unix socket paths are not supported".to_string())
         }
-        pem.push_str("-----END CERTIFICATE-----\n");
-    }
-    pem.into_bytes()
-}
-
-/// Connect `client` with `timeout` as its deadline. redis (0.28.2 and later)
-/// gives the TCP connect `timeout`, then spends the time left as the read and
-/// write timeout of the TLS handshake and the setup commands (CLIENT SETINFO,
-/// and AUTH and SELECT when the URL sets them). So a server that stops
-/// answering at any step fails the attempt instead of hanging it, and the
-/// attempt's socket is closed. Each wait is bounded, not their sum: a server
-/// that stalls after the handshake times out each pipelined setup reply in turn
-/// (two by default).
-///
-/// redis tries a host name's addresses in turn but measures the deadline across
-/// all of them, so an address that never answers leaves the next one no time.
-/// A plaintext host name is therefore resolved here, and each address gets the
-/// whole deadline in turn, as each PostgreSQL host does. A TLS host name must be
-/// verified as written, so redis resolves it itself: every address of a
-/// `rediss://` or `valkeys://` host name must answer. A TLS failure is reported
-/// as a specific, secret-free sentence.
-pub(crate) fn connection(
-    client: &redis::Client,
-    timeout: Duration,
-) -> Result<redis::Connection, String> {
-    connection_with(client, timeout, |host, port| {
-        (host, port).to_socket_addrs().map(Iterator::collect)
+    };
+    Ok(Target {
+        host,
+        port,
+        tls,
+        redis: info.redis,
     })
 }
 
-/// [`connection`], resolving plaintext host names with `resolve`.
-fn connection_with(
-    client: &redis::Client,
+/// Parse `url` and [`open`] a connection to it within `timeout`.
+pub(crate) fn connect(url: &str, timeout: Duration) -> Result<Connection, String> {
+    open(&*target(url)?, timeout)
+}
+
+/// Connect to `target`, with `timeout` as the deadline for the whole attempt:
+/// reading the host CA store (TLS URLs; only the first connection reads it),
+/// looking up the host name, and the first address's TCP connect, TLS
+/// handshake and setup commands (CLIENT SETINFO, and HELLO or AUTH and SELECT
+/// when the URL sets them). A server that stops answering, or answers a byte at
+/// a time, fails the attempt at the deadline and its socket is closed.
+///
+/// Every address of a host name is tried in turn, each later one with the whole
+/// `timeout` again, as each PostgreSQL address is. A TLS URL's certificate is
+/// verified against the URL's host name on every address, so failing over to
+/// another address never changes the server's expected identity. The commands
+/// the connection then runs have their own deadlines (see [`redis_io`]).
+pub(crate) fn open(target: &Target, timeout: Duration) -> Result<Connection, String> {
+    open_with(target, timeout, &LOOKUPS, &TRUST, Connection::open)
+}
+
+/// [`open`], with the lookups, trust and per-address connect supplied.
+fn open_with<C>(
+    target: &Target,
     timeout: Duration,
-    resolve: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
-) -> Result<redis::Connection, String> {
-    let info = client.get_connection_info();
-    let result = match plaintext_addresses(info, resolve) {
-        Some(Ok(addresses)) => connect_each(info, &addresses, timeout),
-        Some(Err(lookup)) => Err(lookup.into()),
-        None => client.get_connection_with_timeout(timeout),
+    lookups: &'static Lookups,
+    trust: &'static Trust,
+    mut connect: impl FnMut(
+        SocketAddr,
+        Option<&redis_io::Tls>,
+        &redis::RedisConnectionInfo,
+        Deadline,
+    ) -> redis::RedisResult<C>,
+) -> Result<C, String> {
+    let deadline = Deadline::after(timeout);
+    let late = |error: io::Error, step: &str| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            format!("connection timed out: {step} did not finish within {timeout:?}")
+        } else {
+            error.to_string()
+        }
     };
-    result.map_err(|error| {
+    let tls = match &target.tls {
+        None => None,
+        Some(name) => Some(redis_io::Tls {
+            config: trust
+                .config(&deadline)
+                .map_err(|error| late(error, "reading the host CA store"))??,
+            name: name.clone(),
+        }),
+    };
+    let addresses = match target.host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, target.port)],
+        Err(_) => lookups
+            .lookup(&target.host, target.port, &deadline)
+            .map_err(|error| late(error, "the host name lookup"))?
+            .map_err(|error| describe(&error.into()))?,
+    };
+    connect_each(&addresses, deadline, |address, deadline| {
+        connect(address, tls.as_ref(), &target.redis, deadline)
+    })
+    .map_err(|error| {
         if error.is_timeout() {
-            format!("connection timed out: no answer within {timeout:?} during the TCP connect, TLS handshake or setup commands")
+            format!("connection timed out: the TCP connect, TLS handshake and setup commands did not finish within {timeout:?}")
         } else {
             describe(&error)
         }
     })
 }
 
-/// Where a plaintext URL's host name leads, for [`connect_each`]: its addresses,
-/// or the error from looking it up, which redis would only repeat (outside the
-/// deadline). `None` leaves the connection to redis: TLS, Unix sockets, IP
-/// literals, and IPv6 link-local addresses, whose scope an address string
-/// cannot carry.
-fn plaintext_addresses(
-    info: &redis::ConnectionInfo,
-    resolve: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
-) -> Option<std::io::Result<Vec<SocketAddr>>> {
-    let redis::ConnectionAddr::Tcp(host, port) = &info.addr else {
-        return None;
-    };
-    if host.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    let addresses = match resolve(host, *port) {
-        Ok(addresses) => addresses,
-        Err(error) => return Some(Err(error)),
-    };
-    let pinnable = |address: &SocketAddr| match address {
-        SocketAddr::V4(_) => true,
-        SocketAddr::V6(v6) => v6.scope_id() == 0,
-    };
-    addresses.iter().all(pinnable).then_some(Ok(addresses))
-}
-
-/// Connect to each address in turn, each with the whole `timeout`, keeping the
-/// URL's database, credentials and protocol. Plain Redis does not use the host
-/// name, so connecting by address changes nothing else.
-fn connect_each(
-    info: &redis::ConnectionInfo,
+/// Try `addresses` in turn until one connects. The first gets `first`, which
+/// also paid for reading trust and the lookup; each later one gets a fresh
+/// deadline with the same budget. Only a failure to reach or set up an address
+/// (an I/O error: a refused or timed-out connect, a TLS failure, a server that
+/// stopped answering) moves on to the next one. An answer such as a rejected
+/// password is returned at once, as libpq stops at an authentication failure,
+/// so a later address cannot hide it.
+fn connect_each<C>(
     addresses: &[SocketAddr],
-    timeout: Duration,
-) -> redis::RedisResult<redis::Connection> {
-    connect_each_with(info, addresses, timeout, |pinned, timeout| {
-        redis::Client::open(pinned)?.get_connection_with_timeout(timeout)
-    })
-}
-
-/// [`connect_each`] with the connect step supplied by `connect`. Only a failure
-/// to reach an address (an I/O error, including a timeout) moves on to the next
-/// one. An answer such as a rejected password is returned at once, as libpq
-/// stops at an authentication failure, so a later address cannot hide it.
-fn connect_each_with<C>(
-    info: &redis::ConnectionInfo,
-    addresses: &[SocketAddr],
-    timeout: Duration,
-    mut connect: impl FnMut(redis::ConnectionInfo, Duration) -> redis::RedisResult<C>,
+    first: Deadline,
+    mut connect: impl FnMut(SocketAddr, Deadline) -> redis::RedisResult<C>,
 ) -> redis::RedisResult<C> {
     let mut last_error = None;
-    for address in addresses {
-        let pinned = redis::ConnectionInfo {
-            addr: redis::ConnectionAddr::Tcp(address.ip().to_string(), address.port()),
-            redis: info.redis.clone(),
+    for (index, address) in addresses.iter().enumerate() {
+        let deadline = if index == 0 {
+            first
+        } else {
+            Deadline::after(first.budget())
         };
-        match connect(pinned, timeout) {
+        match connect(*address, deadline) {
             Ok(connection) => return Ok(connection),
             Err(error) if error.is_io_error() => last_error = Some(error),
             Err(error) => return Err(error),
         }
     }
     Err(last_error.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "the host name has no addresses",
-        )
-        .into()
+        io::Error::new(io::ErrorKind::NotFound, "the host name has no addresses").into()
     }))
 }
 
-/// The connect deadline (see [`connection`]) for callers that set none of
-/// their own: `std/kv` `open`, the job store and the auth session store. Each
-/// step of a connection waits one round trip: a few milliseconds inside a
-/// region, a few hundred milliseconds across continents. So 10 seconds fails
-/// only a server that has stopped answering, while bounding how long a request
-/// that needs the auth store waits for one.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A result computed once on a helper thread and shared by every caller that
+/// waits for it, each until its own deadline. A caller that gives up leaves the
+/// helper running; it cannot be interrupted, but it holds only its own thread.
+struct Flight<T> {
+    result: Mutex<Option<T>>,
+    done: Condvar,
+}
+
+impl<T: Clone> Flight<T> {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, value: T) {
+        *lock(&self.result) = Some(value);
+        self.done.notify_all();
+    }
+
+    /// The result, or a timeout error if `deadline` comes first.
+    fn wait(&self, deadline: &Deadline, wait: Wait) -> io::Result<T> {
+        let mut result = lock(&self.result);
+        loop {
+            if let Some(value) = &*result {
+                return Ok(value.clone());
+            }
+            let left = deadline.remaining(wait)?;
+            let (next, waited) = self
+                .done
+                .wait_timeout(result, clock::os_wait(left))
+                .unwrap_or_else(PoisonError::into_inner);
+            result = next;
+            if waited.timed_out() && result.is_none() {
+                if let Some(error) = clock::os_timeout() {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+type Resolve = Box<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+type Resolved = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
+
+/// Host name lookups. The system resolver cannot be interrupted, so a lookup
+/// runs on a helper thread and callers wait for it until their deadlines.
+/// Concurrent lookups of the same name share one helper: while a resolver is
+/// stalled, retries wait for the lookup already running rather than starting
+/// a thread each. A finished lookup is not cached.
+struct Lookups {
+    resolve: Resolve,
+    flights: Mutex<HashMap<(String, u16), Arc<Flight<Resolved>>>>,
+}
+
+static LOOKUPS: LazyLock<Lookups> = LazyLock::new(|| {
+    Lookups::new(Box::new(|host, port| {
+        (host, port).to_socket_addrs().map(Iterator::collect)
+    }))
+});
+
+impl Lookups {
+    fn new(resolve: Resolve) -> Self {
+        Self {
+            resolve,
+            flights: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `host`'s addresses, or the resolver's error, if the lookup finishes
+    /// before `deadline`; otherwise a timeout error.
+    fn lookup(
+        &'static self,
+        host: &str,
+        port: u16,
+        deadline: &Deadline,
+    ) -> io::Result<io::Result<Vec<SocketAddr>>> {
+        let flight = {
+            let mut flights = lock(&self.flights);
+            let key = (host.to_string(), port);
+            match flights.get(&key) {
+                Some(flight) => Arc::clone(flight),
+                None => {
+                    let flight = Arc::new(Flight::new());
+                    let shared = Arc::clone(&flight);
+                    let (name, port) = key.clone();
+                    std::thread::Builder::new()
+                        .name("ntnt-redis-lookup".into())
+                        .spawn(move || {
+                            let resolved = (self.resolve)(&name, port)
+                                .map_err(|error| (error.kind(), error.to_string()));
+                            // Later callers start a fresh lookup.
+                            let key = (name, port);
+                            let mut flights = lock(&self.flights);
+                            if flights.get(&key).is_some_and(|f| Arc::ptr_eq(f, &shared)) {
+                                flights.remove(&key);
+                            }
+                            drop(flights);
+                            shared.finish(resolved);
+                        })?;
+                    flights.insert(key, Arc::clone(&flight));
+                    flight
+                }
+            }
+        };
+        let resolved = flight.wait(deadline, Wait::Lookup)?;
+        Ok(resolved.map_err(|(kind, message)| io::Error::new(kind, message)))
+    }
+}
+
+type LoadRoots = Box<dyn Fn() -> Result<Arc<rustls::RootCertStore>, String> + Send + Sync>;
+type Config = Result<Arc<rustls::ClientConfig>, String>;
+
+/// The TLS configuration for `rediss://` and `valkeys://`: exactly the host CA
+/// store, read once per process by a single loader thread (restart after
+/// changing it). Connections wait for the read until their deadlines, so a
+/// slow or stalled read fails them instead of hanging them.
+struct Trust {
+    load: LoadRoots,
+    loader: Mutex<Option<Arc<Flight<Config>>>>,
+}
+
+static TRUST: LazyLock<Trust> = LazyLock::new(|| {
+    Trust::new(Box::new(|| {
+        crate::stdlib::tls_trust::host_trust().map(|trust| Arc::clone(&trust.roots))
+    }))
+});
+
+impl Trust {
+    fn new(load: LoadRoots) -> Self {
+        Self {
+            load,
+            loader: Mutex::new(None),
+        }
+    }
+
+    /// The configuration, or a setup error such as an unusable CA store, if the
+    /// store is read by `deadline`; otherwise a timeout error.
+    fn config(&'static self, deadline: &Deadline) -> io::Result<Config> {
+        let flight = {
+            let mut loader = lock(&self.loader);
+            match &*loader {
+                Some(flight) => Arc::clone(flight),
+                None => {
+                    let flight = Arc::new(Flight::new());
+                    let shared = Arc::clone(&flight);
+                    std::thread::Builder::new()
+                        .name("ntnt-redis-trust".into())
+                        .spawn(move || shared.finish((self.load)().map(tls_config)))?;
+                    *loader = Some(Arc::clone(&flight));
+                    flight
+                }
+            }
+        };
+        flight.wait(deadline, Wait::Trust)
+    }
+}
+
+/// Verification against exactly `roots`, with the host name checked.
+fn tls_config(roots: Arc<rustls::RootCertStore>) -> Arc<rustls::ClientConfig> {
+    crate::stdlib::tls_trust::ensure_default_rustls_provider();
+    Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// The connect deadline (see [`open`]) for callers that set none of their own:
+/// `std/kv` `open`, the job store and the auth session store. Each step of a
+/// connection waits one round trip: a few milliseconds inside a region, a few
+/// hundred milliseconds across continents. So 10 seconds fails only a server
+/// that has stopped answering, while bounding how long a request that needs
+/// the auth store waits for one.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The deadline for connections whose caller sets none: [`CONNECT_TIMEOUT`],
@@ -295,6 +440,10 @@ pub(crate) fn describe(error: &redis::RedisError) -> String {
 }
 
 #[cfg(test)]
+#[path = "redis_tls_tests.rs"]
+mod connect_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -323,31 +472,18 @@ mod tests {
     }
 
     #[test]
-    fn tls_schemes_build_tls_clients_and_plain_schemes_do_not() {
-        let roots = || Ok(pem(&[]));
-        for url in ["rediss://127.0.0.1:6380/0", "valkeys://127.0.0.1:6380/0"] {
-            let client = client_with_roots(url, roots).unwrap();
-            assert!(
-                matches!(
-                    client.get_connection_info().addr,
-                    redis::ConnectionAddr::TcpTls {
-                        insecure: false,
-                        ..
-                    }
-                ),
-                "{url}"
-            );
+    fn tls_schemes_verify_the_url_host_and_plain_schemes_do_not() {
+        for (url, name) in [
+            ("rediss://127.0.0.1:6380/0", "127.0.0.1"),
+            ("valkeys://cache.example.test:6380/0", "cache.example.test"),
+            ("rediss://[::1]:6380/0", "::1"),
+        ] {
+            let target = parse(url).unwrap();
+            let expected = rustls::pki_types::ServerName::try_from(name).unwrap();
+            assert_eq!(target.tls, Some(expected), "{url}");
         }
-        for url in ["redis://127.0.0.1:6379/0", "valkey://127.0.0.1:6379/0"] {
-            let client =
-                client_with_roots(url, || panic!("a plaintext URL loads no trust")).unwrap();
-            assert!(
-                matches!(
-                    client.get_connection_info().addr,
-                    redis::ConnectionAddr::Tcp(..)
-                ),
-                "{url}"
-            );
+        for url in ["redis://127.0.0.1:6379/0", "valkey://cache.example.test/0"] {
+            assert!(parse(url).unwrap().tls.is_none(), "{url}");
         }
     }
 
@@ -357,7 +493,9 @@ mod tests {
             "rediss://127.0.0.1:6380/#insecure",
             "valkeys://:secret@127.0.0.1:6380/0#insecure",
         ] {
-            let error = client_with_roots(url, || panic!("no trust is loaded")).unwrap_err();
+            let Err(error) = parse(url) else {
+                panic!("{url} was accepted")
+            };
             assert!(error.contains("#insecure"), "{url}: {error}");
             assert!(!error.contains("secret"), "{error}");
         }
@@ -370,12 +508,14 @@ mod tests {
             "redis://:hunter2@h:notaport/0",
             "valkeys://:hunter2@h/notadb",
         ] {
-            let error = client_with_roots(url, || Ok(pem(&[]))).unwrap_err();
+            let Err(error) = parse(url) else {
+                panic!("{url} was accepted")
+            };
             assert!(!error.contains("hunter2"), "{url}: {error}");
         }
     }
 
-    /// The error a rustls handshake failure becomes in a sync redis connection.
+    /// The error a rustls handshake failure becomes on a Redis connection.
     fn handshake_error(error: rustls::Error) -> redis::RedisError {
         redis::RedisError::from(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
@@ -426,86 +566,6 @@ mod tests {
         assert_eq!(describe(&refused), refused.to_string());
     }
 
-    use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
-
-    /// The stand-in never answers, so a deadline of any length is hit; this one
-    /// leaves the steps before the stall (TCP connect, and for a stalled setup
-    /// the TLS handshake) at least 10x the time they normally take.
-    const DEADLINE: Duration = Duration::from_secs(1);
-
-    /// Connect on another thread, so a missing deadline fails the test at the
-    /// hang guard instead of hanging it.
-    fn connect_in_background(client: redis::Client) -> std::sync::mpsc::Receiver<String> {
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let error = match connection(&client, DEADLINE) {
-                Ok(_) => "connected to a stand-in that never answers".to_string(),
-                Err(error) => error,
-            };
-            let _ = done.send(error);
-        });
-        result
-    }
-
-    fn timeout_error(attempt: std::sync::mpsc::Receiver<String>) -> String {
-        attempt.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
-            panic!("still connecting at the hang guard: the deadline does not cover this stage")
-        })
-    }
-
-    #[test]
-    fn the_connect_deadline_covers_a_stalled_tls_handshake() {
-        let server = stand_in::start(vec![Plan::StallHandshake], None);
-        let url = format!("rediss://127.0.0.1:{}/0", server.port);
-        let attempt = connect_in_background(client_with_roots(&url, || Ok(pem(&[]))).unwrap());
-        // A TLS record (the ClientHello) arrived: TCP is done, TLS is stalled.
-        let event = server.next();
-        assert!(
-            matches!(event, Event::Stalled { first: 0x16, .. }),
-            "{event:?}"
-        );
-        let error = timeout_error(attempt);
-        assert!(error.contains("timed out: no answer within 1s"), "{error}");
-        // The abandoned attempt is closed, not left open.
-        let event = server.next();
-        assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
-    }
-
-    #[test]
-    fn the_connect_deadline_covers_setup_commands_after_the_tls_handshake() {
-        let (config, ca) = stand_in::tls_identity();
-        let server = stand_in::start(vec![Plan::StallSetup], Some(config));
-        let url = format!("rediss://127.0.0.1:{}/0", server.port);
-        let client = client_with_roots(&url, || Ok(pem(&[ca]))).unwrap();
-        let attempt = connect_in_background(client);
-        // A RESP command arrived inside TLS: the handshake completed.
-        let event = server.next();
-        assert!(
-            matches!(event, Event::Stalled { first: b'*', .. }),
-            "{event:?}"
-        );
-        let error = timeout_error(attempt);
-        assert!(error.contains("timed out: no answer within 1s"), "{error}");
-        let event = server.next();
-        assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
-    }
-
-    #[test]
-    fn the_connect_deadline_covers_plaintext_setup_commands() {
-        let server = stand_in::start(vec![Plan::StallSetup], None);
-        let url = format!("redis://127.0.0.1:{}/0", server.port);
-        let attempt = connect_in_background(client_with_roots(&url, || unreachable!()).unwrap());
-        let event = server.next();
-        assert!(
-            matches!(event, Event::Stalled { first: b'*', .. }),
-            "{event:?}"
-        );
-        let error = timeout_error(attempt);
-        assert!(error.contains("timed out: no answer within 1s"), "{error}");
-        let event = server.next();
-        assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
-    }
-
     #[test]
     fn connections_without_their_own_deadline_get_ten_seconds() {
         assert_eq!(default_connect_timeout(), Duration::from_secs(10));
@@ -515,187 +575,5 @@ mod tests {
             short
         );
         assert_eq!(default_connect_timeout(), Duration::from_secs(10));
-    }
-
-    /// An address that never answers: a listener with a backlog of 0 whose one
-    /// accept slot is taken. Linux drops the next connection's handshake (or, if
-    /// that handshake completes first, nothing ever reads its commands).
-    #[cfg(target_os = "linux")]
-    fn unanswered_address() -> (socket2::Socket, std::net::TcpStream, SocketAddr) {
-        use socket2::{Domain, Socket, Type};
-        let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        listener.bind(&any.into()).unwrap();
-        listener.listen(0).unwrap();
-        let address = listener.local_addr().unwrap().as_socket().unwrap();
-        let queued = std::net::TcpStream::connect(address).unwrap();
-        (listener, queued, address)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn each_address_of_a_plaintext_host_name_gets_the_whole_deadline() {
-        let (_listener, _queued, dead) = unanswered_address();
-        let server = stand_in::start(vec![Plan::Serve], None);
-        let live = SocketAddr::from(([127, 0, 0, 1], server.port));
-        let client = client_with_roots("redis://redis.test:6379/0", || unreachable!()).unwrap();
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let reply = connection_with(&client, DEADLINE, |host, port| {
-                assert_eq!((host, port), ("redis.test", 6379));
-                Ok(vec![dead, live])
-            })
-            .and_then(|mut connection| {
-                redis::cmd("PING")
-                    .query::<String>(&mut connection)
-                    .map_err(|error| error.to_string())
-            });
-            let _ = done.send(reply);
-        });
-        let reply = result
-            .recv_timeout(HANG_GUARD)
-            .expect("still connecting at the hang guard");
-        // The unanswered first address used up its own deadline, not the next one's.
-        assert_eq!(reply, Ok("PONG".to_string()));
-        match server.next() {
-            Event::Served { commands, .. } => {
-                assert!(commands.iter().any(|c| c == "PING"), "{commands:?}")
-            }
-            event => panic!("{event:?}"),
-        }
-    }
-
-    #[test]
-    fn every_address_is_tried_with_the_whole_deadline_and_the_url_settings() {
-        let info = client_with_roots("redis://:pw@redis.test:6379/3", || unreachable!())
-            .unwrap()
-            .get_connection_info()
-            .clone();
-        let first = SocketAddr::from(([10, 0, 0, 1], 6379));
-        let second: SocketAddr = "[2001:db8::2]:6380".parse().unwrap();
-        let unreachable = || -> redis::RedisError {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer").into()
-        };
-        let mut attempts = Vec::new();
-        let connected = connect_each_with(&info, &[first, second], DEADLINE, |pinned, budget| {
-            attempts.push((pinned.addr, budget, pinned.redis.db, pinned.redis.password));
-            if attempts.len() == 1 {
-                Err(unreachable())
-            } else {
-                Ok("connected")
-            }
-        });
-        assert_eq!(connected.unwrap(), "connected");
-        let password = Some("pw".to_string());
-        assert_eq!(
-            attempts,
-            [
-                (
-                    redis::ConnectionAddr::Tcp("10.0.0.1".into(), 6379),
-                    DEADLINE,
-                    3,
-                    password.clone()
-                ),
-                (
-                    redis::ConnectionAddr::Tcp("2001:db8::2".into(), 6380),
-                    DEADLINE,
-                    3,
-                    password
-                ),
-            ]
-        );
-
-        // An answer from the server, such as a rejected password, is final.
-        let mut tried = 0;
-        let rejected = connect_each_with(
-            &info,
-            &[first, second],
-            DEADLINE,
-            |_, _| -> redis::RedisResult<()> {
-                tried += 1;
-                Err((redis::ErrorKind::AuthenticationFailed, "WRONGPASS").into())
-            },
-        );
-        assert_eq!(
-            rejected.unwrap_err().kind(),
-            redis::ErrorKind::AuthenticationFailed
-        );
-        assert_eq!(tried, 1);
-
-        // When no address can be reached, the last failure is reported.
-        let none = connect_each_with(
-            &info,
-            &[first, second],
-            DEADLINE,
-            |_, _| -> redis::RedisResult<()> { Err(unreachable()) },
-        );
-        assert!(none.unwrap_err().is_timeout());
-    }
-
-    #[test]
-    fn only_plaintext_host_names_are_resolved_before_connecting() {
-        let info = |url: &str| {
-            client_with_roots(url, || Ok(pem(&[])))
-                .unwrap()
-                .get_connection_info()
-                .clone()
-        };
-        for url in [
-            "rediss://redis.test:6380/0",
-            "redis://127.0.0.1:6379/0",
-            "redis://[::1]:6379/0",
-        ] {
-            let resolved = plaintext_addresses(&info(url), |_, _| {
-                panic!("{url} was resolved before connecting")
-            });
-            assert!(resolved.is_none(), "{url}");
-        }
-        let named = info("redis://redis.test:6379/0");
-        let v4 = SocketAddr::from(([10, 0, 0, 5], 6379));
-        let v6: SocketAddr = "[2001:db8::5]:6379".parse().unwrap();
-        assert!(matches!(
-            plaintext_addresses(&named, |_, _| Ok(vec![v4, v6])),
-            Some(Ok(addresses)) if addresses == [v4, v6]
-        ));
-        let link_local = SocketAddr::V6(std::net::SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            6379,
-            0,
-            2,
-        ));
-        assert!(plaintext_addresses(&named, |_, _| Ok(vec![v4, link_local])).is_none());
-        // A failed lookup is the answer: redis would only look the name up again.
-        assert!(matches!(
-            plaintext_addresses(&named, |_, _| Err(std::io::ErrorKind::NotFound.into())),
-            Some(Err(_))
-        ));
-    }
-
-    #[test]
-    fn a_failed_lookup_is_reported_without_a_second_one() {
-        let client = client_with_roots("redis://redis.test:6379/0", || unreachable!()).unwrap();
-        let mut lookups = 0;
-        let error = connection_with(&client, DEADLINE, |host, _| {
-            lookups += 1;
-            assert_eq!(host, "redis.test");
-            Err(std::io::Error::other("lookup failed (test marker 7c1)"))
-        })
-        .map(|_| ())
-        .unwrap_err();
-        // Only this lookup's error: redis looking the name up again would report
-        // its own resolver's answer instead.
-        assert!(error.contains("test marker 7c1"), "{error}");
-        assert_eq!(lookups, 1);
-    }
-
-    #[test]
-    fn pem_round_trips_through_the_redis_parser() {
-        use rustls::pki_types::pem::PemObject;
-        let ca = rcgen::generate_simple_self_signed(vec!["ca.ntnt-tls.test".into()]).unwrap();
-        let encoded = pem(&[ca.cert.der().clone()]);
-        let parsed: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&encoded)
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(parsed, vec![ca.cert.der().clone()]);
     }
 }

@@ -1,6 +1,7 @@
 //! Small conditional KV writes used to retry job state persistence safely.
 //! No retention indexes, policies, backfill, or capacity accounting.
 use super::*;
+use crate::stdlib::redis_io::Connection as RedisConnection;
 use rusqlite::OptionalExtension;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,7 +227,7 @@ pub(super) fn sql_read(
 }
 pub(super) fn redis_call_raw<T>(
     handle: &Value,
-    call: impl FnOnce(&mut redis::Connection) -> redis::RedisResult<T>,
+    call: impl FnOnce(&mut RedisConnection) -> redis::RedisResult<T>,
 ) -> std::result::Result<T, StorageFailure> {
     let Value::Map(map) = handle else {
         return Err(StorageFailure::Other);
@@ -241,60 +242,35 @@ pub(super) fn redis_call_raw<T>(
         .map(|entry| Arc::clone(&entry.store))
         .ok_or(StorageFailure::Other)?;
     let mut store = lock_redis_store(&shared)?;
-    if store.reconnecting {
-        return Err(StorageFailure::Connection);
-    }
+    // Each command of a job-state call gets 1 second, sending to last reply
+    // byte, and so does reconnecting.
     let timeout = Duration::from_secs(1);
     #[cfg(test)]
     let timeout = timing::external_limit(timeout);
-    let result = (|| {
-        store.conn.set_read_timeout(Some(timeout))?;
-        store.conn.set_write_timeout(Some(timeout))?;
-        call(&mut store.conn)
-    })();
-    let broken = result.as_ref().is_err_and(|e| e.is_io_error());
-    if !broken {
-        // Job state commits are single scripts: no MULTI or WATCH state can
-        // outlive a failed call on this connection.
-        let _ = store.conn.set_read_timeout(None);
-        let _ = store.conn.set_write_timeout(None);
+    // A failed connection is never reused: its last command may have run.
+    // One pending connector, whose whole attempt has a deadline, replaces it
+    // without blocking this mutex or accumulating threads during a blackhole,
+    // so a later call can try again.
+    if store.reconnecting {
+        return Err(StorageFailure::Connection);
     }
-    if broken {
-        // The connector's deadline covers TCP, TLS and setup, so it always
-        // finishes and a later call can try again. One pending connector keeps
-        // retries/cancellation responsive without blocking this mutex or
-        // accumulating threads during a blackhole.
-        if let Value::Map(m) = handle {
-            if let Some(Value::String(url)) = m.get("_url") {
-                let url = url.clone();
-                let shared = Arc::clone(&shared);
-                store.reconnecting = true;
-                if std::thread::Builder::new()
-                    .name("ntnt-redis-reconnect".into())
-                    .spawn(move || {
-                        // The same scheme mapping and TLS verification as open().
-                        let result = crate::stdlib::redis_tls::client(&url)
-                            .and_then(|c| crate::stdlib::redis_tls::connection(&c, timeout));
-                        if let Ok(mut store) = shared.lock() {
-                            if let Ok(conn) = result {
-                                store.conn = conn;
-                            }
-                            store.reconnecting = false;
-                        }
-                    })
-                    .is_err()
-                {
-                    store.reconnecting = false;
-                }
-            }
-        }
+    if store.conn.is_broken() {
+        start_reconnect(handle, &shared, &mut store, timeout);
+        return Err(StorageFailure::Connection);
+    }
+    let budget = store.conn.command_timeout();
+    store.conn.set_command_timeout(timeout);
+    let result = call(&mut store.conn);
+    store.conn.set_command_timeout(budget);
+    if store.conn.is_broken() {
+        start_reconnect(handle, &shared, &mut store, timeout);
     }
     result.map_err(|error| StorageFailure::from_redis(&error))
 }
 
 pub(super) fn redis_call<T>(
     handle: &Value,
-    mut f: impl FnMut(&mut redis::Connection) -> redis::RedisResult<T>,
+    mut f: impl FnMut(&mut RedisConnection) -> redis::RedisResult<T>,
 ) -> Result<T> {
     const ATTEMPTS: usize = 32;
     for attempt in 0..ATTEMPTS {
@@ -650,6 +626,30 @@ mod tests {
 
     fn ping(handle: &Value) -> std::result::Result<String, StorageFailure> {
         redis_call_raw(handle, |conn| redis::cmd("PING").query::<String>(conn))
+    }
+
+    /// Job-state calls keep their shorter budget: each command gets 1 second,
+    /// and the store's own budget applies again afterwards.
+    #[test]
+    fn job_state_commands_get_one_second_each() {
+        use crate::stdlib::redis_io::COMMAND_TIMEOUT;
+        let server = stand_in::start(vec![Plan::Serve], None);
+        let owned = open_owned_kv(
+            &format!("redis://127.0.0.1:{}/0", server.port),
+            crate::stdlib::redis_test_server::HANG_GUARD,
+        )
+        .unwrap();
+        let handle = owned.value();
+        let budget = redis_call_raw(handle, |conn| {
+            redis::cmd("PING").query::<String>(conn)?;
+            Ok(conn.command_timeout())
+        });
+        assert_eq!(budget, Ok(Duration::from_secs(1)));
+        let store = get_redis_kv(handle).unwrap();
+        assert_eq!(
+            store.lock().unwrap().conn.command_timeout(),
+            COMMAND_TIMEOUT
+        );
     }
 
     #[test]

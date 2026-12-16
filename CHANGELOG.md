@@ -4,6 +4,7 @@
 
 - Bound PostgreSQL pool connection setup through startup, including TLS negotiation and session checks, without cutting off failover (#410).
 - Avoid copying the growing array on each `rows = push(rows, item)` in eligible loops, including conditional appends (#554).
+- Bound each whole Redis/Valkey connection attempt, including the host name lookup and the first read of the host CA store, and each command with its complete reply. Each address of a `rediss://` host name is verified as the URL's host. A timed-out call fails without resending its command, its connection is closed and never reused, and `std/kv` stores reconnect in the background (#410).
 - Count `ping()` and ICMP `traceroute()` replies only if they are read before the timeout. Near the end of a timeout, a wait could lose its limit and count a late reply (#382).
 - Handle SIGTERM on Unix even if it arrives immediately after the HTTP listener reports readiness (#382).
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).
