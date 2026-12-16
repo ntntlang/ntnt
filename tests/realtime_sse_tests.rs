@@ -867,10 +867,8 @@ listen(0, map { "readiness": "json", "host": "127.0.0.1" })
         // Heartbeats reach each multiplexed stream while nothing is published.
         assert_eq!(first.next().await, Some(Frame::Heartbeat));
         assert_eq!(second.next().await, Some(Frame::Heartbeat));
-        // `stalled` is not read again, so its window is never released and the
-        // server can send it at most STREAM_WINDOW bytes. Every other reader
-        // receives event n before n + 1 is published, so none of them can
-        // fall behind the 8-event bus, while the stalled stream is overtaken.
+        // Each active reader acknowledges event n before n + 1 is published,
+        // so none can fall behind the 8-event bus.
         let mut readers = [
             ("first h2 stream", first.spawn()),
             ("second h2 stream", second.spawn()),
@@ -880,23 +878,37 @@ listen(0, map { "readiness": "json", "host": "127.0.0.1" })
         for n in 1..=total {
             let queued = get_text(addr, &format!("/pub?n={n}")).await;
             assert_eq!(queued, "queued", "{}", server.stderr());
+            if n == 1 {
+                // The preamble alone doesn't prove the server took a bus event.
+                // Acknowledge the first one, then stop releasing stream credit.
+                let first_event = tokio::time::timeout(HANG_GUARD, async {
+                    loop {
+                        match stalled.read().await {
+                            Some(Frame::Heartbeat) => continue,
+                            frame => break frame,
+                        }
+                    }
+                })
+                .await
+                .expect("stalled stream never received event 1");
+                assert_eq!(first_event, Some(Frame::Event(1)));
+            }
             for (name, frames) in &mut readers {
                 expect_event(frames, n, name).await;
             }
         }
-        // The stalled stream holds only what fit its window, plus the frame
-        // the server was sending and the next one it had in hand. It then
-        // ends with the overflow event instead of having the rest buffered.
+        // After the acknowledgement, at most one window plus the two frames
+        // in flight fit. The bus may overflow before event 2 is even polled.
         let (events, ending) = stalled.events_until_end().await;
         assert_eq!(ending, Some(Frame::Overflow), "{events:?}");
         assert_eq!(stalled.next().await, None);
         let held = STREAM_WINDOW as usize / 8000 + 2;
         assert!(
-            !events.is_empty() && events.len() <= held,
-            "a stalled stream got {} events; at most {held} fit its window: {events:?}",
+            events.len() <= held,
+            "a stalled stream got {} further events; at most {held} fit its window: {events:?}",
             events.len()
         );
-        assert_eq!(events, (1..=events.len() as u64).collect::<Vec<_>>());
+        assert_eq!(events, (2..).take(events.len()).collect::<Vec<u64>>());
     }
 
     const ROOMS: usize = 8;
