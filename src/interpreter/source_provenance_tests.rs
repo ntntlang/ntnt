@@ -164,6 +164,35 @@ fn partial_library_edits_do_not_pin_a_route_snapshot_per_page() {
 }
 
 #[test]
+fn repeated_helper_edits_reuse_untouched_data_and_keep_writes_local() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let helper = dir.path().join("lib/helper.tnt");
+    std::fs::write(&helper, "fn n() { 2 }").unwrap();
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "fn get(req) { data.count = fn() { 19 }; data.count() + helper.n() }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    let owner = |interp: &Interpreter| {
+        let h = interp.server_state.find_route("GET", "/b").unwrap().0;
+        Environment::resolve_owned(capture(&h), "data").unwrap().0
+    };
+    let stable = owner(&interp);
+    for n in 3..=5 {
+        edit(&helper, &format!("fn n() {{ {n} }}"));
+        interp.refresh_http_routes("GET", "/a", &routes);
+        assert!(Rc::ptr_eq(&stable, &owner(&interp)));
+        assert_eq!(call_page(&mut interp, "/a"), 19 + n);
+        assert_eq!(call_page(&mut interp, "/b"), 3);
+    }
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 10 }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 24);
+    assert_eq!(call_page(&mut interp, "/b"), 10);
+}
+
+#[test]
 fn failed_library_batch_can_publish_all_edits_on_retry() {
     let (dir, mut interp) = route_app();
     let routes = crate::stdlib::http_server_async::AsyncServerState::new();
@@ -174,6 +203,14 @@ fn failed_library_batch_can_publish_all_edits_on_retry() {
     edit(&extra, "fn broken(");
     interp.refresh_http_routes("GET", "/b", &routes);
     assert_eq!(call_page(&mut interp, "/a"), 3);
+    // A rescan may reuse cached exports but must not acknowledge the failed batch.
+    for mtime in interp.routes_dir_mtimes.values_mut() {
+        *mtime = std::time::UNIX_EPOCH;
+    }
+    assert!(interp.check_and_reload_routes_dir());
+    interp
+        .load_libs_from_directory(dir.path().join("lib").to_str().unwrap())
+        .unwrap();
     edit(&extra, "fn z() { 2 }");
     interp.refresh_http_routes("GET", "/c", &routes);
     assert_eq!(call_page(&mut interp, "/a"), 8);
@@ -261,13 +298,175 @@ fn same_named_libraries_in_different_roots_do_not_cross_on_reload() {
     assert_eq!(call_page(&mut interp, "/d"), 88);
     let routes = crate::stdlib::http_server_async::AsyncServerState::new();
     edit(&dir.path().join("lib/data.tnt"), "fn count() { 8 }");
+    edit(&pages.join("d.tnt"), "fn get(req) { data.count() + 1 }");
     interp.refresh_http_routes("GET", "/d", &routes);
-    assert_eq!(call_page(&mut interp, "/d"), 88);
+    assert_eq!(call_page(&mut interp, "/d"), 89);
     assert_eq!(call_page(&mut interp, "/a"), 8);
-    edit(&data, "fn count() { 99 }");
+    std::fs::remove_file(&data).unwrap();
     interp.refresh_http_routes("GET", "/a", &routes);
-    assert_eq!(call_page(&mut interp, "/a"), 8);
-    assert_eq!(call_page(&mut interp, "/d"), 99);
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 10 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    let handler = interp.server_state.find_route("GET", "/d").unwrap().0;
+    assert!(capture(&handler).borrow().get("data").is_none());
+    std::fs::write(&data, "fn count() { 99 }").unwrap();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 10);
+    assert_eq!(call_page(&mut interp, "/d"), 100);
+}
+
+#[test]
+fn nested_lib_alias_does_not_replace_an_earlier_routes_builtin() {
+    let (dir, mut interp) = route_app();
+    let sub = dir.path().join("lib/sub");
+    std::fs::create_dir(&sub).unwrap();
+    let len = sub.join("len.tnt");
+    std::fs::write(&len, "fn size() { 3 }").unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let page = dir.path().join("routes/a.tnt");
+    edit(&page, "fn get(req) { len([1, 2]) }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    interp
+        .load_libs_from_directory(sub.to_str().unwrap())
+        .unwrap();
+    edit(&len, "fn size() { 4 }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 2);
+    let handler = interp.server_state.find_route("GET", "/a").unwrap().0;
+    let Value::Struct { fields, .. } = capture(&handler).borrow().get("sub/len").unwrap() else {
+        panic!("alias missing")
+    };
+    assert!(matches!(
+        interp
+            .call_function(fields["size"].clone(), vec![])
+            .unwrap(),
+        Value::Int(4)
+    ));
+    std::fs::remove_file(len).unwrap();
+    interp.refresh_http_routes("GET", "/c", &routes);
+    let current = interp.server_state.find_route("GET", "/a").unwrap().0;
+    assert!(capture(&current).borrow().get("sub/len").is_none());
+    assert!(!interp
+        .lib_modules
+        .values()
+        .any(|key| key.ends_with("len.tnt")));
+    assert_eq!(call_page(&mut interp, "/a"), 2);
+}
+
+#[test]
+fn rejected_route_keeps_working_library_until_the_file_is_fixed() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let page = dir.path().join("routes/a.tnt");
+    edit(&page, "fn broken(");
+    edit(&dir.path().join("lib/data.tnt"), "fn replacement() { 12 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+    edit(&page, "fn get(req) { data.replacement() }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 12);
+}
+
+#[test]
+fn one_source_in_two_registrations_uses_each_registrations_libraries() {
+    let dir = tempfile::tempdir().unwrap();
+    for (root, count) in [(dir.path().to_owned(), 3), (dir.path().join("routes"), 8)] {
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(
+            root.join("lib/data.tnt"),
+            format!("fn count() {{ {count} }}"),
+        )
+        .unwrap();
+    }
+    let nested = dir.path().join("routes/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("page.tnt"), "fn get(req) { data.count() }").unwrap();
+    let main = dir.path().join("app.tnt");
+    std::fs::write(&main, "routes(\"routes\")\nroutes(\"routes/nested\")").unwrap();
+    let mut interp = Interpreter::new();
+    execute(&mut interp, &main);
+    interp.server_state.hot_reload = true;
+    assert_eq!(call_page(&mut interp, "/nested/page"), 3);
+    assert_eq!(call_page(&mut interp, "/page"), 8);
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&nested.join("page.tnt"), "fn get(req) { data.count() + 1 }");
+    for (path, count) in [("/nested/page", 4), ("/page", 9)] {
+        interp.refresh_http_routes("GET", path, &routes);
+        assert_eq!(call_page(&mut interp, path), count);
+    }
+}
+
+#[test]
+fn file_local_libs_cannot_change_a_sibling_namespace() {
+    let (dir, mut interp) = route_app();
+    std::fs::create_dir(dir.path().join("extras")).unwrap();
+    std::fs::write(dir.path().join("extras/data.tnt"), "fn count() { 33 }").unwrap();
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "libs(\"../extras\")\nfn get(req) { count() }",
+    );
+    edit(&dir.path().join("app.tnt"), "routes(\"routes\")");
+    assert!(interp.check_and_reload_main_source());
+    assert_eq!(call_page(&mut interp, "/a"), 33);
+    assert_eq!(call_page(&mut interp, "/b"), 3);
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&dir.path().join("extras/data.tnt"), "fn count() { 44 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 44);
+    assert_eq!(call_page(&mut interp, "/b"), 3);
+}
+
+#[test]
+fn failed_route_setup_keeps_the_prior_namespace() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "let n = data.count()\nfn get(req) { n + data.count() }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 6);
+    edit(&dir.path().join("lib/data.tnt"), "fn replacement() { 12 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 6);
+}
+
+#[test]
+fn neighboring_file_cannot_replace_builtin_enum_metadata() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "enum Option { Other }\nfn get(req) { 0 }",
+    );
+    let b = dir.path().join("routes/b.tnt");
+    let body = "fn get(req) { match Some(1) { Some(x) => x, None => 0 } }";
+    edit(&b, body);
+    edit(&dir.path().join("app.tnt"), "routes(\"routes\")");
+    assert!(interp.check_and_reload_main_source());
+    assert_eq!(call_page(&mut interp, "/b"), 1);
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "enum Option { Other }\nfn get(req) { 2 }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    edit(&b, body);
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/b"), 1);
+}
+
+#[test]
+fn library_change_keeps_setup_and_request_on_the_same_generation() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "let n = data.count()\nfn get(req) { n + data.count() }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 12 }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 24);
 }
 
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
@@ -359,8 +558,11 @@ fn route_reload_records_changed_input_despite_temporary_import_tracking() {
     interpreter.source_snapshot().unwrap();
     edit(&route, "fn get(req) { 2 }");
     let read_mtime = std::fs::metadata(&route).unwrap().modified().unwrap();
-    let (handler, imports, _) = interpreter
-        .reload_route_handler(route.to_str().unwrap(), "GET")
+    let parent = interpreter.route_globals[0].env.clone();
+    let (_, _, handler, _, imports, _) = interpreter
+        .process_route_file(&route, "/", &parent)
+        .unwrap()
+        .pop()
         .unwrap();
     edit(&route, "fn get(req) { 3 }");
     interpreter.server_state.hot_reload = true;
