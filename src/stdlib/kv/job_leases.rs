@@ -1209,7 +1209,7 @@ pub(super) fn redis_write(
         store.ready_index()?;
     }
     let current = store.read(key)?;
-    if current.as_ref() == Some(next) {
+    if batch::confirms(current.as_ref(), next) {
         if require_lease && receipt(next) {
             if !transition(&mut store, key, expected, next, true)? {
                 return Ok((false, batch::Events::default()));
@@ -1228,7 +1228,9 @@ pub(super) fn redis_write(
     if !transition(&mut store, key, expected, next, require_lease)? {
         return Ok((false, batch::Events::default()));
     }
-    store.writes.cmd("SET").arg(key).arg(&next.raw);
+    let events = batch::finish(&mut store, key, next)?;
+    let primary = events.counted.as_ref().unwrap_or(next);
+    store.writes.cmd("SET").arg(key).arg(&primary.raw);
     if let Some(ttl) = ttl {
         store.writes.arg("EX").arg(ttl);
     }
@@ -1247,7 +1249,6 @@ pub(super) fn redis_write(
         store.writes.set(key, owner);
         add_ready(&mut store.writes, key);
     }
-    let events = batch::finish(&mut store, key, next)?;
     store.commit()?;
     Ok((true, events))
 }
@@ -3118,6 +3119,65 @@ mod tests {
             Value::Int(1)
         ));
         assert!(kv_list(&handle, Some("jobs:pending:")).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_counted_death_confirms_only_the_original_terminal_write() {
+        let (url, handle) = redis_fixture();
+        let (id, pending) = fixture(&handle, "pending");
+        let root = "jobs:batch:untouched-batch";
+        let mut meta = HashMap::from([("status".into(), Value::String("sealed".into()))]);
+        for (name, n) in [
+            ("pending", 2),
+            ("total", 2),
+            ("cancelled", 0),
+            ("dead", 0),
+            ("succeeded", 0),
+        ] {
+            meta.insert(name.into(), Value::Int(n));
+            kv_set(
+                &handle,
+                &format!("{root}:counter:{name}"),
+                &Value::Int(n),
+                None,
+            )
+            .unwrap();
+        }
+        kv_set(&handle, root, &Value::Map(meta), None).unwrap();
+        let key = data_key(&id);
+        let previous = conditional::read(&handle, &key).unwrap().unwrap();
+        let mut data = state(&handle, &id);
+        set_text(&mut data, "status", "dead");
+        let publish = |store: &Value, receipt: &str| {
+            let mut data = data.clone();
+            set_text(&mut data, "_job_write_id", receipt);
+            let next = Snapshot::prepare(store, &Value::Map(data)).unwrap();
+            conditional::write(
+                store,
+                &key,
+                Some(&previous),
+                &next,
+                None,
+                &id,
+                std::slice::from_ref(&pending),
+                None,
+                false,
+            )
+        };
+        let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
+        assert!(gated_io(|| publish(&proxy, "original")).is_err());
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        assert!(matches!(
+            state(&handle, &id).get("_batch_counted"),
+            Some(Value::Bool(true))
+        ));
+        assert!(publish(&handle, "original").unwrap());
+        assert!(!publish(&handle, "different").unwrap());
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:counter:pending")).unwrap(),
+            Value::Int(1)
+        ));
     }
 
     #[test]
