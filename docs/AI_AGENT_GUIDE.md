@@ -2515,8 +2515,6 @@ For administrator or tenant-specific sign-in, keep that policy in `authorize(ide
 
 Set `base_url` to a trusted site origin, or configure `SITE_URL`; `magic_link_flow` does not derive emailed link origins from request `Host` or forwarded headers.
 
-With `return_to_requested_url` enabled, a `return_to` destination on the request page carries through to the emailed link, and a successful sign-in lands there instead of `success_url` (see [Returning to the Requested Page](#returning-to-the-requested-page)).
-
 Use `issue_magic_link(...)` and `consume_magic_link(...)` only when you need the low-level token lifecycle directly. ntnt stores only verifier hashes, applies a 15-minute default TTL (one-hour maximum), replaces older links on issuance, and atomically rejects expiry and replay.
 
 ```ntnt
@@ -2833,7 +2831,7 @@ There is no `login_url` option. Local-only apps pass an empty provider array and
 
 ### Returning to the Requested Page
 
-Set `return_to_requested_url: true` to send each sign-in back to the local page that asked for it instead of `after_login`. The option is off by default.
+Set `return_to_requested_url: true` to return a visitor to the requested local page after OAuth sign-in. The default is off; `after_login` remains the fallback.
 
 ```ntnt
 enable_auth([google], map {
@@ -2869,7 +2867,7 @@ fn login_page(req) {
 }
 ```
 
-`magic_link_flow` follows the same option. Send visitors to the request page with `sign_in_url(req, "/email-login")`; the destination travels in the form, the emailed link and the confirmation. Code that signs in some other way can check a destination with `safe_return_to(value)` and use its own page when the result is None.
+For custom sign-in or magic-link handlers, `safe_return_to(value) ?? "/home"` applies the same local destination check. Keep the destination tied to the attempt and exclude your own login routes. The built-in `magic_link_flow` still uses `success_url`; enabling OAuth return does not copy page URLs into email.
 
 A PostgreSQL store needs a nullable `auth_oauth_states.return_to` column for this option. New stores have it. An existing store gets it when the app first starts with the option as the schema owner; a runtime login without DDL rights reports the missing column until then. Apps without the option start as before on stores without the column.
 

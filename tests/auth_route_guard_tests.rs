@@ -10,6 +10,11 @@
 //!   rules.
 #[path = "support/system_fixture.rs"]
 mod fixture;
+use fixture as system_fixture;
+#[path = "support/http_peer.rs"]
+mod http_peer;
+#[path = "auth_route_guard_tests/return_to.rs"]
+mod return_to;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -190,16 +195,27 @@ impl std::fmt::Display for Reply {
 /// One raw HTTP/1.1 exchange, so the request target reaches the server exactly
 /// as written (`//admin` is not rewritten by a client URL parser).
 fn send(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str)]) -> Reply {
+    send_with_body(addr, method, target, headers, "")
+}
+
+fn send_with_body(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Reply {
     let mut stream = TcpStream::connect_timeout(&addr, fixture::HANG_GUARD).unwrap();
     stream.set_read_timeout(Some(fixture::HANG_GUARD)).unwrap();
     stream.set_write_timeout(Some(fixture::HANG_GUARD)).unwrap();
     let mut request = format!(
-        "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n"
+        "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n", body.len()
     );
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
+    request.push_str(body);
     stream.write_all(request.as_bytes()).unwrap();
     let mut raw = Vec::new();
     stream.take(1 << 20).read_to_end(&mut raw).unwrap();

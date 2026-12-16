@@ -342,17 +342,12 @@ fn auth_required_response(request: &Value) -> Value {
         return Value::Map(response);
     }
 
-    let config = get_auth_config();
-    let login_path = config
-        .as_ref()
-        .map(|config| super::routes::auth_route_path(config, ""))
-        .unwrap_or_else(|| "/auth".to_string());
-    let destination = config
-        .as_ref()
-        .filter(|config| config.return_to_requested_url)
-        .and_then(|config| super::return_to::request_return_to(request, Some(config)));
+    let Some(config) = get_auth_config() else {
+        return redirect_response("/auth", None);
+    };
+    let path = super::routes::auth_route_prefix(&config);
     redirect_response(
-        &super::return_to::with_return_to(&login_path, destination.as_deref()),
+        &super::return_to::request_sign_in_url(request, &config, &path),
         None,
     )
 }

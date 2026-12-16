@@ -9,7 +9,6 @@ use super::local::{
     local_identity_to_safe_value,
 };
 use super::request_helpers::security_signal_hash;
-use super::return_to::{return_to_param, safe_return_to, with_return_to};
 use super::storage::{
     create_manual_session, increment_auth_rate_limit_record, normalize_local_identifier,
 };
@@ -18,7 +17,6 @@ use super::{
     get_auth_config, optional_string_option, persist_request_aware_manual_session,
     validate_http_request_arg, AuthConfig,
 };
-use crate::stdlib::http_server::canonical_route_path;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -605,28 +603,7 @@ fn magic_link_html_response(body: &str, script_hash: Option<&str>) -> Value {
     response
 }
 
-/// The page to return to after this sign-in, from the request's `return_to`
-/// query parameter when the app enabled `return_to_requested_url`. It rides
-/// in each form action and in the emailed link, so every step and each link
-/// keeps its own destination. One of the flow's own pages is never used:
-/// returning there would only ask to sign in again.
-fn flow_destination(
-    req: &Value,
-    options: &MagicLinkFlowOptions,
-    config: &AuthConfig,
-) -> Option<String> {
-    if !config.return_to_requested_url {
-        return None;
-    }
-    let destination = safe_return_to(&return_to_param(req)?, Some(config))?;
-    let path = canonical_route_path(destination.split(['?', '#']).next().unwrap_or(""));
-    let own_page = [&options.request_path, &options.consume_path]
-        .iter()
-        .any(|own| canonical_route_path(own) == path);
-    (!own_page).then_some(destination)
-}
-
-fn magic_link_request_page(options: &MagicLinkFlowOptions, destination: Option<&str>) -> Value {
+fn magic_link_request_page(options: &MagicLinkFlowOptions) -> Value {
     magic_link_html_response(
         &format!(
             r#"<!doctype html>
@@ -640,7 +617,7 @@ fn magic_link_request_page(options: &MagicLinkFlowOptions, destination: Option<&
             html_escape_auth(&options.request_title),
             html_escape_auth(&options.request_heading),
             html_escape_auth(&options.request_copy),
-            html_escape_auth(&with_return_to(&options.request_path, destination)),
+            html_escape_auth(&options.request_path),
             html_escape_auth(&options.identifier_field)
         ),
         None,
@@ -667,10 +644,7 @@ const MAGIC_LINK_CONFIRMATION_SCRIPT: &str = r##"(function(){
   }
 })();"##;
 
-fn magic_link_confirmation_page(
-    options: &MagicLinkFlowOptions,
-    destination: Option<&str>,
-) -> Value {
+fn magic_link_confirmation_page(options: &MagicLinkFlowOptions) -> Value {
     let script_hash = base64::engine::general_purpose::STANDARD
         .encode(Sha256::digest(MAGIC_LINK_CONFIRMATION_SCRIPT.as_bytes()));
     magic_link_html_response(
@@ -687,7 +661,7 @@ fn magic_link_confirmation_page(
             html_escape_auth(&options.confirmation_title),
             html_escape_auth(&options.confirmation_heading),
             html_escape_auth(&options.confirmation_copy),
-            html_escape_auth(&with_return_to(&options.consume_path, destination)),
+            html_escape_auth(&options.consume_path),
             MAGIC_LINK_CONFIRMATION_SCRIPT,
         ),
         Some(&script_hash),
@@ -868,22 +842,18 @@ pub(crate) fn run_magic_link_flow(
     let req = &args[0];
     let options = parse_magic_link_flow_options(&args[1])?;
     let (method, path) = request_method_path(req)?;
-    let destination = flow_destination(req, &options, &config);
 
     if method == "GET" && path == options.request_path {
-        return Ok(magic_link_request_page(&options, destination.as_deref()));
+        return Ok(magic_link_request_page(&options));
     }
     if method == "GET" && path == options.consume_path {
-        return Ok(magic_link_confirmation_page(
-            &options,
-            destination.as_deref(),
-        ));
+        return Ok(magic_link_confirmation_page(&options));
     }
     if method == "POST" && path == options.request_path {
-        return run_magic_link_request_flow(req, &options, destination.as_deref(), invoke);
+        return run_magic_link_request_flow(req, &options, invoke);
     }
     if method == "POST" && path == options.consume_path {
-        return run_magic_link_consume_flow(req, &options, &config, destination, invoke);
+        return run_magic_link_consume_flow(req, &options, &config, invoke);
     }
 
     Ok(redirect_response(&options.failure_url, None))
@@ -892,7 +862,6 @@ pub(crate) fn run_magic_link_flow(
 fn run_magic_link_request_flow(
     req: &Value,
     options: &MagicLinkFlowOptions,
-    destination: Option<&str>,
     invoke: &mut MagicLinkFlowInvoke<'_>,
 ) -> Result<Value> {
     let started = Instant::now();
@@ -1011,12 +980,10 @@ fn run_magic_link_request_flow(
         ));
     };
 
-    // The destination is part of this link alone; the token stays in the
-    // fragment, which browsers do not send.
     let url = format!(
         "{}{}#token={}",
         options.base_url,
-        with_return_to(&options.consume_path, destination),
+        options.consume_path,
         urlencoding::encode(&token)
     );
     let delivery = invoke(
@@ -1055,7 +1022,6 @@ fn run_magic_link_consume_flow(
     req: &Value,
     options: &MagicLinkFlowOptions,
     config: &AuthConfig,
-    destination: Option<String>,
     invoke: &mut MagicLinkFlowInvoke<'_>,
 ) -> Result<Value> {
     let form = match bounded_form(req, options.request_body_limit) {
@@ -1139,10 +1105,8 @@ fn run_magic_link_consume_flow(
             return Ok(redirect_response(&options.failure_url, None));
         }
     };
-    // A redirect is followed with GET; the page checks the new session itself.
-    let landing = destination.unwrap_or_else(|| options.success_url.clone());
     match persist_request_aware_manual_session(
-        &redirect_response(&landing, None),
+        &redirect_response(&options.success_url, None),
         req,
         session,
         Some(&session_options),

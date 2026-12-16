@@ -318,7 +318,7 @@ pub struct AuthConfig {
     pub auth_preset: Option<String>, // Lifecycle/security preset name, if selected
     pub store_tokens: bool,    // Store access/refresh tokens in session
     pub health_endpoint: bool, // Expose /auth/health diagnostics (dev-only default unless explicitly enabled)
-    /// Return each sign-in to the local page that asked for it (#545).
+    /// Return each OAuth sign-in to the local page that asked for it (#545).
     pub return_to_requested_url: bool,
     pub session_secret: String,      // Secret for session signing
     pub session_store: SessionStore, // Session storage backend
@@ -3317,15 +3317,11 @@ pub fn init() -> HashMap<String, Value> {
     // cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint,
     // return_to_requested_url.
     // When a preset string is used, the overrides map is applied on top of the preset.
-    // `return_to_requested_url: true` (default false) returns each sign-in to
-    // the local page that asked for it, path and query, instead of
-    // `after_login`: the auth guard passes the page of a signed-out GET or
-    // HEAD request in a `return_to` parameter, the sign-in page and
-    // `{route_prefix}/{provider}` keep it with that attempt's OAuth state on
-    // the server, and `magic_link_flow` carries it in each link. Destinations
-    // are checked with `safe_return_to`; anything else uses `after_login`.
-    // A PostgreSQL store needs a nullable `auth_oauth_states.return_to`
-    // column for this option, which an owner adds when the app starts with it.
+    // Set `return_to_requested_url: true` to return signed-out GET and HEAD
+    // requests to their original local page after OAuth sign-in. The default
+    // is false. Missing or unsafe destinations use `after_login`. Existing
+    // PostgreSQL stores need one start with this option as schema owner to
+    // add the nullable `auth_oauth_states.return_to` column.
     // @param providers Array of provider configs created by oauth() or oauth_discover()
     // @param preset_or_options Optional preset string or options map
     // @param overrides Optional overrides map applied on top of a preset
@@ -3575,7 +3571,6 @@ pub fn init() -> HashMap<String, Value> {
                     nonce.as_deref(),
                     pkce_verifier.as_deref(),
                     false,
-                    None,
                     None,
                     None,
                     None,
@@ -4225,10 +4220,6 @@ pub fn init() -> HashMap<String, Value> {
     // Delivery callbacks remain synchronous and can exceed the selected floor;
     // zero removes padding, not callback latency. `budget_hint_seconds` is a
     // budget the delivery callback must enforce, not a preemptive runtime timeout.
-    // With `return_to_requested_url`, a safe `return_to` query parameter on
-    // the request page is carried in the form, the emailed link and the
-    // confirmation, and a successful sign-in redirects there instead of
-    // `success_url`.
     // @param req The current HTTP request map
     // @param options Map with request_path, consume_path, base_url, success_url, failure_url, eligible, deliver, authorize, and optional rate/session/UI settings
     // @returns Response for the request, confirmation, or consume step
@@ -4985,15 +4976,11 @@ pub fn init() -> HashMap<String, Value> {
     // @signature safe_return_to(destination: String?) -> Option<String>
     // Check a page to send a visitor to after sign-in.
     //
-    // Returns the destination unchanged if it is a local absolute path, with
-    // an optional query and fragment, that cannot leave the site: one leading
-    // `/`, printable ASCII other than `"`, `<` and `>`, no `\` in the path,
-    // valid `%` escapes, no empty or `.`/`..` path segments, at most 2048
-    // bytes, and not under the auth route prefix, where signing in would
-    // start again. Otherwise returns None, so you fall back to your own page.
-    // Built-in OAuth sign-in and `magic_link_flow` apply the same check when
-    // `return_to_requested_url` is enabled. Use it for a destination your own
-    // sign-in code receives.
+    // Accepts a local absolute path with an optional query and fragment,
+    // at most 2048 bytes. Rejects auth routes, empty or dot path segments,
+    // backslashes in the path, invalid escapes, and non-URL text. Returns the
+    // original spelling, never a normalized URL. Custom sign-in and magic-link
+    // handlers can use the same check as the built-in OAuth flow.
     // @param destination Candidate page, such as a `return_to` form field; None returns None
     // @returns Some(destination) when it is safe to redirect to, otherwise None
     // @error TypeError ~ "destination must be a string or None" fix: "Pass a string or an optional string, such as req.query_params.return_to"
@@ -5010,19 +4997,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 1,
             max_arity: 1,
             requires: None,
-            func: |args| {
-                let [value] = args else {
-                    return Err(IntentError::type_error(
-                        "[auth] safe_return_to() requires a destination".to_string(),
-                    ));
-                };
-                let config = get_auth_config();
-                Ok(
-                    return_to::destination_arg("safe_return_to", "a string or None", value)?
-                        .and_then(|value| return_to::safe_return_to(&value, config.as_ref()))
-                        .map_or_else(make_none, |value| make_some(Value::String(value))),
-                )
-            },
+            func: return_to::validate_arg,
         },
     );
 
@@ -5031,22 +5006,15 @@ pub fn init() -> HashMap<String, Value> {
     // @signature sign_in_url(destination: Request | String?, path?: String) -> String
     // Build a sign-in URL that carries the page to return to afterwards.
     //
-    // Use it in a custom guard or sign-in page when `return_to_requested_url`
-    // is enabled. Given the current request, the destination is the page a
-    // GET or HEAD request asked for, path and query; other methods carry
-    // none, so signing in never repeats a form submission. Given a string,
-    // such as the `return_to` parameter your sign-in page received, the
-    // destination is that string if `safe_return_to` accepts it. Returns
-    // `path`, by default the built-in sign-in page at the auth route prefix,
-    // with the destination in its `return_to` query parameter. The built-in
-    // sign-in page, `{route_prefix}/{provider}` and `magic_link_flow` read
-    // that parameter. Without the option or a safe destination it returns
-    // `path` unchanged. The destination route still runs its own checks.
+    // For a GET or HEAD request, carry the original path and query. On a
+    // custom login page, pass the received `return_to` string instead. The
+    // URL defaults to the auth route prefix. Without `return_to_requested_url`
+    // or a safe destination, returns the sign-in path unchanged.
     // @param destination The current request, or a destination string or optional string (such as safe_return_to's result); None for no destination
     // @param path Local route to send the visitor to for signing in (default: the auth route prefix)
     // @returns The sign-in URL
     // @error TypeError ~ "path must be a local path" fix: "Pass a path on this site, such as /login"
-    // @see_also safe_return_to, require_auth, enable_auth, magic_link_flow
+    // @see_also safe_return_to, require_auth, enable_auth
     // @since v0.6.9
     // @tags #auth, #security, #redirect
     // @example redirect(sign_in_url(req)) => Response ~ "Custom guard: send a signed-out visitor to the built-in sign-in page"
@@ -5058,53 +5026,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 1,
             max_arity: 2,
             requires: None,
-            func: |args| {
-                if args.is_empty() || args.len() > 2 {
-                    return Err(IntentError::type_error(
-                        "[auth] sign_in_url() requires a destination and an optional path"
-                            .to_string(),
-                    ));
-                }
-                let config = get_auth_config().ok_or_else(|| {
-                    IntentError::runtime_error(
-                        "[auth] Auth not initialized. Call enable_auth() before sign_in_url()."
-                            .to_string(),
-                    )
-                })?;
-                let path = match args.get(1) {
-                    None => routes::auth_route_path(&config, ""),
-                    Some(Value::String(path)) if return_to::is_local_sign_in_path(path) => {
-                        path.clone()
-                    }
-                    Some(Value::String(_)) => {
-                        return Err(IntentError::type_error(
-                            "[auth] sign_in_url() path must be a local path such as \"/login\""
-                                .to_string(),
-                        ))
-                    }
-                    Some(other) => {
-                        return Err(IntentError::type_error(format!(
-                            "[auth] sign_in_url() path must be a string, got {}",
-                            other.type_name()
-                        )))
-                    }
-                };
-                let destination = if is_http_request_value(&args[0]) {
-                    return_to::request_return_to(&args[0], Some(&config))
-                } else {
-                    return_to::destination_arg(
-                        "sign_in_url",
-                        "a request, a string or None",
-                        &args[0],
-                    )?
-                    .and_then(|value| return_to::safe_return_to(&value, Some(&config)))
-                };
-                let destination = destination.filter(|_| config.return_to_requested_url);
-                Ok(Value::String(return_to::with_return_to(
-                    &path,
-                    destination.as_deref(),
-                )))
-            },
+            func: return_to::sign_in_url,
         },
     );
 

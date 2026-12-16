@@ -19,16 +19,6 @@ fn lock_auth_store_globals() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Runs `body` with the auth store pointed at `url`, as an app with or
-/// without `return_to_requested_url` has it after startup.
-fn with_auth_store<T>(url: &str, return_to_requested_url: bool, body: impl FnOnce() -> T) -> T {
-    let _globals = lock_auth_store_globals();
-    let config = Fixture::config(url, return_to_requested_url);
-    ensure_auth_session_store(&config).unwrap();
-    ntnt::stdlib::auth::init_auth(config);
-    body()
-}
-
 struct Fixture {
     admin: Client,
     owner: String,
@@ -308,18 +298,6 @@ fn postgres_return_to_column_is_required_only_by_apps_that_enable_it() {
     Fixture::initialize_with_return_to(&f.owner_url).expect("a repeated owner start");
     assert_eq!(f.snapshot(), upgraded, "an upgraded store needs no DDL");
     store_and_consume_oauth_state(&mut f, true);
-    // The sign-in that started before the upgrade finishes on its own PKCE
-    // verifier, without a destination; the session is untouched.
-    let runtime_url = f.runtime_url.clone();
-    let in_flight = with_auth_store(&runtime_url, true, || {
-        ntnt::stdlib::auth::consume_oauth_state("in-flight")
-    })
-    .expect("the in-flight sign-in survives the upgrade");
-    assert_eq!(in_flight.return_to, None);
-    assert_eq!(
-        in_flight.pkce_verifier.as_deref(),
-        Some("in-flight-verifier")
-    );
     let sessions: i64 = f
         .owner()
         .query_one(
@@ -347,59 +325,58 @@ fn postgres_return_to_column_is_required_only_by_apps_that_enable_it() {
 
 /// Store and consume one OAuth state as the runtime role, checking the row
 /// the store wrote and that consuming it removes it.
-fn store_and_consume_oauth_state(f: &mut Fixture, return_to_requested_url: bool) {
-    let runtime_url = f.runtime_url.clone();
-    with_auth_store(&runtime_url, return_to_requested_url, || {
-        store_and_consume_with_current_store(f, return_to_requested_url)
-    });
-}
+fn store_and_consume_oauth_state(f: &mut Fixture, enabled: bool) {
+    use ntnt::interpreter::Value;
+    use ntnt::stdlib::auth::{consume_oauth_state, handle_auth_start, ProviderConfig};
+    use std::collections::HashMap;
 
-fn store_and_consume_with_current_store(f: &mut Fixture, return_to_requested_url: bool) {
-    use ntnt::stdlib::auth::{consume_oauth_state, store_oauth_state};
-    let state = format!("fixture-state-{}", uuid::Uuid::new_v4().simple());
-    let destination = "/reports/42?view=history&tag=a&tag=b";
-    store_oauth_state(
-        &state,
-        "github",
-        "https://app.example/auth/github/callback",
-        None,
-        Some("fixture-pkce-verifier"),
-        false,
-        None,
-        None,
-        None,
-        return_to_requested_url.then_some(destination),
-    );
-    // Moving created_at far ahead keeps the state unexpired however long the
-    // runner pauses before consuming it.
-    let stored = f
+    let _globals = lock_auth_store_globals();
+    let mut config = Fixture::config(&f.runtime_url, enabled);
+    config.providers.push(ProviderConfig {
+        name: "github".into(),
+        authorize_url: "https://idp.invalid/authorize".into(),
+        use_pkce: true,
+        ..ProviderConfig::default()
+    });
+    ensure_auth_session_store(&config).unwrap();
+    ntnt::stdlib::auth::init_auth(config);
+    if enabled {
+        let in_flight = consume_oauth_state("in-flight").expect("pre-upgrade state survives");
+        assert_eq!(in_flight.return_to, None);
+        assert_eq!(
+            in_flight.pkce_verifier.as_deref(),
+            Some("in-flight-verifier")
+        );
+    }
+    let page = "/reports/42?view=history&tag=a&tag=b";
+    let field = |key: &str, value: &str| {
+        Value::Map(HashMap::from([(key.into(), Value::String(value.into()))]))
+    };
+    handle_auth_start(&[Value::Map(HashMap::from([
+        ("params".into(), field("provider", "github")),
+        ("headers".into(), field("host", "app.example")),
+        ("query_params".into(), field("return_to", page)),
+    ]))])
+    .unwrap();
+    // A real PostgreSQL row rules out the in-memory fallback. Pin its age
+    // before consumption so pausing the test doesn't expire the attempt.
+    let row = f.owner().query_one(
+        "UPDATE auth_oauth_states SET created_at = 4102444800 WHERE state <> 'in-flight' RETURNING state, pkce_verifier", &[]
+    ).unwrap();
+    let state: String = row.get(0);
+    let verifier: String = row.get(1);
+    let consumed = consume_oauth_state(&state).unwrap();
+    assert_eq!(consumed.pkce_verifier, Some(verifier));
+    assert_eq!(consumed.return_to.as_deref(), enabled.then_some(page));
+    assert!(consume_oauth_state(&state).is_none());
+    assert!(f
         .owner()
-        .query_one(
-            "UPDATE auth_oauth_states SET created_at = 4102444800 WHERE state = $1 RETURNING pkce_verifier",
-            &[&state],
-        )
-        .expect("the state was written to PostgreSQL, not memory")
-        .get::<_, Option<String>>(0);
-    assert_eq!(stored.as_deref(), Some("fixture-pkce-verifier"));
-    let consumed = consume_oauth_state(&state).expect("the state is consumed");
-    assert_eq!(
-        consumed.return_to.as_deref(),
-        return_to_requested_url.then_some(destination)
-    );
-    assert_eq!(
-        consumed.pkce_verifier.as_deref(),
-        Some("fixture-pkce-verifier")
-    );
-    assert!(consume_oauth_state(&state).is_none(), "one use");
-    let remaining: i64 = f
-        .owner()
-        .query_one(
-            "SELECT count(*) FROM auth_oauth_states WHERE state = $1",
-            &[&state],
+        .query_opt(
+            "SELECT 1 FROM auth_oauth_states WHERE state = $1",
+            &[&state]
         )
         .unwrap()
-        .get(0);
-    assert_eq!(remaining, 0);
+        .is_none());
 }
 
 fn auth_binary() -> PathBuf {

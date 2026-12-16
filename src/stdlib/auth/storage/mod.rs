@@ -550,9 +550,8 @@ pub fn store_oauth_state(
     device_name: Option<&str>,
     user_agent_hash: Option<&str>,
     last_ip_hash: Option<&str>,
-    return_to: Option<&str>,
 ) {
-    let oauth_state = OAuthState {
+    persist_oauth_state(OAuthState {
         state: state.to_string(),
         nonce: nonce.map(|s| s.to_string()),
         pkce_verifier: pkce_verifier.map(|s| s.to_string()),
@@ -562,10 +561,12 @@ pub fn store_oauth_state(
         device_name: device_name.map(|s| s.to_string()),
         user_agent_hash: user_agent_hash.map(|s| s.to_string()),
         last_ip_hash: last_ip_hash.map(|s| s.to_string()),
-        return_to: return_to.map(|s| s.to_string()),
+        return_to: None,
         created_at: chrono::Utc::now().timestamp(),
-    };
+    });
+}
 
+pub(super) fn persist_oauth_state(oauth_state: OAuthState) {
     let backend = active_auth_storage_backend();
     if let Err(e) = store_oauth_state_record(&oauth_state) {
         match backend {
@@ -616,67 +617,50 @@ fn store_oauth_state_sqlite(state: &OAuthState) -> std::result::Result<(), Strin
     Ok(())
 }
 
-/// Whether PostgreSQL OAuth state rows carry `return_to`. Initialization adds
-/// that column only for an app with `return_to_requested_url` enabled, so a
-/// runtime login without DDL rights keeps working with an older store when
-/// the option is off (`config::init_postgres_sessions`).
-fn postgres_oauth_states_have_return_to() -> bool {
-    get_auth_config().is_some_and(|config| config.return_to_requested_url)
+// Only an opt-in deployment can assume the new column exists.
+fn postgres_oauth_return_enabled() -> bool {
+    AUTH_CONFIG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|c| c.return_to_requested_url)
 }
 
 fn store_oauth_state_postgres(state: &OAuthState) -> std::result::Result<(), String> {
+    let enabled = postgres_oauth_return_enabled();
     let url_guard = POSTGRES_URL.lock().unwrap();
     let url = url_guard.as_ref().ok_or("PostgreSQL not initialized")?;
-
     let mut client = auth_postgres_client(url)?;
 
-    if postgres_oauth_states_have_return_to() {
-        client
-            .execute(
-                "INSERT INTO auth_oauth_states
-             (state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, return_to, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-             ON CONFLICT (state) DO UPDATE SET
-                nonce = $2, pkce_verifier = $3, provider = $4, redirect_url = $5, remember_me = $6, device_name = $7, user_agent_hash = $8, last_ip_hash = $9, return_to = $10, created_at = $11",
-                &[
-                    &state.state,
-                    &state.nonce,
-                    &state.pkce_verifier,
-                    &state.provider,
-                    &state.redirect_url,
-                    &state.remember_me,
-                    &state.device_name,
-                    &state.user_agent_hash,
-                    &state.last_ip_hash,
-                    &state.return_to,
-                    &state.created_at,
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-
-    client
-        .execute(
-            "INSERT INTO auth_oauth_states
-         (state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![
+        &state.state,
+        &state.nonce,
+        &state.pkce_verifier,
+        &state.provider,
+        &state.redirect_url,
+        &state.remember_me,
+        &state.device_name,
+        &state.user_agent_hash,
+        &state.last_ip_hash,
+        &state.created_at,
+    ];
+    let (column, value, update) = if enabled {
+        params.push(&state.return_to);
+        (", return_to", ", $11", ", return_to = $11")
+    } else {
+        ("", "", "")
+    };
+    let sql = format!(
+        "INSERT INTO auth_oauth_states
+         (state, nonce, pkce_verifier, provider, redirect_url, remember_me,
+          device_name, user_agent_hash, last_ip_hash, created_at{column})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10{value})
          ON CONFLICT (state) DO UPDATE SET
-            nonce = $2, pkce_verifier = $3, provider = $4, redirect_url = $5, remember_me = $6, device_name = $7, user_agent_hash = $8, last_ip_hash = $9, created_at = $10",
-            &[
-                &state.state,
-                &state.nonce,
-                &state.pkce_verifier,
-                &state.provider,
-                &state.redirect_url,
-                &state.remember_me,
-                &state.device_name,
-                &state.user_agent_hash,
-                &state.last_ip_hash,
-                &state.created_at,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+            nonce = $2, pkce_verifier = $3, provider = $4, redirect_url = $5,
+            remember_me = $6, device_name = $7, user_agent_hash = $8,
+            last_ip_hash = $9, created_at = $10{update}"
+    );
+    client.execute(&sql, &params).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -757,6 +741,11 @@ fn consume_oauth_state_sqlite(state: &str) -> std::result::Result<Option<OAuthSt
 }
 
 fn consume_oauth_state_postgres(state: &str) -> std::result::Result<Option<OAuthState>, String> {
+    let column = if postgres_oauth_return_enabled() {
+        "return_to"
+    } else {
+        "NULL::text"
+    };
     let url_guard = POSTGRES_URL.lock().unwrap();
     let url = url_guard.as_ref().ok_or("PostgreSQL not initialized")?;
     let now = chrono::Utc::now().timestamp();
@@ -764,20 +753,14 @@ fn consume_oauth_state_postgres(state: &str) -> std::result::Result<Option<OAuth
 
     let mut client = auth_postgres_client(url)?;
 
-    let with_return_to = postgres_oauth_states_have_return_to();
+    let sql = format!(
+        "DELETE FROM auth_oauth_states
+         WHERE state = $1 AND created_at > $2
+         RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me,
+                   device_name, user_agent_hash, last_ip_hash, created_at, {column}"
+    );
     let rows = client
-        .query(
-            if with_return_to {
-                "DELETE FROM auth_oauth_states
-             WHERE state = $1 AND created_at > $2
-             RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at, return_to"
-            } else {
-                "DELETE FROM auth_oauth_states
-             WHERE state = $1 AND created_at > $2
-             RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at"
-            },
-            &[&state, &min_created],
-        )
+        .query(&sql, &[&state, &min_created])
         .map_err(|e| e.to_string())?;
 
     if let Some(row) = rows.first() {
@@ -792,7 +775,7 @@ fn consume_oauth_state_postgres(state: &str) -> std::result::Result<Option<OAuth
             user_agent_hash: row.get(7),
             last_ip_hash: row.get(8),
             created_at: row.get(9),
-            return_to: if with_return_to { row.get(10) } else { None },
+            return_to: row.get(10),
         }))
     } else {
         Ok(None)

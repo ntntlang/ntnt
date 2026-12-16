@@ -46,7 +46,7 @@ Under payload pressure, a publisher could disconnect an SSE subscriber that had 
 
 ## Returning to the requested page after sign-in
 
-A signed-out visitor who opened `/reports/42?view=history` from an email landed on `after_login` after signing in. With `return_to_requested_url: true`, they return to that report and view instead:
+By default, visitors who open `/reports/42?view=history` while signed out land on `after_login`. To return them to that report and view after OAuth sign-in, enable:
 
 ```ntnt
 enable_auth([google], map {
@@ -57,7 +57,7 @@ enable_auth([google], map {
 
 The auth guard sends the page of a signed-out GET or HEAD request to the sign-in page as `return_to`. `/auth/{provider}` stores it with that attempt's OAuth state on the server, so the identity provider never receives it and two tabs can finish in either order. Path and query come back exactly as the browser sent them, including repeated and encoded parameters. Form submissions, off-site or malformed targets and paths under the auth route prefix fall back to `after_login`, and the page still runs its own checks with the new session. The option is off by default.
 
-For a custom guard or sign-in page, `sign_in_url(req, "/login")` and `sign_in_url(req.query_params.return_to, "/auth/google")` pass the destination on. `magic_link_flow` carries it in the emailed link. `safe_return_to(value)` applies the same check to a destination your own code receives.
+Custom guards and login pages can pass the destination with `sign_in_url(req, "/login")` and `sign_in_url(req.query_params.return_to, "/auth/google")`. Custom magic-link handlers can validate a destination with `safe_return_to(value)`. Built-in magic links are unchanged.
 
 A PostgreSQL auth store needs a nullable `auth_oauth_states.return_to` column for this option. Start the app with the option once as the schema owner to add it before a runtime role without DDL rights uses it. Apps that leave the option off need no schema change.
 
