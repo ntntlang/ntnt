@@ -14,6 +14,10 @@ Both `push` and `rows = rows + [item]` can take the fast path inside `if` and `e
 
 `push(rows, make_row(record))` reads `rows` before calling `make_row`. If that call can change `rows`, keep it inline. Otherwise, you can compute `let item = make_row(record)` first, then use `rows = push(rows, item)`.
 
+## Ping timeouts
+
+Operating systems count socket timeouts in whole microseconds, or milliseconds on Windows, and treat zero as no limit. When less than one unit of a `ping()` or ICMP `traceroute()` timeout remained, the next wait could have no limit at all. It lasted until another ICMP packet arrived and could count a reply that came after the timeout. A wait now ends when its time is up, and a shorter remainder waits at most one millisecond.
+
 ## Stopping a newly started HTTP server
 
 On Unix, a supervisor could send SIGTERM as soon as it received `NTNT_READY` and stop the process before `on_shutdown` handlers ran. The HTTP server now listens for SIGTERM before it reports readiness, so an immediate stop follows the normal graceful shutdown path.

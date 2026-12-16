@@ -47,17 +47,12 @@ src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_while_idle | sleep std :: ti
 src/stdlib/net/dns_deadline.rs::tests::Fixture::drop_first | sleep timeout / 3
 src/stdlib/net/icmp.rs::tests::delay_before_send | sleep Duration :: from_millis (1)
 src/stdlib/net/icmp.rs::tests::persistent_receive_tiny_wait_never_disables_socket_timeout | recv_timeout 0.15s
-src/stdlib/net/icmp.rs::tests::ping_start_deadline_does_not_extend_global_timeout | elapsed assertion started . elapsed () < Duration :: from_millis (750)
-src/stdlib/net/icmp.rs::tests::ping_start_deadline_in_budget_burst_completes_after_expiry | set_read_timeout 3s
-src/stdlib/net/icmp.rs::tests::ping_start_deadline_in_budget_burst_completes_after_expiry | sleep Duration :: from_millis (1)
 src/stdlib/net/icmp.rs::tests::real_persistent_echo_datagram_and_raw_paths | elapsed assertion start . elapsed () < Duration :: from_secs (1)
 src/stdlib/net/icmp.rs::tests::real_persistent_echo_datagram_and_raw_paths | sleep Duration :: from_millis (5)
 src/stdlib/net/icmp.rs::tests::udp_pair | set_read_timeout 0.1s
-src/stdlib/net/persistent.rs::tests::active_protected_busy_close_cancels_and_releases_exactly_once | elapsed assertion start . elapsed () < Duration :: from_millis (50)
 src/stdlib/net/persistent.rs::tests::busy_entry_does_not_queue_or_renew_and_later_entry_checks_expiry | deadline 0.03s
 src/stdlib/net/persistent.rs::tests::busy_entry_does_not_queue_or_renew_and_later_entry_checks_expiry | sleep Duration :: from_millis (80)
 src/stdlib/net/persistent.rs::tests::fake | set_read_timeout 2s
-src/stdlib/net/persistent.rs::tests::same_socket_sequence_rollover_duplicate_rejection_and_timeout_renewal | sleep Duration :: from_millis (150)
 src/stdlib/net/persistent.rs::tests::until | deadline 2s
 src/stdlib/net/persistent.rs::tests::until | sleep POLL
 src/stdlib/netmon.rs::tests::delay_before_get_send | sleep Duration :: from_millis (1)
