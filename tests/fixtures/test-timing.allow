@@ -15,8 +15,6 @@ src/std_secrets_tests.rs::secret_capture_accepts_delayed_bytes_on_nonblocking_st
 src/stdlib/auth.rs::tests::test_flow_deliver_slow | sleep std :: time :: Duration :: from_millis (30)
 src/stdlib/auth.rs::tests::test_magic_link_flow_padding_is_best_effort_and_delivery_can_exceed_it | elapsed assertion started . elapsed () >= std :: time :: Duration :: from_millis (20)
 src/stdlib/auth.rs::tests::test_magic_link_flow_padding_is_best_effort_and_delivery_can_exceed_it | elapsed assertion started . elapsed () >= std :: time :: Duration :: from_millis (30)
-src/stdlib/auth.rs::tests::test_postgres_migrates_legacy_password_reset_tokens_without_replay_copy | recv_timeout 10s
-src/stdlib/auth.rs::tests::test_postgres_migrates_legacy_password_reset_tokens_without_replay_copy | sleep std :: time :: Duration :: from_millis (150)
 src/stdlib/auth.rs::tests::test_redis_store_init_gives_up_on_a_stalled_tls_handshake | with_default_connect_timeout 1s
 src/stdlib/auth.rs::tests::test_redis_store_operation_gives_up_on_stalled_setup | with_default_connect_timeout 1s
 src/stdlib/concurrent.rs::cancel_token_tests::already_expired_child_is_cancelled | wait_timeout 0s
@@ -92,15 +90,12 @@ tests/db_catalog_cli.rs::stalled_authentication_is_bounded_and_credentials_are_r
 tests/db_catalog_postgres.rs::Probe::wait | sleep std :: time :: Duration :: from_millis (10)
 tests/db_catalog_postgres.rs::bounded | connect_timeout 10s
 tests/db_catalog_postgres.rs::bounded | tcp_user_timeout 10s
-tests/db_catalog_postgres.rs::ledger_views_rls_and_missing_privileges_are_never_executed_as_history | elapsed assertion before . elapsed () < std :: time :: Duration :: from_secs (4)
 tests/db_catalog_postgres.rs::reap | sleep std :: time :: Duration :: from_millis (50)
 tests/db_catalog_postgres.rs::replay_consumes_captured_files_even_if_paths_are_replaced_during_inspection | sleep std :: time :: Duration :: from_millis (10)
 tests/db_catalog_postgres.rs::run_pg_tool | deadline 30s
 tests/db_catalog_postgres.rs::run_pg_tool | recv_timeout 10s
-tests/db_catalog_postgres.rs::target_lock_wait_is_bounded_and_session_is_discarded | elapsed assertion start . elapsed () < std :: time :: Duration :: from_secs (8)
 tests/db_catalog_postgres.rs::wait_for | sleep std :: time :: Duration :: from_millis (10)
 tests/db_dev_recipe.rs::output_within | sleep Duration :: from_millis (20)
-tests/db_execution_postgres.rs::native_and_ownership_timeouts_discard_sessions | elapsed assertion start . elapsed () < std :: time :: Duration :: from_secs (8)
 tests/db_execution_postgres.rs::result_within | sleep std :: time :: Duration :: from_millis (20)
 tests/db_execution_postgres.rs::wait_for | sleep std :: time :: Duration :: from_millis (10)
 tests/db_execution_postgres.rs::wait_for_other_target_sessions_to_end | deadline 30s
