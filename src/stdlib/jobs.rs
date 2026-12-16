@@ -1899,27 +1899,57 @@ fn reenqueue_job(
     }
 }
 
-/// RAII guard that decrements the concurrency counter on drop.
+/// Retry momentary store contention for a slot operation. `wait` pauses
+/// before the next attempt and returns true to give up instead.
+fn retry_slot_contention<T>(
+    mut wait: impl FnMut() -> bool,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    loop {
+        match operation() {
+            Err(error) if kv::conditional::is_contention_error(&error) && !wait() => {}
+            result => return result,
+        }
+    }
+}
+
+const SLOT_CONTENTION_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The concurrency slot an executing attempt holds. Its lease keeps it: a
+/// crashed attempt's slot frees once that lease is lost. Dropping the guard
+/// frees it at once, because the job body has returned by then.
 struct ConcurrencyGuard {
     kv_handle: Value,
-    counter_key: Option<String>,
+    /// Job type, job ID and claim token of the holder.
+    slot: Option<(String, String, String)>,
 }
 
 impl ConcurrencyGuard {
-    /// Manually release the concurrency slot (e.g., before a long sleep).
-    /// After calling this, drop() becomes a no-op.
+    /// Free the slot now (e.g., before a long sleep). After this, drop() is a
+    /// no-op. A cancelled worker still frees it: its lease can outlive the
+    /// attempt. Best effort, for about a second of contention: an entry left
+    /// behind stops counting when its lease ends.
     fn release(&mut self) {
-        if let Some(ref ck) = self.counter_key.take() {
-            let _ = kv::kv_incr(&self.kv_handle, ck, -1);
+        if let Some((job_type, id, token)) = self.slot.take() {
+            let mut waits = 0;
+            let _ = retry_slot_contention(
+                || {
+                    waits += 1;
+                    if waits > 40 {
+                        return true;
+                    }
+                    std::thread::sleep(SLOT_CONTENTION_RETRY);
+                    false
+                },
+                || kv::job_leases::release_slot(&self.kv_handle, &job_type, &id, &token),
+            );
         }
     }
 }
 
 impl Drop for ConcurrencyGuard {
     fn drop(&mut self) {
-        if let Some(ref ck) = self.counter_key {
-            let _ = kv::kv_incr(&self.kv_handle, ck, -1);
-        }
+        self.release();
     }
 }
 
@@ -2253,6 +2283,7 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
         };
         let mut _lease_scope = keeper.attach(&claim, sent, policy);
         let job_id = claim.id;
+        let claim_token = claim.token;
         let data_key = format!("jobs:data:{job_id}");
         let mut expected = Some(claim.snapshot);
         let mut job_data = claim.data;
@@ -2513,65 +2544,74 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
             }
         }
 
-        // Concurrency limit: atomic counter semaphore via kv_incr.
-        let has_concurrency_limit =
-            if let Some(JobOptionValue::Int(max_slots)) = def.options.get("concurrency") {
-                let max = (*max_slots).max(1);
-                let counter_key = format!("jobs:concurrency:{}", job_type);
-                match kv::kv_incr(&kv_handle, &counter_key, 1) {
-                    Ok(new_count) => {
-                        // Refresh TTL on every acquire so counter self-heals after SIGKILL/OOM.
-                        let _ = kv::kv_expire(&kv_handle, &counter_key, 310);
-                        if new_count > max {
-                            let _ = kv::kv_incr(&kv_handle, &counter_key, -1);
-                            reenqueue_job(
-                                &kv_handle,
-                                &mut expected,
-                                &job_data,
-                                &job_id,
-                                &mut _lease_scope,
-                            );
-                            emit_job_event(
-                                "job.concurrency_limited",
-                                &[
-                                    ("job_id", Value::String(job_id.clone())),
-                                    ("type", Value::String(job_type.clone())),
-                                    ("max", Value::Int(max)),
-                                    ("current", Value::Int(new_count)),
-                                ],
-                            );
-                            if sleep_or_break(std::time::Duration::from_millis(500)) {
-                                break;
-                            }
-                            continue;
-                        }
-                        true
-                    }
-                    Err(_) => {
-                        if reenqueue_and_backoff(
-                            &kv_handle,
-                            &mut expected,
-                            &job_data,
-                            &job_id,
-                            std::time::Duration::from_millis(500),
-                            &mut _lease_scope,
-                        ) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
+        // Concurrency limit: a slot owned by this attempt's execution lease.
+        // Renewal keeps it for as long as the job runs; another worker can
+        // count it free only after that lease is lost.
         let mut concurrency_guard = ConcurrencyGuard {
             kv_handle: kv_handle.clone(),
-            counter_key: if has_concurrency_limit {
-                Some(format!("jobs:concurrency:{}", job_type))
-            } else {
-                None
-            },
+            slot: None,
         };
+        if let Some(JobOptionValue::Int(max_slots)) = def.options.get("concurrency") {
+            let max = (*max_slots).max(1);
+            let limit = usize::try_from(max).unwrap_or(usize::MAX);
+            // The attempt's lease token ends this wait if the lease is lost.
+            let acquired = retry_slot_contention(
+                || sleep_cancellable(SLOT_CONTENTION_RETRY),
+                || {
+                    kv::job_leases::acquire_slot(
+                        &kv_handle,
+                        &job_type,
+                        &job_id,
+                        &claim_token,
+                        limit,
+                    )
+                },
+            );
+            match acquired {
+                Ok(kv::job_leases::Slot::Acquired) => {
+                    concurrency_guard.slot =
+                        Some((job_type.clone(), job_id.clone(), claim_token.clone()));
+                }
+                Ok(kv::job_leases::Slot::Full(active)) => {
+                    reenqueue_job(
+                        &kv_handle,
+                        &mut expected,
+                        &job_data,
+                        &job_id,
+                        &mut _lease_scope,
+                    );
+                    emit_job_event(
+                        "job.concurrency_limited",
+                        &[
+                            ("job_id", Value::String(job_id.clone())),
+                            ("type", Value::String(job_type.clone())),
+                            ("max", Value::Int(max)),
+                            ("current", Value::Int(active as i64)),
+                        ],
+                    );
+                    if sleep_or_break(std::time::Duration::from_millis(500)) {
+                        break;
+                    }
+                    continue;
+                }
+                // The lease ended before execution. Recovery classifies the
+                // attempt; this worker can no longer write it.
+                Ok(kv::job_leases::Slot::Lost) => continue,
+                Err(_) => {
+                    if reenqueue_and_backoff(
+                        &kv_handle,
+                        &mut expected,
+                        &job_data,
+                        &job_id,
+                        std::time::Duration::from_millis(500),
+                        &mut _lease_scope,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
 
         // Rate limit: sliding window counter via kv_incr.
         // Uses weighted average of current + previous window to smooth boundary bursts.
@@ -4346,8 +4386,10 @@ pub fn init() -> HashMap<String, Value> {
     // Advanced lease_seconds accepts integers 10..86400; renewal uses one-third
     // of the duration capped at 30 seconds. Configure before starting workers.
     // Expired unstarted claims recover automatically; authorized executions
-    // become outcome_unknown with no TTL or automatic replay. Upgrade workers
-    // together; old active jobs without leases are shown as outcome_unknown.
+    // become outcome_unknown with no TTL or automatic replay. A job's
+    // concurrency slot lasts as long as its lease, so a crashed worker's slot
+    // frees when that lease expires. Upgrade workers together; old active
+    // jobs without leases are shown as outcome_unknown.
     // A Redis/Valkey store uses the std/kv open() URL rules: redis:// and
     // valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against
     // the host CA store (chain and host name), with no plaintext fallback.
@@ -7561,6 +7603,40 @@ pub(crate) mod tests {
             }
         }
 
+        /// Hold the worker at the first wait after `id` was written again: its
+        /// write ID changes on every requeue or completion. A contended claim
+        /// can wait before it reaches the job.
+        fn wait_idle_rewritten(
+            &self,
+            module: &HashMap<String, Value>,
+            id: &str,
+            before: &HashMap<String, Value>,
+        ) -> HashMap<String, Value> {
+            let write_id = |data: &HashMap<String, Value>| match data.get("_job_write_id") {
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let limit = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
+            loop {
+                self.idle
+                    .recv_timeout(crate::system_fixture::HANG_GUARD)
+                    .expect("worker never finished a claim pass");
+                let data = job_record(module, id);
+                if write_id(&data) != write_id(before) {
+                    return data;
+                }
+                assert!(
+                    std::time::Instant::now() < limit,
+                    "worker never handled {id}"
+                );
+                self.resume();
+            }
+        }
+
+        fn resume(&self) {
+            self.resume.as_ref().unwrap().send(()).unwrap();
+        }
+
         /// Cancel before releasing the worker, so its wait returns at once.
         fn stop(mut self) {
             self.cancel.cancel();
@@ -9532,46 +9608,109 @@ pub(crate) mod tests {
 
     // ── Concurrency Limit Tests ───────────────────────────────────────────────
 
+    /// A running job keeps its slot for as long as its lease is live, however
+    /// long that is, and frees it when its attempt ends. The rival's refused
+    /// attempts run on the store's test clock; the owner never finishes on
+    /// its own.
     #[test]
-    fn test_concurrency_counter_acquire() {
-        with_temp_kv("ntnt_concurrency_counter_test.db", |kv| {
-            let counter_key = "jobs:concurrency:SendEmail";
-            let c1 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            let c2 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            let c3 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            assert_eq!(c1, 1);
-            assert_eq!(c2, 2);
-            assert_eq!(c3, 3);
+    fn test_live_slot_owner_keeps_capacity_until_its_attempt_ends() {
+        with_clean_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let marks = dir.path().join("marks.txt");
+            let source_file = dir.path().join("slots.tnt");
+            let source = format!(
+                r#"
+import {{ append_file }} from "std/fs"
+import {{ channel, recv }} from "std/concurrent"
+job Limited on default (retry: 0, concurrency: 1) {{
+    perform(name: String, hold: Bool) {{
+        unwrap(append_file({marks}, name + "\n"))
+        if hold {{
+            let [open, held] = channel()
+            recv(held)
+        }}
+    }}
+}}
+"#,
+                marks = serde_json::to_string(marks.to_str().unwrap()).unwrap()
+            );
+            std::fs::write(&source_file, &source).unwrap();
+            let ast = crate::parser::Parser::new(crate::lexer::Lexer::new(&source).collect())
+                .parse()
+                .unwrap();
+            crate::interpreter::Interpreter::new().eval(&ast).unwrap();
+            JOB_RUNTIME.set_source_file(source_file.to_str().unwrap().into());
+            *JOB_RUNTIME.kv_url.lock().unwrap() =
+                dir.path().join("jobs.db").to_str().unwrap().into();
+            *JOB_RUNTIME.lease_policy.write().unwrap() = leases::Policy {
+                duration_ms: 3_600_000,
+            };
+            let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+            // Ahead of every enqueue time, so both jobs are due on this clock.
+            let start = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + 60;
+            kv::set_sqlite_test_time(&handle, start);
+            let module = init();
+            let enqueue = |name: &str, hold: bool| match get_fn(&module, "enqueue")(&[
+                Value::String("Limited".into()),
+                Value::Map(HashMap::from([
+                    ("name".to_string(), Value::String(name.into())),
+                    ("hold".to_string(), Value::Bool(hold)),
+                ])),
+            ])
+            .unwrap()
+            {
+                Value::EnumValue { values, .. } => match &values[0] {
+                    Value::String(id) => id.clone(),
+                    other => panic!("expected a job ID, got {other:?}"),
+                },
+                other => panic!("expected Ok, got {other:?}"),
+            };
+            let band = |name: &str| BandConfig {
+                name: name.into(),
+                min_priority: 0,
+                max_priority: 99,
+                concurrency: 1,
+                poll_interval_ms: 50,
+            };
+            let marked = |expected: &str| {
+                let limit = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
+                while std::fs::read_to_string(&marks).unwrap_or_default() != expected {
+                    assert!(
+                        std::time::Instant::now() < limit,
+                        "never recorded {expected:?}"
+                    );
+                    std::thread::yield_now();
+                }
+            };
 
-            let c4 = kv::kv_incr(kv, counter_key, 1).unwrap();
-            assert_eq!(c4, 4, "Counter increments atomically");
-            let c4_rollback = kv::kv_incr(kv, counter_key, -1).unwrap();
-            assert_eq!(c4_rollback, 3, "Rollback restores count");
-        });
-    }
+            enqueue("A", true);
+            let owner = IdleWorker::start(band("owner"));
+            marked("A\n");
+            let b = enqueue("B", false);
+            let rival = IdleWorker::start(band("rival"));
+            let refused = rival.wait_idle_rewritten(&module, &b, &job_record(&module, &b));
+            assert_still_queued(&module, &b, "pending");
 
-    #[test]
-    fn test_concurrency_counter_release() {
-        with_temp_kv("ntnt_concurrency_release_test.db", |kv| {
-            let counter_key = "jobs:concurrency:ProcessVideo";
-            kv::kv_incr(kv, counter_key, 1).unwrap();
-            kv::kv_incr(kv, counter_key, 1).unwrap();
+            // Older releases kept slots in a counter whose TTL lapsed 310
+            // seconds after its last refresh, even with the owner still running.
+            kv::set_sqlite_test_time(&handle, start + 311);
+            rival.resume();
+            rival.wait_idle_rewritten(&module, &b, &refused);
+            assert_still_queued(&module, &b, "pending");
+            assert_eq!(std::fs::read_to_string(&marks).unwrap(), "A\n");
 
-            let after = kv::kv_incr(kv, counter_key, -1).unwrap();
-            assert_eq!(after, 1, "Release should decrement counter");
-
-            let after2 = kv::kv_incr(kv, counter_key, -1).unwrap();
-            assert_eq!(after2, 0, "All slots released");
-        });
-    }
-
-    #[test]
-    fn test_concurrency_counter_per_job_type() {
-        with_temp_kv("ntnt_concurrency_pertype_test.db", |kv| {
-            let c1 = kv::kv_incr(kv, "jobs:concurrency:SendEmail", 1).unwrap();
-            let c2 = kv::kv_incr(kv, "jobs:concurrency:ProcessVideo", 1).unwrap();
-            assert_eq!(c1, 1);
-            assert_eq!(c2, 1, "Different job type starts at 1, independent");
+            // Stopping the owner ends its attempt and frees the slot at once.
+            owner.stop();
+            rival.resume();
+            rival.wait_idle_after(&module, &b);
+            assert_status(&job_record(&module, &b), "completed");
+            assert_eq!(std::fs::read_to_string(&marks).unwrap(), "A\nB\n");
+            rival.stop();
+            JOB_RUNTIME.reset();
         });
     }
 

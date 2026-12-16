@@ -5,6 +5,9 @@ use conditional::{wait, wait_now, Snapshot};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+mod slots;
+pub(crate) use slots::{acquire_slot, release_slot, Slot};
+
 type R<T> = redis::RedisResult<T>;
 const DUE: &str = "jobs:lease_due";
 const DUE_PREFIX: &str = "jobs:lease_due:";

@@ -3176,7 +3176,7 @@ job SendEmail on emails (retry: 5, backoff: "exponential") {
 | `timeout` | Int | none | Seconds — post-execution elapsed check |
 | `priority` | String or Int | `"normal"` (50) | `"critical"` (5), `"high"` (25), `"normal"` (50), `"low"` (85), or raw 0-99 |
 | `rate` | String | none | Rate limit: `"100/minute"`, `"5/second"`, `"1000/hour"` |
-| `concurrency` | Int | none | Max simultaneous instances of this job type |
+| `concurrency` | Int | none | Max simultaneous instances of this job type, held by execution leases (see [Durable Claims](#durable-claims-and-crash-recovery)) |
 | `unique` | Int | none | Dedup window in seconds (SHA-256 hash of type + args) |
 | `expires` | Int | none | Seconds — job skipped if older than this when claimed |
 
@@ -3445,14 +3445,27 @@ returns an explicit retry error rather than silently omitting uncertain jobs.
 `retry_job` rejects unknown outcomes. Reconcile downstream effects before any
 manual replay; explicit force-cancellation can archive the job, but cannot undo
 an effect. A general reconciliation/replay API and idempotency policy are not
-part of this first slice. Existing semaphore TTL and batch-finalization crash
-windows are not redesigned; recovery does not replay batch callbacks.
+part of this first slice. Batch-finalization crash windows are not redesigned;
+recovery does not replay batch callbacks.
+
+**Concurrency slots** belong to execution leases. An attempt takes a slot of
+its job type after it is authorized to execute, and lease renewal keeps the
+slot for as long as the job runs. The worker frees it when the job body
+returns. If the worker dies or loses its lease, the slot frees when the lease
+expires, at most `lease_seconds` after its last renewal; the attempt still
+becomes `outcome_unknown` and is never replayed. A refused attempt is requeued
+without extending any lease, and an attempt that lost its lease cannot free a
+slot another attempt now holds. The limit counts jobs with a live lease: a body
+that ignores cancellation and keeps running after its lease is lost no longer
+counts, and force-cancelling a running job frees its slot at once.
 
 **Upgrade:** stop/drain old workers before starting upgraded workers. Existing
 ready jobs are eligible (queued legacy `failed` jobs normalize to pending when
 deferred); old `active` records without a lease are shown read-only
 as `outcome_unknown` and are never automatically replayed. There is no history
-backfill. Inspection does not start workers or perform recovery.
+backfill. Inspection does not start workers or perform recovery. Workers older
+than lease-owned concurrency slots count slots in `jobs:concurrency:<type>`,
+which upgraded workers ignore, so a mixed fleet enforces each limit per version.
 
 **Durability:** use file-backed SQLite (not `:memory:`) or Redis/Valkey with
 persistence and a `noeviction` policy appropriate to the required loss window.
