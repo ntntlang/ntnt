@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+No changes recorded since 0.6.9.
+
+## 0.6.9
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.9.md).
+
 - Bound PostgreSQL pool connection setup through startup, including TLS negotiation and session checks, without cutting off failover (#410).
 - Give std/auth PostgreSQL store connections the same per-address deadline, including name lookup and login, instead of bounding only the TLS handshake (#410).
 - Avoid copying the growing array on each `rows = push(rows, item)` in eligible loops, including conditional appends (#554).
