@@ -28,6 +28,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn registry() -> &'static Mutex<Vec<Weak<Owner>>> {
     REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
 }
+/// Decides probe budgets and lease renewal. Tests can freeze it per thread;
+/// measured latency always uses the real clock.
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = tests::frozen_now() {
+        return now;
+    }
+    Instant::now()
+}
 
 /// Owned by the interpreter itself, never by its cyclic lexical environments.
 #[derive(Debug)]
@@ -104,6 +113,8 @@ impl Owner {
         // Stop before taking the lock so a busy receiver cannot repeatedly
         // start new receive slices ahead of the waiting closer.
         self.closing.store(true, Ordering::Release);
+        #[cfg(test)]
+        tests::reach(tests::Point::Closing);
         let mut s = lock(&self.state);
         if s.status == Status::Open {
             s.status = status;
@@ -293,7 +304,7 @@ pub fn probe(args: &[Value]) -> R<Value> {
     }
     let timeout = Duration::from_millis(integer(args.get(1), 1000, 50, 30_000)?);
     let owner = owner(args)?;
-    let started = Instant::now();
+    let started = now();
     let end = started + timeout;
     let (logical, sequence, target, payload) = {
         let mut s = match owner.state.try_lock() {
@@ -314,7 +325,7 @@ pub fn probe(args: &[Value]) -> R<Value> {
         if owner.closing.load(Ordering::Acquire) {
             return Err("closed: ProbeHandle is closing".into());
         }
-        if Instant::now() >= s.deadline {
+        if now() >= s.deadline {
             s.status = Status::Expired;
             let resource = s.resource.take();
             unregister(owner);
@@ -347,7 +358,7 @@ pub fn probe(args: &[Value]) -> R<Value> {
         let Some(resource) = &s.resource else {
             return Err("cancelled: probe closed before send".into());
         };
-        if Instant::now() >= end {
+        if now() >= end {
             return Err("backend: probe deadline elapsed before send".into());
         }
         if owner.closing.load(Ordering::Acquire) {
@@ -359,6 +370,8 @@ pub fn probe(args: &[Value]) -> R<Value> {
             .map_err(|e| format!("backend: {e}"))?;
     }
     let event = loop {
+        #[cfg(test)]
+        tests::reach(tests::Point::Receive);
         if owner.closing.load(Ordering::Acquire) {
             return Err("cancelled: probe closed".into());
         }
@@ -373,7 +386,7 @@ pub fn probe(args: &[Value]) -> R<Value> {
             if owner.closing.load(Ordering::Acquire) {
                 return Err("cancelled: probe closed".into());
             }
-            let remaining = end.saturating_duration_since(Instant::now());
+            let remaining = end.saturating_duration_since(now());
             if remaining.is_zero() {
                 break None;
             }
@@ -383,7 +396,7 @@ pub fn probe(args: &[Value]) -> R<Value> {
                 sent_at,
                 POLL.min(remaining),
             ) {
-                Ok(Some(event)) if Instant::now() < end => break Some(event),
+                Ok(Some(event)) if now() < end => break Some(event),
                 Ok(Some(_)) => break None,
                 Ok(None) => {}
                 Err(e) => return Err(format!("backend: {e}")),
@@ -398,7 +411,7 @@ pub fn probe(args: &[Value]) -> R<Value> {
             return Err("cancelled: probe closed".into());
         }
         s.active = false;
-        s.deadline = Instant::now() + owner.idle;
+        s.deadline = now() + owner.idle;
         flight.1 = true;
     }
     let mut map = HashMap::from([
@@ -432,8 +445,149 @@ pub fn probe(args: &[Value]) -> R<Value> {
 pub(crate) mod tests {
     use super::*;
     use crate::interpreter::{ExecutionMode, Interpreter};
+    use std::cell::RefCell;
     use std::net::UdpSocket;
+    use std::sync::mpsc;
     pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// Where a thread's own test hook can observe or hold an operation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Point {
+        /// Before each receive slice, while the probe holds no owner lock.
+        Receive,
+        /// After close publishes cancellation, before it requests the lock.
+        Closing,
+    }
+
+    type Hook = Box<dyn FnMut(Point)>;
+    thread_local! {
+        static CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn frozen_now() -> Option<Instant> {
+        CLOCK.with(Cell::get)
+    }
+
+    pub(super) fn reach(point: Point) {
+        // Run unborrowed: a hook may close or inspect the owner it observes.
+        if let Some(mut hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(point);
+            HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
+
+    /// Freezes this thread's probe clock and sends its checkpoints to `hook`
+    /// until dropped. Other threads, including the reaper, are unaffected.
+    struct Control;
+    impl Control {
+        fn install(hook: impl FnMut(Point) + 'static) -> Self {
+            CLOCK.with(|clock| clock.set(Some(Instant::now())));
+            HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self
+        }
+    }
+    impl Drop for Control {
+        fn drop(&mut self) {
+            CLOCK.with(|clock| clock.set(None));
+            HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    fn advance(by: Duration) {
+        CLOCK.with(|clock| clock.set(Some(clock.get().expect("frozen probe clock") + by)));
+    }
+
+    enum Message {
+        At(Point),
+        Done(R<()>),
+    }
+
+    /// Runs an operation on its own thread with a frozen probe clock, holding
+    /// it at `stop` until the test releases it.
+    struct Worker {
+        messages: mpsc::Receiver<Message>,
+        release: Option<mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Worker {
+        fn start(stop: Option<Point>, operation: impl FnOnce() -> R<()> + Send + 'static) -> Self {
+            let (sender, messages) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let events = sender.clone();
+                let _control = Control::install(move |point| {
+                    if Some(point) == stop {
+                        events.send(Message::At(point)).unwrap();
+                        released
+                            .recv_timeout(HANG_GUARD)
+                            .expect("held operation was never released");
+                    }
+                });
+                let _ = sender.send(Message::Done(operation()));
+            });
+            Self {
+                messages,
+                release: Some(release),
+                thread: Some(thread),
+            }
+        }
+        fn next(&self) -> Message {
+            self.messages
+                .recv_timeout(HANG_GUARD)
+                .expect("operation stalled")
+        }
+        fn reached(&self, point: Point) {
+            match self.next() {
+                Message::At(at) => assert_eq!(at, point),
+                Message::Done(result) => panic!("finished before {point:?}: {result:?}"),
+            }
+        }
+        fn release(&self) {
+            self.release.as_ref().unwrap().send(()).unwrap();
+        }
+        fn finish(mut self) -> R<()> {
+            let result = match self.next() {
+                Message::Done(result) => result,
+                Message::At(point) => panic!("held again at {point:?}"),
+            };
+            self.thread.take().unwrap().join().unwrap();
+            result
+        }
+    }
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            // A failed assertion must not leave the worker held.
+            self.release.take();
+        }
+    }
+
+    /// Waits until `expected` heads the probe socket's receive queue.
+    fn queued(owner: &Owner, expected: &[u8]) {
+        let socket = probe_socket(owner);
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut bytes = [0; 128];
+        let len = socket.peek(&mut bytes).unwrap();
+        assert_eq!(&bytes[..len], expected);
+    }
+    fn drained(owner: &Owner) -> bool {
+        let socket = probe_socket(owner);
+        socket.set_nonblocking(true).unwrap();
+        matches!(socket.peek(&mut [0; 128]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+    // A second handle on the same socket; the probe resets its own mode and
+    // timeout before every receive.
+    fn probe_socket(owner: &Owner) -> UdpSocket {
+        let state = lock(&owner.state);
+        let resource = state.resource.as_ref().expect("open resource");
+        resource.socket.socket.try_clone().unwrap().into()
+    }
+    fn registered(owner: &Arc<Owner>) -> bool {
+        lock(registry())
+            .iter()
+            .any(|w| std::ptr::eq(w.as_ptr(), owner.as_ref()))
+    }
 
     // This is a UDP transport seam carrying ICMP bytes, NOT real ICMP evidence.
     fn fake(idle: Duration) -> (Arc<Owner>, UdpSocket) {
@@ -561,51 +715,102 @@ pub(crate) mod tests {
     #[test]
     fn active_protected_busy_close_cancels_and_releases_exactly_once() {
         let _serial = lock(&SERIAL);
-        let before = LIVE.load(Ordering::Acquire);
-        let (owner, peer) = fake(Duration::from_secs(60));
-        let active = owner.clone();
-        let thread =
-            std::thread::spawn(move || probe(&[value(&active), Value::Int(30_000)]).map(|_| ()));
-        let mut bytes = [0; 128];
-        peer.recv_from(&mut bytes).unwrap();
-        // The packet proves probe entry. Do not take the blocking owner mutex
-        // before close: close itself signals cancellation before taking it.
-        assert!(probe(&[value(&owner)]).unwrap_err().starts_with("busy:"));
-        let start = Instant::now();
-        close(&[value(&owner)]).unwrap();
-        assert!(start.elapsed() < Duration::from_millis(50));
-        assert_eq!(LIVE.load(Ordering::Acquire), before);
-        assert!(thread
-            .join()
-            .unwrap()
-            .unwrap_err()
-            .starts_with("cancelled:"));
-        close(&[value(&owner)]).unwrap();
-        assert_eq!(LIVE.load(Ordering::Acquire), before);
+        // Both orders are valid: the probe can see cancellation before close
+        // asks for the owner lock, or close can release the socket while the
+        // probe is still in flight. Neither waits for the probe's budget,
+        // which a frozen clock keeps from expiring.
+        for close_first in [false, true] {
+            let before = LIVE.load(Ordering::Acquire);
+            let (owner, peer) = fake(Duration::from_secs(60));
+            peer.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            let active = owner.clone();
+            let prober = Worker::start(Some(Point::Receive), move || {
+                probe(&[value(&active), Value::Int(30_000)]).map(|_| ())
+            });
+            // The request is on the wire and the probe waits for its reply.
+            let mut bytes = [0; 128];
+            peer.recv_from(&mut bytes).unwrap();
+            prober.reached(Point::Receive);
+            assert!(probe(&[value(&owner)]).unwrap_err().starts_with("busy:"));
+            let closing = owner.clone();
+            let close_owner = move || close(&[value(&closing)]).map(|_| ());
+            if close_first {
+                Worker::start(None, close_owner).finish().unwrap();
+                assert_eq!(LIVE.load(Ordering::Acquire), before);
+                prober.release();
+                let error = prober.finish().unwrap_err();
+                assert!(error.starts_with("cancelled:"), "{error}");
+            } else {
+                let closer = Worker::start(Some(Point::Closing), close_owner);
+                closer.reached(Point::Closing);
+                assert!(owner.closing.load(Ordering::Acquire));
+                // Close has not asked for the lock, so the probe ends and
+                // releases the socket on its own.
+                prober.release();
+                let error = prober.finish().unwrap_err();
+                assert!(error.starts_with("cancelled:"), "{error}");
+                assert_eq!(LIVE.load(Ordering::Acquire), before);
+                closer.release();
+                closer.finish().unwrap();
+            }
+            assert_eq!(LIVE.load(Ordering::Acquire), before);
+            assert!(lock(&owner.state).resource.is_none());
+            assert_eq!(lock(&owner.state).status, Status::Closed);
+            assert!(!registered(&owner));
+            close(&[value(&owner)]).unwrap();
+            assert_eq!(LIVE.load(Ordering::Acquire), before);
+        }
     }
     #[test]
     fn same_socket_sequence_rollover_duplicate_rejection_and_timeout_renewal() {
         let _serial = lock(&SERIAL);
         let (owner, peer) = fake(Duration::from_secs(60));
+        peer.set_read_timeout(Some(HANG_GUARD)).unwrap();
         lock(&owner.state).logical = 65_534;
-        let responder = std::thread::spawn(move || {
+        let fixture = owner.clone();
+        let mut first: Option<(Vec<u8>, std::net::SocketAddr)> = None;
+        let receives = std::rc::Rc::new(Cell::new(0));
+        let counted = receives.clone();
+        // The peer answers each request only once the probe waits for it, and
+        // the probe clock moves only here.
+        let _control = Control::install(move |point| {
+            if point != Point::Receive {
+                return;
+            }
+            counted.set(counted.get() + 1);
             let mut buf = [0; 128];
-            let (n, addr) = peer.recv_from(&mut buf).unwrap();
-            let first = buf[..n].to_vec();
-            assert_eq!(&first[6..8], &u16::MAX.to_be_bytes());
-            buf[0] = 0;
-            peer.send_to(&buf[..n], addr).unwrap();
-            let (n, next_addr) = peer.recv_from(&mut buf).unwrap();
-            assert_eq!(next_addr, addr, "same UDP socket seam address");
-            assert_eq!(&buf[6..8], &[0, 0]);
-            assert_ne!(&buf[8..n], &first[8..]);
-            // Forge the old wire sequence to current: generation must still reject.
-            let mut stale = first;
-            stale[0] = 0;
-            stale[6..8].copy_from_slice(&[0, 0]);
-            peer.send_to(&stale, addr).unwrap();
-            // No current reply: verifies timeout isn't masked by old payload.
-            std::thread::sleep(Duration::from_millis(150));
+            match counted.get() {
+                1 => {
+                    let (n, addr) = peer.recv_from(&mut buf).unwrap();
+                    assert_eq!(&buf[6..8], &u16::MAX.to_be_bytes());
+                    first = Some((buf[..n].to_vec(), addr));
+                    buf[0] = 0;
+                    peer.send_to(&buf[..n], addr).unwrap();
+                    queued(&fixture, &buf[..n]);
+                }
+                2 => {
+                    let (old, addr) = first.as_ref().unwrap();
+                    let (n, next_addr) = peer.recv_from(&mut buf).unwrap();
+                    assert_eq!(next_addr, *addr, "same UDP socket seam address");
+                    assert_eq!(&buf[6..8], &[0, 0]);
+                    assert_ne!(&buf[8..n], &old[8..]);
+                    // Forge the old wire sequence to current: generation must
+                    // still reject it. Send no current reply.
+                    let mut stale = old.clone();
+                    stale[0] = 0;
+                    stale[6..8].copy_from_slice(&[0, 0]);
+                    peer.send_to(&stale, *addr).unwrap();
+                    queued(&fixture, &stale);
+                }
+                // The stale reply was read and rejected. Stop one tick short of
+                // the receive deadline, then reach it.
+                3 => {
+                    assert!(drained(&fixture));
+                    advance(Duration::from_millis(99));
+                }
+                4 => advance(Duration::from_millis(1)),
+                _ => panic!("probe kept receiving after its deadline"),
+            }
         });
         let r = map(probe(&[value(&owner), Value::Int(100)]).unwrap());
         assert_eq!(r["status"].to_string(), "reply");
@@ -616,8 +821,8 @@ pub(crate) mod tests {
         assert_eq!(r["seq"].to_string(), "0");
         assert_eq!(r["probe_id"].to_string(), "65536");
         assert!(!r.contains_key("latency_ms"));
+        assert_eq!(receives.get(), 4, "still receiving one tick before expiry");
         assert!(lock(&owner.state).deadline > previous_deadline);
-        responder.join().unwrap();
         close(&[value(&owner)]).unwrap();
     }
     #[test]
@@ -791,20 +996,28 @@ await_task(task)
         let before = live();
         let mut interp = Interpreter::new();
         install_fake(&mut interp);
+        // The task reports entry after opening its handle, then waits on a gate
+        // the test keeps closed. Only cancellation can end that wait; the
+        // 60 s hang guard turns a missed cancellation into a failure.
         eval(
             &mut interp,
             r#"
-import { spawn, await_task, cancel_task, sleep_ms } from "std/concurrent"
+import { spawn, await_task, cancel_task, channel, send, recv_timeout } from "std/concurrent"
+let hang_guard_ms = 60000
+let [entered_tx, entered_rx] = channel()
+let [gate_tx, gate_rx] = channel()
 let task = spawn(fn() { let h = test_probe_open()
 let cycle = fn() { h }
-sleep_ms(30000)
-true })
+assert(send(entered_tx, true))
+recv_timeout(gate_rx, hang_guard_ms)
+"not cancelled" })
+assert(unwrap(recv_timeout(entered_rx, hang_guard_ms)))
 "#,
         )
         .unwrap();
-        until(|| live() == before + 1);
+        assert_eq!(live(), before + 1, "the held task owns one open handle");
         let result = eval(&mut interp, "cancel_task(task)\nawait_task(task)").unwrap();
-        assert!(result.to_string().contains("cancel"), "{result}");
+        assert!(result.to_string().contains("Task cancelled"), "{result}");
         assert_eq!(live(), before);
         let result = eval(
             &mut interp,
