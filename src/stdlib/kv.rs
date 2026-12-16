@@ -2962,23 +2962,36 @@ mod tests {
             None,
         );
         let url = format!("redis://127.0.0.1:{}/0", server.port);
-        // Reconnecting gets the hang guard, so only the stand-in decides it.
-        let owned = open_owned_kv(&url, HANG_GUARD).unwrap();
-        let handle = owned.value().clone();
         let gate = server.gate();
-        // The test clock moves a second per read, releasing a byte each time.
-        let error = clock::controlled(
-            move |wait| {
-                if wait != Wait::Read {
-                    return Duration::ZERO;
-                }
-                let _ = gate.send(());
-                Duration::from_secs(1)
-            },
-            || kv_incr(&handle, "counter", 1),
-        )
-        .unwrap_err()
-        .to_string();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Reconnecting gets the hang guard, so only the stand-in decides it.
+            let owned = open_owned_kv(&url, HANG_GUARD).unwrap();
+            let handle = owned.value().clone();
+            // The test clock moves a second per read, releasing a byte each time.
+            let error = clock::controlled(
+                move |wait| {
+                    if wait != Wait::Read {
+                        return Duration::ZERO;
+                    }
+                    let _ = gate.send(());
+                    Duration::from_secs(1)
+                },
+                || kv_incr(&handle, "counter", 1),
+            );
+            let _ = done.send(format!("{error:?}"));
+            if resumed.recv().is_err() {
+                return;
+            }
+            conditional::wait_for_reconnect(&handle);
+            let found = kv_get(&handle, "counter").map(|value| matches!(value, Value::Unit));
+            drop(owned);
+            let _ = done.send(format!("{found:?}"));
+        });
+        let error = outcome
+            .recv_timeout(HANG_GUARD)
+            .expect("the call was still waiting at the hang guard");
         assert!(error.contains("no complete answer within 10s"), "{error}");
         let event = server.next();
         assert!(
@@ -2997,9 +3010,11 @@ mod tests {
             ),
             "{event:?}"
         );
-        conditional::wait_for_reconnect(&handle);
-        assert!(matches!(kv_get(&handle, "counter").unwrap(), Value::Unit));
-        drop(owned);
+        resume.send(()).unwrap();
+        let found = outcome
+            .recv_timeout(HANG_GUARD)
+            .expect("the store did not reconnect by the hang guard");
+        assert_eq!(found, "Ok(true)");
         let Event::Served {
             connection: 1,
             commands,
