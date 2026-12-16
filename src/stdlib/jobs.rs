@@ -7637,6 +7637,19 @@ pub(crate) mod tests {
             self.resume.as_ref().unwrap().send(()).unwrap();
         }
 
+        /// Release each wait for more work until `done` holds. A contended
+        /// claim waits before the worker reaches its job.
+        fn drive_until(&self, what: &str, mut done: impl FnMut() -> bool) {
+            let limit = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
+            while !done() {
+                if self.idle.try_recv().is_ok() {
+                    self.resume();
+                }
+                assert!(std::time::Instant::now() < limit, "never {what}");
+                std::thread::yield_now();
+            }
+        }
+
         /// Cancel before releasing the worker, so its wait returns at once.
         fn stop(mut self) {
             self.cancel.cancel();
@@ -9676,20 +9689,11 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 concurrency: 1,
                 poll_interval_ms: 50,
             };
-            let marked = |expected: &str| {
-                let limit = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
-                while std::fs::read_to_string(&marks).unwrap_or_default() != expected {
-                    assert!(
-                        std::time::Instant::now() < limit,
-                        "never recorded {expected:?}"
-                    );
-                    std::thread::yield_now();
-                }
-            };
-
             enqueue("A", true);
             let owner = IdleWorker::start(band("owner"));
-            marked("A\n");
+            owner.drive_until("recorded A", || {
+                std::fs::read_to_string(&marks).is_ok_and(|text| text == "A\n")
+            });
             let b = enqueue("B", false);
             let rival = IdleWorker::start(band("rival"));
             let refused = rival.wait_idle_rewritten(&module, &b, &job_record(&module, &b));
