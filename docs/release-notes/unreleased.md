@@ -4,7 +4,7 @@
 
 With `routes("routes")`, each worker used to copy every sibling `lib/` module's exports into every route file, even if the file never used them. Route files now share those implicit namespaces within a worker. Local declarations, explicit imports and assignments remain local to the file. Workers still have independent interpreters.
 
-In development, successful library edits update the shared namespaces even for routes that haven't been requested since the edit. Reloads reclaim discarded scopes once nothing uses them. A callback still in use keeps its captured scope alive, and freed memory can remain available to the allocator rather than immediately returning to the OS. No application changes are required.
+In development, editing a shared library reruns setup for the route files that share its namespace, including pages you haven’t visited since the edit. Keep one-time side effects out of route setup. If a route fails to parse or initialize, its previous handler keeps its working library bindings. Reloads reclaim discarded scopes once nothing uses them. Live callbacks keep their captures, and the allocator can reuse freed memory without returning it to the OS immediately.
 
 ## PostgreSQL connection deadlines
 
