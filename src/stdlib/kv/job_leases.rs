@@ -572,7 +572,10 @@ impl<'a> Store<'a> {
     }
     fn put(&mut self, key: &str, snapshot: &Snapshot) -> R<()> {
         if let Some(conn) = self.sql {
-            conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=NULL", params![key, snapshot.raw, snapshot.kind]).map_err(err)?;
+            let rows = conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=NULL", params![key, snapshot.raw, snapshot.kind]).map_err(err)?;
+            if rows != 1 {
+                return Err(err(()));
+            }
         } else {
             if is_pending_key(key) {
                 self.ready_index()?;

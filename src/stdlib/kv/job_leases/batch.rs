@@ -19,8 +19,11 @@ impl Store<'_> {
             .filter(|end| seconds > 0 && end.checked_mul(1000).is_some())
             .ok_or_else(|| err(()))?;
         if let Some(conn) = self.sql {
-            conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",
+            let rows = conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",
                 params![key, snapshot.raw, snapshot.kind, expiry]).map_err(err)?;
+            if rows != 1 {
+                return Err(err(()));
+            }
         } else {
             self.writes
                 .cmd("SET")
@@ -84,7 +87,24 @@ pub(crate) fn mark_sealed(handle: &Value, id: &str) -> Result<()> {
         }
         set_text(&mut meta, "status", "sealed");
         set_text(&mut meta, "sealed_at", &timestamp_key());
-        store.put_for(&key, &Value::Map(meta), OPEN_TTL)
+        // Refreshing just the root here could let it outlive its counters.
+        let next = store.snapshot(&Value::Map(meta))?;
+        if let Some(conn) = store.sql {
+            let rows = conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type",
+                params![key, next.raw, next.kind]).map_err(err)?;
+            if rows != 1 {
+                return Err(err(()));
+            }
+        } else {
+            store
+                .writes
+                .cmd("SET")
+                .arg(&key)
+                .arg(next.raw)
+                .arg("KEEPTTL")
+                .del(format!("{key}:__type"));
+        }
+        Ok(())
     })
 }
 
@@ -159,13 +179,25 @@ fn callback(
 }
 
 fn counter(store: &mut Store<'_>, key: &str, fallback: Option<&Value>) -> R<i64> {
+    // Both adapters classify storage failures. Log the affected counter at
+    // the source, without printing user data or any stored value.
+    let invalid = |reason: &str| {
+        eprintln!("[ntnt] batch counter {key:?}: {reason}");
+        err(())
+    };
     let n = match store.read_value(key)?.as_ref().or(fallback) {
         Some(Value::Int(n)) => *n,
-        Some(Value::String(s)) => s.parse().map_err(err)?,
-        _ => return Err(err(())),
+        Some(Value::String(s)) => s.parse::<i64>().map_err(|e| match e.kind() {
+            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+                invalid("out of range")
+            }
+            _ => invalid("invalid integer"),
+        })?,
+        Some(_) => return Err(invalid("invalid type")),
+        None => return Err(invalid("missing")),
     };
     if n < 0 {
-        return Err(err(()));
+        return Err(invalid("negative"));
     }
     Ok(n)
 }
@@ -194,6 +226,9 @@ pub(super) fn finish(store: &mut Store<'_>, key: &str, next: &Snapshot) -> R<Eve
     let Some(batch) = text(&job, "batch_id") else {
         return Ok(events);
     };
+    if matches!(job.get("_batch_counted"), Some(Value::Bool(true))) {
+        return Ok(events);
+    }
     let outcome = match text(&job, "status") {
         Some("completed") => "succeeded",
         Some("dead") => "dead",
