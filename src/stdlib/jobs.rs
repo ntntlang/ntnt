@@ -3181,11 +3181,8 @@ pub fn retry_job_by_id(job_id: &str) -> Result<RetryResult> {
         "pending_key".to_string(),
         Value::String(new_pending_key.clone()),
     );
-    // A dead member has already contributed to the batch. Manual retry is
-    // not admission; carry that fact even if its separate done key expires.
-    if status == "dead" && job_data.contains_key("batch_id") {
-        job_data.insert("_batch_counted".into(), Value::Bool(true));
-    }
+    // Preserve the accounting receipt (if any). A death during a partial
+    // seal may not have counted; status alone does not prove membership.
     job_data.insert("retry_manually".to_string(), Value::Int(retry_manually));
     job_data.remove("error");
     job_data.remove("failed_at");
@@ -9905,6 +9902,35 @@ pub(crate) mod tests {
             assert!(matches!(meta.get("status"), Some(Value::String(s)) if s=="sealed"));
             assert!(matches!(meta.get("pending"), Some(Value::Int(2))));
             JOB_RUNTIME.reset();
+        });
+    }
+
+    #[test]
+    fn retry_of_a_dead_member_without_an_accounting_receipt_still_counts() {
+        with_temp_kv("partial-seal.db", |kv| {
+            // The partially flushed job died while its batch metadata was absent.
+            update_batch_on_terminal(kv, &batch_job_data("a", "gap"), "a", "dead").unwrap();
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:gap:done:a").unwrap(),
+                Value::Unit
+            ));
+            let meta = build_batch_meta("gap", "test", "0", "sealed", 2, 2);
+            kv::kv_set(kv, "jobs:batch:gap", &Value::Map(meta), None).unwrap();
+            init_batch_counters(kv, "gap", 2);
+            assert!(matches!(
+                retry_job_by_id("a").unwrap(),
+                RetryResult::Requeued(_)
+            ));
+            cancel_job_by_id("a", false).unwrap();
+            update_batch_on_terminal(kv, &batch_job_data("b", "gap"), "b", "succeeded").unwrap();
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:gap:counter:pending").unwrap(),
+                Value::Int(0)
+            ));
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:gap:closed").unwrap(),
+                Value::Bool(true)
+            ));
         });
     }
 

@@ -386,7 +386,7 @@ pub(crate) fn write(
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(error)?;
             let current = sql_read(&tx, key, clock)?;
-            if current.as_ref() == Some(next) {
+            if job_leases::batch::confirms(current.as_ref(), next) {
                 if require_lease && execution_receipt(next) {
                     return job_leases::sql_transition(&tx, clock, key, expected, next, true);
                 }
@@ -398,7 +398,9 @@ pub(crate) fn write(
             if !job_leases::sql_transition(&tx, clock, key, expected, next, require_lease)? {
                 return Ok(false);
             }
-            let rows = tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,next.raw,next.kind,ttl.map(|t|clock.now()+t)]).map_err(error)?;
+            let events = job_leases::batch::finish_sql(&tx, clock, key, next)?;
+            let primary = events.counted.as_ref().unwrap_or(next);
+            let rows = tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,primary.raw,primary.kind,ttl.map(|t|clock.now()+t)]).map_err(error)?;
             if rows != 1 {
                 return Err(error(()));
             }
@@ -415,7 +417,6 @@ pub(crate) fn write(
                     return Err(error(()));
                 }
             }
-            let events = job_leases::batch::finish_sql(&tx, clock, key, next)?;
             tx.commit().map_err(error)?;
             (true, events)
         }

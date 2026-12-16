@@ -108,9 +108,39 @@ pub(crate) fn mark_sealed(handle: &Value, id: &str) -> Result<()> {
     })
 }
 
-/// These notifications describe committed writes, never speculative Redis attempts.
+// A dead job can be retried after its expiring done key disappears. Only
+// embed the receipt when this transaction actually accounted for the death.
+// Use the same serialization for exact lost-ack comparisons on both stores.
+fn counted_dead(next: &Snapshot) -> Option<Snapshot> {
+    let mut value: serde_json::Value = serde_json::from_str(&next.raw).ok()?;
+    let record = if next.redis {
+        value.get_mut("v")?
+    } else {
+        &mut value
+    };
+    let fields = record.as_object_mut()?;
+    if fields.get("status")?.as_str()? != "dead" || !fields.get("batch_id")?.is_string() {
+        return None;
+    }
+    fields.insert("_batch_counted".into(), serde_json::Value::Bool(true));
+    Some(Snapshot {
+        raw: value.to_string(),
+        kind: next.kind.clone(),
+        redis: next.redis,
+    })
+}
+
+pub(in crate::stdlib::kv) fn confirms(current: Option<&Snapshot>, next: &Snapshot) -> bool {
+    let Some(current) = current else { return false };
+    current == next
+        || (current.raw.contains("\"_batch_counted\"")
+            && counted_dead(next).as_ref() == Some(current))
+}
+
+/// Primary and notifications produced by the guarded batch transition.
 #[derive(Default)]
 pub(in crate::stdlib::kv) struct Events {
+    pub(in crate::stdlib::kv) counted: Option<Snapshot>,
     batch: String,
     callbacks: Vec<(&'static str, &'static str, String)>,
 }
@@ -270,6 +300,9 @@ pub(super) fn finish(store: &mut Store<'_>, key: &str, next: &Snapshot) -> R<Eve
         meta.insert(field.into(), Value::Int(n));
     }
     let ttl = if closing { CLOSED_TTL } else { OPEN_TTL };
+    if outcome == "dead" {
+        events.counted = Some(counted_dead(next).ok_or_else(|| err(()))?);
+    }
     store.put_for(&done, &Value::Bool(true), OPEN_TTL)?;
     for field in COUNTERS {
         store.put_for(&format!("{root}:counter:{field}"), &meta[field], ttl)?;
