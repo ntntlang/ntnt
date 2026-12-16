@@ -2080,11 +2080,13 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 | [`require_auth`](#require_auth) | Protect routes with the configured auth session. |
 | [`reset_totp`](#reset_totp) | Clear a local user's pending or confirmed TOTP enrollment. |
 | [`rotate_session`](#rotate_session) | Rotate the current session ID and attach the new auth cookie to a response. |
+| [`safe_return_to`](#safe_return_to) | Check a page to send a visitor to after sign-in. |
 | [`session_data`](#session_data) | Get custom data stored in the current session. |
 | [`sessions_cleanup`](#sessions_cleanup) | Clean up expired sessions, auth challenges, OAuth states, and exchange tokens from the session store. |
 | [`set_local_password`](#set_local_password) | Verify the current local credential, rotate the user's password, and clear setup-required local account state. |
 | [`set_session`](#set_session) | Store custom data in the current session. |
 | [`sign_in_session`](#sign_in_session) | Persist a request-aware session and attach the auth cookie to an existing response. |
+| [`sign_in_url`](#sign_in_url) | Build a sign-in URL that carries the page to return to afterwards. |
 | [`sign_out_session`](#sign_out_session) | Revoke the current session and attach a clearing auth cookie to a response. |
 | [`totp_qr_svg`](#totp_qr_svg) | Render a TOTP enrollment URI as a local, deterministic QR SVG. |
 | [`totp_secret`](#totp_secret) | Generate a new TOTP secret for MFA setup. |
@@ -2107,13 +2109,13 @@ auth_callback(req: Request) -> Response
 
 Handle OAuth callback - exchanges code for tokens, creates session.
 
-Use with a route like GET /auth/{provider}/callback. Reads state and code from query params, validates CSRF, exchanges code for tokens, and creates a user session.
+Use with a route like GET /auth/{provider}/callback. Reads state and code from query params, validates CSRF, exchanges code for tokens, and creates a user session. With `return_to_requested_url`, it then redirects to the page this attempt started from, if any, instead of after_login.
 
 **Parameters:**
 
 - `req` — The HTTP request with query params state and code
 
-**Returns:** Redirect response to after_login URL with session cookie
+**Returns:** Redirect response to after_login URL, or the attempt's requested page, with session cookie
 
 **Examples:**
 
@@ -2277,7 +2279,7 @@ auth_start(req: Request) -> Response
 
 Handle OAuth login start - redirects to the provider's authorization page.
 
-Use with a route like GET /auth/{provider}. Reads the provider name from req.params.provider and generates the OAuth authorization URL with PKCE/nonce.
+Use with a route like GET /auth/{provider}. Reads the provider name from req.params.provider and generates the OAuth authorization URL with PKCE/nonce. With `return_to_requested_url`, a safe `return_to` query parameter is stored with this attempt's state on the server; the provider never receives it.
 
 **Parameters:**
 
@@ -2728,7 +2730,7 @@ Initialize the authentication system with OAuth providers. Pass an empty provide
 
 Stores provider configurations for use by auth handlers. After calling this, you can use auth_start, auth_callback, and auth_logout with routes to enable OAuth login.
 
-Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url", "redis://url", "rediss://url", "valkey://url" or "valkeys://url". A PostgreSQL store connection gets connect_timeout (10 seconds by default) per address for name lookup, TLS and login, as std/db/postgres does. PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode honored; without it, verify-full unless every host is local). rediss:// and valkeys:// use TLS verified against the host CA store; redis:// and valkey:// are plaintext. TLS never falls back to plaintext. Each Redis or Valkey store connection waits at most 10 seconds for each answer from the server (TCP connect, TLS handshake, setup), so a store that stops answering fails the operation with a timeout instead of hanging it. Built-in presets: "consumer", "admin", "internal", "strict". Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions, refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure, logout_url/after_logout, protected_paths, route_prefix, login_page, login_page_title, login_page_logo_url, login_page_heading, login_page_copy, cookie_name, cookie_secure, cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint. When a preset string is used, the overrides map is applied on top of the preset.
+Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url", "redis://url", "rediss://url", "valkey://url" or "valkeys://url". A PostgreSQL store connection gets connect_timeout (10 seconds by default) per address for name lookup, TLS and login, as std/db/postgres does. PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode honored; without it, verify-full unless every host is local). rediss:// and valkeys:// use TLS verified against the host CA store; redis:// and valkey:// are plaintext. TLS never falls back to plaintext. Each Redis or Valkey store connection waits at most 10 seconds for each answer from the server (TCP connect, TLS handshake, setup), so a store that stops answering fails the operation with a timeout instead of hanging it. Built-in presets: "consumer", "admin", "internal", "strict". Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions, refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure, logout_url/after_logout, protected_paths, route_prefix, login_page, login_page_title, login_page_logo_url, login_page_heading, login_page_copy, cookie_name, cookie_secure, cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint, return_to_requested_url. When a preset string is used, the overrides map is applied on top of the preset. Set `return_to_requested_url: true` to return signed-out GET and HEAD requests to their original local page after OAuth sign-in. The default is false. Missing or unsafe destinations use `after_login`. Existing PostgreSQL stores need one start with this option as schema owner to add the nullable `auth_oauth_states.return_to` column.
 
 **Parameters:**
 
@@ -2746,6 +2748,7 @@ let github = oauth("github", get_env("GITHUB_ID"), get_env("GITHUB_SECRET"))
 enable_auth([github], map { "session_secret": "my-secret" })
 enable_auth([github], "admin")  // Admin preset
 enable_auth([github], "consumer", map { "session_store": "sqlite:./sessions.db" })  // Preset plus overrides
+enable_auth([github], map { "after_login": "/", "return_to_requested_url": true })  // Return to the requested page after sign-in
 enable_auth([github], map { "session_store": "redis://localhost:6379" })  // Redis sessions
 enable_auth([github], map { "session_store": "rediss://:secret@cache.example.com:6380/0" })  // Redis sessions over verified TLS
 ```
@@ -3381,6 +3384,8 @@ Usage patterns:
 
 Under the auth route prefix, std/auth's own handlers (login page, OAuth start and callback, logout, health, `auth_me`) stay public; app handlers there are protected like any other route. Paths match as the router matches them, so `//admin` and `/admin/` are both `/admin`.
 
+A browser without a session is redirected to the sign-in page. With `return_to_requested_url`, a GET or HEAD request's page goes along as `return_to`, so signing in returns there (see `sign_in_url`).
+
 Path rules (`require_auth(path)` patterns and `enable_auth()`'s `protected_paths`) are never removed while the server runs: setup that runs again then, in another worker or a development reload, only adds rules. Restart the server to remove one.
 
 **Parameters:**
@@ -3458,6 +3463,40 @@ rotate_session(redirect("/admin"), req)  // Rotate session after elevated auth
 **See also:** `sign_in_session`, `sign_out_session`, `current_session`
 
 *Since v0.4.9*
+
+---
+
+#### `safe_return_to`
+
+```ntnt
+safe_return_to(destination: String?) -> Option<String>
+```
+
+Check a page to send a visitor to after sign-in.
+
+Accepts a local absolute path with an optional query and fragment, at most 2048 bytes. Rejects auth routes, empty or dot path segments, backslashes in the path, invalid escapes, and non-URL text. Returns the original spelling, never a normalized URL. Custom sign-in and magic-link handlers can use the same check as the built-in OAuth flow.
+
+**Parameters:**
+
+- `destination` — Candidate page, such as a `return_to` form field; None returns None
+
+**Returns:** Some(destination) when it is safe to redirect to, otherwise None
+
+**Examples:**
+
+```ntnt
+safe_return_to("/reports/42?view=history")  // => Some("/reports/42?view=history")  // A local page and its query
+safe_return_to("//evil.example/")  // => None  // Off-site targets are rejected
+sign_in_session(redirect(safe_return_to(form["return_to"] ?? "") ?? "/dashboard"), req, map { "subject_id": user["id"] })  // Finish a custom sign-in on the requested page
+```
+
+**Errors:**
+
+- **TypeError**: destination must be a string or None — *Fix: Pass a string or an optional string, such as req.query_params.return_to*
+
+**See also:** `sign_in_url`, `sign_in_session`, `magic_link_flow`
+
+*Since v0.6.9*
 
 ---
 
@@ -3611,6 +3650,40 @@ sign_in_session(redirect("/admin"), req, map { "subject_id": user.id, "claims": 
 **See also:** `sign_out_session`, `current_session`, `rotate_session`
 
 *Since v0.4.9*
+
+---
+
+#### `sign_in_url`
+
+```ntnt
+sign_in_url(destination: Request | String?, path?: String) -> String
+```
+
+Build a sign-in URL that carries the page to return to afterwards.
+
+For a GET or HEAD request, carry the original path and query. On a custom login page, pass the received `return_to` string instead. The URL defaults to the auth route prefix. Without `return_to_requested_url` or a safe destination, returns the sign-in path unchanged.
+
+**Parameters:**
+
+- `destination` — The current request, or a destination string or optional string (such as safe_return_to's result); None for no destination
+- `path` — Local route to send the visitor to for signing in (default: the auth route prefix)
+
+**Returns:** The sign-in URL
+
+**Examples:**
+
+```ntnt
+redirect(sign_in_url(req))  // => Response  // Custom guard: send a signed-out visitor to the built-in sign-in page
+sign_in_url(req.query_params.return_to, "/auth/google")  // => "/auth/google?return_to=/reports/42%3Fview%3Dhistory"  // Custom sign-in page: forward the destination to a provider
+```
+
+**Errors:**
+
+- **TypeError**: path must be a local path — *Fix: Pass a path on this site, such as /login*
+
+**See also:** `safe_return_to`, `require_auth`, `enable_auth`
+
+*Since v0.6.9*
 
 ---
 

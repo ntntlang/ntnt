@@ -2829,6 +2829,48 @@ let claims = unwrap(jwt_verify(token, "secret"))
 
 There is no `login_url` option. Local-only apps pass an empty provider array and mount their own login form (see the Local Auth Quickstart). Every call form (`enable_auth(providers)`, `enable_auth(providers, options)`, `enable_auth(providers, "preset")`, `enable_auth(providers, "preset", overrides)`) accepts the same option keys.
 
+### Returning to the Requested Page
+
+Set `return_to_requested_url: true` to return a visitor to the requested local page after OAuth sign-in. The default is off; `after_login` remains the fallback.
+
+```ntnt
+enable_auth([google], map {
+    "after_login": "/",
+    "return_to_requested_url": true,
+    "protected_paths": ["/reports/*"]
+})
+```
+
+A signed-out visitor who opens `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The sign-in page passes the destination on to `/auth/{provider}`, which stores it with that attempt's OAuth state on the server. The provider receives only the opaque state. After the callback, the browser lands on `/reports/42?view=history`, with repeated and encoded query parameters as they were.
+
+- Only GET and HEAD requests carry their page. A signed-out form POST still goes to sign in and then to `after_login`, so a write is never repeated.
+- Each attempt keeps its own destination and uses it once, so two tabs can finish signing in in either order.
+- `safe_return_to` checks every destination and never rewrites one. Off-site targets (`//host`, `/\host`, `https://...`), control characters, `"`, `<` and `>`, dot segments, anything over 2048 bytes and paths under `route_prefix`, where std/auth's sign-in routes live, fall back to `after_login`.
+- The page runs its own checks with the new session. Returning there grants no access.
+- Browsers never send the URL fragment (`#section`). To keep one, capture it in the page and include it in `return_to` yourself.
+
+Custom guards and sign-in pages hand the destination on with `sign_in_url`:
+
+```ntnt
+import { get_user, sign_in_url } from "std/auth"
+import { html, redirect, text } from "std/http/server"
+
+fn members(req) {
+    let user = get_user(req) otherwise { return redirect(sign_in_url(req, "/login")) }
+    return text("Hello, #{user["name"]}")
+}
+
+fn login_page(req) {
+    // Forward the destination this page received to the provider's start route.
+    let google = sign_in_url(req.query_params.return_to, "/auth/google")
+    return html("<a href=\"#{google}\">Sign in with Google</a>")
+}
+```
+
+For custom sign-in or magic-link handlers, `safe_return_to(value) ?? "/home"` applies the same local destination check. Keep the destination tied to the attempt and exclude your own login routes. The built-in `magic_link_flow` still uses `success_url`; enabling OAuth return does not copy page URLs into email.
+
+A PostgreSQL store needs a nullable `auth_oauth_states.return_to` column for this option. New stores have it. An existing store gets it when the app first starts with the option as the schema owner; a runtime login without DDL rights reports the missing column until then. Apps without the option start as before on stores without the column.
+
 ---
 
 ## Key-Value Store (`std/kv`)

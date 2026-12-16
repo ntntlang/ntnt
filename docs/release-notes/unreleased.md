@@ -44,6 +44,23 @@ Stop workers from earlier releases before starting upgraded ones, as the lease u
 
 Under payload pressure, a publisher could disconnect an SSE subscriber that had resumed reading while the publisher was deciding which streams to evict. The publisher now rechecks progress under the receiver lock. Streams that still have a backlog and have made no progress for two seconds remain eligible for eviction.
 
+## Returning to the requested page after sign-in
+
+By default, visitors who open `/reports/42?view=history` while signed out land on `after_login`. To return them to that report and view after OAuth sign-in, enable:
+
+```ntnt
+enable_auth([google], map {
+    "after_login": "/",
+    "return_to_requested_url": true
+})
+```
+
+The auth guard sends the page of a signed-out GET or HEAD request to the sign-in page as `return_to`. `/auth/{provider}` stores it with that attempt's OAuth state on the server, so the identity provider never receives it and two tabs can finish in either order. Path and query come back exactly as the browser sent them, including repeated and encoded parameters. Form submissions, off-site or malformed targets and paths under the auth route prefix fall back to `after_login`, and the page still runs its own checks with the new session. The option is off by default.
+
+Custom guards and login pages can pass the destination with `sign_in_url(req, "/login")` and `sign_in_url(req.query_params.return_to, "/auth/google")`. Custom magic-link handlers can validate a destination with `safe_return_to(value)`. Built-in magic links are unchanged.
+
+A PostgreSQL auth store needs a nullable `auth_oauth_states.return_to` column for this option. Start the app with the option once as the schema owner to add it before a runtime role without DDL rights uses it. Apps that leave the option off need no schema change.
+
 ## SQLite session startup
 
 `enable_auth` now creates or upgrades the SQLite session store in one transaction. Fresh stores need fewer disk flushes before the app can listen. If setup fails, SQLite rolls back the schema changes along with any legacy password-reset token migration. Fix the reported error and restart with the same database.

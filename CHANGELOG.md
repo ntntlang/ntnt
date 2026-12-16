@@ -14,6 +14,7 @@
 - Show due work in `ntnt jobs status`: queued jobs due now, the oldest wait since eligibility rather than creation, and expired claims that recovery has not processed yet, all at one sample of the store clock. Incomplete reads are shown as lower bounds.
 - Prevent shutdown from missing a supervised child between launch and registration (#382).
 - Reap supervised children on macOS even if they exit between a status check and a termination signal (#382).
+- Add opt-in `return_to_requested_url` for OAuth. Return visitors to the requested local path and query, with `sign_in_url` and `safe_return_to` for custom flows (#545).
 - Initialize SQLite auth tables, indexes and legacy reset tokens in one transaction so failed setup leaves no partial schema (#382).
 
 ## 0.6.8
