@@ -60,11 +60,6 @@ src/stdlib/net/persistent.rs::tests::fake | set_read_timeout 2s
 src/stdlib/net/persistent.rs::tests::same_socket_sequence_rollover_duplicate_rejection_and_timeout_renewal | sleep Duration :: from_millis (150)
 src/stdlib/net/persistent.rs::tests::until | deadline 2s
 src/stdlib/net/persistent.rs::tests::until | sleep POLL
-src/stdlib/netmon.rs::tests::delay_before_get_send | sleep Duration :: from_millis (1)
-src/stdlib/netmon.rs::tests::snmp_start_deadline_get_expiry_escapes_retries | set_read_timeout 0.1s
-src/stdlib/netmon.rs::tests::snmp_start_deadline_in_budget_get_completes_later | set_read_timeout 2s
-src/stdlib/netmon.rs::tests::snmp_start_deadline_in_budget_get_completes_later | sleep Duration :: from_millis (1)
-src/stdlib/netmon.rs::tests::snmp_start_deadline_in_budget_get_completes_later | sleep Duration :: from_millis (250)
 src/stdlib/netmon.rs::tests::walk_receive_budget_charges_oversized_datagram_before_rejection | deadline 1s
 src/stdlib/postgres.rs::tests::begin_cannot_publish_after_close_while_checkout_waits | deadline 5s
 src/stdlib/postgres/pool_registry.rs::tests::concurrent_same_key | deadline 5s
@@ -174,11 +169,6 @@ tests/std_net_tests.rs::configure_tls_fixture_stream | set_write_timeout 2s
 tests/std_net_tests.rs::port_scan_reports_open_and_closed_ports_sorted | deadline 2s
 tests/std_net_tests.rs::port_scan_reports_open_and_closed_ports_sorted | sleep Duration :: from_millis (10)
 tests/std_net_tests.rs::start_local_tls_server | sleep Duration :: from_millis (10)
-tests/std_netmon_tests.rs::snmp_get_silent_agent_uses_exact_attempts_inside_one_budget | elapsed assertion elapsed < Duration :: from_secs (6)
-tests/std_netmon_tests.rs::start_mock_snmp_agent | set_read_timeout 3s
-tests/std_netmon_tests.rs::start_mock_snmp_agent | sleep delay
-tests/std_netmon_walk_tests.rs::snmp_walk_retry_budget_remains_inside_one_global_deadline | elapsed assertion elapsed < Duration :: from_millis (700)
-tests/std_netmon_walk_tests.rs::start_agent | set_read_timeout 3s
 tests/support/bounded_output.rs::run_within | sleep Duration :: from_millis (10)
 tests/support/db_proxy.rs::Proxy::for_host | sleep std :: time :: Duration :: from_millis (5)
 tests/support/native_scratch.rs::docker_output | sleep std :: time :: Duration :: from_millis (20)

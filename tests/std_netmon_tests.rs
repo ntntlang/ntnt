@@ -1,12 +1,19 @@
 //! Integration tests for the first std/netmon SNMP slice.
+//!
+//! Retry and deadline budgets are tested on a controlled clock in
+//! `src/stdlib/netmon_deadline_tests.rs`. Here the CLI runs against a real UDP
+//! agent for the public command, response shape, redaction and policy checks.
+
+#[path = "support/system_fixture.rs"]
+mod system_fixture;
 
 use std::fs;
 use std::io::Write;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::ops::Range;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use system_fixture::HANG_GUARD;
 
 const SECRET_CANARY: &str = "netmon-community-canary-never-render";
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -173,12 +180,63 @@ fn validated_response(request: &[u8]) -> Option<Vec<u8>> {
     Some(response)
 }
 
+/// A loopback SNMP agent with request and reply gates. A request waits until
+/// the test takes it, and a reply leaves only when the test sends one. Waits are
+/// bounded by the shared hang guard alone, so neither a slow CLI launch nor a
+/// paused runner can make the agent give up.
+struct Agent {
+    socket: UdpSocket,
+}
+
+struct Request {
+    bytes: Vec<u8>,
+    peer: SocketAddr,
+}
+
+impl Agent {
+    fn bind() -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind mock SNMP agent");
+        socket
+            .set_read_timeout(Some(HANG_GUARD))
+            .expect("set agent hang guard");
+        Self { socket }
+    }
+
+    fn port(&self) -> u16 {
+        self.socket.local_addr().expect("agent address").port()
+    }
+
+    fn request(&self) -> Request {
+        let mut buffer = [0u8; 65_535];
+        loop {
+            match self.socket.recv_from(&mut buffer) {
+                Ok((length, peer)) => {
+                    return Request {
+                        bytes: buffer[..length].to_vec(),
+                        peer,
+                    }
+                }
+                // Windows reports ICMP for an earlier reply here; it is not a request.
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error) => panic!("no SNMP request within the hang guard: {error}"),
+            }
+        }
+    }
+
+    fn reply(&self, request: &Request, response: &[u8]) {
+        let sent = self
+            .socket
+            .send_to(response, request.peer)
+            .expect("send SNMP reply");
+        assert_eq!(sent, response.len());
+    }
+}
+
 #[derive(Clone, Copy)]
 enum AgentBehavior {
     Respond,
-    DropFirst,
-    Silent,
-    Delayed(Duration),
+    /// The reply never leaves the agent: it is held past the CLI's deadline.
+    Hold,
     MismatchedOid,
     WrongVersion,
     TrailingBytes,
@@ -186,62 +244,41 @@ enum AgentBehavior {
     NonzeroSuccessIndex,
 }
 
+/// Answer one request on a thread while the test runs the CLI to completion.
 fn start_mock_snmp_agent(behavior: AgentBehavior) -> (u16, std::thread::JoinHandle<usize>) {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind mock SNMP agent");
-    socket
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("set agent timeout");
-    let port = socket.local_addr().expect("agent address").port();
+    let agent = Agent::bind();
+    let port = agent.port();
     let handle = std::thread::spawn(move || {
-        let request_limit = match behavior {
-            AgentBehavior::DropFirst => 2,
-            AgentBehavior::Silent => 4,
-            _ => 1,
+        let request = agent.request();
+        let Some(mut response) = validated_response(&request.bytes) else {
+            return 1;
         };
-        let mut received_requests = 0;
-        let mut request = [0u8; 65_535];
-        for index in 0..request_limit {
-            let Ok((length, peer)) = socket.recv_from(&mut request) else {
-                return received_requests;
-            };
-            received_requests += 1;
-            let Some(mut response) = validated_response(&request[..length]) else {
-                return received_requests;
-            };
-            if matches!(behavior, AgentBehavior::DropFirst) && index == 0 {
-                continue;
+        match behavior {
+            AgentBehavior::Hold => return 1,
+            AgentBehavior::MismatchedOid => {
+                let encoded_oid = [0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
+                let Some(offset) = response
+                    .windows(encoded_oid.len())
+                    .position(|window| window == encoded_oid)
+                else {
+                    return 1;
+                };
+                response[offset + encoded_oid.len() - 1] = 0x01;
             }
-            if matches!(behavior, AgentBehavior::Silent) {
-                continue;
+            AgentBehavior::WrongVersion => {
+                let layout = inspect_get_request(&request.bytes).expect("validated layout");
+                response[layout.version_value_offset] = 0;
             }
-            match behavior {
-                AgentBehavior::Delayed(delay) => std::thread::sleep(delay),
-                AgentBehavior::MismatchedOid => {
-                    let encoded_oid = [0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
-                    let Some(offset) = response
-                        .windows(encoded_oid.len())
-                        .position(|window| window == encoded_oid)
-                    else {
-                        return received_requests;
-                    };
-                    response[offset + encoded_oid.len() - 1] = 0x01;
-                }
-                AgentBehavior::WrongVersion => {
-                    let layout = inspect_get_request(&request[..length]).expect("validated layout");
-                    response[layout.version_value_offset] = 0;
-                }
-                AgentBehavior::TrailingBytes => response.push(0),
-                AgentBehavior::OversizedResponse => response = vec![0; 8 * 1024 + 1],
-                AgentBehavior::NonzeroSuccessIndex => {
-                    let layout = inspect_get_request(&request[..length]).expect("validated layout");
-                    response[layout.error_index_value_offset] = 1;
-                }
-                AgentBehavior::Respond | AgentBehavior::DropFirst | AgentBehavior::Silent => {}
+            AgentBehavior::TrailingBytes => response.push(0),
+            AgentBehavior::OversizedResponse => response = vec![0; 8 * 1024 + 1],
+            AgentBehavior::NonzeroSuccessIndex => {
+                let layout = inspect_get_request(&request.bytes).expect("validated layout");
+                response[layout.error_index_value_offset] = 1;
             }
-            let _ = socket.send_to(&response, peer);
-            return received_requests;
+            AgentBehavior::Respond => {}
         }
-        received_requests
+        agent.reply(&request, &response);
+        1
     });
     (port, handle)
 }
@@ -320,39 +357,8 @@ print(values[1]["oid"])
 }
 
 #[test]
-fn snmp_get_retries_within_one_global_deadline() {
-    let (port, agent) = start_mock_snmp_agent(AgentBehavior::DropFirst);
-    let source = snmp_source(port, 500, 1, r#"print(result["attempts"])"#);
-    let (stdout, stderr, code) = run_ntnt_code(&source, &enabled_env());
-    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    assert_eq!(agent.join().expect("retrying agent thread"), 2);
-    assert_eq!(stdout.trim(), "2", "stdout: {stdout}");
-    assert!(!stderr.contains(SECRET_CANARY));
-}
-
-#[test]
-fn snmp_get_silent_agent_uses_exact_attempts_inside_one_budget() {
-    let (port, agent) = start_mock_snmp_agent(AgentBehavior::Silent);
-    // 2 s split across 4 attempts gives each ~500 ms, far above coarse OS timer
-    // granularity (~15.6 ms on Windows), so every attempt starts before the
-    // shared deadline. Per-attempt budgets would instead take 4 x 2 s = 8 s.
-    let source = snmp_source(port, 2_000, 3, r#"print("unexpected success")"#);
-    let started = Instant::now();
-    let (stdout, stderr, code) = run_ntnt_code(&source, &enabled_env());
-    let elapsed = started.elapsed();
-    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    assert_eq!(agent.join().expect("silent agent thread"), 4);
-    assert!(stdout.contains("failed after 4 bounded attempt(s)"));
-    // One shared budget plus generous process-startup slack, well below the
-    // 8 s that per-attempt budgets would take.
-    assert!(elapsed < Duration::from_secs(6), "elapsed: {elapsed:?}");
-    assert!(!stdout.contains(SECRET_CANARY));
-    assert!(!stderr.contains(SECRET_CANARY));
-}
-
-#[test]
 fn snmp_get_never_accepts_a_response_after_the_deadline() {
-    let (port, agent) = start_mock_snmp_agent(AgentBehavior::Delayed(Duration::from_millis(200)));
+    let (port, agent) = start_mock_snmp_agent(AgentBehavior::Hold);
     let source = snmp_source(port, 75, 0, r#"print("unexpected success")"#);
     let (stdout, stderr, code) = run_ntnt_code(&source, &enabled_env());
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
