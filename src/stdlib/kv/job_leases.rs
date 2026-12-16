@@ -2917,6 +2917,129 @@ mod tests {
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_batch_admission_and_last_completion_have_one_order() {
+        for add_first in [false, true] {
+            let (url, handle) = redis_fixture();
+            let (id, original) = fixture(&handle, "pending");
+            let root = "jobs:batch:untouched-batch";
+            let mut meta = HashMap::from([("status".into(), Value::String("sealed".into()))]);
+            for (name, n) in [
+                ("pending", 1),
+                ("total", 1),
+                ("cancelled", 0),
+                ("dead", 0),
+                ("succeeded", 0),
+            ] {
+                meta.insert(name.into(), Value::Int(n));
+                kv_set(
+                    &handle,
+                    &format!("{root}:counter:{name}"),
+                    &Value::Int(n),
+                    None,
+                )
+                .unwrap();
+            }
+            kv_set(&handle, root, &Value::Map(meta), None).unwrap();
+            let ready = "jobs:pending:50:00000000000000000001:child";
+            let unique = "jobs:unique:Part:child";
+            let mut child = state(&handle, &id);
+            set_text(&mut child, "id", "child");
+            set_text(&mut child, "pending_key", ready);
+            set_text(&mut child, "_job_write_id", "one-add");
+            let next = Snapshot::prepare(&handle, &Value::Map(child)).unwrap();
+            let add = batch::Admission {
+                batch: "untouched-batch",
+                id: "child",
+                pending: ready,
+                next: &next,
+                unique: Some((unique, 3600)),
+            };
+            let cancel = |job: &str, pending: &str| {
+                let key = data_key(job);
+                let previous = conditional::read(&handle, &key).unwrap().unwrap();
+                let mut record = state(&handle, job);
+                set_text(&mut record, "status", "cancelled");
+                let next = Snapshot::prepare(&handle, &Value::Map(record)).unwrap();
+                assert!(conditional::write(
+                    &handle,
+                    &key,
+                    Some(&previous),
+                    &next,
+                    None,
+                    job,
+                    &[pending.into()],
+                    None,
+                    false
+                )
+                .unwrap());
+            };
+            if add_first {
+                // The server committed, but the producer never received the reply.
+                let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
+                let error = gated_io(|| add.commit(&proxy)).unwrap_err();
+                assert!(error.to_string().contains("child"));
+                assert_eq!(thread.join().unwrap(), COMMITTED);
+                assert_eq!(
+                    conditional::read(&handle, &data_key("child")).unwrap(),
+                    Some(next.clone())
+                );
+                assert_eq!(add.commit(&handle).unwrap().as_deref(), Some("child"));
+                assert!(matches!(kv_get(&handle,unique).unwrap(),Value::String(v) if v=="child"));
+                assert!(matches!(kv_get(&handle,ready).unwrap(),Value::String(v) if v=="child"));
+                cancel(&id, &original);
+                assert!(matches!(
+                    kv_get(&handle, &format!("{root}:closed")).unwrap(),
+                    Value::Unit
+                ));
+                assert!(matches!(
+                    kv_get(&handle, &format!("{root}:counter:pending")).unwrap(),
+                    Value::Int(1)
+                ));
+                cancel("child", ready);
+            } else {
+                // Assemble an add against the open batch; let another connection
+                // close it between the guarded reads and commit.
+                let other = open_kv(&url).unwrap();
+                let shared = get_redis_kv(&other).unwrap();
+                let mut guard = shared.lock().unwrap();
+                let mut plan = Store::redis(&mut guard.conn);
+                assert!(matches!(
+                    add.stage(&mut plan).unwrap(),
+                    batch::Decision::Publish
+                ));
+                cancel(&id, &original);
+                assert!(plan
+                    .commit()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflicted"));
+                assert!(add
+                    .commit(&handle)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("complete"));
+                for key in [unique, ready, "jobs:data:child"] {
+                    assert!(matches!(kv_get(&handle, key).unwrap(), Value::Unit));
+                }
+            }
+            let count = if add_first { 2 } else { 1 };
+            for (field, n) in [("pending", 0), ("total", count), ("cancelled", count)] {
+                assert!(
+                    matches!(kv_get(&handle,&format!("{root}:counter:{field}")).unwrap(), Value::Int(v) if v==n)
+                );
+            }
+            assert!(matches!(
+                kv_get(&handle, &format!("{root}:closed")).unwrap(),
+                Value::Bool(true)
+            ));
+            let keys = kv_list(&handle, Some("jobs:pending:")).unwrap();
+            assert_eq!(keys.len(), 1);
+            assert!(keys[0].ends_with(":cb-untouched-batch-on_complete"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_lost_terminal_ack_closes_batch_and_publishes_once() {
         let (url, handle) = redis_fixture();
         let (id, pending) = fixture(&handle, "pending");

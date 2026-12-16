@@ -82,7 +82,7 @@ pub(crate) struct Admission<'a> {
     pub unique: Option<(&'a str, i64)>,
 }
 
-enum Decision {
+pub(super) enum Decision {
     Publish,
     Existing(String),
     Reject(&'static str),
@@ -106,7 +106,7 @@ impl Admission<'_> {
         }
     }
 
-    fn stage(&self, store: &mut Store<'_>) -> R<Decision> {
+    pub(super) fn stage(&self, store: &mut Store<'_>) -> R<Decision> {
         let root = format!("jobs:batch:{}", self.batch);
         let closed = format!("{root}:closed");
         let done = format!("{root}:done:{}", self.id);
