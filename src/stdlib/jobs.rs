@@ -7608,7 +7608,11 @@ pub(crate) mod tests {
             matches!(kv::kv_get(&handle, pending).unwrap(), Value::String(owner) if owner == id),
             "queue entry {pending} no longer names {id}"
         );
-        assert!(kv::job_leases::get(&handle, id).unwrap().is_none());
+        let lease = lease_tests::retry_local_busy("queued job inspection", || {
+            kv::job_leases::get(&handle, id)
+        })
+        .unwrap();
+        assert!(lease.is_none());
     }
 
     #[test]

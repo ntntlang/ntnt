@@ -1385,14 +1385,18 @@ mod tests {
         enqueue("first", 50, 1, "scheduled");
         enqueue("second", 51, 0, "pending");
         enqueue("excluded", 52, 0, "pending");
+        // The SQLite TTL sweeper may briefly own the store lock. Only retry
+        // a rejected storage operation, never an empty or incorrect selection.
         let next = || {
-            claim(
-                handle,
-                "jobs:pending:10:",
-                "jobs:pending:51:~",
-                "worker",
-                60_000,
-            )
+            retry_test_contention(HANG_GUARD, || {
+                claim(
+                    handle,
+                    "jobs:pending:10:",
+                    "jobs:pending:51:~",
+                    "worker",
+                    60_000,
+                )
+            })
             .unwrap()
             .map(|c| c.id)
         };
@@ -1400,7 +1404,9 @@ mod tests {
         assert_eq!(next().as_deref(), Some("second"));
         assert_eq!(next(), None);
         for id in ["future-0", "later", "backoff", "outside", "excluded"] {
-            assert!(get(handle, id).unwrap().is_none());
+            assert!(retry_test_contention(HANG_GUARD, || get(handle, id))
+                .unwrap()
+                .is_none());
             let data = state(handle, id);
             assert!(matches!(data.get("attempts"), Some(Value::Int(0))));
             let pending = text(&data, "pending_key").unwrap();
@@ -1412,13 +1418,15 @@ mod tests {
         // at this magnitude are indistinguishable as floating-point numbers.
         let select = |now: u64| {
             let cutoff = format!("{now:020}");
-            transaction(handle, |store| {
-                store.due_candidate(
-                    "jobs:pending:49:",
-                    "jobs:pending:49:~",
-                    &cutoff,
-                    CLAIM_SPREAD,
-                )
+            retry_test_contention(HANG_GUARD, || {
+                transaction(handle, |store| {
+                    store.due_candidate(
+                        "jobs:pending:49:",
+                        "jobs:pending:49:~",
+                        &cutoff,
+                        CLAIM_SPREAD,
+                    )
+                })
             })
             .unwrap()
         };
