@@ -518,21 +518,111 @@ fn file_local_libs_track_directory_membership() {
 }
 
 #[test]
-fn rejected_method_cannot_reset_other_methods_in_the_file() {
+fn removing_a_method_publishes_the_survivors_once() {
     let (dir, mut interp) = route_app();
     let page = dir.path().join("routes/a.tnt");
     edit(&page, "fn get(req) { 1 }\nfn post(req) { 2 }");
     edit(&dir.path().join("app.tnt"), "routes(\"routes\")");
     assert!(interp.check_and_reload_main_source());
     let routes = crate::stdlib::http_server_async::AsyncServerState::new();
-    let old = interp.server_state.find_route("GET", "/a").unwrap().0;
     edit(&page, "fn get(req) { 3 }");
+    interp.refresh_http_routes("POST", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+    assert!(interp.server_state.find_route("POST", "/a").is_none());
+    let old = interp.server_state.find_route("GET", "/a").unwrap().0;
     interp.refresh_http_routes("POST", "/a", &routes);
     let current = interp.server_state.find_route("GET", "/a").unwrap().0;
     assert!(Rc::ptr_eq(capture(&old), capture(&current)));
-    edit(&page, "fn get(req) { 3 }\nfn post(req) { 4 }");
-    interp.refresh_http_routes("POST", "/a", &routes);
+    edit(
+        &page,
+        "export let rate_post = \"2/minute\"\nfn get(req) { 4 }\nfn post(req) { 5 }",
+    );
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 12 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 4);
+    assert!(interp.server_state.find_route("POST", "/a").is_some());
+    assert_eq!(
+        interp
+            .server_state
+            .route_rates
+            .get(&("POST".into(), "/a".into())),
+        Some(&crate::stdlib::rate_limit::RouteRate::parse("2/minute").unwrap())
+    );
+    assert_eq!(call_page(&mut interp, "/c"), 12);
+    edit(&dir.path().join("routes/b.tnt"), "fn get(req) { 6 }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/b"), 6);
+}
+
+#[test]
+fn standalone_route_import_reloads_once_after_a_save() {
+    let (dir, mut interp) = route_app();
+    let dep = dir.path().join("outside.tnt");
+    std::fs::write(&dep, "fn n() { 1 }").unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    for path in ["a", "b"] {
+        edit(
+            &dir.path().join(format!("routes/{path}.tnt")),
+            "import { n } from \"../outside\"\nfn get(req) { n() }",
+        );
+        interp.refresh_http_routes("GET", &format!("/{path}"), &routes);
+    }
+    edit(&dep, "fn n() { 9 }");
+    for path in ["/b", "/a"] {
+        interp.refresh_http_routes("GET", path, &routes);
+        assert_eq!(call_page(&mut interp, path), 9);
+        let (_, _, index) = interp.server_state.find_route("GET", path).unwrap();
+        assert!(!interp.server_state.needs_reload(index));
+    }
+}
+
+#[test]
+fn failed_setup_does_not_cache_exports_without_their_invariants() {
+    let (dir, mut interp) = route_app();
+    let page = dir.path().join("routes/a.tnt");
+    std::fs::write(dir.path().join("counter.tnt"), "struct Counter { value: Int }\nimpl Counter { invariant self.value >= 0 }\nfn bad() { let c = Counter { value: -1 }; c.value }").unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(
+        &page,
+        "import { bad } from \"../counter\"\nlet n = missing()\nfn get(req) { bad() }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
     assert_eq!(call_page(&mut interp, "/a"), 3);
+    edit(
+        &page,
+        "import { bad } from \"../counter\"\nfn get(req) { bad() }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    let handler = interp.server_state.find_route("GET", "/a").unwrap().0;
+    assert!(matches!(
+        interp.call_function(handler, vec![Value::Unit]),
+        Err(IntentError::ContractViolation { .. })
+    ));
+}
+
+#[test]
+fn imported_helper_checks_the_route_enum_it_receives() {
+    let (dir, mut interp) = route_app();
+    std::fs::write(
+        dir.path().join("classify.tnt"),
+        "fn classify(v) { match v { Mode::Ready => 7 } }",
+    )
+    .unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&dir.path().join("routes/a.tnt"), "import { classify } from \"../classify\"\nenum Mode { Ready, Failed }\nfn get(req) { classify(Mode::Ready) }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    let handler = interp.server_state.find_route("GET", "/a").unwrap().0;
+    let error = interp
+        .call_function(handler, vec![Value::Unit])
+        .unwrap_err();
+    assert!(error.to_string().contains("Failed"), "{error}");
+}
+
+#[test]
+fn route_module_call_does_not_clone_the_whole_namespace() {
+    let (_dir, mut interp) = route_app();
+    assert_eq!(call_page(&mut interp, "/b"), 3);
+    assert_eq!(interp.fast_path_hits.lib_method, 1);
 }
 
 #[test]
