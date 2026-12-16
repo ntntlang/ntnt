@@ -593,6 +593,8 @@ enum BatchStatus {
     Open,
     /// Batch is being sealed — no more enqueues, KV flush in progress.
     Sealing,
+    /// Every buffered job was acknowledged. Only the final marker may be missing.
+    FinalizeOnly,
 }
 
 #[derive(Clone)]
@@ -4104,7 +4106,7 @@ pub fn init() -> HashMap<String, Value> {
                             IntentError::runtime_error(format!("Batch lock error: {}", e))
                         })?;
                         match batches.get_mut(&batch_id) {
-                            Some(batch) if batch.status == BatchStatus::Sealing => {
+                            Some(batch) if batch.status != BatchStatus::Open => {
                                 Err(IntentError::runtime_error(format!(
                                     "Batch '{}' is being sealed — no more enqueues accepted",
                                     batch_id
@@ -5449,7 +5451,7 @@ pub fn init() -> HashMap<String, Value> {
                             )));
                         }
                         Some(batch) => {
-                            // Mark as sealing (stays in map so concurrent enqueues see it)
+                            let prior = batch.status;
                             batch.status = BatchStatus::Sealing;
                             // Clone (not take/remove) so the Sealing entry stays in the map.
                             // This lets concurrent enqueue() calls see the Sealing status
@@ -5460,7 +5462,7 @@ pub fn init() -> HashMap<String, Value> {
                                 callback_names: batch.callback_names.clone(),
                                 buffered: batch.buffered.clone(),
                                 created_at: batch.created_at.clone(),
-                                status: BatchStatus::Sealing,
+                                status: prior,
                             }
                         }
                         None => {
@@ -5505,6 +5507,11 @@ pub fn init() -> HashMap<String, Value> {
                     let batch_ttl_30d: Option<i64> = Some(30 * 24 * 3600);
                     let meta_key = format!("jobs:batch:{}", batch_id);
                     let total = batch_state.buffered.len() as i64;
+                    if batch_state.status == BatchStatus::FinalizeOnly {
+                        kv::job_leases::batch::mark_sealed(&kv_handle, &batch_id)?;
+                        emit_job_event("batch.sealed", &[("batch_id", Value::String(batch_id.clone())), ("total", Value::Int(total))]);
+                        return Ok(());
+                    }
 
                     if total == 0 {
                         // Empty batch → immediately complete — use 24h TTL (completes at seal time)
@@ -5599,6 +5606,7 @@ pub fn init() -> HashMap<String, Value> {
                         batch_state.buffered[*idx].flushed = true;
                     }
 
+                    batch_state.status = BatchStatus::FinalizeOnly;
                     // A worker can finish even the last job while seal is flushing.
                     // Do not replace a newer snapshot or extend its completion TTL.
                     kv::job_leases::batch::mark_sealed(&kv_handle, &batch_id)?;
@@ -5626,10 +5634,11 @@ pub fn init() -> HashMap<String, Value> {
                         batches.remove(&batch_id);
                         Ok(Value::ok(Value::Unit))
                     }
-                    Err(e) if !batch_state.buffered.is_empty() && batch_state.buffered.iter().all(|job| job.flushed) => {
-                        // Only the final metadata acknowledgement is uncertain. All jobs
-                        // are durable: deleting their counters or reopening would lose work.
-                        BATCH_RUNTIME.batches.lock().unwrap_or_else(|error| error.into_inner()).remove(&batch_id);
+                    Err(e) if batch_state.status == BatchStatus::FinalizeOnly => {
+                        // No re-flush: another worker may already have finished, or
+                        // added more work, while the acknowledgement was missing.
+                        BATCH_RUNTIME.batches.lock().unwrap_or_else(|error| error.into_inner())
+                            .insert(batch_id, batch_state);
                         Err(e)
                     }
                     Err(e) => {
@@ -9820,6 +9829,80 @@ pub(crate) mod tests {
                 !matches!(final_meta.get("fired_success"), Some(Value::Bool(true))),
                 "fired_success must NOT be true when there are dead jobs"
             );
+        });
+    }
+
+    #[test]
+    fn failed_final_seal_only_retries_the_marker() {
+        with_clean_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("seal.db");
+            *JOB_RUNTIME.kv_url.lock().unwrap() = path.to_str().unwrap().into();
+            let kv = JOB_RUNTIME.get_or_init_kv().unwrap();
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER deny_seal BEFORE INSERT ON _kv
+                WHEN NEW.key LIKE 'jobs:batch:%' AND json_extract(NEW.value,'$.status')='sealed'
+                BEGIN SELECT RAISE(ABORT,'reject the final marker'); END",
+            )
+            .unwrap();
+            JOB_RUNTIME
+                .register_job(test_job_def("Part", "default"))
+                .unwrap();
+            let module = init();
+            let handle = get_fn(&module, "batch")(&[Value::String("test".into())]).unwrap();
+            let bid = batch_id_from_handle(&handle);
+            let args = [
+                handle.clone(),
+                Value::String("Part".into()),
+                Value::Map(HashMap::new()),
+            ];
+            let enqueue = get_fn(&module, "enqueue");
+            let seal = get_fn(&module, "seal");
+            enqueue(&args).unwrap();
+            assert!(seal(std::slice::from_ref(&handle)).is_err());
+            assert_eq!(batch_job_ids(&kv, &bid).len(), 1);
+            assert!(enqueue(&args).is_err());
+            db.execute_batch("DROP TRIGGER deny_seal").unwrap();
+            enqueue_to_sealed_batch(&bid, "Part", Value::Map(HashMap::new())).unwrap();
+            let mut before = batch_job_ids(&kv, &bid);
+            seal(std::slice::from_ref(&handle)).unwrap();
+            let mut after = batch_job_ids(&kv, &bid);
+            before.sort();
+            after.sort();
+            assert_eq!(before, after);
+            let meta = read_batch_meta(&kv, &bid);
+            assert!(matches!(meta.get("status"), Some(Value::String(s)) if s=="sealed"));
+            assert!(matches!(meta.get("pending"), Some(Value::Int(2))));
+            JOB_RUNTIME.reset();
+        });
+    }
+
+    #[test]
+    fn zero_legacy_pending_does_not_block_a_terminal_job_or_fire_completion() {
+        with_temp_kv("zero-counter.db", |kv| {
+            let meta = build_batch_meta("drift", "test", "0", "sealed", 1, 1);
+            kv::kv_set(kv, "jobs:batch:drift", &Value::Map(meta), None).unwrap();
+            init_batch_counters(kv, "drift", 0);
+            let mut job = batch_job_data("last", "drift");
+            job.insert("status".into(), Value::String("pending".into()));
+            kv::kv_set(kv, "jobs:data:last", &Value::Map(job), None).unwrap();
+            cancel_job_by_id("last", false).unwrap();
+            assert!(
+                matches!(kv::kv_get(kv,"jobs:data:last").unwrap(), Value::Map(m) if matches!(m.get("status"), Some(Value::String(s)) if s=="cancelled"))
+            );
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:drift:counter:pending").unwrap(),
+                Value::Int(0)
+            ));
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:drift:closed").unwrap(),
+                Value::Unit
+            ));
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:data:cb-drift-on_complete").unwrap(),
+                Value::Unit
+            ));
         });
     }
 

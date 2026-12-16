@@ -213,20 +213,20 @@ pub(super) fn finish(store: &mut Store<'_>, key: &str, next: &Snapshot) -> R<Eve
     }
     // The total key is absent on legacy batches. Read the counters under the
     // same guards as the admission/closure decision, not from a stale copy.
+    let mut closing = false;
     for field in COUNTERS {
         let key = format!("{root}:counter:{field}");
         let mut n = counter(store, &key, meta.get(field))?;
         if field == "pending" {
-            if n == 0 {
-                return Err(err(()));
-            }
-            n -= 1;
+            // A legacy rollback could undercount pending. Never turn a
+            // pre-existing zero into a completion or strand the terminal job.
+            closing = n == 1;
+            n = (n - 1).max(0);
         } else if field == outcome {
             n = n.checked_add(1).ok_or_else(|| err(()))?;
         }
         meta.insert(field.into(), Value::Int(n));
     }
-    let closing = matches!(meta["pending"], Value::Int(0));
     let ttl = if closing { CLOSED_TTL } else { OPEN_TTL };
     store.put_for(&done, &Value::Bool(true), OPEN_TTL)?;
     for field in COUNTERS {
