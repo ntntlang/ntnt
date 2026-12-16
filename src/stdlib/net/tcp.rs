@@ -881,7 +881,7 @@ mod tests {
         // through the budget. That progress must not renew the budget: the
         // same suffix completes the frame just before the call's original
         // deadline and is left unread at it.
-        for (last, expires) in [(BUDGET - Duration::from_nanos(1), false), (BUDGET, true)] {
+        for (last, expires) in [(BUDGET, true), (BUDGET - Duration::from_nanos(1), false)] {
             frozen(|| {
                 let (stream, peer) = pair();
                 let reader = reader(&[stream]).unwrap();
@@ -897,14 +897,27 @@ mod tests {
                         e.starts_with("timeout:") && e.contains("buffered_bytes=9"),
                         "{e}"
                     );
-                    // A new call has its own budget and reads the queued suffix.
-                    let retried = gated(&peer, 14, &[], || until(&reader)).unwrap();
-                    assert_eq!(retried.to_string(), frame(b"binary\0\xff\r\n"));
+                    // A new call has its own budget. It buffers the queued
+                    // suffix however TCP splits it, then expires at its own
+                    // deadline.
+                    let e = gated(&peer, 14, &[(BUDGET, b"")], || {
+                        read_exact(&[reader.clone(), Value::Int(15), Value::Int(BUDGET_MS)])
+                    })
+                    .unwrap_err();
+                    assert!(
+                        e.starts_with("timeout:") && e.contains("buffered_bytes=14"),
+                        "{e}"
+                    );
+                    // The frame now comes from the buffer and leaves its
+                    // overread for the next one.
+                    let buffered = gated(&peer, 14, &[], || until(&reader)).unwrap();
+                    assert_eq!(buffered.to_string(), frame(b"binary\0\xff\r\n"));
+                    assert_eq!(held(&reader), 4);
                 } else {
                     assert_eq!(first.unwrap().to_string(), frame(b"binary\0\xff\r\n"));
                 }
-                // The overread stays buffered for the next frame.
-                assert_eq!(held(&reader), 4);
+                // Whatever part of `next` arrived with the delimiter, the next
+                // frame holds it exactly once.
                 let next = gated(&peer, 4, &[(Duration::ZERO, b"\r\n")], || until(&reader));
                 assert_eq!(next.unwrap().to_string(), frame(b"next\r\n"));
                 peer.shutdown(Shutdown::Write).unwrap();
@@ -924,7 +937,7 @@ mod tests {
             |reader: &Value| read_exact(&[reader.clone(), Value::Int(3), Value::Int(BUDGET_MS)]);
         // Each byte arrives well within a budget measured from the previous
         // one. Only the call's start decides whether the last is in time.
-        for (last, expires) in [(BUDGET - Duration::from_nanos(1), false), (BUDGET, true)] {
+        for (last, expires) in [(BUDGET, true), (BUDGET - Duration::from_nanos(1), false)] {
             frozen(|| {
                 let (stream, peer) = pair();
                 let reader = reader(&[stream]).unwrap();
