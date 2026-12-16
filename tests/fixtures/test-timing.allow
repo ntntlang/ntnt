@@ -6,11 +6,6 @@ src/migrations/mod.rs::tests::the_outer_deadline_is_the_one_supplied | sleep wor
 src/migrations/postgres_tls.rs::tests::connector | shutdown_timeout 0.1s
 src/std_secrets_tests.rs::configure_capture_stream | set_read_timeout 5s
 src/std_secrets_tests.rs::fetch_and_capture | sleep Duration :: from_millis (10)
-src/std_secrets_tests.rs::http_fetch_manual_does_not_follow_redirects_when_request_contains_secrets | set_read_timeout 1s
-src/std_secrets_tests.rs::http_fetch_manual_does_not_follow_redirects_when_request_contains_secrets | set_read_timeout 2s
-src/std_secrets_tests.rs::http_fetch_manual_does_not_follow_redirects_when_request_contains_secrets | set_write_timeout 1s
-src/std_secrets_tests.rs::http_fetch_manual_does_not_follow_redirects_when_request_contains_secrets | set_write_timeout 2s
-src/std_secrets_tests.rs::http_fetch_manual_does_not_follow_redirects_when_request_contains_secrets | sleep Duration :: from_millis (10)
 src/std_secrets_tests.rs::secret_capture_accepts_delayed_bytes_on_nonblocking_stream | sleep Duration :: from_millis (50)
 src/stdlib/auth.rs::tests::test_flow_deliver_slow | sleep std :: time :: Duration :: from_millis (30)
 src/stdlib/auth.rs::tests::test_magic_link_flow_padding_is_best_effort_and_delivery_can_exceed_it | elapsed assertion started . elapsed () >= std :: time :: Duration :: from_millis (20)
@@ -112,7 +107,6 @@ tests/db_sqlite.rs::sqlite_statement_timeout_discards_session_and_preserves_pref
 tests/host_ca_trust_tests.rs::TlsFixture::new | set_read_timeout 2s
 tests/host_ca_trust_tests.rs::TlsFixture::new | set_write_timeout 2s
 tests/host_ca_trust_tests.rs::TlsFixture::new | sleep Duration :: from_millis (2)
-tests/host_policy_tests.rs::HttpFixture::new | sleep Duration :: from_millis (2)
 tests/host_policy_tests.rs::run_cli | sleep Duration :: from_millis (10)
 tests/http_body_limit_tests.rs::wait_until | sleep std :: time :: Duration :: from_millis (5)
 tests/integer_division_tests.rs::assert_server_survives_integer_division_errors | timeout 3s

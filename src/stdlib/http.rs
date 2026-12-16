@@ -2404,6 +2404,7 @@ pub fn init() -> HashMap<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_peer::{blocking_stream, read_fixture_request, serve_connections};
     use crate::system_fixture::HANG_GUARD;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -2547,15 +2548,6 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-    }
-
-    // Only acceptance is asynchronous. Use the same blocking reader for raw,
-    // redirect and TLS fixtures, including platforms that inherit O_NONBLOCK.
-    fn blocking_stream(stream: TcpStream) -> TcpStream {
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
-        stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
-        stream
     }
 
     fn accept_one(listener: TcpListener) -> TcpStream {
@@ -3349,35 +3341,6 @@ mod tests {
         }
     }
 
-    pub(super) fn read_fixture_request(stream: &mut impl Read) -> String {
-        let mut bytes = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let n = match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            };
-            bytes.extend_from_slice(&buffer[..n]);
-            if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&bytes[..end]);
-                let len = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if bytes.len() >= end + 4 + len {
-                    break;
-                }
-            }
-        }
-        String::from_utf8_lossy(&bytes).to_string()
-    }
-
     #[test]
     fn chain_fixture_reads_delayed_request_on_nonblocking_accepted_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3407,35 +3370,6 @@ mod tests {
             let mut input = partial.as_bytes().chain(Timeout(kind));
             assert_eq!(read_fixture_request(&mut input), partial);
         }
-    }
-
-    pub(super) fn serve_connections(
-        listener: TcpListener,
-        mut done: tokio::sync::oneshot::Receiver<()>,
-        mut serve: impl FnMut(TcpStream),
-    ) {
-        fixture_runtime().block_on(async move {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            loop {
-                let (stream, _) = tokio::select! {
-                    connection = listener.accept() => connection.unwrap(),
-                    _ = &mut done => break,
-                };
-                serve(blocking_stream(stream.into_std().unwrap()));
-            }
-            // Shutdown may be ready before the reactor reports a connection
-            // already in the kernel queue. Check the nonblocking socket itself
-            // before a test can conclude that a redirect target was untouched.
-            let listener = listener.into_std().unwrap();
-            loop {
-                match listener.accept() {
-                    Ok((stream, _)) => serve(blocking_stream(stream)),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => panic!("drain queued HTTP requests: {e}"),
-                }
-            }
-        });
     }
 
     #[test]

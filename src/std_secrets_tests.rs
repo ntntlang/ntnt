@@ -1,10 +1,11 @@
+use crate::http_peer::{read_fixture_request, serve_connections};
 use crate::interpreter::{SecretValue, Value};
 use crate::stdlib::json::{intent_value_to_json, intent_value_to_json_reject};
 use crate::stdlib::secrets;
 use base64::Engine;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -346,84 +347,128 @@ fn http_fetch_exposes_secret_as_form_value() {
     assert!(!request.contains("[REDACTED]"));
 }
 
+/// Records every connection a loopback peer accepts, including one that sent
+/// nothing, and answers each with `response`.
+fn record_contacts(
+    listener: TcpListener,
+    done: tokio::sync::oneshot::Receiver<()>,
+    response: Vec<u8>,
+) -> thread::JoinHandle<Vec<String>> {
+    thread::spawn(move || {
+        let mut requests = Vec::new();
+        serve_connections(listener, done, |mut stream| {
+            requests.push(read_fixture_request(&mut stream));
+            let _ = stream.write_all(&response);
+        });
+        requests
+    })
+}
+
+struct ContactLog {
+    address: SocketAddr,
+    stop: tokio::sync::oneshot::Sender<()>,
+    peer: thread::JoinHandle<Vec<String>>,
+}
+
+impl ContactLog {
+    fn start(response: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind contact log");
+        let address = listener.local_addr().expect("contact log address");
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let peer = record_contacts(listener, done, response);
+        Self {
+            address,
+            stop,
+            peer,
+        }
+    }
+
+    /// Call only after every client has finished. Connections still queued in
+    /// the kernel are included.
+    fn finish(self) -> Vec<String> {
+        let _ = self.stop.send(());
+        self.peer.join().expect("contact log")
+    }
+}
+
+fn response_status(result: Value) -> i64 {
+    let Value::EnumValue {
+        enum_name,
+        variant,
+        values,
+    } = result
+    else {
+        panic!("fetch returned a non-Result value");
+    };
+    assert_eq!(
+        (enum_name.as_str(), variant.as_str()),
+        ("Result", "Ok"),
+        "fetch failed: {values:?}"
+    );
+    let Some(Value::Map(response)) = values.first() else {
+        panic!("fetch returned a non-map response");
+    };
+    let Some(Value::Int(status)) = response.get("status") else {
+        panic!("fetch response omitted its status");
+    };
+    *status
+}
+
+#[test]
+fn contact_log_records_a_bare_connection_queued_before_stop() {
+    // Stop before the peer first polls its listener: only the shutdown drain
+    // can see this connection, and it never sends a byte.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind contact log");
+    let client = TcpStream::connect(listener.local_addr().unwrap()).expect("queue contact");
+    client.shutdown(Shutdown::Write).expect("end contact");
+    let (stop, done) = tokio::sync::oneshot::channel();
+    stop.send(()).expect("stop contact log");
+    let contacts = record_contacts(listener, done, Vec::new())
+        .join()
+        .expect("contact log");
+    assert_eq!(contacts, [String::new()]);
+}
+
 #[test]
 fn http_fetch_manual_does_not_follow_redirects_when_request_contains_secrets() {
-    let target = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
-    let target_addr = target.local_addr().expect("target address");
-    target.set_nonblocking(true).expect("nonblocking target");
-    let target_request = thread::spawn(move || {
-        for _ in 0..100 {
-            match target.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_write_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .expect("target read timeout");
-                    stream.read_to_end(&mut request).ok();
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .ok();
-                    return Some(String::from_utf8_lossy(&request).to_string());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("target accept failed: {error}"),
-            }
-        }
-        None
-    });
-
-    let redirect = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
-    let redirect_addr = redirect.local_addr().expect("redirect address");
-    let redirect_server = thread::spawn(move || {
-        let (mut stream, _) = redirect.accept().expect("accept redirect request");
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0; 1024];
-        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-            let count = stream.read(&mut buffer).unwrap();
-            assert!(count > 0);
-            request.extend_from_slice(&buffer[..count]);
-        }
-        let response = format!(
-            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write redirect");
-    });
+    let target = ContactLog::start(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+    );
+    let redirect = ContactLog::start(
+        format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            target.address
+        )
+        .into_bytes(),
+    );
 
     let mut options = HashMap::from([("redirect".into(), Value::String("manual".into()))]);
     options.insert(
         "url".to_string(),
-        Value::String(format!("http://{redirect_addr}/start")),
+        Value::String(format!("http://{}/start", redirect.address)),
     );
     options.insert(
         "headers".to_string(),
         Value::Map(HashMap::from([("x-api-key".to_string(), test_secret())])),
     );
-    crate::stdlib::http::http_fetch_with_app_env(&options, Some("development"))
+    let result = crate::stdlib::http::http_fetch_with_app_env(&options, Some("development"))
         .expect("fetch redirect response");
 
-    redirect_server.join().expect("redirect server");
-    let forwarded = target_request.join().expect("target thread");
+    // The fetch has returned, so it can no longer contact either peer.
+    let forwarded = target.finish();
+    let sent = redirect.finish();
     assert!(
-        forwarded.is_none(),
+        forwarded.is_empty(),
         "secret-bearing request followed redirect: {forwarded:?}"
     );
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0]
+            .to_lowercase()
+            .contains(&format!("x-api-key: {SECRET_CANARY}")),
+        "{sent:?}"
+    );
+    assert_eq!(response_status(result), 307);
 }
 
 #[test]
