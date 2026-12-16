@@ -70,6 +70,8 @@ mod retention_tests;
 mod stats_tests;
 #[cfg(test)]
 mod structured_tests;
+#[cfg(test)]
+mod timer_tests;
 pub(crate) use retention::TaskStartGuard;
 use retention::*;
 
@@ -3180,6 +3182,8 @@ fn concurrent_after(delay: &Value, handler: &Value) -> Result<Value> {
     };
 
     let (captured, body) = validate_and_capture("after", handler)?;
+    #[cfg(test)]
+    let clock = timer_tests::NEXT.take();
 
     let cancelled = Arc::new(CancelToken::new());
     let task_id = RUNTIME.register_task_kind(Arc::clone(&cancelled), TaskKind::After)?;
@@ -3198,6 +3202,8 @@ fn concurrent_after(delay: &Value, handler: &Value) -> Result<Value> {
             });
 
             // Cancellation-aware delay — instant wakeup via CancelToken::wait_timeout
+            #[cfg(test)]
+            let delay_duration = timer_tests::remaining(clock.as_ref(), delay_duration);
             let cancelled_during_delay = sleep_cancellable(delay_duration);
 
             let result = if cancelled_during_delay {
@@ -3248,6 +3254,8 @@ fn concurrent_schedule(interval: &Value, handler: &Value) -> Result<Value> {
     };
 
     let (captured, body) = validate_and_capture("schedule", handler)?;
+    #[cfg(test)]
+    let clock = timer_tests::NEXT.take();
     let (schedule_id, cancelled, tick_running) = RUNTIME.register_schedule()?;
     let start_guard = ScheduleStartGuard::new(&RUNTIME, schedule_id);
 
@@ -3260,6 +3268,8 @@ fn concurrent_schedule(interval: &Value, handler: &Value) -> Result<Value> {
 
             loop {
                 // Cancellation-aware interval sleep — instant wakeup via CancelToken::wait_timeout
+                #[cfg(test)]
+                let interval_duration = timer_tests::remaining(clock.as_ref(), interval_duration);
                 if sleep_cancellable(interval_duration) {
                     return;
                 }
