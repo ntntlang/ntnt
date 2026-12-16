@@ -105,6 +105,33 @@ fn trickling<T>(gate: mpsc::Sender<()>, f: impl FnOnce() -> T) -> T {
     )
 }
 
+/// Run `attempt` in the background on a test clock that stands still until
+/// `started` is signalled, then reaches [`DEADLINE`] at the next read. No
+/// runner pause before that signal can end the attempt; a read already waiting
+/// reaches the clock once the stand-in sends it a byte that is not an answer.
+fn frozen_until<T: Send + 'static>(
+    started: mpsc::Receiver<()>,
+    attempt: impl FnOnce() -> T + Send + 'static,
+) -> mpsc::Receiver<T> {
+    in_background(move || {
+        let mut moving = false;
+        clock::controlled(
+            move |wait| {
+                if wait != Wait::Read {
+                    return Duration::ZERO;
+                }
+                moving = moving || started.try_recv().is_ok();
+                if moving {
+                    DEADLINE
+                } else {
+                    Duration::ZERO
+                }
+            },
+            attempt,
+        )
+    })
+}
+
 fn ping(connection: &mut Connection) -> redis::RedisResult<String> {
     redis::cmd("PING").query::<String>(connection)
 }
@@ -114,22 +141,35 @@ fn assert_closed_by_client(server: &stand_in::StandIn) {
     assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
 }
 
+/// The deadline covers a TLS handshake the server never answers. The test
+/// clock stands still until the ClientHello has arrived, so no runner pause
+/// before it can end the attempt in the TCP connect instead.
 #[test]
 fn the_connect_deadline_covers_a_stalled_tls_handshake() {
     let server = stand_in::start(vec![Plan::StallHandshake], None);
     let url = format!("rediss://127.0.0.1:{}/0", server.port);
     let roots = loaded(trust(vec![]));
-    let attempt = in_background(move || open_url(&url, DEADLINE, no_lookups(), roots).map(|_| ()));
+    let (start, started) = mpsc::channel();
+    let attempt = frozen_until(started, move || {
+        open_url(&url, DEADLINE, no_lookups(), roots).map(|_| ())
+    });
     // A TLS record (the ClientHello) arrived: TCP is done, TLS is stalled.
-    let event = server.next();
-    assert!(
-        matches!(event, Event::Stalled { first: 0x16, .. }),
-        "{event:?}"
-    );
+    let release = match server.next() {
+        Event::Stalled {
+            first: 0x16,
+            release,
+            ..
+        } => release,
+        event => panic!("{event:?}"),
+    };
+    start.send(()).unwrap();
+    // The first byte of a handshake record header wakes the waiting read.
+    release.send(0x16);
     let error = finished(attempt).unwrap_err();
     assert!(error.contains("did not finish within 1s"), "{error}");
     // The abandoned attempt is closed, not left open.
     assert_closed_by_client(&server);
+    drop(release);
 }
 
 /// The deadline still covers the setup commands once the TLS handshake is done.
@@ -149,25 +189,11 @@ fn the_connect_deadline_covers_setup_commands_after_the_tls_handshake() {
     );
     let url = format!("rediss://127.0.0.1:{}/0", server.port);
     let roots = loaded(trust(vec![ca]));
-    let gate = server.gate();
-    let wake = gate.clone();
-    let (handshaken, setup_arrived) = mpsc::channel::<()>();
-    let attempt = in_background(move || {
-        let mut moving = false;
-        clock::controlled(
-            move |wait| {
-                if wait != Wait::Read {
-                    return Duration::ZERO;
-                }
-                moving = moving || setup_arrived.try_recv().is_ok();
-                if !moving {
-                    return Duration::ZERO;
-                }
-                let _ = gate.send(());
-                DEADLINE
-            },
-            || open_url(&url, DEADLINE, no_lookups(), roots).map(|_| ()),
-        )
+    // The trickle gate writes inside TLS; a raw byte would corrupt the session.
+    let wake = server.gate();
+    let (start, started) = mpsc::channel();
+    let attempt = frozen_until(started, move || {
+        open_url(&url, DEADLINE, no_lookups(), roots).map(|_| ())
     });
     // A setup command arrived inside TLS: the handshake completed.
     let event = server.next();
@@ -175,8 +201,8 @@ fn the_connect_deadline_covers_setup_commands_after_the_tls_handshake() {
         matches!(event, Event::Trickling { connection: 0, ref command } if command == "CLIENT"),
         "{event:?}"
     );
-    handshaken.send(()).unwrap();
-    // One reply byte wakes a read already waiting, so it reaches the clock.
+    start.send(()).unwrap();
+    // One reply byte wakes the waiting read.
     wake.send(()).unwrap();
     let error = finished(attempt).unwrap_err();
     assert!(error.contains("did not finish within 1s"), "{error}");
@@ -196,20 +222,31 @@ fn the_connect_deadline_covers_setup_commands_after_the_tls_handshake() {
     );
 }
 
+/// The same for plaintext setup commands the server never answers: the clock
+/// stands still until the stand-in has the first one.
 #[test]
 fn the_connect_deadline_covers_plaintext_setup_commands() {
     let server = stand_in::start(vec![Plan::StallSetup], None);
     let url = format!("redis://127.0.0.1:{}/0", server.port);
-    let attempt =
-        in_background(move || open_url(&url, DEADLINE, no_lookups(), no_trust()).map(|_| ()));
-    let event = server.next();
-    assert!(
-        matches!(event, Event::Stalled { first: b'*', .. }),
-        "{event:?}"
-    );
+    let (start, started) = mpsc::channel();
+    let attempt = frozen_until(started, move || {
+        open_url(&url, DEADLINE, no_lookups(), no_trust()).map(|_| ())
+    });
+    let release = match server.next() {
+        Event::Stalled {
+            first: b'*',
+            release,
+            ..
+        } => release,
+        event => panic!("{event:?}"),
+    };
+    start.send(()).unwrap();
+    // The first byte of a reply wakes the waiting read.
+    release.send(b'+');
     let error = finished(attempt).unwrap_err();
     assert!(error.contains("did not finish within 1s"), "{error}");
     assert_closed_by_client(&server);
+    drop(release);
 }
 
 /// An address that never answers: a listener with a backlog of 0 whose one

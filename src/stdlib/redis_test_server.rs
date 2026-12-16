@@ -83,6 +83,12 @@ impl Release {
         self.released.store(true, Ordering::SeqCst);
         let _ = self.stream.shutdown(Shutdown::Both);
     }
+
+    /// Send the client one raw byte that does not complete an answer (the
+    /// start of a reply or of a TLS record), waking a read waiting for one.
+    pub(crate) fn send(&self, byte: u8) {
+        let _ = (&self.stream).write_all(&[byte]);
+    }
 }
 
 pub(crate) struct StandIn {

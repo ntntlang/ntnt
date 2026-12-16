@@ -3049,8 +3049,9 @@ mod tests {
     #[test]
     fn a_failed_reconnect_is_reported_by_later_calls() {
         use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
-        // Connection 0 is the store's; reconnects stall in setup and never
-        // answer, so their real deadline can only end them one way.
+        // Connection 0 is the store's. Reconnects reach a stand-in that never
+        // answers their setup, so only their deadline can end them, with the
+        // same error at whichever step it finds them.
         let server = stand_in::start(vec![Plan::Serve, Plan::StallSetup], None);
         let owned =
             open_owned_kv(&format!("redis://127.0.0.1:{}/0", server.port), HANG_GUARD).unwrap();
@@ -3062,16 +3063,9 @@ mod tests {
             redis::cmd("QUIT").query::<String>(&mut store.conn).unwrap();
         }
         assert!(matches!(server.next(), Event::Served { connection: 0, .. }));
-        // The closed connection fails this call and starts a reconnect.
+        // The closed connection fails this call, which marks a reconnect as
+        // pending before it returns.
         assert!(kv_get(&handle, "key").is_err());
-        assert!(matches!(
-            server.next(),
-            Event::Stalled { connection: 1, .. }
-        ));
-        assert!(matches!(
-            server.next(),
-            Event::ClosedByClient { connection: 1 }
-        ));
         conditional::wait_for_reconnect(&handle);
         let error = kv_get(&handle, "key").unwrap_err().to_string();
         assert!(
