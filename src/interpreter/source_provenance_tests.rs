@@ -20,6 +20,126 @@ fn edit(path: &Path, source: &str) {
         .unwrap();
 }
 
+fn route_app() -> (tempfile::TempDir, Interpreter) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::create_dir(root.join("routes")).unwrap();
+    std::fs::write(
+        root.join("lib/data.tnt"),
+        "let ITEMS = [1, 2, 3]\nfn count() { len(ITEMS) }",
+    )
+    .unwrap();
+    let main = root.join("app.tnt");
+    std::fs::write(&main, "fn local() { 1 }\nroutes(\"routes\")").unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(
+            root.join(format!("routes/{name}.tnt")),
+            "fn get(req) { data.count() }",
+        )
+        .unwrap();
+    }
+    let mut interp = Interpreter::new();
+    interp.set_main_source_file(main.to_str().unwrap());
+    execute(&mut interp, &main);
+    interp.server_state.hot_reload = true;
+    (dir, interp)
+}
+
+fn capture(handler: &Value) -> &Rc<RefCell<Environment>> {
+    let Value::Function { closure, .. } = handler else {
+        panic!("not a function")
+    };
+    closure
+}
+
+fn call_page(interp: &mut Interpreter, path: &str) -> i64 {
+    let handler = interp.server_state.find_route("GET", path).unwrap().0;
+    let Value::Int(n) = interp.call_function(handler, vec![Value::Unit]).unwrap() else {
+        panic!("not a count")
+    };
+    n
+}
+
+#[test]
+fn route_namespace_storage_is_shared_but_assignment_stays_local() {
+    let (dir, mut interp) = route_app();
+    let owners: Vec<_> = interp
+        .server_state
+        .routes
+        .iter()
+        .map(|(_, handler, _)| {
+            Environment::resolve_owned(capture(handler), "data")
+                .unwrap()
+                .0
+        })
+        .collect();
+    assert_eq!(owners.len(), 3);
+    assert!(
+        owners.iter().all(|env| Rc::ptr_eq(&owners[0], env)),
+        "one lib namespace per route set"
+    );
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "fn get(req) { data.count = fn() { 19 }; data.count() }",
+    );
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 19);
+    assert_eq!(call_page(&mut interp, "/b"), 3);
+}
+
+#[test]
+fn route_generation_releases_unrooted_scopes_on_every_full_reload() {
+    let (dir, mut interp) = route_app();
+    let main = dir.path().join("app.tnt");
+    for n in 1..=4 {
+        let old_main = Rc::downgrade(&interp.environment);
+        let routes: Vec<_> = interp
+            .server_state
+            .routes
+            .iter()
+            .map(|(_, value, _)| Rc::downgrade(capture(value)))
+            .collect();
+        let key = dir.path().join("lib/data.tnt").canonicalize().unwrap();
+        let module = Rc::downgrade(capture(
+            &interp.loaded_modules[key.to_str().unwrap()]["count"],
+        ));
+        edit(&main, &format!("fn local() {{ {n} }}\nroutes(\"routes\")"));
+        assert!(interp.check_and_reload_main_source());
+        assert!(old_main.upgrade().is_none(), "main scope {n}");
+        assert!(
+            routes.iter().all(|weak| weak.upgrade().is_none()),
+            "route scopes {n}"
+        );
+        assert!(module.upgrade().is_none(), "module scope {n}");
+        assert_eq!(call_page(&mut interp, "/c"), 3);
+    }
+}
+
+#[test]
+fn route_replacement_collects_old_handlers_but_not_escaped_ones() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let escaped = interp.server_state.find_route("GET", "/a").unwrap().0;
+    let old = Rc::downgrade(capture(&escaped));
+    let other = Rc::downgrade(capture(
+        &interp.server_state.find_route("GET", "/b").unwrap().0,
+    ));
+    edit(&dir.path().join("routes/a.tnt"), "fn get(req) { 7 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 7);
+    assert!(matches!(
+        interp.call_function(escaped, vec![Value::Unit]).unwrap(),
+        Value::Int(3)
+    ));
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 11 }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/b"), 11);
+    assert!(other.upgrade().is_none());
+    assert!(old.upgrade().is_none());
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");

@@ -693,6 +693,12 @@ impl Environment {
             self.values.insert(name.to_string(), value);
             true
         } else if let Some(ref parent) = self.parent {
+            // File scopes inherit only the shared route defaults. Rebinding a
+            // namespace (including a field assignment) must stay in this file.
+            if self.origin.is_some() && parent.borrow().values.contains_key(name) {
+                self.define(name.to_owned(), value);
+                return true;
+            }
             parent.borrow_mut().set(name, value)
         } else {
             false
@@ -1472,8 +1478,10 @@ pub struct Interpreter {
     execution_mode: ExecutionMode,
     http_worker_phase: Option<HttpWorkerPhase>,
     block_replay: BlockReplay,
-    /// Lib modules for file-based routing (stored for hot-reload)
-    lib_modules: HashMap<String, HashMap<String, Value>>,
+    /// Route namespace to canonical key in loaded_modules. Keep the export
+    /// snapshot in one lexical parent, never a separate copy in every file.
+    lib_modules: HashMap<String, String>,
+    route_globals: Option<Rc<RefCell<Environment>>>,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
     lib_module_files: HashMap<String, std::time::SystemTime>,
     /// Snapshot of builtin/builtin-type bindings for restoring after hot-reload
@@ -1781,6 +1789,7 @@ impl Interpreter {
             block_replay: BlockReplay::Off,
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
+            route_globals: None,
             lib_module_files: HashMap::new(),
             builtin_bindings: HashMap::new(),
             libs_directories: Vec::new(),
@@ -2657,23 +2666,18 @@ impl Interpreter {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| source_key.clone());
 
-            let exports = if let Some(module) = self.loaded_modules.get(&source_key).cloned() {
-                module
-            } else {
-                let module_exports = self.load_module_exports(&canonical_path).map_err(|e| {
-                    // Annotate error with the filename so users know which lib file failed
+            if !self.loaded_modules.contains_key(&source_key) {
+                let exports = self.load_module_exports(&canonical_path).map_err(|e| {
                     IntentError::runtime_error(format!(
                         "Error loading lib file '{}': {}",
                         display_name, e
                     ))
                 })?;
-                self.loaded_modules
-                    .insert(source_key.clone(), module_exports.clone());
-                module_exports
-            };
-
+                self.loaded_modules.insert(source_key.clone(), exports);
+            }
             let module_name = Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
-            self.lib_modules.insert(module_name, exports.clone());
+            self.lib_modules.insert(module_name, source_key.clone());
+            self.route_globals = None;
 
             // Track file mtime for hot-reload
             if let Ok(metadata) = fs::metadata(&canonical_path) {
@@ -2685,7 +2689,7 @@ impl Interpreter {
 
             // Inject exports into the current environment (flat)
             let mut injected: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (name, value) in &exports {
+            for (name, value) in &self.loaded_modules[&source_key] {
                 if let Some(prev_display) = seen_exports.get(name) {
                     if !is_production_mode() {
                         eprintln!(
@@ -3131,6 +3135,16 @@ impl Interpreter {
         // Clear loaded modules and imported file tracking to force reimport
         self.loaded_modules.clear();
         self.imported_files.clear();
+        self.route_globals = None;
+        self.lib_modules.clear();
+        self.lib_module_files.clear();
+        self.libs_directories.clear();
+        self.libs_flat_directories.clear();
+        self.libs_flat_files.clear();
+        self.lib_injected_names.clear();
+        self.middleware_files.clear();
+        self.routes_dir = None;
+        self.routes_dir_mtimes.clear();
 
         // Reset environment but keep builtins
         self.environment = Environment::shared(Environment::new());
@@ -3148,6 +3162,7 @@ impl Interpreter {
 
         let result = match self.replay_http_setup(&parsed_source) {
             Ok(_) => {
+                drop(previous_ws_endpoints);
                 self.main_source_reload_incomplete = false;
                 // A save during replay must remain visible to the next request.
                 self.main_source_mtime = Some(current_mtime);
@@ -3167,6 +3182,9 @@ impl Interpreter {
         };
 
         self.execution_mode = ExecutionMode::Normal;
+        // Old handlers and caches have released their roots. A normal sweep
+        // budget scales with the old graph and may not run for many reloads.
+        cycles::collect(true);
         result
     }
 
@@ -3254,19 +3272,19 @@ impl Interpreter {
             if !self.is_flat_lib_file(path) {
                 continue;
             }
-            let module_name = self.lib_module_name_for_path(path);
-            if let Some(exports) = self.lib_modules.get(&module_name) {
+            if let Some(exports) = self.loaded_modules.get(file_path) {
                 let names = exports.keys().cloned().collect();
                 old_exports_by_file.insert(file_path.clone(), names);
             }
         }
 
+        self.route_globals = None;
         // Remove deleted files from tracking
         for file_path in &deleted_files {
             let path = std::path::Path::new(file_path);
             let module_name = self.lib_module_name_for_path(path);
             if self.is_flat_lib_file(path) {
-                if let Some(exports) = self.lib_modules.get(&module_name) {
+                if let Some(exports) = self.loaded_modules.get(file_path) {
                     for name in exports.keys() {
                         deleted_export_names.insert(name.clone());
                     }
@@ -3296,9 +3314,8 @@ impl Interpreter {
                             stale_export_names.insert(name.clone());
                         }
                     }
-                    self.lib_modules.insert(module_name, exports.clone());
-                    self.loaded_modules
-                        .insert(file_path.clone(), exports.clone());
+                    self.lib_modules.insert(module_name, file_path.clone());
+                    self.loaded_modules.insert(file_path.clone(), exports);
                     if let Ok(metadata) = std::fs::metadata(path) {
                         if let Ok(mtime) = metadata.modified() {
                             self.lib_module_files.insert(file_path.clone(), mtime);
@@ -3420,6 +3437,7 @@ impl Interpreter {
                     self.server_state = previous_server_state;
                     self.middleware_files = previous_middleware_files;
                     self.lib_modules = previous_lib_modules;
+                    self.route_globals = None;
                     eprintln!("[hot-reload] Error reloading: {}", e);
                 }
             }
@@ -3546,6 +3564,7 @@ impl Interpreter {
                 self.server_state = previous_server_state;
                 self.middleware_files = previous_middleware_files;
                 self.lib_modules = previous_lib_modules;
+                self.route_globals = None;
                 false
             }
         }
@@ -5714,12 +5733,12 @@ impl Interpreter {
         }
 
         // Check if it's already loaded
-        if let Some(module) = self.loaded_modules.get(source).cloned() {
+        if let Some(module) = self.loaded_modules.get(source) {
             #[cfg(test)]
             {
                 self.fast_path_hits.import_exact += 1;
             }
-            return self.bind_imports(items, &module, source, alias, wildcard);
+            return self.bind_imports(items, module, source, alias, wildcard);
         }
 
         // Use the declaration's path for both cache lookup and file loading.
@@ -5731,12 +5750,12 @@ impl Interpreter {
         };
         let file_path = Self::canonicalize_path(&file_path);
         let canonical_source = file_path.to_string_lossy().to_string();
-        if let Some(module) = self.loaded_modules.get(&canonical_source).cloned() {
+        if let Some(module) = self.loaded_modules.get(&canonical_source) {
             #[cfg(test)]
             {
                 self.fast_path_hits.import_canonical += 1;
             }
-            return self.bind_imports(items, &module, &canonical_source, alias, wildcard);
+            return self.bind_imports(items, module, &canonical_source, alias, wildcard);
         }
 
         // Try to load from file
@@ -5750,7 +5769,7 @@ impl Interpreter {
         alias: Option<&str>,
         wildcard: bool,
     ) -> Result<Value> {
-        let module = self.loaded_modules.get(source).cloned().ok_or_else(|| {
+        let module = self.loaded_modules.get(source).ok_or_else(|| {
             let module_names: Vec<String> = self.loaded_modules.keys().cloned().collect();
             let suggestion = crate::error::find_suggestion(source, &module_names);
             let mut msg = format!("Unknown standard library module: {}", source);
@@ -5760,11 +5779,11 @@ impl Interpreter {
             IntentError::runtime_error(msg)
         })?;
 
-        self.bind_imports(items, &module, source, alias, wildcard)
+        self.bind_imports(items, module, source, alias, wildcard)
     }
 
     fn bind_imports(
-        &mut self,
+        &self,
         items: &[ImportItem],
         module: &HashMap<String, Value>,
         source: &str,
@@ -5888,9 +5907,14 @@ impl Interpreter {
 
         // Cache the module
         self.loaded_modules
-            .insert(source_key.clone(), module_exports.clone());
-
-        self.bind_imports(items, &module_exports, &source_key, alias, wildcard)
+            .insert(source_key.clone(), module_exports);
+        self.bind_imports(
+            items,
+            &self.loaded_modules[&source_key],
+            &source_key,
+            alias,
+            wildcard,
+        )
     }
 
     fn resolve_import_path(
@@ -5952,8 +5976,6 @@ impl Interpreter {
             .map(|p| p.join("lib"))
             .unwrap_or_else(|| std::path::PathBuf::from("lib"));
 
-        let mut lib_modules: HashMap<String, HashMap<String, Value>> = self.lib_modules.clone();
-
         if lib_dir.exists() && lib_dir.is_dir() {
             let canonical_dir = Self::canonicalize_path(&lib_dir);
             if !self.libs_directories.iter().any(|d| d == &canonical_dir) {
@@ -5967,19 +5989,13 @@ impl Interpreter {
                     let module_name =
                         Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
 
-                    let exports = if let Some(module) =
-                        self.loaded_modules.get(&source_key).cloned()
-                    {
-                        module
-                    } else if let Ok(module_exports) = self.load_module_exports(&canonical_path) {
-                        self.loaded_modules
-                            .insert(source_key.clone(), module_exports.clone());
-                        module_exports
-                    } else {
-                        continue;
-                    };
-
-                    lib_modules.insert(module_name, exports);
+                    if !self.loaded_modules.contains_key(&source_key) {
+                        let Ok(exports) = self.load_module_exports(&canonical_path) else {
+                            continue;
+                        };
+                        self.loaded_modules.insert(source_key.clone(), exports);
+                    }
+                    self.lib_modules.insert(module_name, source_key.clone());
                     // Track file mtime for hot-reload
                     if let Ok(metadata) = std::fs::metadata(&canonical_path) {
                         if let Ok(mtime) = metadata.modified() {
@@ -5990,8 +6006,7 @@ impl Interpreter {
             }
         }
 
-        // Store lib_modules for hot-reload
-        self.lib_modules = lib_modules.clone();
+        self.route_globals = None;
 
         // Check for middleware/ directory and load middleware in order
         let middleware_dir = base_dir
@@ -6041,7 +6056,7 @@ impl Interpreter {
         }
 
         // Scan routes directory recursively
-        let routes = self.discover_routes(&base_dir, &base_dir, &lib_modules)?;
+        let routes = self.discover_routes(&base_dir, &base_dir)?;
 
         // Register all discovered routes with source info for hot-reload
         for (method, pattern, handler, file, imports, options) in &routes {
@@ -6156,7 +6171,6 @@ impl Interpreter {
         &mut self,
         dir: &std::path::Path,
         base_dir: &std::path::Path,
-        lib_modules: &HashMap<String, HashMap<String, Value>>,
     ) -> Result<Vec<DiscoveredRoute>> {
         use std::fs;
 
@@ -6182,11 +6196,11 @@ impl Interpreter {
 
             if path.is_dir() {
                 // Recurse into subdirectory
-                let sub_routes = self.discover_routes(&path, base_dir, lib_modules)?;
+                let sub_routes = self.discover_routes(&path, base_dir)?;
                 routes.extend(sub_routes);
             } else if path.extension().map(|e| e == "tnt").unwrap_or(false) {
                 // Process .tnt file
-                let file_routes = self.process_route_file(&path, base_dir, lib_modules)?;
+                let file_routes = self.process_route_file(&path, base_dir)?;
                 routes.extend(file_routes);
             }
         }
@@ -6194,14 +6208,28 @@ impl Interpreter {
         Ok(routes)
     }
 
-    /// Globals a route file sees: builtins, types, stdlib modules and the
-    /// prelude. Shared by the first load and a development reload of one file,
-    /// so the two cannot drift apart.
-    fn define_route_globals(&mut self) {
-        self.define_builtins();
-        self.define_builtin_types();
-        self.define_stdlib();
-        self.define_prelude();
+    /// Share a snapshot, not the main environment: file scopes still own their
+    /// declarations and imports, and a library still shadows the prelude.
+    fn route_environment(&mut self, path: &std::path::Path) -> Rc<RefCell<Environment>> {
+        let globals = self.route_globals.get_or_insert_with(|| {
+            let mut env = Environment::new();
+            env.values = self.builtin_bindings.clone();
+            for (name, key) in &self.lib_modules {
+                if let Some(exports) = self.loaded_modules.get(key) {
+                    env.define(
+                        name.clone(),
+                        Value::Struct {
+                            name: format!("lib:{name}"),
+                            fields: exports.clone(),
+                        },
+                    );
+                }
+            }
+            Environment::shared(env)
+        });
+        let mut scope = Environment::module_scope(path);
+        scope.parent = Some(Rc::clone(globals));
+        Environment::shared(scope)
     }
 
     /// Process a single route file and extract HTTP method handlers.
@@ -6211,7 +6239,6 @@ impl Interpreter {
         &mut self,
         file_path: &std::path::Path,
         base_dir: &std::path::Path,
-        lib_modules: &HashMap<String, HashMap<String, Value>>,
     ) -> Result<Vec<DiscoveredRoute>> {
         let mut routes = Vec::new();
 
@@ -6237,25 +6264,8 @@ impl Interpreter {
         let previous_file = self.current_file.clone();
         let previous_imports = std::mem::take(&mut self.imported_files);
 
-        self.environment = Environment::shared(Environment::module_scope(source_file.path()));
+        self.environment = self.route_environment(source_file.path());
         self.current_file = Some(file_path.to_string_lossy().to_string());
-
-        self.define_route_globals();
-
-        // Inject lib modules into the environment
-        for (name, exports) in lib_modules {
-            let mut fields = HashMap::new();
-            for (fn_name, value) in exports {
-                fields.insert(fn_name.clone(), value.clone());
-            }
-            self.environment.borrow_mut().define(
-                name.clone(),
-                Value::Struct {
-                    name: format!("lib:{}", name),
-                    fields,
-                },
-            );
-        }
 
         // Evaluate the module; restore interpreter state on every error path.
         if let Err(e) = self.eval_file_source(&parsed_source) {
@@ -6326,26 +6336,8 @@ impl Interpreter {
         let previous_file = self.current_file.clone();
         let previous_imports = std::mem::take(&mut self.imported_files);
 
-        self.environment = Environment::shared(Environment::module_scope(source_file.path()));
+        self.environment = self.route_environment(source_file.path());
         self.current_file = Some(file_path.to_string());
-
-        // The same globals as the first load, prelude included (#357).
-        self.define_route_globals();
-
-        // Inject lib modules (same as initial route processing)
-        for (name, exports) in &self.lib_modules {
-            let mut fields = HashMap::new();
-            for (fn_name, value) in exports {
-                fields.insert(fn_name.clone(), value.clone());
-            }
-            self.environment.borrow_mut().define(
-                name.clone(),
-                Value::Struct {
-                    name: format!("lib:{}", name),
-                    fields,
-                },
-            );
-        }
 
         // Evaluate the module
         if let Err(e) = self.eval_file_source(&parsed_source) {
@@ -11089,6 +11081,9 @@ impl Interpreter {
         }
         if reloaded {
             routes.replace_from(&self.server_state);
+        }
+        if reloaded || libs_changed {
+            cycles::collect(true);
         }
         // Open WebSockets must not run callbacks against changed code.
         if (reloaded || libs_changed) && self.test_mode.is_none() {
