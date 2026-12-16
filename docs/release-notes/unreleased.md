@@ -44,7 +44,7 @@ Due Work
   Recovery:   1 expired claim awaiting recovery (1 unstarted, 0 will need reconciliation)
 ```
 
-**Due now** counts queued jobs whose time has come, including jobs in a paused queue. **Oldest due** is how long the longest-waiting of them has been eligible. A scheduled job or a retry becomes eligible at its scheduled or backoff time, not when it was created, and a manual retry starts the wait again.
+**Due now** counts queued jobs whose time has come, including jobs in a paused queue. **Oldest due** is how long the longest-waiting of them has been eligible. A scheduled job or a retry becomes eligible at its scheduled or backoff time, not when it was created. A manual retry restarts the wait without shortening any remaining backoff. An immediate job from a producer whose clock runs ahead counts as due with zero wait until the store clock catches up.
 
 **Recovery** counts claims whose lease has expired but which no worker has recovered yet. Recovery will requeue unstarted claims. Executions will become `outcome_unknown` and need reconciliation, so they are counted apart from the existing Unknown line.
 

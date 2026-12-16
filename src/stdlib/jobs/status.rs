@@ -100,7 +100,7 @@ pub(super) fn snapshot(
                 _ => {}
             }
         }
-        match eligibility(&data) {
+        match eligibility(&data, now_ns) {
             Eligibility::NotQueued => {}
             Eligibility::Unknown => due.unclassified += 1,
             Eligibility::At(at) if at <= now_ns => {
@@ -127,11 +127,9 @@ enum Eligibility {
     At(u128),
 }
 
-/// When a queued record may run: the time in its ready key (enqueue, retry
-/// backoff or manual retry, never creation), and not before `scheduled_at`,
-/// which workers also check. The ready statuses are those claims accept;
-/// a queued legacy `failed` record is a pending retry.
-fn eligibility(data: &HashMap<String, Value>) -> Eligibility {
+/// Only an explicit schedule gates work. A writer ahead of the sample
+/// contributes zero wait, not a reason to omit an immediately runnable job.
+fn eligibility(data: &HashMap<String, Value>, now_ns: u128) -> Eligibility {
     match data.get("status") {
         Some(Value::String(status))
             if matches!(
@@ -140,17 +138,24 @@ fn eligibility(data: &HashMap<String, Value>) -> Eligibility {
             ) => {}
         _ => return Eligibility::NotQueued,
     }
-    // jobs:pending:<priority>:<time>:<id>
+    // Numeric ordering keys include old schedules. New schedules carry an
+    // explicit `s` prefix; scheduled_at is still checked by the worker.
     let ready = match data.get("pending_key") {
         Some(Value::String(key)) => key.strip_prefix("jobs:pending:").and_then(|rest| {
             let mut parts = rest.splitn(3, ':');
             let (_priority, time, _id) = (parts.next()?, parts.next()?, parts.next()?);
-            nanos(time)
+            let scheduled = time.strip_prefix('s');
+            nanos(scheduled.unwrap_or(time)).map(|at| (at, scheduled.is_some()))
         }),
         _ => None,
     };
-    let Some(ready) = ready else {
+    let Some((ordered, scheduled)) = ready else {
         return Eligibility::Unknown;
+    };
+    let ready = if scheduled {
+        ordered
+    } else {
+        ordered.min(now_ns)
     };
     match data.get("scheduled_at") {
         None => Eligibility::At(ready),

@@ -5,8 +5,6 @@ use conditional::{wait, wait_now, Snapshot};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
-pub(crate) mod status;
-
 type R<T> = redis::RedisResult<T>;
 const DUE: &str = "jobs:lease_due";
 const DUE_PREFIX: &str = "jobs:lease_due:";
@@ -21,6 +19,8 @@ const CLAIM_WINDOW: usize = 32;
 const MAX_STALE_BATCHES_PER_CLAIM: usize = 32;
 const MAX_RECOVERY: usize = 256;
 static REDIS_TRANSACTION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) mod status;
 
 pub(super) fn is_pending_key(key: &str) -> bool {
     key.starts_with("jobs:pending:") && !key.ends_with(":__type")

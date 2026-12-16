@@ -53,6 +53,41 @@ fn lines(status: &JobStatusSnapshot) -> Vec<String> {
 }
 
 #[test]
+fn pending_order_is_not_a_delay_and_scheduled_keys_are_readable() {
+    let handle = store();
+    queued(&handle, "fast", "pending", NOW + SECOND, None);
+    queued(
+        &handle,
+        "retry",
+        "pending",
+        NOW + SECOND,
+        Some(NOW - SECOND),
+    );
+    for (id, when) in [("ready", NOW - SECOND), ("later", NOW + 1)] {
+        let key = format!("jobs:pending:50:s{when:020}:{id}");
+        record(
+            &handle,
+            id,
+            "scheduled",
+            vec![
+                ("scheduled_at", Value::String(format!("{when:020}"))),
+                ("pending_key", Value::String(key.clone())),
+            ],
+        );
+        kv::kv_set(&handle, &key, &Value::String(id.into()), None).unwrap();
+    }
+    let due = read(&handle, NOW, 8).due;
+    assert_eq!(
+        due,
+        DueWork {
+            due_now: 3,
+            oldest_wait_ns: Some(SECOND),
+            unclassified: 0
+        }
+    );
+}
+
+#[test]
 fn empty_store_has_nothing_due() {
     let status = read(&store(), NOW, 8);
     assert_eq!(
@@ -153,9 +188,16 @@ fn due_work_is_measured_from_eligibility_at_one_sample() {
             "Recovery:   0 expired claims awaiting recovery",
         ]
     );
-    // A sample before every eligibility time: nothing due, and no underflow.
+    // Only the two plain enqueues are due before every explicit schedule.
     let early = read(&handle, 0, 8);
-    assert_eq!(early.due, DueWork::default());
+    assert_eq!(
+        early.due,
+        DueWork {
+            due_now: 2,
+            oldest_wait_ns: Some(0),
+            unclassified: 0
+        }
+    );
 }
 
 #[test]
@@ -368,7 +410,8 @@ fn undecodable_lease_of_a_claimed_job_is_counted_as_unreadable() {
     })
     .unwrap()
     .expect("seeded job was not claimable");
-    queued(&handle, "due", "pending", NOW - SECOND, None);
+    // A pending manual retry still in backoff at the first sample.
+    queued(&handle, "due", "pending", NOW - SECOND, Some(NOW - SECOND));
     // The job record is intact; only its lease no longer decodes.
     let lease = Value::String("not a lease".into());
     kv::kv_set(&handle, "jobs:lease:claimed", &lease, None).unwrap();
