@@ -1503,7 +1503,7 @@ pub struct Interpreter {
     /// Enum type definitions (name -> variants with their field types)
     enums: HashMap<String, Vec<EnumVariant>>,
     /// File-route enum definitions in effect while calling imported helpers.
-    active_route_enums: Vec<Rc<ModuleTypes>>,
+    active_route_enums: HashMap<String, Rc<ModuleTypes>>,
     /// Type aliases (alias -> target type expression)
     type_aliases: HashMap<String, TypeExpr>,
     /// Struct invariants
@@ -1851,7 +1851,7 @@ impl Interpreter {
             contracts: ContractChecker::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
-            active_route_enums: Vec::new(),
+            active_route_enums: HashMap::new(),
             type_aliases: HashMap::new(),
             struct_invariants: HashMap::new(),
             task_interpreter: false,
@@ -2056,10 +2056,10 @@ impl Interpreter {
         if args.len() < arity_min || args.len() > arity_max {
             return None;
         }
-        if self.reloading_handlers && name != "libs" {
-            return Some(Err(IntentError::runtime_error(format!(
-                "{name} cannot reconfigure a running server during a partial reload"
-            ))));
+        if self.reloading_handlers && requires.is_none() {
+            // Lifecycle hooks were already registered at startup. As with
+            // HTTP configuration, replay them as no-ops, not setup errors.
+            return Some(Ok(Value::Unit));
         }
         // Lifecycle actions handle their own mode gate in ordinary execution.
         if self.native_test_entry.is_some()
@@ -3651,6 +3651,7 @@ impl Interpreter {
 
             match self.load_file_based_routes(&dir_path) {
                 Ok(_) => {
+                    self.lib_modules = previous_reload.aliases_by_name;
                     println!("[hot-reload] Middleware and routes reloaded.");
                     return true;
                 }
@@ -3774,6 +3775,7 @@ impl Interpreter {
         // Re-discover routes from the directory
         match self.load_file_based_routes(&dir_path) {
             Ok(count) => {
+                self.lib_modules = previous_reload.aliases_by_name;
                 println!(
                     "[hot-reload] Re-discovered {} routes.",
                     match count {
@@ -10557,7 +10559,7 @@ impl Interpreter {
         let local = self.environment.borrow().enclosing_types();
         let variants = local
             .iter()
-            .chain(self.active_route_enums.iter().rev())
+            .chain(self.active_route_enums.get(enum_name))
             .filter_map(|defs| defs.enums.get(enum_name))
             .find(|variants| variants.iter().any(|v| v.name == variant))
             .or_else(|| self.enums.get(enum_name));
@@ -10699,13 +10701,30 @@ impl Interpreter {
                     )));
                 }
                 self.call_depth += 1;
-                let route_enums = closure
-                    .borrow()
-                    .enclosing_types()
-                    .filter(|defs| !defs.enums.is_empty());
-                let type_depth = self.active_route_enums.len();
-                if let Some(defs) = route_enums {
-                    self.active_route_enums.push(defs);
+                // A helper can construct its own builtin Some while the caller
+                // declares a custom Option. Carry only enum arguments across
+                // the call, not every type in the dynamic caller chain.
+                let previous_types = std::mem::take(&mut self.active_route_enums);
+                for arg in &args {
+                    if let Value::EnumValue {
+                        enum_name, variant, ..
+                    } = arg
+                    {
+                        let local = self.environment.borrow().enclosing_types();
+                        if let Some(defs) =
+                            local
+                                .iter()
+                                .chain(previous_types.get(enum_name))
+                                .find(|defs| {
+                                    defs.enums.get(enum_name).is_some_and(|items| {
+                                        items.iter().any(|item| item.name == *variant)
+                                    })
+                                })
+                        {
+                            self.active_route_enums
+                                .insert(enum_name.clone(), defs.clone());
+                        }
+                    }
                 }
                 let result = if self.native_test_entry.is_some() {
                     let previous_file = self.current_file.clone();
@@ -10734,7 +10753,7 @@ impl Interpreter {
                 } else {
                     self.call_user_function(name, params, body, closure, contract, args)
                 };
-                self.active_route_enums.truncate(type_depth);
+                self.active_route_enums = previous_types;
                 self.call_depth -= 1;
                 result
             }
