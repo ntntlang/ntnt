@@ -301,7 +301,7 @@ Everything's built in. No package manager needed.
 | `ntnt learn <platform>` | Set up AI agent config (claude-code, cursor, codex, copilot) |
 | `ntnt check file.tnt` | Quick syntax check |
 | `ntnt worker file.tnt` | Start background job workers for jobs defined in a file |
-| `ntnt jobs status` | Queue depths, completed/failed/dead counts |
+| `ntnt jobs status` | Queue depths, completed/failed/dead counts, due work, lag and expired claims |
 | `ntnt jobs list` | List jobs by status, queue, or type |
 | `ntnt jobs inspect <id>` | Detailed view of a single job |
 | `ntnt jobs retry <id>` | Re-queue a failed or dead job |

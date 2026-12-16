@@ -32,6 +32,26 @@ Under payload pressure, a publisher could disconnect an SSE subscriber that had 
 
 `enable_auth` now creates or upgrades the SQLite session store in one transaction. Fresh stores need fewer disk flushes before the app can listen. If setup fails, SQLite rolls back the schema changes along with any legacy password-reset token migration. Fix the reported error and restart with the same database.
 
+## Due work in `ntnt jobs status`
+
+`ntnt jobs status` now shows due work after the existing counts:
+
+```text
+Due Work
+========
+  Due now:    3
+  Oldest due: 2m 5s since eligible
+  Recovery:   1 expired claim awaiting recovery (1 unstarted, 0 will need reconciliation)
+```
+
+**Due now** counts queued jobs whose time has come, including jobs in a paused queue. **Oldest due** is how long the longest-waiting of them has been eligible. A scheduled job or a retry becomes eligible at its scheduled or backoff time, not when it was created, and a manual retry starts the wait again.
+
+**Recovery** counts claims whose lease has expired but which no worker has recovered yet. Recovery will requeue unstarted claims. Executions will become `outcome_unknown` and need reconciliation, so they are counted apart from the existing Unknown line.
+
+Every time-dependent number uses one reading of the job store's clock: Redis or Valkey server time, or the local clock for SQLite. Workers compare scheduled times with their own clocks, so on Redis a due count can differ from a worker's view by the clock difference between hosts.
+
+The due counts come from the job records the command already reads, so the store is not scanned again. Lease entries are read in one consistent, bounded read of at most 256 entries. If a job record or lease entry cannot be read, or more entries are due than one read covers, the affected numbers show as `at least N` or `unknown`, and unreadable job records are listed after the total. The command still changes nothing: it never recovers a claim and never prints a payload.
+
 ## Interrupting a process launch
 
 If Ctrl-C arrived just as `std/process` started a child, `ntnt run` could exit before it knew to stop that child. Shutdown now waits for in-flight launches to register or fail before it collects the children to stop. New launches are refused once shutdown begins.
