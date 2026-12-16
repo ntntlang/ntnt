@@ -990,6 +990,28 @@ impl ServerState {
         self.route_index.entry(key).or_default().push(route_idx);
     }
 
+    /// A file can gain or lose methods on reload. Keep its original position:
+    /// route matching is first-registration-wins, including duplicate patterns.
+    pub(crate) fn replace_file_routes(
+        &mut self,
+        range: std::ops::Range<usize>,
+        routes: Vec<(Route, Value, RouteSource)>,
+    ) {
+        self.routes.splice(range, routes);
+        self.route_rates.retain(|(method, pattern), _| {
+            self.routes
+                .iter()
+                .any(|(r, _, _)| &r.method == method && &r.pattern == pattern)
+        });
+        self.route_index.clear();
+        for (index, (route, _, _)) in self.routes.iter().enumerate() {
+            self.route_index
+                .entry((route.method.clone(), route.segments.len()))
+                .or_default()
+                .push(index);
+        }
+    }
+
     pub fn route_count(&self) -> usize {
         self.routes.len()
     }

@@ -689,6 +689,22 @@ impl Environment {
         bindings
     }
 
+    // Resolve the callee before evaluating arguments, just as evaluating the
+    // receiver would, but don't clone unrelated data exported by the module.
+    fn library_method(&self, receiver: &str, method: &str) -> Option<Value> {
+        match self.values.get(receiver) {
+            Some(Value::Struct { name, fields }) if name.starts_with("lib:") => {
+                fields.get(method).cloned()
+            }
+            Some(_) => None,
+            None => self
+                .parent
+                .as_ref()?
+                .borrow()
+                .library_method(receiver, method),
+        }
+    }
+
     fn enclosing_route_enums(&self) -> Option<Rc<HashMap<String, Vec<EnumVariant>>>> {
         if let Some(enums) = &self.route_enums {
             return Some(enums.clone());
@@ -1423,6 +1439,7 @@ struct FastPathHits {
     len_binding: usize,
     import_exact: usize,
     import_canonical: usize,
+    lib_method: usize,
 }
 
 /// A shared lexical parent for files discovered with the same libraries.
@@ -1456,6 +1473,8 @@ pub struct Interpreter {
     structs: HashMap<String, Vec<Field>>,
     /// Enum type definitions (name -> variants with their field types)
     enums: HashMap<String, Vec<EnumVariant>>,
+    /// File-route enum definitions in effect while calling imported helpers.
+    active_route_enums: Option<Rc<HashMap<String, Vec<EnumVariant>>>>,
     /// Type aliases (alias -> target type expression)
     type_aliases: HashMap<String, TypeExpr>,
     /// Struct invariants
@@ -1798,6 +1817,7 @@ impl Interpreter {
             contracts: ContractChecker::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
+            active_route_enums: None,
             type_aliases: HashMap::new(),
             struct_invariants: HashMap::new(),
             task_interpreter: false,
@@ -3451,10 +3471,15 @@ impl Interpreter {
         }
         // Setup and handlers must see the same generation. A rejected file
         // keeps its last good scope; successful siblings no longer pin it.
-        for (files, parent) in refresh {
-            for indices in files {
-                self.reload_route_file(indices, &parent);
-            }
+        // Replace from the end so a changed method count never invalidates
+        // the still-pending ranges in this batch.
+        let mut pending: Vec<_> = refresh
+            .into_iter()
+            .flat_map(|(files, env)| files.into_iter().map(move |indices| (indices, env.clone())))
+            .collect();
+        pending.sort_unstable_by_key(|(file, _)| std::cmp::Reverse(file.start));
+        for (indices, parent) in pending {
+            self.reload_route_file(indices, &parent);
         }
         true
     }
@@ -6473,14 +6498,37 @@ impl Interpreter {
         let Some(file) = source.file_path.clone() else {
             return false;
         };
-        let pattern = route.pattern.clone();
-        // Never stamp an earlier evaluation with a later save's mtime.
+        let template = route.clone();
+        let pattern = template.pattern.clone();
         let read_mtime = std::fs::metadata(&file)
             .and_then(|m| m.modified())
             .ok()
             .or(source.mtime);
-        // Declarations used for exhaustiveness and invariants live outside
-        // the lexical scope. A rejected setup must not change live handlers.
+
+        // Cache hits must refer to the version just evaluated. Keep old exports
+        // for rollback without cloning their collections. Watched libraries are
+        // committed separately as a batch; only invalidate standalone imports.
+        let mut stale = Vec::new();
+        for key in source.imported_files.keys() {
+            if self.lib_module_files.contains_key(key) {
+                continue;
+            }
+            if let Some(stamp) = self.imported_module_mtimes.get(key) {
+                if std::fs::metadata(key)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t > *stamp)
+                {
+                    if let Some(exports) = self.loaded_modules.remove(key) {
+                        stale.push((key.clone(), exports));
+                    }
+                }
+            }
+        }
+        // Declarations and cached exports must commit together. New imports
+        // from a rejected setup must run their declarations again on retry.
+        let imports = self.imported_module_mtimes.clone();
+        let libs = self.lib_module_files.clone();
+        let roots = self.libs_directories.len();
         let types = (
             self.enums.clone(),
             self.structs.clone(),
@@ -6489,34 +6537,8 @@ impl Interpreter {
             self.trait_implementations.clone(),
             self.trait_definitions.clone(),
         );
-        let replacement = self
-            .process_route_file(std::path::Path::new(&file), &pattern, parent)
-            .and_then(|handlers| {
-                // Validate the whole file before updating the first method. A
-                // retry of a missing POST must not keep resetting a healthy GET.
-                let mut next = Vec::new();
-                for index in indices {
-                    let Some((route, _, source)) = self.server_state.routes.get(index) else {
-                        return Err(IntentError::runtime_error("Route removed during reload"));
-                    };
-                    if route.pattern != pattern || source.file_path.as_ref() != Some(&file) {
-                        return Err(IntentError::runtime_error("Route replaced during reload"));
-                    }
-                    let handler =
-                        handlers
-                            .iter()
-                            .find(|h| h.0 == route.method)
-                            .ok_or_else(|| {
-                                IntentError::runtime_error(format!(
-                                    "Handler '{}' not found in {file}",
-                                    route.method
-                                ))
-                            })?;
-                    next.push((index, handler.clone()));
-                }
-                Ok(next)
-            });
-        let handlers = match replacement {
+        let handlers = match self.process_route_file(std::path::Path::new(&file), &pattern, parent)
+        {
             Ok(handlers) => handlers,
             Err(e) => {
                 (
@@ -6527,25 +6549,94 @@ impl Interpreter {
                     self.trait_implementations,
                     self.trait_definitions,
                 ) = types;
+                for key in self
+                    .imported_module_mtimes
+                    .keys()
+                    .chain(self.lib_module_files.keys())
+                {
+                    if !imports.contains_key(key) && !libs.contains_key(key) {
+                        self.loaded_modules.remove(key);
+                    }
+                }
+                self.imported_module_mtimes = imports;
+                self.lib_module_files = libs;
+                self.libs_directories.truncate(roots);
+                for (key, exports) in stale {
+                    self.loaded_modules.insert(key, exports);
+                }
                 eprintln!("[hot-reload] Error reloading {file}: {e}");
                 cycles::collect(true);
                 return false;
             }
         };
-        for (index, (method, _, handler, _, imports, options)) in handlers {
+        for (key, _) in stale {
+            if !self.loaded_modules.contains_key(&key) {
+                self.imported_module_mtimes.remove(&key);
+            }
+        }
+        let Some(registered) = self.server_state.routes.get(indices.clone()) else {
+            return false;
+        };
+        if !registered
+            .iter()
+            .all(|(r, _, s)| r.pattern == pattern && s.file_path.as_ref() == Some(&file))
+        {
+            return false;
+        }
+        let same_methods = registered
+            .iter()
+            .map(|(route, _, _)| &route.method)
+            .eq(handlers.iter().map(|h| &h.0));
+        let mut replacements = Vec::new();
+        for (offset, (method, _, handler, _, imports, options)) in handlers.into_iter().enumerate()
+        {
             let current = self
                 .server_state
                 .route_rates
                 .get(&(method.clone(), pattern.clone()))
                 .copied();
-            if current != options.rate {
+            if !same_methods && !self.server_state.has_route(&method, &pattern) {
+                if let Some(rate) = options.rate {
+                    self.server_state
+                        .set_parsed_route_rate(&method, &pattern, rate);
+                }
+            } else if current != options.rate {
                 eprintln!(
                     "[hot-reload] {method} {pattern}: rate limit change takes effect after restart"
                 );
             }
+            if same_methods {
+                let index = indices.start + offset;
+                self.server_state
+                    .update_route_handler_at(index, handler, imports, read_mtime);
+                self.server_state.routes[index].0.body = options.body;
+            } else {
+                let mut route = template.clone();
+                route.method = method;
+                route.body = options.body;
+                let source = crate::stdlib::http_server::RouteSource {
+                    file_path: Some(file.clone()),
+                    mtime: read_mtime,
+                    imported_files: imports,
+                };
+                replacements.push((route, handler, source));
+            }
+        }
+        if !same_methods {
+            let count = replacements.len();
             self.server_state
-                .update_route_handler_at(index, handler, imports, read_mtime);
-            self.server_state.routes[index].0.body = options.body;
+                .replace_file_routes(indices.clone(), replacements);
+            for group in &mut self.route_globals {
+                for span in &mut group.files {
+                    if span.start == indices.start {
+                        span.end = span.start + count;
+                    } else if span.start >= indices.end {
+                        span.start = span.start - indices.len() + count;
+                        span.end = span.end - indices.len() + count;
+                    }
+                }
+                group.files.retain(|span| !span.is_empty());
+            }
         }
         println!("[hot-reload] Reloaded: {file}");
         true
@@ -8793,6 +8884,20 @@ impl Interpreter {
                 method,
                 arguments,
             } => {
+                if let Expression::Identifier(receiver) = object.as_ref() {
+                    let callee = self.environment.borrow().library_method(receiver, method);
+                    if let Some(callee) = callee {
+                        let args = arguments
+                            .iter()
+                            .map(|arg| self.eval_expression(arg))
+                            .collect::<Result<Vec<_>>>()?;
+                        #[cfg(test)]
+                        {
+                            self.fast_path_hits.lib_method += 1;
+                        }
+                        return self.call_function(callee, args);
+                    }
+                }
                 let obj = self.eval_expression(object)?;
                 let args: Result<Vec<Value>> = arguments
                     .iter()
@@ -10331,6 +10436,7 @@ impl Interpreter {
         let variants = match local
             .as_ref()
             .and_then(|defs| defs.get(enum_name))
+            .or_else(|| self.active_route_enums.as_ref()?.get(enum_name))
             .or_else(|| self.enums.get(enum_name))
         {
             Some(v) => v,
@@ -10471,6 +10577,8 @@ impl Interpreter {
                     )));
                 }
                 self.call_depth += 1;
+                let route_enums = closure.borrow().route_enums.clone();
+                let previous = route_enums.map(|defs| self.active_route_enums.replace(defs));
                 let result = if self.native_test_entry.is_some() {
                     let previous_file = self.current_file.clone();
                     let previous_line = self.current_line;
@@ -10498,6 +10606,9 @@ impl Interpreter {
                 } else {
                     self.call_user_function(name, params, body, closure, contract, args)
                 };
+                if let Some(previous) = previous {
+                    self.active_route_enums = previous;
+                }
                 self.call_depth -= 1;
                 result
             }
