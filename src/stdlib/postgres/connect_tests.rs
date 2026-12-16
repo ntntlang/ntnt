@@ -579,8 +579,32 @@ async fn message(peer: &mut TcpStream) -> (u8, Vec<u8>) {
     (kind, body)
 }
 
+const ROW_DESCRIPTION: &[u8] =
+    b"T\0\0\0\x2e\0\x01transaction_read_only\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0";
+const SHOW_COMPLETE: &[u8] = b"C\0\0\0\x09SHOW\0";
+
+fn read_only_row(value: &str) -> Vec<u8> {
+    let mut row = b"D".to_vec();
+    row.extend((10 + value.len() as u32).to_be_bytes());
+    row.extend(1u16.to_be_bytes());
+    row.extend((value.len() as u32).to_be_bytes());
+    row.extend(value.as_bytes());
+    row
+}
+
+/// Log in and take the target_session_attrs check.
+async fn session_check(attempt: impl std::future::Future, server: &TcpListener) -> TcpStream {
+    tokio::pin!(attempt);
+    let mut peer = during(&mut attempt, accept(server)).await;
+    peer.write_all(AUTH_OK).await.unwrap();
+    peer.write_all(READY).await.unwrap();
+    let check = during(&mut attempt, message(&mut peer)).await;
+    assert_eq!(check, (b'Q', b"SHOW transaction_read_only\0".to_vec()));
+    peer
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_session_check_must_reach_ready_for_query_within_the_budget() {
+async fn the_session_check_is_read_through_ready_for_query_within_the_budget() {
     use super::super::blocking::prepared;
     controlled(async {
         let server = listener().await;
@@ -590,24 +614,53 @@ async fn a_session_check_must_reach_ready_for_query_within_the_budget() {
              target_session_attrs=read-write connect_timeout=3"
         ))
         .unwrap();
+        let reply = |value: &str, tail: &[&[u8]]| {
+            let mut reply = [ROW_DESCRIPTION, &read_only_row(value), SHOW_COMPLETE].concat();
+            reply.extend(tail.concat());
+            reply
+        };
+
+        // A read-only server is refused.
         let attempt = auth.connect();
         tokio::pin!(attempt);
-        let mut peer = during(&mut attempt, accept(&server)).await;
-        peer.write_all(AUTH_OK).await.unwrap();
-        peer.write_all(READY).await.unwrap();
-        let check = during(&mut attempt, message(&mut peer)).await;
-        assert_eq!(check, (b'Q', b"SHOW transaction_read_only\0".to_vec()));
-        // An acceptable row, then nothing: no CommandComplete, no ReadyForQuery.
-        peer.write_all(b"T\0\0\0\x2e\0\x01transaction_read_only\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0")
+        let mut peer = session_check(&mut attempt, &server).await;
+        peer.write_all(&reply("on", &[READY])).await.unwrap();
+        let error = attempt.await.err().unwrap();
+        assert!(error.contains("does not allow writes"), "{error}");
+        closed(&mut peer).await;
+
+        // The whole reply counts, not just its row: an error after an
+        // acceptable row still fails the check.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut peer = session_check(&mut attempt, &server).await;
+        let failure = b"E\0\0\0\x17SERROR\0CXX000\0MXX\0\0";
+        peer.write_all(&reply("off", &[failure, READY]))
             .await
             .unwrap();
-        peer.write_all(b"D\0\0\0\x0d\0\x01\0\0\0\x03off").await.unwrap();
-        let drain = during(&mut attempt, message(&mut peer)).await;
-        assert_eq!(drain, (b'Q', b"\0".to_vec()));
+        let error = attempt.await.err().unwrap();
+        assert!(error.contains("db error"), "{error}");
+        closed(&mut peer).await;
+
+        // A check that ends late in the budget needs no further request.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let peer = session_check(&mut attempt, &server).await;
+        advance(Duration::from_secs(2)).await;
+        let mut peer = peer;
+        peer.write_all(&reply("off", &[READY])).await.unwrap();
+        let (client, _connection) = attempt.await.expect("the check finished in time");
+        assert!(!client.is_closed());
+
+        // A reply that never reaches ReadyForQuery is bounded.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut peer = session_check(&mut attempt, &server).await;
+        peer.write_all(&reply("off", &[])).await.unwrap();
         advance(Duration::from_secs(3)).await;
         let error = attempt
             .now_or_never()
-            .expect("an unfinished session check was published")
+            .expect("the deadline has passed")
             .err()
             .unwrap();
         assert!(error.contains("within 3s"), "{error}");

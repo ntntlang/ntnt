@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 use tokio_postgres::config::{Host, LoadBalanceHosts, TargetSessionAttrs};
-use tokio_postgres::{Config, NoTls};
+use tokio_postgres::{Config, NoTls, SimpleQueryMessage};
 
 pub(super) type Pool = managed::Pool<Manager>;
 pub(super) type Client = managed::Object<Manager>;
@@ -160,7 +160,11 @@ impl Manager {
         port: u16,
         deadline: Instant,
     ) -> Result<Session, String> {
-        let config = single_endpoint(&self.config, host, ip, port);
+        let mut config = single_endpoint(&self.config, host, ip, port);
+        // The driver's own check returns at its row and leaves the rest of the
+        // reply for the session's first query to wait on. Check here instead.
+        let attrs = config.get_target_session_attrs();
+        config.target_session_attrs(TargetSessionAttrs::Any);
         let expired = || {
             format!(
                 "PostgreSQL connection setup did not finish within {:?}; the connection was closed",
@@ -170,8 +174,8 @@ impl Manager {
         if Instant::now() >= deadline {
             return Err(expired());
         }
-        // Keep the driver in charge of socket options, TLS, startup and
-        // target_session_attrs. No connection task exists until it succeeds.
+        // Keep the driver in charge of socket options, TLS and startup. No
+        // connection task exists until it succeeds.
         let connect = async {
             let (client, task) = match &self.tls {
                 Some(tls) => {
@@ -185,15 +189,7 @@ impl Manager {
             }
             .map_err(|error| runtime_tls::connect_error(&error))?;
             let task = Unpublished(Some(task));
-            // tokio-postgres returns from the session check once it has read
-            // the row, before ReadyForQuery. An empty query queued behind it
-            // completes only after the check has.
-            if config.get_target_session_attrs() != TargetSessionAttrs::Any {
-                client
-                    .batch_execute("")
-                    .await
-                    .map_err(|error| runtime_tls::connect_error(&error))?;
-            }
+            check_session(&client, attrs).await?;
             Ok::<_, String>((client, task))
         };
         let (client, task) = timeout_at(deadline, connect)
@@ -206,6 +202,38 @@ impl Manager {
         }
         Ok((client, task.publish()))
     }
+}
+
+/// The target_session_attrs check, read through ReadyForQuery. It accepts what
+/// tokio-postgres accepts: a read-write session refuses `on`, a read-only one
+/// `off`.
+async fn check_session(
+    client: &tokio_postgres::Client,
+    attrs: TargetSessionAttrs,
+) -> Result<(), String> {
+    let (refused, problem) = match attrs {
+        TargetSessionAttrs::ReadWrite => ("on", "does not allow writes"),
+        TargetSessionAttrs::ReadOnly => ("off", "is not read-only"),
+        _ => return Ok(()),
+    };
+    let reply = client
+        .simple_query("SHOW transaction_read_only")
+        .await
+        .map_err(|error| runtime_tls::connect_error(&error))?;
+    let row = reply.iter().find_map(|message| match message {
+        SimpleQueryMessage::Row(row) => Some(row),
+        _ => None,
+    });
+    let read_only = row
+        .ok_or("PostgreSQL session check returned no row")?
+        .try_get(0)
+        .map_err(|error| error.to_string())?;
+    if read_only == Some(refused) {
+        return Err(format!(
+            "PostgreSQL session {problem} (target_session_attrs)"
+        ));
+    }
+    Ok(())
 }
 
 /// The connection task of a session not yet returned: aborting it closes the
