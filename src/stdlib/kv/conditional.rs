@@ -255,7 +255,7 @@ pub(super) fn redis_call_raw<T>(
         return Err(StorageFailure::Connection);
     }
     if store.conn.is_broken() {
-        start_reconnect(handle, &shared, &mut store, timeout);
+        start_reconnect(&shared, &mut store, timeout);
         return Err(StorageFailure::Connection);
     }
     let budget = store.conn.command_timeout();
@@ -263,7 +263,7 @@ pub(super) fn redis_call_raw<T>(
     let result = call(&mut store.conn);
     store.conn.set_command_timeout(budget);
     if store.conn.is_broken() {
-        start_reconnect(handle, &shared, &mut store, timeout);
+        start_reconnect(&shared, &mut store, timeout);
     }
     result.map_err(|error| StorageFailure::from_redis(&error))
 }
@@ -561,17 +561,16 @@ pub(crate) fn check_stalled_reconnect(handle: &Value) {
     use crate::stdlib::redis_test_server::{self, Event, Plan};
     let server = redis_test_server::start(vec![Plan::StallSetup], None);
     let store = get_redis_kv(handle).unwrap();
-    redis::cmd("QUIT")
-        .query::<String>(&mut store.lock().unwrap().conn)
-        .unwrap();
-    let Value::Map(mut fake) = handle.clone() else {
-        panic!()
+    let original = {
+        let mut store = store.lock().unwrap();
+        redis::cmd("QUIT").query::<String>(&mut store.conn).unwrap();
+        // Reconnects go to the stand-in from here on.
+        std::mem::replace(
+            &mut store.url,
+            format!("redis://127.0.0.1:{}/15", server.port),
+        )
     };
-    fake.insert(
-        "_url".into(),
-        Value::String(format!("redis://127.0.0.1:{}/15", server.port)),
-    );
-    let fake = Value::Map(fake);
+    let fake = handle.clone();
     timing::gated_io(|| {
         assert!(read(&fake, "anything").is_err());
         let pending = server.next();
@@ -598,6 +597,7 @@ pub(crate) fn check_stalled_reconnect(handle: &Value) {
         assert!(matches!(server.next(), Event::Released { connection: 0 }));
         wait_for_reconnect(&fake);
     });
+    store.lock().unwrap().url = original;
 }
 
 /// Release only the caller's reservation, never one acquired after its TTL.

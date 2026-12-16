@@ -2020,12 +2020,10 @@ mod tests {
                 }
             }
         });
-        let Value::Map(mut handle) = open_kv(proxy_url.as_str()).unwrap() else {
-            panic!()
-        };
+        let handle = open_kv(proxy_url.as_str()).unwrap();
         // A lost ACK reconnects directly rather than needing another proxy fault.
-        handle.insert("_url".into(), Value::String(url.into()));
-        (Value::Map(handle), thread)
+        get_redis_kv(&handle).unwrap().lock().unwrap().url = url.into();
+        (handle, thread)
     }
     fn redis_fixture() -> (String, Value) {
         // These disposable-DB contracts run serially, as configured in CI.
