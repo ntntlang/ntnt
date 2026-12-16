@@ -1873,6 +1873,10 @@ impl Interpreter {
             });
             let mut server = Self::new();
             server.set_main_source_file(&source.file().path().to_string_lossy());
+            #[cfg(test)]
+            if crate::session_journey_tests::in_child() {
+                server.set_request_timeout(crate::system_fixture::HANG_GUARD.as_secs());
+            }
             server.test_mode = Some((port, TestShutdown::Client(stop)));
             server.report_test_server_address(bound);
             let result = server.eval_source(source);

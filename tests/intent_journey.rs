@@ -31,24 +31,6 @@ fn report(output: Output, pass: bool) -> Value {
     data
 }
 
-#[test]
-fn example_checks_one_named_journey_and_reads_the_write_back() {
-    let suite = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/session_journey/server.intent");
-    let data = report(
-        invoke(&suite, &["--case", "Send a message", "--json"]),
-        true,
-    );
-    assert_eq!(data["summary"]["total_scenarios"], 1);
-    assert!(data["total_assertions"].as_u64().unwrap() >= 13);
-    let steps = data["features"][0]["scenarios"][0]["journey"]["steps"]
-        .as_array()
-        .unwrap();
-    assert_eq!(steps.len(), 8);
-    assert!(steps.iter().all(|s| s["outcome"] == "pass"));
-}
-const APP: &str = include_str!("../examples/session_journey/server.tnt");
-const SUITE: &str = include_str!("../examples/session_journey/server.intent");
 const ONE: &str = "Feature: Fixture\n  Journey: Ready\n    GET /\n      → status 200\n";
 
 fn fixture(app: &str, suite: &str, args: &[&str]) -> Output {
@@ -60,54 +42,6 @@ fn fixture(app: &str, suite: &str, args: &[&str]) -> Output {
 }
 fn journey(data: &Value) -> &Value {
     &data["features"][0]["scenarios"][0]["journey"]
-}
-
-#[test]
-fn a_success_response_without_the_insert_fails_at_readback() {
-    let broken = APP
-        .lines()
-        .filter(|line| !line.contains("INSERT INTO messages"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let data = report(
-        fixture(&broken, SUITE, &["--case", "Send a message", "--json"]),
-        false,
-    );
-    let steps = &journey(&data)["steps"];
-    assert_eq!(steps[4]["status"], 200, "{data}");
-    assert_eq!(steps[4]["outcome"], "pass");
-    assert_eq!(steps[5]["status"], 404);
-    assert_eq!(steps[5]["failure"], "assertion");
-    assert_eq!(steps[6]["outcome"], "blocked");
-    assert_eq!(steps[7]["outcome"], "blocked");
-    let output = fixture(&broken, SUITE, &["--case", "Send a message", "-vv"]);
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        !output.status.success()
-            && text.contains("Step 6")
-            && text.contains("HTTP 404")
-            && text.contains("Blocked")
-            && !text.contains("only-for-this-fixture"),
-        "{text}"
-    );
-}
-
-#[test]
-fn failed_capture_and_bad_csrf_stop_the_journey() {
-    let missing = SUITE.replace("form compose _csrf", "form compose missing");
-    let bad = SUITE.replace("field _csrf = $csrf", "field _csrf = \"PRIVATE_bad\"");
-    for (suite, ix, why) in [(missing, 2usize, "capture"), (bad, 4, "assertion")] {
-        let data = report(
-            fixture(APP, &suite, &["--case", "Send a message", "--json"]),
-            false,
-        );
-        let steps = &journey(&data)["steps"];
-        assert_eq!(steps[ix]["failure"], why, "{data}");
-        if ix == 4 {
-            assert_eq!(steps[ix]["status"], 403);
-        }
-        assert_eq!(steps[ix + 1]["outcome"], "blocked");
-    }
 }
 
 #[test]
@@ -301,14 +235,27 @@ fn journey_example_is_discoverable_and_lints() {
 #[test]
 fn shutdown_and_markdown_cannot_mask_a_failure() {
     let app = r#"import { text } from "std/http/server"
-get("/",fn(req){return text("ok")})
+get("/",fn(req){return text("only-for-this-fixture")})
 listen(0)"#;
     let failing = app.replace("listen(0)", "on_shutdown(fn(){assert(false)})\nlisten(0)");
     let data = report(fixture(&failing, ONE, &["--json"]), false);
     assert_eq!(data["passed_assertions"], 1);
     assert_eq!(journey(&data)["failure"], "teardown");
+    // Keep the verbose CLI failure and redaction check on this simple server.
+    // Login, write and readback run in the isolated session journey tests.
+    let verbose =
+        format!("{ONE}## Check logout\n GET /missing\n → status 200\n GET /\n → status 200\n");
+    let output = fixture(app, &verbose, &["--case", "Ready", "-vv"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !output.status.success()
+            && text.contains("Step 2")
+            && text.contains("HTTP 404")
+            && text.contains("Blocked")
+            && !text.contains("only-for-this-fixture"),
+        "{text}"
+    );
     for heading in [
-        "## Check logout",
         "## Glossary checks",
         "## Glossary [Technical Bindings]",
         "## Glossary [Technical Bindings]\n### Check logout:",
@@ -332,9 +279,13 @@ listen(0)
     let plan = format!(
         r#"{ONE}      → header "Set-Cookie" contains "login_csrf="
       → header "set-cookie" contains "login_flow="
+  Journey: Must not run
+    GET /missing
+      → status 200
 "#
     );
-    let data = report(fixture(app, &plan, &["--json"]), true);
+    let data = report(fixture(app, &plan, &["--case", "Ready", "--json"]), true);
+    assert_eq!(data["summary"]["total_scenarios"], 1);
     assert_eq!(data["passed_assertions"], 3);
 }
 

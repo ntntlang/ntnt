@@ -17,6 +17,8 @@ pub mod migrations;
 pub mod native_test;
 pub mod parser;
 mod secret;
+#[cfg(test)]
+mod session_journey_tests;
 pub mod source;
 #[cfg(test)]
 mod std_secrets_tests;
