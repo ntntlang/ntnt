@@ -1,3 +1,8 @@
+#[allow(dead_code)]
+#[path = "support/process_gate.rs"]
+mod process_gate;
+#[path = "support/sqlite_busy_gate.rs"]
+mod sqlite_busy_gate;
 #[path = "support/sqlite_fixture.rs"]
 mod sqlite_fixture;
 use serde_json::Value;
@@ -1012,12 +1017,20 @@ fn sqlite_hot_journal_inspection_is_readonly_and_names_the_recovery_action() {
 }
 
 fn existing_adoption_fixture(check: &str) -> (Fixture, Value) {
+    adoption_fixture(check, None)
+}
+/// [`existing_adoption_fixture`] with the target in `journal_mode`, if given,
+/// before the plan binds it.
+fn adoption_fixture(check: &str, journal_mode: Option<&str>) -> (Fixture, Value) {
     use std::io::Write;
     let f = Fixture::new();
     f.sql(
         "0001_baseline.sql",
         "CREATE TABLE t(id INTEGER PRIMARY KEY,value TEXT);",
     );
+    if let Some(mode) = journal_mode {
+        set_journal_mode(&f.target(), mode);
+    }
     f.target().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY,value TEXT); INSERT INTO t VALUES(17,'retained')").unwrap();
     writeln!(
         std::fs::OpenOptions::new()
@@ -1094,30 +1107,138 @@ fn sqlite_checkpoint_replay_of_a_transiently_uncovered_prefix() {
     refused_at(&f.command("plan", &[]), "0040_other.sql");
 }
 
+/// Selects the role of a re-executed competing adopter.
+const ADOPTER: &str = "NTNT_TEST_SQLITE_ADOPTER";
+/// The directory with the adopters' lock files, markers and reports.
+const ADOPTER_GATE: &str = "NTNT_TEST_SQLITE_ADOPTER_GATE";
+/// Lock files of the adopter handshake. The parent creates them all.
+/// `start`: the parent holds it until the holder is inside COMMIT.
+/// `busy`: the contender holds it until its first busy-handler wait.
+/// `committed`: the holder holds it until its checkpoint COMMIT has finished.
+/// `<role>.live`: each child holds its own until it exits.
+const ADOPTER_LOCKS: [&str; 5] = [
+    "start",
+    "busy",
+    "committed",
+    "holder.live",
+    "contender.live",
+];
+
+/// Block until this handle holds the lock. A signal does not end the wait.
+fn lock_file(path: &std::path::Path, shared: bool) -> std::fs::File {
+    let file = std::fs::File::open(path).unwrap();
+    loop {
+        match if shared {
+            file.lock_shared()
+        } else {
+            file.lock()
+        } {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => break result.unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+        }
+    }
+    file
+}
+
+/// Two adopters of one plan meet at the checkpoint: the holder stops inside
+/// native COMMIT with its checkpoint written, and the contender must wait for
+/// the writer at its own BEGIN IMMEDIATE, then find that checkpoint committed.
+/// Both run the CLI's `migrations::run` in a re-executed test process. The
+/// contender's busy wait releases the holder, and the holder's finished COMMIT
+/// releases the contender, so no step of the parent falls inside the
+/// contender's BEGIN.
 #[test]
 fn sqlite_competing_adopters_record_one_checkpoint() {
     use sqlite_fixture::Running;
-    let (f, plan) = existing_adoption_fixture("SELECT count(*)=1 FROM main.t");
-    let digest = plan["plan_digest"].as_str().unwrap();
-    let a = Running::spawn(&f, "adopt.json", digest);
-    let b = Running::spawn(&f, "adopt.json", digest);
-    let a = a.result();
-    let b = b.result();
-    assert_eq!(a["outcome"], "pass", "{a}");
-    assert_eq!(b["outcome"], "pass", "{b}");
-    let mut states = vec![
-        a["progress"][0]["state"].as_str().unwrap(),
-        b["progress"][0]["state"].as_str().unwrap(),
-    ];
-    states.sort();
-    assert_eq!(states, vec!["already_adopted", "committed"]);
+    if let Some(role) = std::env::var_os(ADOPTER) {
+        run_competing_adopter(role.to_str().unwrap());
+        return;
+    }
+    // WAL, as std/db/sqlite connect() leaves application databases: inside
+    // COMMIT the holder keeps only the WAL write lock, so the contender opens
+    // and reads the target and first meets that lock at BEGIN IMMEDIATE.
+    let (f, plan) = adoption_fixture("SELECT count(*)=1 FROM main.t", Some("wal"));
+    // This plan sets no statement limit, so the held COMMIT has no deadline.
     assert_eq!(
-        f.target()
-            .query_row("SELECT count(*) FROM _ntnt_schema_migrations_v2", [], |r| r
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
+        plan["plan"]["execution"]["limits"],
+        serde_json::json!({"runtime":"operator-v1","statement_seconds":null}),
+        "{plan}"
     );
+    let digest = plan["plan_digest"].as_str().unwrap();
+    let gate = f.root.path().join("gate");
+    std::fs::create_dir(&gate).unwrap();
+    for name in ADOPTER_LOCKS {
+        std::fs::File::create_new(gate.join(name)).unwrap();
+    }
+    let start = lock_file(&gate.join("start"), false);
+    let spawn = |role: &str| {
+        Running::spawn_test(
+            &f,
+            "sqlite_competing_adopters_record_one_checkpoint",
+            &[
+                (ADOPTER, role.as_ref()),
+                (ADOPTER_GATE, gate.as_os_str()),
+                ("DB_APPROVAL", digest.as_ref()),
+            ],
+        )
+    };
+    let checkpoints = || {
+        let target = f.target();
+        let ledger: i64 = target
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name='_ntnt_schema_migrations_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if ledger == 0 {
+            return 0;
+        }
+        target
+            .query_row("SELECT count(*) FROM _ntnt_schema_migrations_v2", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+
+    // The contender takes `busy` first and waits for `start`, so the holder
+    // cannot pass its COMMIT before the contender has met its lock.
+    let mut contender = spawn("contender");
+    contender.until(|| gate.join("contender-ready").is_file());
+    let mut holder = spawn("holder");
+    holder.until(|| gate.join("holder-in-commit").is_file());
+    // The checkpoint is written but not committed: no other reader sees it.
+    assert_eq!(checkpoints(), 0);
+    start.unlock().unwrap();
+    // A child's saved report, once its exit has released its live lock.
+    let report = |running: Running, role: &str| {
+        process_gate::wait_exit(&std::fs::File::open(gate.join(format!("{role}.live"))).unwrap());
+        let out = running.output();
+        assert!(
+            out.status.success(),
+            "{role}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let path = gate.join(format!("{role}.json"));
+        let report: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(report["outcome"], "pass", "{role}: {report}");
+        report
+    };
+    let waited = report(contender, "contender");
+    let held = report(holder, "holder");
+    // The contender's busy handler waited once, in BEGIN IMMEDIATE, the
+    // statement it had started last, and its next attempt took the free lock.
+    assert_eq!(
+        std::fs::read_to_string(gate.join("contender-busy-1")).unwrap(),
+        "BEGIN IMMEDIATE"
+    );
+    assert!(!gate.join("contender-busy-2").exists());
+    assert_eq!(held["progress"][0]["state"], "committed", "{held}");
+    assert_eq!(
+        waited["progress"][0]["state"], "already_adopted",
+        "{waited}"
+    );
+    assert_eq!(checkpoints(), 1);
     assert_eq!(
         f.target()
             .query_row("SELECT value FROM t WHERE id=17", [], |r| r
@@ -1125,6 +1246,175 @@ fn sqlite_competing_adopters_record_one_checkpoint() {
             .unwrap(),
         "retained"
     );
+}
+
+/// One competing adopter: `migrate` with the fixture's plan, as the CLI runs it.
+/// The holder stops in its checkpoint COMMIT until the contender's busy wait;
+/// every busy-handler wait of the contender records the statement it is in and
+/// waits until the holder's COMMIT has finished.
+fn run_competing_adopter(role: &str) {
+    use ntnt::migrations::{DbArgs, DbCommand, ExecuteArgs, Selection};
+    use rusqlite::auto_extension::register_auto_extension;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let gate = std::path::PathBuf::from(std::env::var_os(ADOPTER_GATE).unwrap());
+    // The OS releases this lock when the process exits.
+    std::mem::forget(lock_file(&gate.join(format!("{role}.live")), false));
+    match role {
+        "holder" => {
+            *HOLDER_COMMITTED.lock().unwrap() = Some(lock_file(&gate.join("committed"), false));
+            // SAFETY: registered once, before this process opens a connection.
+            unsafe { register_auto_extension(hold_checkpoint_commit).unwrap() };
+        }
+        "contender" => {
+            let busy = std::sync::Mutex::new(Some(lock_file(&gate.join("busy"), false)));
+            // SAFETY: as above.
+            unsafe { register_auto_extension(trace_target_statements).unwrap() };
+            let waits = AtomicUsize::new(0);
+            let markers = gate.clone();
+            sqlite_busy_gate::install(move || {
+                let wait = waits.fetch_add(1, Ordering::SeqCst) + 1;
+                let statement = TARGET_STATEMENTS.lock().unwrap().last().cloned();
+                let marker = markers.join(format!("contender-busy-{wait}"));
+                let partial = marker.with_extension("partial");
+                std::fs::write(&partial, statement.unwrap_or_default()).unwrap();
+                std::fs::rename(&partial, &marker).unwrap();
+                // Let the holder finish its COMMIT, then wait until it has.
+                if let Some(busy) = busy.lock().unwrap().take() {
+                    busy.unlock().unwrap();
+                }
+                drop(lock_file(&markers.join("committed"), true));
+            });
+            std::fs::File::create_new(gate.join("contender-ready")).unwrap();
+            drop(lock_file(&gate.join("start"), true));
+        }
+        _ => panic!("unknown adopter role {role}"),
+    }
+    let result = ntnt::migrations::run(DbArgs {
+        command: DbCommand::Migrate {
+            options: ExecuteArgs {
+                selection: Selection {
+                    manifest: "ntnt.toml".into(),
+                    database: None,
+                    target: "test".into(),
+                    json: false,
+                    out: Some(gate.join(format!("{role}.json"))),
+                    object: None,
+                },
+                against: None,
+                adopt_through: None,
+            },
+            plan: "adopt.json".into(),
+        },
+    });
+    if let Err(error) = result {
+        panic!("{role} migrate: {error}");
+    }
+}
+
+/// The holder's `committed` lock, released once its checkpoint COMMIT is done.
+static HOLDER_COMMITTED: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// Whether an auto-extension is initializing the fixture's target connection.
+fn is_target(conn: &rusqlite::Connection) -> bool {
+    let target = std::fs::canonicalize(std::env::var_os("DB_TARGET").unwrap()).unwrap();
+    conn.path()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        == Some(target)
+}
+
+/// The SQL of each statement the contender's target connection starts.
+static TARGET_STATEMENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "C" fn trace_target_statements(
+    db: *mut rusqlite::ffi::sqlite3,
+    error: *mut *mut std::ffi::c_char,
+    _: *const rusqlite::ffi::sqlite3_api_routines,
+) -> std::ffi::c_int {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    // SAFETY: SQLite owns this handle. The callback only installs a trace
+    // callback; it never closes the handle, opens another connection or
+    // changes the extension registry.
+    unsafe {
+        rusqlite::auto_extension::init_auto_extension(db, error, |mut conn| {
+            if !is_target(&conn) {
+                return Ok(());
+            }
+            // This callback runs inside the contender's private current-thread
+            // runtime, before BEGIN's discard timer is armed. The SQLite worker
+            // is a spawn_blocking task, so Tokio cannot auto-advance through
+            // the busy gate. The parent's exit watchdog stays on real time.
+            static PAUSE: std::sync::Once = std::sync::Once::new();
+            PAUSE.call_once(tokio::time::pause);
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        TARGET_STATEMENTS.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+        })
+    }
+}
+
+/// Stop the holder inside native COMMIT once its transaction has inserted a
+/// ledger row: the checkpoint is written, not committed, and in WAL mode only
+/// the write lock is held. The COMMIT goes on when the contender releases
+/// `busy`, and `committed` is released when the COMMIT statement has finished.
+unsafe extern "C" fn hold_checkpoint_commit(
+    db: *mut rusqlite::ffi::sqlite3,
+    error: *mut *mut std::ffi::c_char,
+    _: *const rusqlite::ffi::sqlite3_api_routines,
+) -> std::ffi::c_int {
+    use rusqlite::hooks::Action;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    // SAFETY: SQLite owns this handle. The callback only installs hooks; it
+    // never closes the handle, opens another connection or changes the
+    // extension registry.
+    unsafe {
+        rusqlite::auto_extension::init_auto_extension(db, error, |mut conn| {
+            if !is_target(&conn) {
+                return Ok(());
+            }
+            let gate = std::path::PathBuf::from(std::env::var_os(ADOPTER_GATE).unwrap());
+            let checkpoint = Arc::new(AtomicBool::new(false));
+            let (inserted, committing) = (Arc::clone(&checkpoint), Arc::clone(&checkpoint));
+            conn.update_hook(Some(
+                move |action: Action, db: &str, table: &str, _: i64| {
+                    if action == Action::SQLITE_INSERT
+                        && db == "main"
+                        && table == "_ntnt_schema_migrations_v2"
+                    {
+                        inserted.store(true, Ordering::Relaxed);
+                    }
+                },
+            ))?;
+            conn.commit_hook(Some(move || {
+                if !committing.load(Ordering::Relaxed) {
+                    return false;
+                }
+                std::fs::File::create_new(gate.join("holder-in-commit")).unwrap();
+                drop(lock_file(&gate.join("busy"), true));
+                false
+            }))?;
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Profile(stmt, _) = event {
+                        if checkpoint.load(Ordering::Relaxed) && stmt.sql().trim() == "COMMIT" {
+                            if let Some(committed) = HOLDER_COMMITTED.lock().unwrap().take() {
+                                committed.unlock().unwrap();
+                            }
+                        }
+                    }
+                }),
+            )
+        })
+    }
 }
 #[test]
 fn sqlite_adoption_busy_commit_reconciles_without_inventing_execution() {

@@ -402,6 +402,8 @@ impl SQLiteKV {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         let timeout = u64::try_from(timeout).unwrap_or(0);
         self.conn.busy_timeout(Duration::ZERO)?;
+        #[cfg(test)]
+        tests::observe_delete(&self.conn);
         let deleted = self.conn.execute(
             "DELETE FROM _kv WHERE key IN (
                 SELECT key FROM _kv WHERE expires_at <= ?
@@ -2921,29 +2923,76 @@ mod tests {
         }
     }
 
+    tokio::task_local! {
+        static DELETE_TIMEOUT: std::cell::Cell<Option<i64>>;
+    }
+
+    fn busy_timeout(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    // The setting SQLite applies if the DELETE finds the database locked: no
+    // wait at all, or its busy handler. Sampled just before the DELETE runs.
+    pub(super) fn observe_delete(conn: &Connection) {
+        let _ = DELETE_TIMEOUT.try_with(|sample| sample.set(Some(busy_timeout(conn))));
+    }
+
+    /// One cleanup pass, with the busy timeout it ran the DELETE under.
+    fn cleanup_at_delete(kv: &SQLiteKV, now: i64) -> (rusqlite::Result<usize>, Option<i64>) {
+        DELETE_TIMEOUT.sync_scope(std::cell::Cell::new(None), || {
+            let result = kv.delete_expired(now);
+            (result, DELETE_TIMEOUT.with(|sample| sample.get()))
+        })
+    }
+
     #[test]
     fn test_sqlite_kv_ttl_cleanup_skips_database_lock_and_restores_timeout() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("locked.db");
-        let kv = SQLiteKV::new(path.to_str().unwrap()).unwrap();
+        let mut kv = SQLiteKV::new(path.to_str().unwrap()).unwrap();
+        // Writes and cleanup share one fixed clock, so expiry is not a race
+        // with the wall clock.
+        const NOW: i64 = 1_000;
+        kv.clock.fixed = Some(NOW);
         kv.set("expired", &Value::Int(1), Some(-1)).unwrap();
-        kv.conn.busy_timeout(Duration::from_secs(2)).unwrap();
+        kv.set("live", &Value::Int(2), Some(3600)).unwrap();
+        // A distinctive caller setting that cleanup must restore. A correct
+        // cleanup never waits for it.
+        let prior = 1_987;
+        kv.conn.pragma_update(None, "busy_timeout", prior).unwrap();
         let blocker = Connection::open(&path).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let start = std::time::Instant::now();
-        let error = kv.delete_expired(now_unix()).unwrap_err();
+
+        // Under the writer lock the DELETE runs with no busy handler, so it
+        // fails with SQLITE_BUSY instead of waiting, and the caller's setting
+        // comes back afterwards.
+        let (result, at_delete) = cleanup_at_delete(&kv, NOW);
         assert_eq!(
-            error.sqlite_error_code(),
+            at_delete,
+            Some(0),
+            "busy timeout when the DELETE met the lock"
+        );
+        assert_eq!(
+            result.unwrap_err().sqlite_error_code(),
             Some(rusqlite::ErrorCode::DatabaseBusy)
         );
-        assert!(start.elapsed() < Duration::from_secs(1));
-        let timeout: i64 = kv
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(timeout, 2000);
+        assert_eq!(busy_timeout(&kv.conn), prior);
+
         blocker.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(kv.delete_expired(now_unix()).unwrap(), 1);
+        let (result, at_delete) = cleanup_at_delete(&kv, NOW);
+        assert_eq!(at_delete, Some(0));
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(busy_timeout(&kv.conn), prior);
+        // An independent connection sees the expired row gone and the live one kept.
+        let keys = blocker
+            .prepare("SELECT key FROM _kv ORDER BY key")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(keys, ["live"]);
     }
 
     #[test]

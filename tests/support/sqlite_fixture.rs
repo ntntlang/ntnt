@@ -118,6 +118,18 @@ impl Running {
                 .stdin(std::process::Stdio::piped()),
         )
     }
+    /// This test binary re-executed to run only `test`, with `env` and the
+    /// fixture's configuration.
+    pub fn spawn_test(f: &Fixture, test: &str, env: &[(&str, &std::ffi::OsStr)]) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        f.configure(&mut child);
+        Self::start(
+            child
+                .args(["--exact", test, "--nocapture"])
+                .envs(env.iter().copied())
+                .stdin(std::process::Stdio::null()),
+        )
+    }
     fn start(command: &mut Command) -> Self {
         Self(Some(
             command
@@ -152,6 +164,10 @@ impl Running {
         let mut child = self.0.take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+    /// Reap a child already seen to exit and collect what it printed.
+    pub fn output(mut self) -> std::process::Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
     }
     pub fn result(mut self) -> Value {
         let out = self.0.take().unwrap().wait_with_output().unwrap();
