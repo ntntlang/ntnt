@@ -3260,77 +3260,69 @@ impl Interpreter {
             summary
         );
 
-        let mut deleted_export_names: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut stale_export_names: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut old_exports_by_file: HashMap<String, std::collections::HashSet<String>> =
-            HashMap::new();
-
-        for file_path in &changed_files {
-            let path = std::path::Path::new(file_path);
-            if !self.is_flat_lib_file(path) {
-                continue;
-            }
-            if let Some(exports) = self.loaded_modules.get(file_path) {
-                let names = exports.keys().cloned().collect();
-                old_exports_by_file.insert(file_path.clone(), names);
-            }
-        }
-
-        self.route_globals = None;
-        // Remove deleted files from tracking
-        for file_path in &deleted_files {
-            let path = std::path::Path::new(file_path);
-            let module_name = self.lib_module_name_for_path(path);
-            if self.is_flat_lib_file(path) {
-                if let Some(exports) = self.loaded_modules.get(file_path) {
-                    for name in exports.keys() {
-                        deleted_export_names.insert(name.clone());
-                    }
-                }
-            }
-            self.lib_module_files.remove(file_path);
-            self.loaded_modules.remove(file_path);
-            self.lib_modules.remove(&module_name);
-            self.libs_flat_files.remove(file_path);
-        }
-
-        // Reload new and changed files
-        let mut reload_files = Vec::new();
-        reload_files.extend(new_files);
-        reload_files.extend(changed_files);
-
-        for file_path in reload_files {
-            let path = std::path::Path::new(&file_path);
-            let module_name = self.lib_module_name_for_path(path);
-
+        // Later files can import earlier ones. Stage their cache entries in
+        // order, but don't publish namespaces or advance mtimes until all load.
+        let removed: Vec<_> = deleted_files
+            .iter()
+            .filter_map(|file| self.loaded_modules.remove_entry(file))
+            .collect();
+        let mut replacements = Vec::new();
+        for file in new_files.into_iter().chain(changed_files) {
+            let path = std::path::Path::new(&file);
+            let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             match self.load_module_exports(path) {
                 Ok(exports) => {
-                    if let Some(old_names) = old_exports_by_file.get(&file_path) {
-                        let new_names: std::collections::HashSet<String> =
-                            exports.keys().cloned().collect();
-                        for name in old_names.difference(&new_names) {
-                            stale_export_names.insert(name.clone());
-                        }
-                    }
-                    self.lib_modules.insert(module_name, file_path.clone());
-                    self.loaded_modules.insert(file_path.clone(), exports);
-                    if let Ok(metadata) = std::fs::metadata(path) {
-                        if let Ok(mtime) = metadata.modified() {
-                            self.lib_module_files.insert(file_path.clone(), mtime);
-                        }
-                    }
-                    if self.is_flat_lib_file(path) {
-                        self.libs_flat_files.insert(file_path.clone());
-                    }
+                    let old = self.loaded_modules.insert(file.clone(), exports);
+                    replacements.push((file, mtime, old));
                 }
                 Err(e) => {
-                    eprintln!(
-                        "[hot-reload] Error reloading lib module {}: {}",
-                        file_path, e
-                    );
+                    eprintln!("[hot-reload] Error reloading lib module {file}: {e}");
+                    self.loaded_modules.extend(removed);
+                    for (key, _, old) in replacements {
+                        if let Some(exports) = old {
+                            self.loaded_modules.insert(key, exports);
+                        } else {
+                            self.loaded_modules.remove(&key);
+                        }
+                    }
+                    cycles::collect(true);
                     return false;
+                }
+            }
+        }
+
+        let mut changed_names = HashSet::new();
+        for file in deleted_files {
+            let name = self.lib_module_name_for_path(std::path::Path::new(&file));
+            self.lib_module_files.remove(&file);
+            self.libs_flat_files.remove(&file);
+            if self.lib_modules.get(&name) == Some(&file) {
+                self.lib_modules.remove(&name);
+                changed_names.insert(name);
+            }
+        }
+        for (file, mtime, _) in replacements {
+            let path = std::path::Path::new(&file);
+            let name = self.lib_module_name_for_path(path);
+            if self.is_flat_lib_file(path) {
+                self.libs_flat_files.insert(file.clone());
+            }
+            if let Some(mtime) = mtime {
+                self.lib_module_files.insert(file.clone(), mtime);
+            }
+            changed_names.insert(name.clone());
+            self.lib_modules.insert(name, file);
+        }
+
+        // Untouched handlers still use this parent. Replacing it would leave
+        // each one holding a different snapshot of every unrelated library.
+        if let Some(globals) = &self.route_globals {
+            let mut globals = globals.borrow_mut();
+            for name in changed_names {
+                if let Some(value) = self.route_default(&name) {
+                    globals.define(name, value);
+                } else {
+                    globals.undefine(&name);
                 }
             }
         }
@@ -3341,12 +3333,6 @@ impl Interpreter {
             for name in exports {
                 self.environment.borrow_mut().undefine(name);
             }
-        }
-        for name in deleted_export_names {
-            self.environment.borrow_mut().undefine(&name);
-        }
-        for name in stale_export_names {
-            self.environment.borrow_mut().undefine(&name);
         }
 
         // Re-inject flat lib exports preserving original libs() call order.
@@ -3423,6 +3409,7 @@ impl Interpreter {
             let previous_server_state = self.server_state.clone();
             let previous_middleware_files = self.middleware_files.clone();
             let previous_lib_modules = self.lib_modules.clone();
+            let previous_globals = self.route_globals.take();
             self.server_state.clear_routes_and_middleware();
             self.middleware_files.clear();
 
@@ -3437,7 +3424,8 @@ impl Interpreter {
                     self.server_state = previous_server_state;
                     self.middleware_files = previous_middleware_files;
                     self.lib_modules = previous_lib_modules;
-                    self.route_globals = None;
+                    self.route_globals = previous_globals;
+                    cycles::collect(true);
                     eprintln!("[hot-reload] Error reloading: {}", e);
                 }
             }
@@ -3543,6 +3531,7 @@ impl Interpreter {
         let previous_server_state = self.server_state.clone();
         let previous_middleware_files = self.middleware_files.clone();
         let previous_lib_modules = self.lib_modules.clone();
+        let previous_globals = self.route_globals.take();
         self.server_state.clear_routes_and_middleware();
 
         // Re-discover routes from the directory
@@ -3564,7 +3553,8 @@ impl Interpreter {
                 self.server_state = previous_server_state;
                 self.middleware_files = previous_middleware_files;
                 self.lib_modules = previous_lib_modules;
-                self.route_globals = None;
+                self.route_globals = previous_globals;
+                cycles::collect(true);
                 false
             }
         }
@@ -6208,27 +6198,32 @@ impl Interpreter {
         Ok(routes)
     }
 
-    /// Share a snapshot, not the main environment: file scopes still own their
-    /// declarations and imports, and a library still shadows the prelude.
+    fn route_default(&self, name: &str) -> Option<Value> {
+        match self.lib_modules.get(name) {
+            Some(key) => Some(Value::Struct {
+                name: format!("lib:{name}"),
+                fields: self.loaded_modules.get(key)?.clone(),
+            }),
+            // Deleting a library can expose a prelude name again.
+            None => self.builtin_bindings.get(name).cloned(),
+        }
+    }
+
+    /// Never inherit from main. Declarations, explicit imports and writes
+    /// belong to the file, while implicit namespaces belong to the route set.
     fn route_environment(&mut self, path: &std::path::Path) -> Rc<RefCell<Environment>> {
-        let globals = self.route_globals.get_or_insert_with(|| {
+        if self.route_globals.is_none() {
             let mut env = Environment::new();
             env.values = self.builtin_bindings.clone();
-            for (name, key) in &self.lib_modules {
-                if let Some(exports) = self.loaded_modules.get(key) {
-                    env.define(
-                        name.clone(),
-                        Value::Struct {
-                            name: format!("lib:{name}"),
-                            fields: exports.clone(),
-                        },
-                    );
+            for name in self.lib_modules.keys() {
+                if let Some(value) = self.route_default(name) {
+                    env.define(name.clone(), value);
                 }
             }
-            Environment::shared(env)
-        });
+            self.route_globals = Some(Environment::shared(env));
+        }
         let mut scope = Environment::module_scope(path);
-        scope.parent = Some(Rc::clone(globals));
+        scope.parent = self.route_globals.clone();
         Environment::shared(scope)
     }
 

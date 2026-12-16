@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Share implicit `lib/` namespaces across file routes in each worker and reclaim unreachable scopes after development reloads (#583).
 - Bound PostgreSQL pool connection setup through startup, including TLS negotiation and session checks, without cutting off failover (#410).
 - Give std/auth PostgreSQL store connections the same per-address deadline, including name lookup and login, instead of bounding only the TLS handshake (#410).
 - Avoid copying the growing array on each `rows = push(rows, item)` in eligible loops, including conditional appends (#554).

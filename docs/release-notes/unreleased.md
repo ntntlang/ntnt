@@ -1,5 +1,11 @@
 # Unreleased
 
+## Memory use with file routes
+
+With `routes("routes")`, each worker used to copy every sibling `lib/` module's exports into every route file, even if the file never used them. Route files now share those implicit namespaces within a worker. Local declarations, explicit imports and assignments remain local to the file. Workers still have independent interpreters.
+
+In development, successful library edits update the shared namespaces even for routes that haven't been requested since the edit. Reloads reclaim discarded scopes once nothing uses them. A callback still in use keeps its captured scope alive, and freed memory can remain available to the allocator rather than immediately returning to the OS. No application changes are required.
+
 ## PostgreSQL connection deadlines
 
 A PostgreSQL server could accept a socket, then leave `std/db/postgres` or the `std/auth` session store waiting indefinitely for a TLS negotiation reply or a completed login. Both now close a stalled attempt and can try the next configured host or address. For the pool, this covers the initial `connect()` and new connections opened later. The auth store applies it to the connection each operation opens; an operation that cannot connect in time returns the error and is not retried.
