@@ -1339,6 +1339,12 @@ unsafe extern "C" fn trace_target_statements(
             if !is_target(&conn) {
                 return Ok(());
             }
+            // This callback runs inside the contender's private current-thread
+            // runtime, before BEGIN's discard timer is armed. The SQLite worker
+            // is a spawn_blocking task, so Tokio cannot auto-advance through
+            // the busy gate. The parent's exit watchdog stays on real time.
+            static PAUSE: std::sync::Once = std::sync::Once::new();
+            PAUSE.call_once(tokio::time::pause);
             conn.trace_v2(
                 TraceEventCodes::SQLITE_TRACE_STMT,
                 Some(|event: TraceEvent<'_>| {
