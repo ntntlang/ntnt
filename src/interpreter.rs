@@ -1470,6 +1470,11 @@ struct ReloadState {
     imports: HashMap<String, std::time::SystemTime>,
     libs: HashMap<String, std::time::SystemTime>,
     local_roots: usize,
+    roots: usize,
+    flat_roots: usize,
+    aliases_by_name: HashMap<String, String>,
+    flat_files: std::collections::HashSet<String>,
+    injected: HashMap<String, std::collections::HashSet<String>>,
     enums: HashMap<String, Vec<EnumVariant>>,
     structs: HashMap<String, Vec<Field>>,
     aliases: HashMap<String, TypeExpr>,
@@ -1498,7 +1503,7 @@ pub struct Interpreter {
     /// Enum type definitions (name -> variants with their field types)
     enums: HashMap<String, Vec<EnumVariant>>,
     /// File-route enum definitions in effect while calling imported helpers.
-    active_route_enums: Option<Rc<ModuleTypes>>,
+    active_route_enums: Vec<Rc<ModuleTypes>>,
     /// Type aliases (alias -> target type expression)
     type_aliases: HashMap<String, TypeExpr>,
     /// Struct invariants
@@ -1844,7 +1849,7 @@ impl Interpreter {
             contracts: ContractChecker::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
-            active_route_enums: None,
+            active_route_enums: Vec::new(),
             type_aliases: HashMap::new(),
             struct_invariants: HashMap::new(),
             task_interpreter: false,
@@ -3297,6 +3302,11 @@ impl Interpreter {
             imports: self.imported_module_mtimes.clone(),
             libs: self.lib_module_files.clone(),
             local_roots: self.watched_local_libs.len(),
+            roots: self.libs_directories.len(),
+            flat_roots: self.libs_flat_directories.len(),
+            aliases_by_name: self.lib_modules.clone(),
+            flat_files: self.libs_flat_files.clone(),
+            injected: self.lib_injected_names.clone(),
             enums: self.enums.clone(),
             structs: self.structs.clone(),
             aliases: self.type_aliases.clone(),
@@ -3319,6 +3329,11 @@ impl Interpreter {
         self.imported_module_mtimes = old.imports;
         self.lib_module_files = old.libs;
         self.watched_local_libs.truncate(old.local_roots);
+        self.libs_directories.truncate(old.roots);
+        self.libs_flat_directories.truncate(old.flat_roots);
+        self.lib_modules = old.aliases_by_name;
+        self.libs_flat_files = old.flat_files;
+        self.lib_injected_names = old.injected;
         self.enums = old.enums;
         self.structs = old.structs;
         self.type_aliases = old.aliases;
@@ -3557,7 +3572,7 @@ impl Interpreter {
     // Rediscovery reloads the last routes() mount. Preserve its original
     // aliases across temporary deletion rather than borrowing another root's.
     fn retain_route_owners(&mut self, groups: &[RouteGlobals]) {
-        if let Some(last) = groups.iter().max_by_key(|g| g.files.last().map(|f| f.end)) {
+        if let Some(last) = groups.last() {
             self.lib_modules.clone_from(&last.modules);
         }
     }
@@ -6270,13 +6285,16 @@ impl Interpreter {
             files.push(start..start + handlers.len());
             start += handlers.len();
         }
-        if let Some(group) = self
+        // Rediscovery follows the latest mount, even before its first page.
+        if let Some(index) = self
             .route_globals
-            .iter_mut()
-            .find(|g| Rc::ptr_eq(&g.env, &parent))
+            .iter()
+            .position(|g| Rc::ptr_eq(&g.env, &parent))
         {
+            let mut group = self.route_globals.remove(index);
             group.files.extend(files);
-        } else if !files.is_empty() {
+            self.route_globals.push(group);
+        } else {
             self.route_globals.push(RouteGlobals {
                 modules,
                 roots,
@@ -6452,7 +6470,7 @@ impl Interpreter {
                 })?;
                 let pattern = self.file_path_to_url_pattern(relative);
                 let file_routes = self.process_route_file(&path, &pattern, parent)?;
-                routes.extend(file_routes);
+                routes.extend(file_routes.handlers);
             }
         }
 
@@ -6499,7 +6517,7 @@ impl Interpreter {
         file_path: &std::path::Path,
         url_pattern: &str,
         parent: &Rc<RefCell<Environment>>,
-    ) -> Result<Vec<DiscoveredRoute>> {
+    ) -> Result<EvaluatedRoutes> {
         let mut routes = Vec::new();
 
         // Read and parse the file
@@ -6562,7 +6580,10 @@ impl Interpreter {
 
         options?;
 
-        Ok(routes)
+        Ok(EvaluatedRoutes {
+            handlers: routes,
+            imports: route_imports,
+        })
     }
 
     /// Evaluate all methods from a file once, against the parent selected by
@@ -6606,8 +6627,10 @@ impl Interpreter {
         // Declarations and cached exports must commit together. New imports
         // from a rejected setup must run their declarations again on retry.
         let previous = self.before_reload();
-        let handlers = match self.process_route_file(std::path::Path::new(&file), &pattern, parent)
-        {
+        let EvaluatedRoutes {
+            handlers,
+            imports: file_imports,
+        } = match self.process_route_file(std::path::Path::new(&file), &pattern, parent) {
             Ok(handlers) => handlers,
             Err(e) => {
                 self.reject_reload(previous);
@@ -6672,7 +6695,7 @@ impl Interpreter {
                 self.server_state.update_route_handler_at(
                     index,
                     removed,
-                    HashMap::new(),
+                    file_imports.clone(),
                     read_mtime,
                 );
             }
@@ -10490,7 +10513,12 @@ impl Interpreter {
         let variants = match local
             .as_ref()
             .and_then(|defs| defs.enums.get(enum_name))
-            .or_else(|| self.active_route_enums.as_ref()?.enums.get(enum_name))
+            .or_else(|| {
+                self.active_route_enums
+                    .iter()
+                    .rev()
+                    .find_map(|defs| defs.enums.get(enum_name))
+            })
             .or_else(|| self.enums.get(enum_name))
         {
             Some(v) => v,
@@ -10635,7 +10663,10 @@ impl Interpreter {
                     .borrow()
                     .enclosing_types()
                     .filter(|defs| !defs.enums.is_empty());
-                let previous = route_enums.map(|defs| self.active_route_enums.replace(defs));
+                let type_depth = self.active_route_enums.len();
+                if let Some(defs) = route_enums {
+                    self.active_route_enums.push(defs);
+                }
                 let result = if self.native_test_entry.is_some() {
                     let previous_file = self.current_file.clone();
                     let previous_line = self.current_line;
@@ -10663,9 +10694,7 @@ impl Interpreter {
                 } else {
                     self.call_user_function(name, params, body, closure, contract, args)
                 };
-                if let Some(previous) = previous {
-                    self.active_route_enums = previous;
-                }
+                self.active_route_enums.truncate(type_depth);
                 self.call_depth -= 1;
                 result
             }
@@ -12940,6 +12969,12 @@ mod source_provenance_tests;
 
 #[cfg(test)]
 mod frame_restore_tests;
+
+// A file can still import the module that supplied a temporarily removed method.
+struct EvaluatedRoutes {
+    handlers: Vec<DiscoveredRoute>,
+    imports: HashMap<String, std::time::SystemTime>,
+}
 
 /// (method, pattern, handler, file, imports, options) from discovery.
 type DiscoveredRoute = (
