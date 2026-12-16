@@ -359,6 +359,74 @@ fn unreadable_records_make_every_count_a_lower_bound() {
 }
 
 #[test]
+fn undecodable_lease_of_a_claimed_job_is_counted_as_unreadable() {
+    let handle = store();
+    kv::set_sqlite_test_time(&handle, 100);
+    queued(&handle, "claimed", "pending", NOW, None);
+    retry_local_busy("claim", || {
+        kv::job_leases::claim(&handle, "jobs:pending:", "jobs:pending:~", "w", 12_000)
+    })
+    .unwrap()
+    .expect("seeded job was not claimable");
+    queued(&handle, "due", "pending", NOW - SECOND, None);
+    // The job record is intact; only its lease no longer decodes.
+    let lease = Value::String("not a lease".into());
+    kv::kv_set(&handle, "jobs:lease:claimed", &lease, None).unwrap();
+    let status = read(&handle, 112 * SECOND, 8);
+    assert_eq!(
+        status,
+        JobStatusSnapshot {
+            counts: JobStatusCounts {
+                pending: 1,
+                unreadable: 1,
+                total: 2,
+                ..JobStatusCounts::default()
+            },
+            sampled_at_ns: 112 * SECOND,
+            due: DueWork {
+                due_now: 0,
+                oldest_wait_ns: None,
+                unclassified: 1,
+            },
+            recovery: Ok(RecoveryBacklog {
+                unreadable: 1,
+                ..RecoveryBacklog::default()
+            }),
+        }
+    );
+    // A due job and an unreadable one: the wait is a lower bound to the ms.
+    let status = read(&handle, NOW - SECOND + 250_000_000, 8);
+    assert_eq!(
+        lines(&status)[..2],
+        [
+            "Due now:    at least 1 (1 job record could not be classified)",
+            "Oldest due: at least 250ms since eligible",
+        ]
+    );
+}
+
+#[test]
+fn contention_inspecting_a_claim_fails_instead_of_undercounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jobs.db");
+    let handle = kv::open_kv(path.to_str().unwrap()).unwrap();
+    queued(&handle, "claimed", "pending", NOW, None);
+    retry_local_busy("claim", || {
+        kv::job_leases::claim(&handle, "jobs:pending:", "jobs:pending:~", "w", 12_000)
+    })
+    .unwrap()
+    .expect("seeded job was not claimable");
+    // Another process holds the writer: the claim's lease cannot be
+    // inspected now, which says nothing about the record itself.
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = retry_local_busy("status", || snapshot(&handle, NOW, 8)).unwrap_err();
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(kv::conditional::contention_label(&error), Some("busy"));
+    assert_eq!(read(&handle, NOW, 8).counts.claimed, 1);
+}
+
+#[test]
 fn unreadable_lease_index_keeps_the_counts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("jobs.db");
@@ -402,8 +470,8 @@ fn waits_print_their_two_largest_units() {
     let mut status = read(&store(), NOW, 8);
     status.due.due_now = 1;
     for (wait, text) in [
-        (0, "under 1s"),
-        (SECOND - 1, "under 1s"),
+        (0, "0ms"),
+        (SECOND - 1, "999ms"),
         (59 * SECOND, "59s"),
         (125 * SECOND, "2m 5s"),
         (3_600 * SECOND, "1h 0m"),

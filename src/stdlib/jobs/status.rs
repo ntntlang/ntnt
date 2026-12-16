@@ -75,7 +75,16 @@ pub(super) fn snapshot(
                 continue;
             }
         };
-        leases::inspect(handle, &mut data)?;
+        // A lease that cannot be read makes the record unreadable, as in the
+        // lease index. Contention is transient and still fails the command.
+        if let Err(error) = leases::inspect(handle, &mut data) {
+            if kv::conditional::is_contention_error(&error) {
+                return Err(error);
+            }
+            counts.unreadable += 1;
+            due.unclassified += 1;
+            continue;
+        }
         if let Some(Value::String(status)) = data.get("status") {
             match status.as_str() {
                 "pending" => counts.pending += 1,
@@ -238,11 +247,12 @@ fn count(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The two largest units of a wait, rounded down: "2m 5s", "3d 4h".
+/// The two largest units of a wait, rounded down so that it is also a valid
+/// lower bound: "250ms", "2m 5s", "3d 4h".
 fn duration(nanos: u128) -> String {
     let mut rest = nanos / 1_000_000_000;
     if rest == 0 {
-        return "under 1s".to_owned();
+        return format!("{}ms", nanos / 1_000_000);
     }
     let mut parts = Vec::new();
     for (size, unit) in [(86_400, "d"), (3_600, "h"), (60, "m"), (1, "s")] {

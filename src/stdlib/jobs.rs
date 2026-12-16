@@ -3539,7 +3539,8 @@ pub struct JobStatusCounts {
     pub dead: u64,
     pub cancelled: u64,
     pub expired: u64,
-    /// Listed records that could not be read. Included in `total` only.
+    /// Listed records that could not be read, or whose lease could not be
+    /// read. Included in `total` only.
     pub unreadable: u64,
     pub total: u64,
 }
