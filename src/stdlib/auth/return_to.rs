@@ -7,7 +7,6 @@
 //! attempt's OAuth state, so it never reaches the identity provider, belongs
 //! to one attempt and is consumed with that state. The exchange step carries
 //! it in a first-party URL signed for that step's one-time token.
-use super::guards::request_target;
 use super::*;
 
 /// The query parameter or form field that carries a destination.
@@ -90,10 +89,11 @@ pub(super) fn safe_return_to(value: &str, config: Option<&AuthConfig>) -> Option
     Some(value.to_string())
 }
 
-/// The page a GET or HEAD request asked for, as a destination: its canonical
-/// path and raw query as sent, repeated and encoded parameters included.
-/// None for other methods, so signing in never repeats a form submission or
-/// other write, and for a page [`safe_return_to`] rejects.
+/// The page a GET or HEAD request asked for, as a destination: its path and
+/// query exactly as sent, trailing slash, repeated and encoded parameters
+/// included. None for other methods, so signing in never repeats a form
+/// submission or other write, and for a target [`safe_return_to`] rejects,
+/// such as a path the router matched only after removing repeated slashes.
 pub(super) fn request_return_to(request: &Value, config: Option<&AuthConfig>) -> Option<String> {
     let Value::Map(map) = request else {
         return None;
@@ -105,7 +105,23 @@ pub(super) fn request_return_to(request: &Value, config: Option<&AuthConfig>) ->
     if method != "GET" && method != "HEAD" {
         return None;
     }
-    safe_return_to(&request_target(request), config)
+    safe_return_to(&raw_request_target(map)?, config)
+}
+
+/// A request's target as the client sent it: `path`, then `?` and `query`
+/// when the query is not empty. `query` never holds the `?` delimiter, so a
+/// query that starts with `?` keeps it. None when either is not a string,
+/// as in a request map std/auth did not receive from the server.
+fn raw_request_target(request: &HashMap<String, Value>) -> Option<String> {
+    let Some(Value::String(path)) = request.get("path") else {
+        return None;
+    };
+    match request.get("query") {
+        None | Some(Value::Unit) => Some(path.clone()),
+        Some(Value::String(query)) if query.is_empty() => Some(path.clone()),
+        Some(Value::String(query)) => Some(format!("{path}?{query}")),
+        Some(_) => None,
+    }
 }
 
 /// The `return_to` query parameter of a request, unchecked.
@@ -336,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn request_destination_is_the_canonical_page_of_a_safe_navigation() {
+    fn request_destination_is_the_page_exactly_as_requested() {
         let cases = [
             (
                 "GET",
@@ -347,10 +363,18 @@ mod tests {
             ("HEAD", "/reports/42", "", Some("/reports/42")),
             (
                 "get",
-                "//reports///42/",
+                "/reports/42/",
                 "a=1&a=2&b=%2F",
-                Some("/reports/42?a=1&a=2&b=%2F"),
+                Some("/reports/42/?a=1&a=2&b=%2F"),
             ),
+            // The query never holds its `?`: `/reports/42??view=history`.
+            (
+                "GET",
+                "/reports/42",
+                "?view=history",
+                Some("/reports/42??view=history"),
+            ),
+            ("GET", "/", "", Some("/")),
             (
                 "GET",
                 "/files/a|b^c",
@@ -358,6 +382,7 @@ mod tests {
                 Some("/files/a|b^c?q={x}&r=`t`&s=C:\\Users"),
             ),
             // A target std/auth would have to rewrite is not carried.
+            ("GET", "//reports///42/", "a=1", None),
             ("GET", "/x", "p=100%", None),
             ("GET", "/x", "q=<b>", None),
             ("GET", "/x\\y", "", None),
@@ -374,6 +399,19 @@ mod tests {
                 "{method} {path}?{query}"
             );
         }
+        // A request map whose query is not the server's raw string has no
+        // destination rather than a rebuilt one.
+        let mut built = request("GET", "/reports/42", "");
+        if let Value::Map(map) = &mut built {
+            map.insert(
+                "query".to_string(),
+                Value::Map(HashMap::from([(
+                    "view".to_string(),
+                    Value::String("history".to_string()),
+                )])),
+            );
+        }
+        assert_eq!(request_return_to(&built, None), None);
     }
 
     #[test]

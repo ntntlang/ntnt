@@ -174,7 +174,7 @@ post("/reports/{{id}}/archive", archive)
 get("/admin/panel", admin_panel)
 get("/members", members)
 get("/login", login_page)
-listen(0, map {{ "readiness": "json" }})
+listen(0, map {{ "fixture": true, "readiness": "json" }})
 "##,
         marker = literal(marker.to_str().unwrap())
     )
@@ -436,6 +436,25 @@ fn characters_browsers_send_unescaped_come_back_as_sent() {
         reply.body.contains("report a|b query=q={x}&r=a%7Cb"),
         "{reply}"
     );
+
+    // A trailing slash and a query that itself starts with `?` come back
+    // too: relative links on the page resolve as on a direct visit.
+    let mut browser = Browser::new(addr);
+    let page = "/reports/42/??view=history";
+    let guarded = browser.get(page);
+    assert_eq!(
+        guarded.location(),
+        "/auth?return_to=/reports/42/%3F%3Fview%3Dhistory"
+    );
+    let start = browser.get(guarded.location()).location().to_string();
+    let attempt = browser.start(&start);
+    let landed = browser.finish(&attempt, "reader");
+    assert_eq!(landed.location(), page);
+    let reply = browser.get(landed.location());
+    assert!(
+        reply.body.contains("report 42 query=?view=history"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -668,7 +687,7 @@ post("/email-login", email_login)
 get("/email-login/consume", email_login)
 post("/email-login/consume", email_login)
 get("/reports/{{id}}", report)
-listen(0, map {{ "readiness": "json" }})
+listen(0, map {{ "fixture": true, "readiness": "json" }})
 "#,
         outbox = literal(outbox.to_str().unwrap())
     )

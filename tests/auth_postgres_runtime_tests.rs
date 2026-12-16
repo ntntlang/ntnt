@@ -1,11 +1,33 @@
 //! Run explicitly against a disposable superuser fixture:
-//! NTNT_AUTH_TEST_POSTGRES_URL=postgres://... cargo test --test auth_postgres_runtime_tests -- --ignored
+//! NTNT_AUTH_TEST_POSTGRES_URL=postgres://... cargo test --test auth_postgres_runtime_tests -- --ignored --test-threads=1
 //! Creates isolated databases and distinct owner/runtime roles; never use a live database.
 use ntnt::stdlib::auth::{ensure_auth_session_store, AuthConfig, SessionStore};
 use postgres::{Client, NoTls};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Every `ensure_auth_session_store` call points the auth store's
+/// process-wide state (its PostgreSQL URL) at that call's database, and the
+/// storage functions read it. Tests that start a store in this process, or
+/// use it, hold this lock so a parallel test cannot repoint it in between.
+static AUTH_STORE_GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_auth_store_globals() -> std::sync::MutexGuard<'static, ()> {
+    AUTH_STORE_GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `body` with the auth store pointed at `url`, as an app with or
+/// without `return_to_requested_url` has it after startup.
+fn with_auth_store<T>(url: &str, return_to_requested_url: bool, body: impl FnOnce() -> T) -> T {
+    let _globals = lock_auth_store_globals();
+    let config = Fixture::config(url, return_to_requested_url);
+    ensure_auth_session_store(&config).unwrap();
+    ntnt::stdlib::auth::init_auth(config);
+    body()
+}
 
 struct Fixture {
     admin: Client,
@@ -58,10 +80,12 @@ impl Fixture {
         Client::connect(&self.owner_url, NoTls).unwrap()
     }
     fn initialize(url: &str) -> Result<(), String> {
+        let _globals = lock_auth_store_globals();
         ensure_auth_session_store(&Self::config(url, false))
     }
     /// Startup for an app with `return_to_requested_url`.
     fn initialize_with_return_to(url: &str) -> Result<(), String> {
+        let _globals = lock_auth_store_globals();
         ensure_auth_session_store(&Self::config(url, true))
     }
     fn config(url: &str, return_to_requested_url: bool) -> AuthConfig {
@@ -286,8 +310,11 @@ fn postgres_return_to_column_is_required_only_by_apps_that_enable_it() {
     store_and_consume_oauth_state(&mut f, true);
     // The sign-in that started before the upgrade finishes on its own PKCE
     // verifier, without a destination; the session is untouched.
-    let in_flight = ntnt::stdlib::auth::consume_oauth_state("in-flight")
-        .expect("the in-flight sign-in survives the upgrade");
+    let runtime_url = f.runtime_url.clone();
+    let in_flight = with_auth_store(&runtime_url, true, || {
+        ntnt::stdlib::auth::consume_oauth_state("in-flight")
+    })
+    .expect("the in-flight sign-in survives the upgrade");
     assert_eq!(in_flight.return_to, None);
     assert_eq!(
         in_flight.pkce_verifier.as_deref(),
@@ -321,10 +348,14 @@ fn postgres_return_to_column_is_required_only_by_apps_that_enable_it() {
 /// Store and consume one OAuth state as the runtime role, checking the row
 /// the store wrote and that consuming it removes it.
 fn store_and_consume_oauth_state(f: &mut Fixture, return_to_requested_url: bool) {
-    use ntnt::stdlib::auth::{consume_oauth_state, init_auth, store_oauth_state};
-    let config = Fixture::config(&f.runtime_url, return_to_requested_url);
-    ensure_auth_session_store(&config).unwrap();
-    init_auth(config);
+    let runtime_url = f.runtime_url.clone();
+    with_auth_store(&runtime_url, return_to_requested_url, || {
+        store_and_consume_with_current_store(f, return_to_requested_url)
+    });
+}
+
+fn store_and_consume_with_current_store(f: &mut Fixture, return_to_requested_url: bool) {
+    use ntnt::stdlib::auth::{consume_oauth_state, store_oauth_state};
     let state = format!("fixture-state-{}", uuid::Uuid::new_v4().simple());
     let destination = "/reports/42?view=history&tag=a&tag=b";
     store_oauth_state(

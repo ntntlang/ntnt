@@ -138,8 +138,14 @@ fn guard_sends_only_page_navigations_with_their_destination() {
 
     let get = denial(&page_request("GET", path, query));
     assert_eq!(location(&get), format!("/auth?return_to={ENCODED_PAGE}"));
-    let head = denial(&page_request("HEAD", "//reports/42/", ""));
-    assert_eq!(location(&head), "/auth?return_to=/reports/42");
+    let head = denial(&page_request("HEAD", "/reports/42/", ""));
+    assert_eq!(location(&head), "/auth?return_to=/reports/42/");
+    // A path the router matched only after removing repeated slashes is
+    // not rewritten into a destination.
+    assert_eq!(
+        location(&denial(&page_request("GET", "//reports/42", ""))),
+        "/auth"
+    );
     // A write is never repeated after sign-in: no destination at all.
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
         assert_eq!(
