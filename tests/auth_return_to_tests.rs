@@ -355,7 +355,7 @@ fn assert_no_destination(text: &str, place: &str) {
 fn signed_out_visitor_returns_to_the_requested_page_and_query() {
     let provider = Provider::start();
     let markers = tempfile::tempdir().unwrap();
-    let (_server, addr) = serve(&oauth_app(
+    let (server, addr) = serve(&oauth_app(
         provider.port,
         true,
         &markers.path().join("archived"),
@@ -399,6 +399,13 @@ fn signed_out_visitor_returns_to_the_requested_page_and_query() {
         .encode(Sha256::digest(verifier.as_bytes()));
     assert_eq!(challenge, attempt.code_challenge);
     assert_eq!(form_value(token_body, "code"), Some("reader"));
+
+    // The server's own output names neither the page's query nor the
+    // provider's code.
+    let output = format!("{}{}", server.stdout(), server.stderr());
+    for secret in ["view=history", "view%3Dhistory", "code=reader", verifier] {
+        assert!(!output.contains(secret), "{secret} in {output}");
+    }
 }
 
 #[test]

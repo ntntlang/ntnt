@@ -245,9 +245,17 @@ fn postgres_return_to_column_is_required_only_by_apps_that_enable_it() {
             .get(0)
     };
     assert!(has_column(&mut f), "a new store has the column");
-    // A store from before the column existed.
+    // A store from before the column existed, holding a session and a
+    // sign-in that started before the upgrade. Its created_at lies far ahead
+    // so it stays unexpired however long the runner pauses.
     f.owner()
-        .batch_execute("ALTER TABLE auth_oauth_states DROP COLUMN return_to")
+        .batch_execute(
+            "ALTER TABLE auth_oauth_states DROP COLUMN return_to;
+             INSERT INTO auth_sessions (id,user_id,provider,raw_json,data_json,created_at,expires_at)
+                 VALUES ('existing','existing-user','github','{}','{}',1,9223372036854775807);
+             INSERT INTO auth_oauth_states (state,provider,redirect_url,pkce_verifier,created_at)
+                 VALUES ('in-flight','github','https://app.example/auth/github/callback','in-flight-verifier',4102444800)",
+        )
         .unwrap();
     let older = f.snapshot();
 
@@ -273,8 +281,27 @@ fn postgres_return_to_column_is_required_only_by_apps_that_enable_it() {
     assert!(has_column(&mut f));
     let upgraded = f.snapshot();
     Fixture::initialize_with_return_to(&f.runtime_url).expect("runtime after the owner upgrade");
+    Fixture::initialize_with_return_to(&f.owner_url).expect("a repeated owner start");
     assert_eq!(f.snapshot(), upgraded, "an upgraded store needs no DDL");
     store_and_consume_oauth_state(&mut f, true);
+    // The sign-in that started before the upgrade finishes on its own PKCE
+    // verifier, without a destination; the session is untouched.
+    let in_flight = ntnt::stdlib::auth::consume_oauth_state("in-flight")
+        .expect("the in-flight sign-in survives the upgrade");
+    assert_eq!(in_flight.return_to, None);
+    assert_eq!(
+        in_flight.pkce_verifier.as_deref(),
+        Some("in-flight-verifier")
+    );
+    let sessions: i64 = f
+        .owner()
+        .query_one(
+            "SELECT count(*) FROM auth_sessions WHERE id = 'existing'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(sessions, 1);
 
     // A column of the wrong shape fails only an app that would use it.
     f.owner()
@@ -312,10 +339,12 @@ fn store_and_consume_oauth_state(f: &mut Fixture, return_to_requested_url: bool)
         None,
         return_to_requested_url.then_some(destination),
     );
+    // Moving created_at far ahead keeps the state unexpired however long the
+    // runner pauses before consuming it.
     let stored = f
         .owner()
         .query_one(
-            "SELECT pkce_verifier FROM auth_oauth_states WHERE state = $1",
+            "UPDATE auth_oauth_states SET created_at = 4102444800 WHERE state = $1 RETURNING pkce_verifier",
             &[&state],
         )
         .expect("the state was written to PostgreSQL, not memory")
