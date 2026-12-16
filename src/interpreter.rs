@@ -324,6 +324,21 @@ impl Value {
         }
     }
 
+    fn carries_enum(&self, name: &str) -> bool {
+        match self {
+            Value::EnumValue {
+                enum_name, values, ..
+            } => enum_name == name || values.iter().any(|v| v.carries_enum(name)),
+            Value::Array(values) => values
+                .dense_values()
+                .is_some_and(|items| items.iter().any(|v| v.carries_enum(name))),
+            Value::Map(fields) | Value::Struct { fields, .. } => {
+                fields.values().any(|v| v.carries_enum(name))
+            }
+            _ => false,
+        }
+    }
+
     /// Return true when this value directly or recursively contains a secret.
     pub fn contains_secret(&self) -> bool {
         match self {
@@ -712,7 +727,7 @@ impl Environment {
     }
 
     fn enclosing_types(&self) -> Option<Rc<ModuleTypes>> {
-        if self.origin.is_some() {
+        if self.origin.is_some() || self.module_types.is_some() {
             return self.module_types.clone();
         }
         self.parent.as_ref()?.borrow().enclosing_types()
@@ -1502,8 +1517,7 @@ pub struct Interpreter {
     structs: HashMap<String, Vec<Field>>,
     /// Enum type definitions (name -> variants with their field types)
     enums: HashMap<String, Vec<EnumVariant>>,
-    /// File-route enum definitions in effect while calling imported helpers.
-    active_route_enums: HashMap<String, Rc<ModuleTypes>>,
+
     /// Type aliases (alias -> target type expression)
     type_aliases: HashMap<String, TypeExpr>,
     /// Struct invariants
@@ -1851,7 +1865,7 @@ impl Interpreter {
             contracts: ContractChecker::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
-            active_route_enums: HashMap::new(),
+
             type_aliases: HashMap::new(),
             struct_invariants: HashMap::new(),
             task_interpreter: false,
@@ -2023,7 +2037,9 @@ impl Interpreter {
         if self.reloading_handlers
             && matches!(
                 cap,
-                RuntimeCapability::HttpServer | RuntimeCapability::HttpConfig
+                RuntimeCapability::HttpServer
+                    | RuntimeCapability::HttpConfig
+                    | RuntimeCapability::JobConfig
             )
         {
             return false;
@@ -7107,7 +7123,10 @@ impl Interpreter {
                 perform_body,
                 on_failure,
             } => {
-                // Job registration is idempotent — no need to skip in any mode.
+                // Only job discovery or full setup may publish job definitions.
+                if self.reloading_handlers {
+                    return Ok(Value::Unit);
+                }
 
                 // Evaluate option expressions and convert to Send-safe types
                 let mut opts = std::collections::HashMap::new();
@@ -10553,13 +10572,10 @@ impl Interpreter {
         variant: &str,
         arms: &[MatchArm],
     ) -> Result<()> {
-        // Consult lexical definitions before caller fallbacks. A declaration
-        // without this variant cannot describe the matched value. Custom
-        // Option/Result definitions can also declare Some, None, Ok or Err.
+        // A declaration without this variant cannot describe the matched value.
         let local = self.environment.borrow().enclosing_types();
         let variants = local
             .iter()
-            .chain(self.active_route_enums.get(enum_name))
             .filter_map(|defs| defs.enums.get(enum_name))
             .find(|variants| variants.iter().any(|v| v.name == variant))
             .or_else(|| self.enums.get(enum_name));
@@ -10701,31 +10717,7 @@ impl Interpreter {
                     )));
                 }
                 self.call_depth += 1;
-                // A helper can construct its own builtin Some while the caller
-                // declares a custom Option. Carry only enum arguments across
-                // the call, not every type in the dynamic caller chain.
-                let previous_types = std::mem::take(&mut self.active_route_enums);
-                for arg in &args {
-                    if let Value::EnumValue {
-                        enum_name, variant, ..
-                    } = arg
-                    {
-                        let local = self.environment.borrow().enclosing_types();
-                        if let Some(defs) =
-                            local
-                                .iter()
-                                .chain(previous_types.get(enum_name))
-                                .find(|defs| {
-                                    defs.enums.get(enum_name).is_some_and(|items| {
-                                        items.iter().any(|item| item.name == *variant)
-                                    })
-                                })
-                        {
-                            self.active_route_enums
-                                .insert(enum_name.clone(), defs.clone());
-                        }
-                    }
-                }
+
                 let result = if self.native_test_entry.is_some() {
                     let previous_file = self.current_file.clone();
                     let previous_line = self.current_line;
@@ -10753,7 +10745,6 @@ impl Interpreter {
                 } else {
                     self.call_user_function(name, params, body, closure, contract, args)
                 };
-                self.active_route_enums = previous_types;
                 self.call_depth -= 1;
                 result
             }
@@ -10891,7 +10882,28 @@ impl Interpreter {
         // registered above `deferred_base`, and its own old()/result contract
         // context. The caller's frame is moved out here, before anything can
         // fail, and moved back on every exit path below (#183).
-        let func_env = Environment::shared(Environment::with_parent(closure.into_rc()));
+        let mut frame = Environment::with_parent(closure.into_rc());
+        // Parameter checks belong to the lexical frame: a returned callback
+        // can still match its argument after the caller has gone away. Never
+        // retain the caller's environment or copy its ordinary bindings.
+        if let Some(caller) = self.environment.borrow().enclosing_types() {
+            if !caller.enums.is_empty() {
+                let mut local = frame.enclosing_types();
+                for (name, variants) in &caller.enums {
+                    if !local
+                        .as_ref()
+                        .is_some_and(|defs| defs.enums.contains_key(name))
+                        && args.iter().any(|arg| arg.carries_enum(name))
+                    {
+                        Rc::make_mut(local.get_or_insert_with(Default::default))
+                            .enums
+                            .insert(name.clone(), variants.clone());
+                    }
+                }
+                frame.module_types = local;
+            }
+        }
+        let func_env = Environment::shared(frame);
         let caller_env = std::mem::replace(&mut self.environment, func_env);
         let deferred_base = self.deferred_statements.len();
         let caller_old = self.current_old_values.take();
