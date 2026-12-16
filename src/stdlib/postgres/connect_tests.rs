@@ -252,7 +252,7 @@ async fn lookup_is_bounded_and_charged_to_the_first_address_only() {
         advance(Duration::from_secs(2)).await;
         next.write_all(AUTH_OK).await.unwrap();
         next.write_all(READY).await.unwrap();
-        assert!(!attempt.await.unwrap().is_closed());
+        assert!(!attempt.await.unwrap().0.is_closed());
     })
     .await;
 }
@@ -463,4 +463,342 @@ fn pinning_preserves_driver_settings_and_rejects_mismatched_lists() {
     assert!(Manager::new(source, None).is_err());
     let bad_ports = "host=a,b port=1,2,3 user=u dbname=d".parse().unwrap();
     assert!(Manager::new(bad_ports, None).is_err());
+}
+
+// The auth store's blocking sessions open through `blocking::prepared`.
+
+/// Accept a login from any user (the real-server test logs in as its own).
+async fn login(server: &TcpListener) -> TcpStream {
+    let mut stream = server.accept().await.unwrap().0;
+    let length = stream.read_u32().await.unwrap();
+    assert!((8..4096).contains(&length));
+    let mut body = vec![0; length as usize - 4];
+    stream.read_exact(&mut body).await.unwrap();
+    assert_eq!(body[..4], 196608u32.to_be_bytes());
+    stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn auth_logins_have_the_default_budget_and_progress_does_not_renew_it() {
+    use super::super::blocking::prepared;
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let auth = prepared(&format!("host=127.0.0.1 port={port} user=ntnt dbname=ntnt")).unwrap();
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut stream = during(&mut attempt, accept(&server)).await;
+        for byte in AUTH_OK {
+            advance(Duration::from_secs(1)).await;
+            stream.write_all(&[*byte]).await.unwrap();
+            assert!(attempt.as_mut().now_or_never().is_none());
+        }
+        advance(Duration::from_secs(1)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("still waiting for ReadyForQuery")
+            .err()
+            .unwrap();
+        assert!(error.contains("within 10s"), "{error}");
+        closed(&mut stream).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_auth_session_connects_after_a_stalled_login() {
+    use super::super::blocking::prepared;
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let auth = prepared(&format!(
+            "host=127.0.0.1 port={port} user=ntnt dbname=ntnt connect_timeout=2"
+        ))
+        .unwrap();
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut stalled = during(&mut attempt, accept(&server)).await;
+        advance(Duration::from_secs(2)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("stalled login was not bounded")
+            .err()
+            .unwrap();
+        assert!(error.contains("within 2s"), "{error}");
+        // Only the startup message reached the stalled server.
+        closed(&mut stalled).await;
+        // The caller's next call has a budget of its own.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut peer = during(&mut attempt, accept(&server)).await;
+        advance(Duration::from_secs(1)).await;
+        peer.write_all(AUTH_OK).await.unwrap();
+        peer.write_all(READY).await.unwrap();
+        let (client, _connection) = attempt.await.expect("later call should connect");
+        assert!(!client.is_closed());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_that_completes_at_the_deadline_is_closed_not_returned() {
+    use super::super::blocking::prepared;
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let auth = prepared(&format!(
+            "host=127.0.0.1 port={port} user=ntnt dbname=ntnt connect_timeout=2"
+        ))
+        .unwrap();
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut stream = during(&mut attempt, accept(&server)).await;
+        // The whole reply is queued, but the attempt is next polled at its deadline.
+        stream.write_all(AUTH_OK).await.unwrap();
+        stream.write_all(READY).await.unwrap();
+        advance(Duration::from_secs(2)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("the deadline has passed")
+            .err()
+            .unwrap();
+        assert!(error.contains("within 2s"), "{error}");
+        // No session task survived to send Terminate.
+        closed(&mut stream).await;
+    })
+    .await;
+}
+
+/// One frontend message: its type and body.
+async fn message(peer: &mut TcpStream) -> (u8, Vec<u8>) {
+    let kind = peer.read_u8().await.unwrap();
+    let length = peer.read_u32().await.unwrap();
+    assert!((4..4096).contains(&length));
+    let mut body = vec![0; length as usize - 4];
+    peer.read_exact(&mut body).await.unwrap();
+    (kind, body)
+}
+
+const ROW_DESCRIPTION: &[u8] =
+    b"T\0\0\0\x2e\0\x01transaction_read_only\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0";
+const SHOW_COMPLETE: &[u8] = b"C\0\0\0\x09SHOW\0";
+
+fn read_only_row(value: &str) -> Vec<u8> {
+    let mut row = b"D".to_vec();
+    row.extend((10 + value.len() as u32).to_be_bytes());
+    row.extend(1u16.to_be_bytes());
+    row.extend((value.len() as u32).to_be_bytes());
+    row.extend(value.as_bytes());
+    row
+}
+
+/// Log in and take the target_session_attrs check.
+async fn session_check(attempt: impl std::future::Future, server: &TcpListener) -> TcpStream {
+    tokio::pin!(attempt);
+    let mut peer = during(&mut attempt, accept(server)).await;
+    peer.write_all(AUTH_OK).await.unwrap();
+    peer.write_all(READY).await.unwrap();
+    let check = during(&mut attempt, message(&mut peer)).await;
+    assert_eq!(check, (b'Q', b"SHOW transaction_read_only\0".to_vec()));
+    peer
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_check_is_read_through_ready_for_query_within_the_budget() {
+    use super::super::blocking::prepared;
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let auth = prepared(&format!(
+            "host=127.0.0.1 port={port} user=ntnt dbname=ntnt \
+             target_session_attrs=read-write connect_timeout=3"
+        ))
+        .unwrap();
+        let reply = |value: &str, tail: &[&[u8]]| {
+            let mut reply = [ROW_DESCRIPTION, &read_only_row(value), SHOW_COMPLETE].concat();
+            reply.extend(tail.concat());
+            reply
+        };
+
+        // A read-only server is refused.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut peer = session_check(&mut attempt, &server).await;
+        peer.write_all(&reply("on", &[READY])).await.unwrap();
+        let error = attempt.await.err().unwrap();
+        assert!(error.contains("does not allow writes"), "{error}");
+        closed(&mut peer).await;
+
+        // The whole reply counts, not just its row: an error after an
+        // acceptable row still fails the check.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut peer = session_check(&mut attempt, &server).await;
+        let failure = b"E\0\0\0\x17SERROR\0CXX000\0MXX\0\0";
+        peer.write_all(&reply("off", &[failure, READY]))
+            .await
+            .unwrap();
+        let error = attempt.await.err().unwrap();
+        assert!(error.contains("db error"), "{error}");
+        closed(&mut peer).await;
+
+        // A check that ends late in the budget needs no further request.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let peer = session_check(&mut attempt, &server).await;
+        advance(Duration::from_secs(2)).await;
+        let mut peer = peer;
+        peer.write_all(&reply("off", &[READY])).await.unwrap();
+        let (client, _connection) = attempt.await.expect("the check finished in time");
+        assert!(!client.is_closed());
+
+        // A reply that never reaches ReadyForQuery is bounded.
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut peer = session_check(&mut attempt, &server).await;
+        peer.write_all(&reply("off", &[])).await.unwrap();
+        advance(Duration::from_secs(3)).await;
+        let error = attempt
+            .now_or_never()
+            .expect("the deadline has passed")
+            .err()
+            .unwrap();
+        assert!(error.contains("within 3s"), "{error}");
+        closed(&mut peer).await;
+    })
+    .await;
+}
+
+/// Answer one unparameterized `execute`: tokio-postgres prepares it as a named
+/// statement, runs it, then closes the statement.
+async fn serve_execute(peer: &mut TcpStream) {
+    for kind in *b"PDS" {
+        assert_eq!(message(peer).await.0, kind);
+    }
+    peer.write_all(b"1\0\0\0\x04t\0\0\0\x06\0\0n\0\0\0\x04Z\0\0\0\x05I")
+        .await
+        .unwrap();
+    for kind in *b"BES" {
+        assert_eq!(message(peer).await.0, kind);
+    }
+    peer.write_all(b"2\0\0\0\x04C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I")
+        .await
+        .unwrap();
+    for kind in *b"CS" {
+        assert_eq!(message(peer).await.0, kind);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_auth_session_closes_cleanly_or_within_its_budget() {
+    use super::super::blocking::{close_within, prepared};
+    controlled(async {
+        let server = listener().await;
+        let port = server.local_addr().unwrap().port();
+        let auth = prepared(&format!(
+            "host=127.0.0.1 port={port} user=ntnt dbname=ntnt connect_timeout=2"
+        ))
+        .unwrap();
+        let session = || async {
+            let attempt = auth.connect();
+            tokio::pin!(attempt);
+            let mut peer = during(&mut attempt, accept(&server)).await;
+            peer.write_all(AUTH_OK).await.unwrap();
+            peer.write_all(READY).await.unwrap();
+            let (client, connection) = attempt.await.unwrap();
+            let (rows, ()) =
+                tokio::join!(client.execute("SELECT 1", &[]), serve_execute(&mut peer));
+            assert_eq!(rows.unwrap(), 1);
+            drop(client);
+            (peer, connection)
+        };
+
+        // The server answers the statement cleanup: Terminate, then EOF.
+        let (mut peer, connection) = session().await;
+        let ((), ()) = tokio::join!(close_within(auth.limit(), connection), async {
+            peer.write_all(b"3\0\0\0\x04").await.unwrap();
+            peer.write_all(READY).await.unwrap();
+            assert_eq!(message(&mut peer).await, (b'X', vec![]));
+            closed(&mut peer).await;
+        });
+
+        // The server never answers it: the budget, then the socket closes.
+        let (mut peer, connection) = session().await;
+        let close = close_within(auth.limit(), connection);
+        tokio::pin!(close);
+        assert!(close.as_mut().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert!(close.as_mut().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        close.await;
+        closed(&mut peer).await;
+    })
+    .await;
+}
+
+/// A disposable plaintext server from NTNT_AUTH_TEST_POSTGRES_URL: its host,
+/// port and the remaining login settings.
+fn real_postgres() -> (String, u16, String) {
+    use tokio_postgres::config::Host;
+    let url = std::env::var("NTNT_AUTH_TEST_POSTGRES_URL").expect("disposable PostgreSQL URL");
+    let config: tokio_postgres::Config = url.parse().unwrap();
+    let Some(Host::Tcp(host)) = config.get_hosts().first() else {
+        panic!("a TCP host is required");
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    let quote = |value: &[u8]| {
+        let value = std::str::from_utf8(value).unwrap();
+        format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+    };
+    let mut login = format!("user={}", quote(config.get_user().unwrap().as_bytes()));
+    if let Some(password) = config.get_password() {
+        login += &format!(" password={}", quote(password));
+    }
+    if let Some(dbname) = config.get_dbname() {
+        login += &format!(" dbname={}", quote(dbname.as_bytes()));
+    }
+    (host.clone(), port, login)
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires NTNT_AUTH_TEST_POSTGRES_URL"]
+async fn auth_sessions_fail_over_to_real_postgres_and_retry_the_stalled_host_later() {
+    use super::super::blocking::prepared;
+    controlled(async {
+        let (host, port, login_settings) = real_postgres();
+        // Host 1 stalls its first login, then relays later ones to the server.
+        let relay = listener().await;
+        let relay_port = relay.local_addr().unwrap().port();
+        let auth = prepared(&format!(
+            "host=127.0.0.1,{host} port={relay_port},{port} {login_settings} \
+             connect_timeout=3 application_name=ntnt_410_auth target_session_attrs=read-write"
+        ))
+        .unwrap();
+        let attempt = auth.connect();
+        tokio::pin!(attempt);
+        let mut stalled = during(&mut attempt, login(&relay)).await;
+        advance(Duration::from_secs(3)).await;
+        // Host 2 answers while the paused clock stands still.
+        let (client, _connection) = attempt.await.expect("failover to the real server");
+        closed(&mut stalled).await;
+        let row = client
+            .query_one("SELECT 42::int4, current_setting('application_name')", &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 42);
+        assert_eq!(row.get::<_, String>(1), "ntnt_410_auth");
+        drop(client);
+
+        let forward = tokio::spawn(async move {
+            let mut inbound = relay.accept().await.unwrap().0;
+            let mut server = TcpStream::connect((host.as_str(), port)).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut server).await;
+        });
+        let (client, _connection) = auth.connect().await.expect("later call through host 1");
+        let row = client.query_one("SELECT 42::int4", &[]).await.unwrap();
+        assert_eq!(row.get::<_, i32>(0), 42);
+        drop(client);
+        forward.await.unwrap();
+    })
+    .await;
 }

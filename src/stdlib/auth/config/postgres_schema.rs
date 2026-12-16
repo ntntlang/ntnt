@@ -2,6 +2,7 @@
 //! Keep these required shapes in sync with config.rs bootstrap SQL. Object names
 //! alone are insufficient: wrong columns or missing uniqueness can break auth safety.
 use super::postgres_schema_error;
+use crate::stdlib::postgres::blocking::GenericClient;
 
 type Column = (&'static str, &'static str, bool, Option<&'static str>);
 const COLUMNS: &[(&str, &[Column])] = &[
@@ -195,7 +196,7 @@ fn incompatible(object: &str) -> String {
     format!("PostgreSQL auth schema incompatible at {object}; bootstrap/migrate or repair with the schema owner before starting the runtime DML role")
 }
 
-pub(super) fn validate(client: &mut impl postgres::GenericClient) -> Result<(), String> {
+pub(super) fn validate(client: &mut impl GenericClient) -> Result<(), String> {
     for &(table, columns) in COLUMNS {
         let table_ok: bool = client.query_one(
             "SELECT EXISTS(SELECT 1 FROM pg_class WHERE oid = to_regclass($1) AND relkind IN ('r', 'p'))", &[&table]

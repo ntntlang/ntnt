@@ -2,9 +2,9 @@
 
 ## PostgreSQL connection deadlines
 
-A PostgreSQL server could accept a socket, then leave `std/db/postgres` waiting indefinitely for a TLS negotiation reply or a completed login. The pool now closes a stalled attempt and can try the next configured host or address. This covers the initial `connect()` and new connections opened later.
+A PostgreSQL server could accept a socket, then leave `std/db/postgres` or the `std/auth` session store waiting indefinitely for a TLS negotiation reply or a completed login. Both now close a stalled attempt and can try the next configured host or address. For the pool, this covers the initial `connect()` and new connections opened later. The auth store applies it to the connection each operation opens; an operation that cannot connect in time returns the error and is not retried.
 
-Each address gets `connect_timeout` seconds (10 by default). Resolving a name uses part of its first address’s budget. A slow reply cannot restart the timer. This is not a query timeout or a limit on waiting for a pool slot. The synchronous `std/auth` store is unchanged.
+Each address gets `connect_timeout` seconds (10 by default). Resolving a name uses part of its first address’s budget. A slow reply cannot restart the timer. This is not a query timeout or a limit on waiting for a pool slot.
 
 ## Building arrays in loops
 

@@ -35,6 +35,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::{RuntimeCapability, Value};
+use crate::stdlib::postgres::blocking::GenericClient;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -649,8 +650,12 @@ static REDIS_URL: std::sync::LazyLock<Arc<Mutex<Option<String>>>> =
 /// with `std/db/postgres`: an explicit sslmode is honored (prefer/allow are
 /// rejected), and without one only local hosts are reached in plaintext; any
 /// other host gets verify-full. Session rows carry retained OAuth tokens.
-fn auth_postgres_client(url: &str) -> std::result::Result<postgres::Client, String> {
-    crate::stdlib::postgres::runtime_tls::connect_sync(url)
+/// Opening it has the pool's per-address `connect_timeout` budget (10 seconds
+/// by default), name lookup and login included (#410).
+fn auth_postgres_client(
+    url: &str,
+) -> std::result::Result<crate::stdlib::postgres::blocking::Client, String> {
+    crate::stdlib::postgres::blocking::connect(url)
 }
 
 /// Every auth-store Redis/Valkey connection: rediss:// and valkeys:// use TLS
@@ -3288,6 +3293,8 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url",
     // "redis://url", "rediss://url", "valkey://url" or "valkeys://url".
+    // A PostgreSQL store connection gets connect_timeout (10 seconds by default)
+    // per address for name lookup, TLS and login, as std/db/postgres does.
     // PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode
     // honored; without it, verify-full unless every host is local). rediss:// and
     // valkeys:// use TLS verified against the host CA store; redis:// and
