@@ -255,11 +255,13 @@ fn worker_log(path: &Path) -> String {
 }
 /// Job events are JSON lines on the worker's stderr, in the order one worker
 /// thread emitted them.
-fn has_event(log: &str, event: &str, id: &str) -> bool {
-    log.lines().any(|line| {
-        serde_json::from_str::<serde_json::Value>(line)
-            .is_ok_and(|e| e["event"] == event && e["job_id"] == id)
-    })
+fn event(log: &str, event: &str, id: &str) -> Option<serde_json::Value> {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|e| e["event"] == event && e["job_id"] == id)
+}
+fn has_event(log: &str, name: &str, id: &str) -> bool {
+    event(log, name, id).is_some()
 }
 /// A killed worker's lease with its deadline moved into the past, as if it
 /// had expired, plus its claim token and original deadline.
@@ -379,6 +381,40 @@ fn dead_slot_owner_frees_capacity_after_lease_loss_without_replay() {
     assert_eq!(owner["status"], "outcome_unknown");
     assert_eq!(owner["recovery_reason"], "execution_lease_expired");
     assert_eq!(record(&conn, &second)["status"], "completed");
+}
+
+/// A slot record the store cannot read holds every job of its type, and the
+/// worker says why instead of requeueing them in silence.
+#[test]
+fn unreadable_slot_record_holds_its_jobs_and_reports_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jobs.db");
+    let file = slot_fixture(dir.path(), db.to_str().unwrap());
+    let id = seed_slot_job(&file, "second");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO _kv(key,value,type) VALUES('jobs:concurrency:Limited:slots','corrupt','string')",
+            [],
+        )
+        .unwrap();
+    let log = dir.path().join("worker.log");
+    let mut worker = start_logged(&file, &log);
+    let reported = process_gate::until("the slot error", || {
+        event(&worker_log(&log), "job.concurrency_error", &id)
+    });
+    kill(&mut worker);
+    assert_eq!(reported["type"], "Limited");
+    assert!(
+        reported["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("storage operation failed")),
+        "{reported}"
+    );
+    assert!(
+        !dir.path().join("effect.txt").exists(),
+        "a job ran without a slot"
+    );
 }
 
 #[test]

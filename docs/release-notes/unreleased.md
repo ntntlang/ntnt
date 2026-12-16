@@ -30,7 +30,7 @@ A job's `concurrency` limit counted running jobs in a shared counter that expire
 
 Each slot now belongs to the execution lease of the job holding it. Lease renewal keeps the slot for as long as the job runs. If the worker dies, the slot frees when its lease expires, at most `lease_seconds` (300 by default) after the last renewal. As before, the interrupted job becomes `outcome_unknown` and is not run again. A refused attempt extends nothing, and a worker that lost its lease cannot free a slot another job now holds.
 
-The limit counts jobs that hold a live lease. A job body that ignores cancellation and keeps running after its worker loses the lease no longer counts. Force-cancelling a running job frees its slot at once.
+The limit counts jobs that hold a live lease. A job body that ignores cancellation and keeps running after its worker loses the lease no longer counts. Force-cancelling a running job frees its slot at once. If the store cannot read a type's slot record, no job of that type runs, and each attempt emits a `job.concurrency_error` event.
 
 Stop workers from earlier releases before starting upgraded ones, as the lease upgrade notes already require. Older workers count slots in `jobs:concurrency:<type>`, which upgraded workers ignore, so while both run each version enforces the limit separately.
 

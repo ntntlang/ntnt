@@ -2597,7 +2597,17 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
                 // The lease ended before execution. Recovery classifies the
                 // attempt; this worker can no longer write it.
                 Ok(kv::job_leases::Slot::Lost) => continue,
-                Err(_) => {
+                // Fail closed: no job of this type runs without a slot, so
+                // say why it keeps being requeued.
+                Err(error) => {
+                    emit_job_event(
+                        "job.concurrency_error",
+                        &[
+                            ("job_id", Value::String(job_id.clone())),
+                            ("type", Value::String(job_type.clone())),
+                            ("error", Value::String(error.to_string())),
+                        ],
+                    );
                     if reenqueue_and_backoff(
                         &kv_handle,
                         &mut expected,

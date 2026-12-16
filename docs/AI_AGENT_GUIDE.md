@@ -3457,7 +3457,10 @@ becomes `outcome_unknown` and is never replayed. A refused attempt is requeued
 without extending any lease, and an attempt that lost its lease cannot free a
 slot another attempt now holds. The limit counts jobs with a live lease: a body
 that ignores cancellation and keeps running after its lease is lost no longer
-counts, and force-cancelling a running job frees its slot at once.
+counts, and force-cancelling a running job frees its slot at once. If the store
+cannot read or update a type's slot record, no job of that type runs; each
+requeued attempt emits a `job.concurrency_error` event with the job, type and
+error.
 
 **Upgrade:** stop/drain old workers before starting upgraded workers. Existing
 ready jobs are eligible (queued legacy `failed` jobs normalize to pending when
