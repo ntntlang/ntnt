@@ -546,10 +546,10 @@ print("len: " + str(len(results)))
     assert!(stdout.trim().contains("len: 0"), "stdout: {}", stdout);
 }
 
-// Each sibling acknowledges entry before the test triggers failure or cancellation.
+// Each sibling acknowledges entry before the winning, failing or cancelling action.
 // Dropping release_tx wakes both. The first recv may already be blocked when the
 // task is cancelled; the second always checks cancellation after the gate opens.
-fn assert_siblings_cancelled(operation: &str, expected_error: &str) {
+fn assert_siblings_cancelled(operation: &str, expected_outcome: &str) {
     let (stdout, stderr, code) = run_ntnt_code(&format!(
         r#"
 import {{ spawn, cancel_task, await_task, parallel, race, channel, send, recv }} from "std/concurrent"
@@ -558,7 +558,7 @@ let [tx, rx] = channel()
 let [ready_tx, ready_rx] = channel()
 let [release_tx, release_rx] = channel()
 fn sibling(label) {{
-    send(ready_tx, true)
+    assert(send(ready_tx, true))
     recv(release_rx)
     recv(release_rx)
     send(tx, label)
@@ -568,8 +568,8 @@ fn sibling(label) {{
 {operation}
 
 match result {{
-    Ok(_) => print("unexpected success"),
-    Err(e) => print(str(e))
+    Ok(v) => print("ok: " + str(v)),
+    Err(e) => print("err: " + str(e))
 }}
 
 // A missed cancellation sends a label. Otherwise recv returns Unit only
@@ -581,14 +581,11 @@ print(typeof(msg) + ": " + str(msg))
 "#
     ));
     assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
-    let mut lines = stdout.lines();
-    assert!(
-        lines
-            .next()
-            .is_some_and(|line| line.ends_with(expected_error)),
-        "expected {expected_error}, got {stdout}"
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [expected_outcome, "Unit: ()"],
+        "stderr={stderr}"
     );
-    assert_eq!(lines.next(), Some("Unit: ()"), "stdout={stdout}");
 }
 
 #[test]
@@ -601,30 +598,34 @@ let result = parallel([
     fn() { sibling("b") }
 ])
 "#,
-        "Division by zero",
+        "err: Division by zero",
     );
 }
 
 #[test]
 fn test_race_fastest_wins() {
-    let (stdout, _stderr, code) = run_ntnt_code(
-        r#"
-import { race, sleep_ms } from "std/concurrent"
-
+    // Only the chosen branch can return, and only once both losers have
+    // entered. Exercise every position so the array order cannot pick the winner.
+    for winner in ["first", "second", "third"] {
+        assert_siblings_cancelled(
+            &format!(
+                r#"
+fn contender(label) {{
+    if label != "{winner}" {{ return sibling(label) }}
+    assert(recv(ready_rx))
+    assert(recv(ready_rx))
+    label
+}}
 let result = race([
-    fn() { sleep_ms(500); "slow" },
-    fn() { sleep_ms(50); "fast" },
-    fn() { sleep_ms(300); "mid" }
+    fn() {{ contender("first") }},
+    fn() {{ contender("second") }},
+    fn() {{ contender("third") }}
 ])
-
-match result {
-    Ok(v) => print("ok: " + str(v)),
-    Err(e) => print("err: " + str(e))
-}
-"#,
-    );
-    assert_eq!(code, 0);
-    assert!(stdout.contains("ok: fast"), "stdout: {}", stdout);
+"#
+            ),
+            &format!("ok: {winner}"),
+        );
+    }
 }
 
 #[test]
@@ -698,7 +699,7 @@ assert(cancel_task(task))
 let result = await_task(task)
 "#
         ),
-        "Task cancelled",
+        "err: Runtime error: Task cancelled",
     );
 }
 
@@ -1536,59 +1537,65 @@ print("status: " + status["status"])
 
 #[test]
 fn test_max_tasks_limit() {
-    let test_file = unique_test_file("max_tasks");
-    let code_str = r#"
-import { spawn, await_task, sleep_ms } from "std/concurrent"
+    let (stdout, stderr, code) = run_ntnt_code_with_env(
+        r#"
+import { spawn, await_task, channel, send, recv, task_stats } from "std/concurrent"
 
-// With NTNT_MAX_TASKS=3, the 4th concurrent spawn should fail
-let t1 = spawn(fn() { sleep_ms(2000) })
-let t2 = spawn(fn() { sleep_ms(2000) })
-let t3 = spawn(fn() { sleep_ms(2000) })
-
-// This should fail — 3 tasks are already active
-let t4_result = spawn(fn() { sleep_ms(2000) }) otherwise {
-    print("limit_hit: " + str(err))
-    return
+let [ready_tx, ready_rx] = channel()
+let [first_tx, first_rx] = channel()
+let [rest_tx, rest_rx] = channel()
+fn hold(gate, value) {
+    assert(send(ready_tx, true))
+    recv(gate)
+    value
+}
+fn expect_full() {
+    let extra = spawn(fn() { 0 }) otherwise {
+        print(str(err))
+        return
+    }
+    assert(false) // A fourth task was admitted.
 }
 
-print("no_limit")
-"#;
+let first = spawn(fn() { hold(first_rx, 1) })
+let second = spawn(fn() { hold(rest_rx, 2) })
+let third = spawn(fn() { hold(rest_rx, 3) })
+for i in 0..3 { assert(recv(ready_rx)) }
+assert(task_stats().active_tasks == 3)
+expect_full()
 
-    let mut file = std::fs::File::create(&test_file).expect("Failed to create test file");
-    std::io::Write::write_all(&mut file, code_str.as_bytes()).expect("Failed to write test file");
-    drop(file);
+// Task finalization publishes its result separately from freeing capacity.
+// Wait for the slot itself and leave the first result unconsumed.
+assert(send(first_tx, true))
+while task_stats().active_tasks == 3 {}
+assert(task_stats().active_tasks == 2)
+let replacement = spawn(fn() { hold(rest_rx, 4) })
+assert(recv(ready_rx))
+assert(task_stats().active_tasks == 3)
+expect_full()
 
-    let binary = env!("CARGO_BIN_EXE_ntnt");
-
-    let output = std::process::Command::new(binary)
-        .args(["run", &test_file])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env("NTNT_ENV", "development")
-        .env("NTNT_MAX_TASKS", "3")
-        .output()
-        .expect("Failed to execute ntnt");
-
-    let _ = std::fs::remove_file(&test_file);
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let exit_code = output.status.code().unwrap_or(-1);
-
-    assert_eq!(
-        exit_code, 0,
-        "Process should succeed, stderr: {}, stdout: {}",
-        stderr, stdout
+// Disconnect the shared gate only after proving the pool is full again.
+rest_tx = None
+assert(await_task(first) == Ok(1))
+assert(await_task(second) == Ok(2))
+assert(await_task(third) == Ok(3))
+assert(await_task(replacement) == Ok(4))
+while task_stats().active_tasks != 0 {}
+assert(task_stats().tracked_tasks == 0)
+print("drained")
+"#,
+        &[("NTNT_MAX_TASKS", "3")],
     );
-    assert!(
-        stdout.contains("limit_hit:"),
-        "Should hit task limit with NTNT_MAX_TASKS=3, got: {}",
-        stdout
-    );
-    assert!(
-        stdout.contains("Maximum concurrent task limit"),
-        "Error message should mention the limit, got: {}",
-        stdout
-    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let limit = "Runtime error: Maximum concurrent task limit reached (3).";
+    let mut lines = stdout.lines();
+    for _ in 0..2 {
+        assert!(
+            lines.next().is_some_and(|line| line.starts_with(limit)),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+    }
+    assert_eq!(lines.collect::<Vec<_>>(), ["drained"], "stdout={stdout}");
 }
 
 #[test]
