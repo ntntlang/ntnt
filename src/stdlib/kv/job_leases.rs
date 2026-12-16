@@ -350,7 +350,12 @@ fn ready_candidate(
             end
             for i = 1, width do
                 local key = candidates[i]
-                if redis.call('EXISTS', key) == 1 then return {key} end
+                if redis.call('EXISTS', key) == 1 then
+                    -- A stale immediate head bounded the schedule lookup too
+                    -- early. Compare both heads again before taking its successor.
+                    if i > 1 and not scheduled then return {ARGV[3]} end
+                    return {key}
+                end
                 redis.call('ZREM', KEYS[1], key)
             end
             -- A stale scheduled head may have hidden immediate work.
@@ -2571,6 +2576,33 @@ mod tests {
         })
         .unwrap();
         assert_eq!(remaining, 1, "only the persistent sentinel should remain");
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_claim_recompares_heads_after_pruning_stale_immediate() {
+        let (_, handle) = redis_fixture();
+        let stale = "jobs:pending:05:00000000000000000000:gone";
+        let due = "jobs:pending:05:s00000000000000000001:scheduled";
+        let later = "jobs:pending:05:00000000000000000004:immediate";
+        for key in [due, later] {
+            kv_set(&handle, key, &Value::String("live".into()), None).unwrap();
+        }
+        let pick = conditional::redis_call(&handle, |conn| {
+            redis::cmd("ZADD")
+                .arg(READY)
+                .arg(0)
+                .arg(stale)
+                .query::<()>(conn)?;
+            ready_candidate(
+                conn,
+                "jobs:pending:05:",
+                "jobs:pending:05:~",
+                1,
+                "00000000000000000005",
+            )
+        })
+        .unwrap();
+        assert_eq!(pick.as_deref(), Some(due));
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
