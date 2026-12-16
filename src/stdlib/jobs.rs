@@ -593,7 +593,7 @@ enum BatchStatus {
     /// Batch is being sealed — no more enqueues, KV flush in progress.
     Sealing,
     /// Every buffered job was acknowledged. Only the final marker may be missing.
-    FinalizeOnly,
+    FinalizeOnly(i64),
 }
 
 #[derive(Clone)]
@@ -5234,8 +5234,8 @@ pub fn init() -> HashMap<String, Value> {
                     .unwrap_or_default()
                     .as_nanos();
                 batches.retain(|_, s| {
-                    if s.status == BatchStatus::Sealing {
-                        return true; // never prune active seals
+                    if s.status != BatchStatus::Open {
+                        return true; // Neither a live seal nor its receipt is an open buffer.
                     }
                     s.created_at.parse::<u128>().map_or(true, |created| {
                         now_nanos.saturating_sub(created) < one_hour_nanos
@@ -5372,7 +5372,7 @@ pub fn init() -> HashMap<String, Value> {
                     let batch_ttl_30d: Option<i64> = Some(30 * 24 * 3600);
                     let meta_key = format!("jobs:batch:{}", batch_id);
                     let total = batch_state.buffered.len() as i64;
-                    if batch_state.status == BatchStatus::FinalizeOnly {
+                    if let BatchStatus::FinalizeOnly(total) = batch_state.status {
                         kv::job_leases::batch::mark_sealed(&kv_handle, &batch_id)?;
                         emit_job_event("batch.sealed", &[("batch_id", Value::String(batch_id.clone())), ("total", Value::Int(total))]);
                         return Ok(());
@@ -5471,7 +5471,7 @@ pub fn init() -> HashMap<String, Value> {
                         batch_state.buffered[*idx].flushed = true;
                     }
 
-                    batch_state.status = BatchStatus::FinalizeOnly;
+                    batch_state.status = BatchStatus::FinalizeOnly(total);
                     // A worker can finish even the last job while seal is flushing.
                     // Do not replace a newer snapshot or extend its completion TTL.
                     kv::job_leases::batch::mark_sealed(&kv_handle, &batch_id)?;
@@ -5499,9 +5499,12 @@ pub fn init() -> HashMap<String, Value> {
                         batches.remove(&batch_id);
                         Ok(Value::ok(Value::Unit))
                     }
-                    Err(e) if batch_state.status == BatchStatus::FinalizeOnly => {
+                    Err(e) if matches!(batch_state.status, BatchStatus::FinalizeOnly(_)) => {
                         // No re-flush: another worker may already have finished, or
                         // added more work, while the acknowledgement was missing.
+                        batch_state.buffered = Vec::new();
+                        batch_state.callback_names = Vec::new();
+                        batch_state.name.clear();
                         BATCH_RUNTIME.batches.lock().unwrap_or_else(|error| error.into_inner())
                             .insert(batch_id, batch_state);
                         Err(e)
@@ -9729,6 +9732,15 @@ pub(crate) mod tests {
             assert!(seal(std::slice::from_ref(&handle)).is_err());
             assert_eq!(batch_job_ids(&kv, &bid).len(), 1);
             assert!(enqueue(&args).is_err());
+            // Simulate an old batch when another creation runs the open-batch prune.
+            {
+                let mut batches = BATCH_RUNTIME.batches.lock().unwrap();
+                let receipt = batches.get_mut(&bid).unwrap();
+                assert!(receipt.buffered.is_empty());
+                assert_eq!(receipt.status, BatchStatus::FinalizeOnly(1));
+                receipt.created_at = "0".into();
+            }
+            get_fn(&module, "batch")(&[Value::String("other".into())]).unwrap();
             db.execute_batch("DROP TRIGGER deny_seal").unwrap();
             enqueue_to_sealed_batch(&bid, "Part", Value::Map(HashMap::new())).unwrap();
             let mut before = batch_job_ids(&kv, &bid);
