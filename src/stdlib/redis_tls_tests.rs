@@ -132,22 +132,68 @@ fn the_connect_deadline_covers_a_stalled_tls_handshake() {
     assert_closed_by_client(&server);
 }
 
+/// The deadline still covers the setup commands once the TLS handshake is done.
+/// The test clock stands still through the TCP connect and the handshake, so
+/// no runner pause can end the attempt there, and starts moving only once the
+/// stand-in has a setup command inside TLS: the next read then reaches the
+/// deadline, in the setup reply.
 #[test]
 fn the_connect_deadline_covers_setup_commands_after_the_tls_handshake() {
     let (config, ca) = stand_in::tls_identity();
-    let server = stand_in::start(vec![Plan::StallSetup], Some(config));
+    let mut server = stand_in::start(
+        vec![Plan::Trickle {
+            after_setup: false,
+            reply: None,
+        }],
+        Some(config),
+    );
     let url = format!("rediss://127.0.0.1:{}/0", server.port);
     let roots = loaded(trust(vec![ca]));
-    let attempt = in_background(move || open_url(&url, DEADLINE, no_lookups(), roots).map(|_| ()));
-    // A RESP command arrived inside TLS: the handshake completed.
+    let gate = server.gate();
+    let wake = gate.clone();
+    let (handshaken, setup_arrived) = mpsc::channel::<()>();
+    let attempt = in_background(move || {
+        let mut moving = false;
+        clock::controlled(
+            move |wait| {
+                if wait != Wait::Read {
+                    return Duration::ZERO;
+                }
+                moving = moving || setup_arrived.try_recv().is_ok();
+                if !moving {
+                    return Duration::ZERO;
+                }
+                let _ = gate.send(());
+                DEADLINE
+            },
+            || open_url(&url, DEADLINE, no_lookups(), roots).map(|_| ()),
+        )
+    });
+    // A setup command arrived inside TLS: the handshake completed.
     let event = server.next();
     assert!(
-        matches!(event, Event::Stalled { first: b'*', .. }),
+        matches!(event, Event::Trickling { connection: 0, ref command } if command == "CLIENT"),
         "{event:?}"
     );
+    handshaken.send(()).unwrap();
+    // One reply byte wakes a read already waiting, so it reaches the clock.
+    wake.send(()).unwrap();
     let error = finished(attempt).unwrap_err();
     assert!(error.contains("did not finish within 1s"), "{error}");
-    assert_closed_by_client(&server);
+    // The abandoned attempt is closed, not left open.
+    drop(wake);
+    let event = server.next();
+    assert!(
+        matches!(
+            event,
+            Event::Trickled {
+                connection: 0,
+                closed_by_client: true,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
 }
 
 #[test]
