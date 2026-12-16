@@ -117,19 +117,20 @@ impl Prepared {
                 remove.push(key);
             }
         }
-        // Manual retries retain scheduled_at. Align the queue key here so
-        // the same atomic write repairs older, prematurely indexed retries
-        // when a worker defers them. Never advance a later key.
+        // Only an explicit schedule can delay a claim. Put it in a separate
+        // subrange of the existing index, including on legacy deferral. A
+        // manual retry after backoff keeps its new, immediate ordering key.
         if let (Some(k), Some(Value::String(when))) = (&mut pending, data.get("scheduled_at")) {
             if let Some((prefix, timestamp)) = k
                 .strip_suffix(&format!(":{owner}"))
                 .and_then(|s| s.rsplit_once(':'))
             {
-                if timestamp < when.as_str()
+                if !timestamp.starts_with('s')
                     && when.len() >= 20
                     && when.bytes().all(|b| b.is_ascii_digit())
+                    && (timestamp <= when.as_str() || when > &super::timestamp_key())
                 {
-                    *k = format!("{prefix}:{when}:{owner}");
+                    *k = format!("{prefix}:s{when}:{owner}");
                     data.insert("pending_key".into(), Value::String(k.clone()));
                 }
             }

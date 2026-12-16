@@ -239,9 +239,9 @@ const CLAIM_CONTENTION_WINDOW_MS: i64 = 1_000;
 static LAST_CLAIM_CONTENTION_MS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(i64::MIN / 2);
 
-// Ready keys sort by priority first, then by zero-padded nanoseconds. When
-// the head is in the future the entire priority can be skipped with one seek.
-// At most 100 priorities, regardless of the size of the scheduled backlog.
+// Within a priority, numeric keys order immediate work; s-prefixed keys
+// carry a not-before timestamp. Compare the two heads, not the whole queue.
+// The worker also checks scheduled_at for unmarked pre-upgrade jobs.
 fn sqlite_ready_candidate(
     conn: &Connection,
     floor: &str,
@@ -255,14 +255,15 @@ fn sqlite_ready_candidate(
              AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT 1",
         )
         .map_err(err)?;
+    let mut first = |lower: &str, upper: &str| -> R<Option<String>> {
+        query
+            .query_row(params![lower, upper, expires_after], |r| r.get(0))
+            .optional()
+            .map_err(err)
+    };
     let mut lower = std::borrow::Cow::Borrowed(floor);
     loop {
-        let key: Option<String> = query
-            .query_row(params![lower.as_ref(), ceiling, expires_after], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(err)?;
+        let key = first(&lower, ceiling)?;
         let Some(ref candidate) = key else {
             return Ok(None);
         };
@@ -272,11 +273,19 @@ fn sqlite_ready_candidate(
         else {
             return Ok(key);
         };
-        if priority.len() != 2
-            || !priority.bytes().all(|b| b.is_ascii_digit())
-            || !rest.split_once(':').is_some_and(|(ts, _)| ts > cutoff)
-        {
+        if priority.len() != 2 || !priority.bytes().all(|b| b.is_ascii_digit()) {
             return Ok(key);
+        }
+        if let Some(scheduled) = rest.strip_prefix('s') {
+            if scheduled.split_once(':').is_none_or(|(ts, _)| ts <= cutoff) {
+                return Ok(key);
+            }
+        } else {
+            // A fast writer's enqueue time does not delay immediate work.
+            // Only prefer a scheduled job if it is both due and older.
+            let prefix = format!("jobs:pending:{priority}:s");
+            let last = format!("{prefix}{cutoff};").min(format!("{prefix}{rest}"));
+            return Ok(first(&prefix, ceiling.min(&last))?.or(key));
         }
         // ';' immediately follows ':' in the byte ordering used by both stores.
         lower = std::borrow::Cow::Owned(format!("jobs:pending:{priority};"));
@@ -296,13 +305,27 @@ fn ready_candidate(
             -- Seek past whole future priorities inside one round trip. Compare
             -- padded strings: nanosecond timestamps lose precision as Lua numbers.
             local lower, cutoff = ARGV[1], ARGV[7]
-            local candidates, band
+            local candidates, band, scheduled
             while true do
                 candidates = redis.call('ZRANGEBYLEX', KEYS[1], lower, ARGV[2], 'LIMIT', 0, ARGV[6])
                 if #candidates == 0 then return {} end
                 local ts
                 band, ts = string.match(candidates[1], '^(jobs:pending:%d%d):([^:]*):')
-                if not band or ts <= cutoff then break end
+                if not band then break end
+                scheduled = string.sub(ts, 1, 1) == 's'
+                if not scheduled then
+                    -- Numeric keys are always candidates, even when the
+                    -- writer's clock is fast. Merge in older due schedules.
+                    local prefix = band .. ':s'
+                    local last = '[' .. prefix .. cutoff .. ';'
+                    local ordered = '[' .. prefix .. string.sub(candidates[1], #band + 2)
+                    if ordered < last then last = ordered end
+                    if ARGV[2] < last then last = ARGV[2] end
+                    local due = redis.call('ZRANGEBYLEX', KEYS[1], '[' .. prefix, last, 'LIMIT', 0, ARGV[6])
+                    if #due > 0 then candidates, scheduled = due, true end
+                    break
+                end
+                if string.sub(ts, 2) <= cutoff then break end
                 lower = '[' .. band .. ';'
             end
             -- Neither the contention spread nor the stale-member fallback may
@@ -314,7 +337,8 @@ fn ready_candidate(
             if band then
                 for i = 2, #candidates do
                     local priority, ts = string.match(candidates[i], '^(jobs:pending:%d%d):([^:]*):')
-                    if priority ~= band or ts > cutoff then break end
+                    if priority ~= band or (string.sub(ts, 1, 1) == 's') ~= scheduled then break end
+                    if scheduled and string.sub(ts, 2) > cutoff then break end
                     width = i
                 end
             end
@@ -329,10 +353,8 @@ fn ready_candidate(
                 if redis.call('EXISTS', key) == 1 then return {key} end
                 redis.call('ZREM', KEYS[1], key)
             end
-            -- We pruned every eligible member in this window. Seek again if
-            -- there could be other priorities or a further window of due jobs.
-            if width < #candidates or width == tonumber(ARGV[6]) then return {ARGV[3]} end
-            return {}
+            -- A stale scheduled head may have hidden immediate work.
+            return {ARGV[3]}
         "#,
     );
     for _ in 0..MAX_STALE_BATCHES_PER_CLAIM {
@@ -1353,15 +1375,18 @@ mod tests {
     fn due_claim_contract(handle: &Value) {
         let enqueue = |id: &str, priority: u8, when: u64, status: &str| {
             let ts = format!("{when:020}");
-            let key = format!("jobs:pending:{priority:02}:{ts}:{id}");
-            let data = Value::Map(HashMap::from([
+            let marker = if status == "pending" { "" } else { "s" };
+            let key = format!("jobs:pending:{priority:02}:{marker}{ts}:{id}");
+            let mut data = HashMap::from([
                 ("id".into(), Value::String(id.into())),
                 ("status".into(), Value::String(status.into())),
                 ("pending_key".into(), Value::String(key.clone())),
-                ("scheduled_at".into(), Value::String(ts)),
                 ("attempts".into(), Value::Int(0)),
-            ]));
-            kv_set(handle, &data_key(id), &data, None).unwrap();
+            ]);
+            if status != "pending" {
+                data.insert("scheduled_at".into(), Value::String(ts));
+            }
+            kv_set(handle, &data_key(id), &Value::Map(data), None).unwrap();
             kv_set(handle, &key, &Value::String(id.into()), None).unwrap();
             key
         };
@@ -1381,6 +1406,10 @@ mod tests {
             );
         }
         let retry = enqueue("backoff", 49, future, "retrying");
+        // An immediate enqueue from a fast writer has no not-before time.
+        enqueue("skew", 10, future + 1, "pending");
+        // A schedule that has matured beats newer immediate work at equal priority.
+        enqueue("matured", 10, 0, "scheduled");
         enqueue("later", 50, future, "scheduled");
         enqueue("first", 50, 1, "scheduled");
         enqueue("second", 51, 0, "pending");
@@ -1400,6 +1429,8 @@ mod tests {
             .unwrap()
             .map(|c| c.id)
         };
+        assert_eq!(next().as_deref(), Some("matured"));
+        assert_eq!(next().as_deref(), Some("skew"));
         assert_eq!(next().as_deref(), Some("first"));
         assert_eq!(next().as_deref(), Some("second"));
         assert_eq!(next(), None);

@@ -3486,7 +3486,7 @@ clear_jobs()
 
 ### Priority Queues and Worker Bands
 
-Each priority band gets its own independent thread pool. Within a band, workers choose the highest priority (lowest number) among jobs that are due. A scheduled job or a retry in backoff keeps its priority, but does not block other work before its scheduled time. Manually requeuing a retry resets its attempts without shortening that wait.
+Each priority band gets its own independent thread pool. Within a band, workers choose the highest priority (lowest number) among jobs that are due. A scheduled job or a retry in backoff keeps its priority, but does not block other work before its scheduled time. Manually requeuing a retry resets its attempts without shortening that wait. A plain enqueue is immediately eligible even if the producer's clock runs ahead of the worker's. Use `scheduled_at` for the not-before time; `pending_key` is an opaque internal ordering key.
 
 ```ntnt
 job ResetPassword on auth (priority: "critical") {

@@ -5,7 +5,8 @@
 //! ## KV Key Layout
 //!
 //! ```text
-//! jobs:pending:<priority>:<zero-padded-timestamp>:<id>   →  job ID (queue ordering key)
+//! jobs:pending:<priority>:<timestamp>:<id>               →  job ID (immediate, ordered by enqueue time)
+//! jobs:pending:<priority>:s<timestamp>:<id>              →  job ID (explicit not-before)
 //! jobs:data:<id>                                          →  full job data map (type, queue, payload, status, etc.)
 //! jobs:lease:<id>                                        →  durable ownership and execution phase
 //! jobs:lease_due                                         →  bounded recovery index (backend-specific)
@@ -15,7 +16,8 @@
 //! Priority is a 2-digit zero-padded integer (00-99). Lower = higher priority.
 //! Named priorities: critical=05, high=25, normal=50 (default), low=85.
 //! `list(kv, "jobs:pending:")` returns keys in lexicographic order.
-//! Zero-padded timestamps sort correctly for FIFO ordering within a band.
+//! Workers compare the heads of the immediate and scheduled subranges by
+//! zero-padded timestamp within each priority. Only `s` keys have a time gate.
 //! Priority is strict among due jobs. On Redis, when several workers are claiming at once,
 //! claims pick among the oldest jobs of the head priority band instead of all
 //! racing for the single oldest one, so start order within a band is
@@ -8243,7 +8245,7 @@ pub(crate) mod tests {
             assert_still_queued(&module, &job_id, expected);
             worker.stop();
             assert_still_queued(&module, &job_id, expected);
-            let expected_key = format!("jobs:pending:10:{future_ts:020}:{job_id}");
+            let expected_key = format!("jobs:pending:10:s{future_ts:020}:{job_id}");
             assert!(
                 matches!(job_record(&module, &job_id).get("pending_key"), Some(Value::String(k)) if k == &expected_key)
             );

@@ -89,6 +89,7 @@ fn manual_retry_does_not_index_a_delayed_job_ahead_of_due_work() {
         waiting.insert("scheduled_at".into(), Value::String(when));
         waiting.insert("pending_key".into(), Value::String(key.clone()));
         history::save(handle, "jobs:data:waiting", waiting).unwrap();
+        kv::kv_set(handle, &key, &Value::String("waiting".into()), None).unwrap();
         assert!(matches!(
             retry_job_by_id("waiting").unwrap(),
             RetryResult::Requeued(_)
@@ -96,8 +97,14 @@ fn manual_retry_does_not_index_a_delayed_job_ahead_of_due_work() {
         let Value::Map(job) = kv::kv_get(handle, "jobs:data:waiting").unwrap() else {
             panic!()
         };
-        assert!(matches!(job.get("pending_key"), Some(Value::String(actual)) if actual == &key));
-        assert!(matches!(kv::kv_get(handle, &key).unwrap(), Value::String(id) if id == "waiting"));
+        let scheduled = key.replacen("05:", "05:s", 1);
+        assert!(
+            matches!(job.get("pending_key"), Some(Value::String(actual)) if actual == &scheduled)
+        );
+        assert!(
+            matches!(kv::kv_get(handle, &scheduled).unwrap(), Value::String(id) if id == "waiting")
+        );
+        assert!(matches!(kv::kv_get(handle, &key).unwrap(), Value::Unit));
     });
 }
 

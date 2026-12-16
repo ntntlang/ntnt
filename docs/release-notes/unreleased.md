@@ -22,7 +22,9 @@ A reply now counts only if it is read before the timeout. When less than a milli
 
 ## Scheduled jobs and retries
 
-A single worker could repeatedly claim and put back tomorrow’s high-priority job while today’s lower-priority work waited. SQLite and Redis/Valkey workers now choose the highest priority **among jobs that are due** in their band. A retry still waiting for its backoff cannot block a ready job either. Existing queues need no migration.
+A single worker could repeatedly claim and put back tomorrow’s high-priority job while today’s lower-priority work waited. SQLite and Redis/Valkey workers now choose the highest priority **among jobs that are due** in their band. Only an explicit schedule or retry backoff delays a job. An ordinary enqueue is eligible even if the producer’s clock runs ahead of the worker’s.
+
+Drain old workers before upgrading the pool together. No offline migration is needed. Workers recognize old queue entries and move future jobs into the scheduled part of the same index on first deferral. A large backlog of old schedules can take several poll cycles to sort out. Treat the internal `pending_key` as opaque.
 
 ## Stopping a newly started HTTP server
 
