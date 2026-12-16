@@ -57,8 +57,10 @@ fn fixture_store(
     } else {
         ""
     };
+    // Hold the job after its durable effect until the test kills the
+    // process: nothing ever sends on a channel whose sender stays open.
     let pause = if pause_after_effect {
-        "sleep_ms(60000)"
+        "let [open, held] = channel()\n recv(held)"
     } else {
         "1"
     };
@@ -67,7 +69,7 @@ fn fixture_store(
 import {{ configure_queue, enqueue, work_jobs }} from "std/jobs"
 import {{ write_file, append_file }} from "std/fs"
 import {{ get_env }} from "std/env"
-import {{ sleep_ms }} from "std/concurrent"
+import {{ channel, recv }} from "std/concurrent"
 unwrap(configure_queue(map {{ "store": {}, "lease_seconds": 10 }}))
 job Once on default (retry: 0, unique: 3600, concurrency: 1) {{
  perform() {{ unwrap(append_file({}, "effect\n"))
@@ -106,6 +108,10 @@ fn kill(worker: &mut Worker) {
     worker.0.kill().unwrap();
     worker.0.wait().unwrap();
 }
+/// The whole effect, not merely its file: the kill may follow at once.
+fn effect_written(effect: &Path) -> bool {
+    std::fs::read_to_string(effect).is_ok_and(|text| text == "effect\n")
+}
 
 #[test]
 fn killed_unstarted_claim_is_recovered_and_executed_once() {
@@ -141,11 +147,14 @@ fn killed_execution_becomes_unknown_without_replaying_effect() {
     let id = std::fs::read_to_string(dir.path().join("id.txt")).unwrap();
     let conn = rusqlite::Connection::open(db).unwrap();
     let mut first = start(&file);
-    wait(|| effect.exists());
+    wait(|| effect_written(&effect));
     assert_eq!(record(&conn, &id)["status"], "active");
     kill(&mut first);
     let mut second = start(&file);
-    wait(|| record(&conn, &id)["status"] == "outcome_unknown");
+    wait(|| {
+        assert!(effect_written(&effect), "recovery replayed the effect");
+        record(&conn, &id)["status"] == "outcome_unknown"
+    });
     kill(&mut second);
     assert_eq!(std::fs::read_to_string(&effect).unwrap(), "effect\n");
     let ttl: Option<i64> = conn
@@ -186,17 +195,22 @@ fn redis_worker_crash_does_not_replay_recorded_effect() {
     let id = std::fs::read_to_string(dir.path().join("id.txt")).unwrap();
     let client = redis::Client::open(url).unwrap();
     let mut conn = client.get_connection().unwrap();
-    let mut first = start(&file);
-    wait(|| effect.exists());
-    kill(&mut first);
-    let mut second = start(&file);
-    wait(|| {
+    let mut status = || {
         let raw: String = redis::cmd("GET")
             .arg(format!("jobs:data:{id}"))
             .query(&mut conn)
             .unwrap();
         let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        data["v"]["status"] == "outcome_unknown"
+        data["v"]["status"].clone()
+    };
+    let mut first = start(&file);
+    wait(|| effect_written(&effect));
+    assert_eq!(status(), "active");
+    kill(&mut first);
+    let mut second = start(&file);
+    wait(|| {
+        assert!(effect_written(&effect), "recovery replayed the effect");
+        status() == "outcome_unknown"
     });
     kill(&mut second);
     assert_eq!(std::fs::read_to_string(effect).unwrap(), "effect\n");

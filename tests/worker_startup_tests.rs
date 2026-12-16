@@ -3,7 +3,12 @@ use ntnt::interpreter::Value;
 use ntnt::stdlib::jobs::{self, JOB_RUNTIME};
 
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Bounds every wait for a fixture event. Only a hang or a bug reaches it.
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 fn map(entries: Vec<(&str, Value)>) -> Value {
     Value::Map(
@@ -17,6 +22,30 @@ fn call(name: &str, args: &[Value]) -> ntnt::error::Result<Value> {
     match jobs::init().remove(name).unwrap() {
         Value::NativeFunction { func, .. } => func(args),
         _ => unreachable!(),
+    }
+}
+/// Every worker, staged or published, holds one task slot until it returns.
+fn active_tasks() -> i64 {
+    let Value::NativeFunction { func, .. } = ntnt::stdlib::concurrent::init()
+        .remove("task_stats")
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let Value::Map(stats) = func(&[]).unwrap() else {
+        unreachable!()
+    };
+    let Value::Int(active) = stats["active_tasks"] else {
+        unreachable!()
+    };
+    active
+}
+/// Wait for state that stays true once reached; the guard bounds only a hang.
+fn wait_for(mut condition: impl FnMut() -> bool) {
+    let limit = Instant::now() + HANG_GUARD;
+    while !condition() {
+        assert!(Instant::now() < limit, "worker startup fixture hung");
+        std::thread::yield_now();
     }
 }
 fn band(name: &str, min: i64, max: i64, count: i64) -> Value {
@@ -117,34 +146,45 @@ fn scenario(method: &str, existing: bool) {
     let ids = JOB_RUNTIME.band_worker_task_ids.lock().unwrap().clone();
     let cancels = JOB_RUNTIME.band_cancel_arcs.lock().unwrap().clone();
     let queues = JOB_RUNTIME.active_queues.lock().unwrap().clone();
-    // Race status and no-op scaling against publication. Each snapshot must
-    // describe the original pool, never staged bands paired with old task IDs.
-    let observer = std::thread::spawn(move || {
-        for _ in 0..40 {
-            let status = call("worker_status", &[]).unwrap();
-            let Value::Map(status) = status else {
-                panic!("expected status map")
-            };
-            let Value::Array(bands) = &status["bands"] else {
-                panic!("expected bands")
-            };
-            assert_eq!(bands.len(), usize::from(existing));
-            if existing {
-                let Value::Map(band) = &bands[0] else {
-                    panic!("expected band")
+    let baseline = active_tasks();
+    let returned = Arc::new(AtomicBool::new(false));
+    // Race status and no-op scaling against publication. Startup holds every
+    // pool lock while it stages workers, so sample once staged workers hold
+    // slots (or startup has already returned), then again after it returns.
+    // Each snapshot must describe the original pool, never staged bands paired
+    // with old task IDs.
+    let observer = {
+        let returned = Arc::clone(&returned);
+        std::thread::spawn(move || {
+            let check = || {
+                let status = call("worker_status", &[]).unwrap();
+                let Value::Map(status) = status else {
+                    panic!("expected status map")
                 };
-                assert!(matches!(&band["name"], Value::String(name) if name == "old"));
-                assert!(matches!(&band["workers"], Value::Int(1)));
-                assert!(matches!(&band["concurrency"], Value::Int(1)));
-                call(
-                    "scale_workers",
-                    &[Value::String("old".into()), Value::Int(1)],
-                )
-                .unwrap();
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
+                let Value::Array(bands) = &status["bands"] else {
+                    panic!("expected bands")
+                };
+                assert_eq!(bands.len(), usize::from(existing));
+                if existing {
+                    let Value::Map(band) = &bands[0] else {
+                        panic!("expected band")
+                    };
+                    assert!(matches!(&band["name"], Value::String(name) if name == "old"));
+                    assert!(matches!(&band["workers"], Value::Int(1)));
+                    assert!(matches!(&band["concurrency"], Value::Int(1)));
+                    call(
+                        "scale_workers",
+                        &[Value::String("old".into()), Value::Int(1)],
+                    )
+                    .unwrap();
+                }
+            };
+            wait_for(|| active_tasks() > baseline || returned.load(Ordering::Acquire));
+            check();
+            wait_for(|| returned.load(Ordering::Acquire));
+            check();
+        })
+    };
     // The first band completely spawns, then a later spawn in band two hits
     // the real process task limit. This covers both rollback collections.
     let err = call(
@@ -156,11 +196,29 @@ fn scenario(method: &str, existing: bool) {
         )],
     )
     .unwrap_err();
+    returned.store(true, Ordering::Release);
     assert!(
         err.to_string()
             .contains("Maximum concurrent task limit reached (8)"),
         "{err}"
     );
+    observer.join().unwrap();
+    // A rejected batch must never enter worker_loop (which initializes stats
+    // before touching the queue), not merely notice cancellation on a later
+    // poll. Join every staged worker through its task slot, and stop at the
+    // first loop entry: such a worker is not cancelled and never returns.
+    let entered = || {
+        let stats = JOB_RUNTIME.band_stats.read().unwrap();
+        ["staged-a", "staged-b"]
+            .into_iter()
+            .filter(|band| stats.contains_key(*band))
+            .count()
+    };
+    wait_for(|| {
+        assert_eq!(entered(), 0, "rejected workers entered the consuming loop");
+        active_tasks() == baseline
+    });
+    assert_eq!(entered(), 0, "rejected workers entered the consuming loop");
     assert_eq!(
         format!("{:?}", JOB_RUNTIME.active_bands.lock().unwrap()),
         before,
@@ -185,25 +243,13 @@ fn scenario(method: &str, existing: bool) {
         }
     }
     drop(now);
-    observer.join().unwrap();
-    // A rejected batch must never enter worker_loop (which initializes stats
-    // before touching the queue), not merely notice cancellation on a later poll.
-    std::thread::sleep(Duration::from_millis(150));
-    let stats = JOB_RUNTIME.band_stats.read().unwrap();
-    assert!(
-        !stats.contains_key("staged-a") && !stats.contains_key("staged-b"),
-        "rejected workers entered the consuming loop"
-    );
-    drop(stats);
     #[cfg(unix)]
     {
         assert!(!std::path::Path::new("rejected.sock").exists());
         if existing {
             use std::io::{BufRead, BufReader, Write};
             let mut stream = std::os::unix::net::UnixStream::connect("old.sock").unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
             stream.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
             let mut response = String::new();
             BufReader::new(stream).read_line(&mut response).unwrap();
@@ -241,28 +287,25 @@ fn scenario(method: &str, existing: bool) {
             &[Value::String("OldPoolProbe".into()), map(vec![])],
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let counts = match jobs::job_status_counts() {
-                Ok(counts) => counts,
-                Err(_) if Instant::now() < deadline => {
-                    // The live worker may briefly own the in-memory SQLite
-                    // handle while this startup-isolation probe reads status.
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(error) => panic!("old pool status remained unavailable: {error}"),
-            };
-            if counts.completed == 1 {
-                break;
-            }
-            assert_eq!(counts.dead, 0, "old pool failed its probe job");
-            assert!(
-                Instant::now() < deadline,
-                "old pool no longer processes its queue"
+        // Wait on the band's own counter first: it does not contend with the
+        // live workers for the in-memory store.
+        let stats = JOB_RUNTIME.get_or_create_band_stats("old");
+        wait_for(|| {
+            assert_eq!(
+                stats.failed.load(Ordering::Acquire),
+                0,
+                "old pool failed its probe job"
             );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            stats.completed.load(Ordering::Acquire) == 1
+        });
+        // The worker commits completion right after counting it. Status can
+        // be briefly unavailable while a live worker holds the store.
+        wait_for(|| {
+            jobs::job_status_counts().is_ok_and(|counts| {
+                assert_eq!(counts.dead, 0, "old pool failed its probe job");
+                counts.completed == 1
+            })
+        });
     } else {
         // A rejected first startup must not prevent a subsequent valid startup.
         call(
