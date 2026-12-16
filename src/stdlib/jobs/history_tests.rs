@@ -312,7 +312,15 @@ fn batch_cancel_is_atomic_with_callback_publication() {
                 Value::Unit
             ));
         }
-        db.execute_batch("DROP TRIGGER reject_callback").unwrap();
+        db.execute_batch(
+            "DROP TRIGGER reject_callback;
+            CREATE TRIGGER skip_callback BEFORE INSERT ON _kv
+            WHEN NEW.key='jobs:data:cb-atomic-on_complete' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .unwrap();
+        assert!(cancel_job_by_id("last", false).is_err(), "skipped callback");
+        assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::String(id) if id == "last"));
+        db.execute_batch("DROP TRIGGER skip_callback").unwrap();
         cancel_job_by_id("last", false).unwrap();
         assert!(matches!(
             kv::kv_get(handle, "jobs:batch:atomic:counter:pending").unwrap(),

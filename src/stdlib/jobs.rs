@@ -1275,8 +1275,21 @@ fn enqueue_internal_with_def(
 
     // Copy job options (retry, timeout, etc.)
     for (k, v) in &job_def.options {
-        if k != "priority" {
-            job_data.insert(k.clone(), v.to_value());
+        // Options cannot supply a fake identity, completion, lease or membership.
+        if !k.starts_with('_')
+            && !matches!(
+                k.as_str(),
+                "batch_id"
+                    | "claim_token"
+                    | "worker_id"
+                    | "execution_phase"
+                    | "lease_expires_at_ms"
+                    | "scheduled_at"
+                    | "dedup_key"
+                    | "retry_manually"
+            )
+        {
+            job_data.entry(k.clone()).or_insert_with(|| v.to_value());
         }
     }
 
@@ -3035,6 +3048,11 @@ pub fn retry_job_by_id(job_id: &str) -> Result<RetryResult> {
         "pending_key".to_string(),
         Value::String(new_pending_key.clone()),
     );
+    // A dead member has already contributed to the batch. Manual retry is
+    // not admission; carry that fact even if its separate done key expires.
+    if status == "dead" && job_data.contains_key("batch_id") {
+        job_data.insert("_batch_counted".into(), Value::Bool(true));
+    }
     job_data.insert("retry_manually".to_string(), Value::Int(retry_manually));
     job_data.remove("error");
     job_data.remove("failed_at");
@@ -9787,6 +9805,105 @@ pub(crate) mod tests {
             assert!(matches!(meta.get("status"), Some(Value::String(s)) if s=="sealed"));
             assert!(matches!(meta.get("pending"), Some(Value::Int(2))));
             JOB_RUNTIME.reset();
+        });
+    }
+
+    #[test]
+    fn manual_retry_after_done_expiry_cannot_close_another_members_batch() {
+        with_temp_kv("receipt.db", |kv| {
+            const DAY: i64 = 86400;
+            kv::set_sqlite_test_time(kv, 100);
+            let meta = build_batch_meta("aged", "test", "0", "sealed", 3, 3);
+            kv::kv_set(kv, "jobs:batch:aged", &Value::Map(meta), None).unwrap();
+            init_batch_counters(kv, "aged", 3);
+            let finish = |id: &str, outcome: &str| {
+                update_batch_on_terminal(kv, &batch_job_data(id, "aged"), id, outcome).unwrap()
+            };
+            finish("a", "dead");
+            kv::set_sqlite_test_time(kv, 100 + 20 * DAY);
+            finish("b", "succeeded");
+            kv::set_sqlite_test_time(kv, 100 + 31 * DAY);
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:aged:done:a").unwrap(),
+                Value::Unit
+            ));
+            assert!(matches!(
+                retry_job_by_id("a").unwrap(),
+                RetryResult::Requeued(_)
+            ));
+            cancel_job_by_id("a", false).unwrap();
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:aged:counter:pending").unwrap(),
+                Value::Int(1)
+            ));
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:aged:closed").unwrap(),
+                Value::Unit
+            ));
+            finish("c", "succeeded");
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:aged:closed").unwrap(),
+                Value::Bool(true)
+            ));
+        });
+    }
+
+    #[test]
+    fn late_seal_preserves_the_batch_expiry() {
+        with_temp_kv("late.db", |kv| {
+            kv::set_sqlite_test_time(kv, 100);
+            let meta = build_batch_meta("short", "test", "0", "sealing", 1, 1);
+            kv::kv_set(kv, "jobs:batch:short", &Value::Map(meta), Some(100)).unwrap();
+            kv::set_sqlite_test_time(kv, 199);
+            kv::job_leases::batch::mark_sealed(kv, "short").unwrap();
+            kv::set_sqlite_test_time(kv, 200);
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:short").unwrap(),
+                Value::Unit
+            ));
+        });
+    }
+
+    #[test]
+    fn job_options_cannot_forge_a_terminal_batch_member() {
+        with_temp_kv("options.db", |kv| {
+            JOB_RUNTIME
+                .register_job(test_job_def_with_opts(
+                    "Forged",
+                    "default",
+                    HashMap::from([
+                        ("batch_id".into(), JobOptionValue::String("other".into())),
+                        ("status".into(), JobOptionValue::String("completed".into())),
+                        ("id".into(), JobOptionValue::String("fake".into())),
+                        ("priority".into(), JobOptionValue::String("high".into())),
+                    ]),
+                ))
+                .unwrap();
+            let EnqueueResult::Created(id) = enqueue_internal(
+                "Forged",
+                Value::Map(HashMap::new()),
+                &timestamp_key(),
+                None,
+                Some("real"),
+                None,
+            )
+            .unwrap() else {
+                panic!()
+            };
+            let Value::Map(data) = kv::kv_get(kv, &format!("jobs:data:{id}")).unwrap() else {
+                panic!()
+            };
+            for (field, want) in [
+                ("batch_id", "real"),
+                ("status", "pending"),
+                ("id", id.as_str()),
+            ] {
+                assert!(
+                    matches!(data.get(field),Some(Value::String(v)) if v==want),
+                    "{field}"
+                );
+            }
+            assert!(matches!(data.get("priority"), Some(Value::Int(25))));
         });
     }
 

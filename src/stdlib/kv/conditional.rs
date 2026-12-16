@@ -398,7 +398,10 @@ pub(crate) fn write(
             if !job_leases::sql_transition(&tx, clock, key, expected, next, require_lease)? {
                 return Ok(false);
             }
-            tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,next.raw,next.kind,ttl.map(|t|clock.now()+t)]).map_err(error)?;
+            let rows = tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,next.raw,next.kind,ttl.map(|t|clock.now()+t)]).map_err(error)?;
+            if rows != 1 {
+                return Err(error(()));
+            }
             for key in remove {
                 tx.execute(
                     "DELETE FROM _kv WHERE key=? AND value=? AND type='string'",
@@ -407,7 +410,10 @@ pub(crate) fn write(
                 .map_err(error)?;
             }
             if let Some(key) = pending {
-                tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,'string',NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type='string',expires_at=NULL",params![key,owner]).map_err(error)?;
+                let rows = tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,'string',NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type='string',expires_at=NULL",params![key,owner]).map_err(error)?;
+                if rows != 1 {
+                    return Err(error(()));
+                }
             }
             let events = job_leases::batch::finish_sql(&tx, clock, key, next)?;
             tx.commit().map_err(error)?;
