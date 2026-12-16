@@ -75,6 +75,30 @@ fn configure(opts, key, value) {
 }
 
 #[test]
+fn return_to_requested_url_is_a_bool_option() {
+    assert!(lint(
+        r#"import { enable_auth } from "std/auth"
+enable_auth([], map { "after_login": "/", "return_to_requested_url": true })"#,
+        true
+    )
+    .is_empty());
+    let issues = lint(
+        r#"import { enable_auth } from "std/auth"
+enable_auth([], map {
+    "return_to_requested_url": "yes"
+})"#,
+        false,
+    );
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0]["line"], 3);
+    let message = issues[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("return_to_requested_url") && message.contains("bool"),
+        "{message}"
+    );
+}
+
+#[test]
 fn diagnoses_overloads_and_missing_provider_fields() {
     for (call, expected) in [
         (r#"[], "auth", map {}"#, "preset"),

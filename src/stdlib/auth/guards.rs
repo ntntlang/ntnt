@@ -342,10 +342,19 @@ fn auth_required_response(request: &Value) -> Value {
         return Value::Map(response);
     }
 
-    let login_path = get_auth_config()
-        .map(|config| super::routes::auth_route_path(&config, ""))
+    let config = get_auth_config();
+    let login_path = config
+        .as_ref()
+        .map(|config| super::routes::auth_route_path(config, ""))
         .unwrap_or_else(|| "/auth".to_string());
-    redirect_response(&login_path, None)
+    let destination = config
+        .as_ref()
+        .filter(|config| config.return_to_requested_url)
+        .and_then(|config| super::return_to::request_return_to(request, Some(config)));
+    redirect_response(
+        &super::return_to::with_return_to(&login_path, destination.as_deref()),
+        None,
+    )
 }
 
 /// `path` is canonical (see `request_path`), like the stored patterns.

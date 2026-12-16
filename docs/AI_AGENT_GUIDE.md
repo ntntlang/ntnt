@@ -2517,6 +2517,8 @@ For administrator or tenant-specific sign-in, keep that policy in `authorize(ide
 
 Set `base_url` to a trusted site origin, or configure `SITE_URL`; `magic_link_flow` does not derive emailed link origins from request `Host` or forwarded headers.
 
+With `return_to_requested_url` enabled, a `return_to` destination on the request page carries through to the emailed link, and a successful sign-in lands there instead of `success_url` (see [Returning to the Requested Page](#returning-to-the-requested-page)).
+
 Use `issue_magic_link(...)` and `consume_magic_link(...)` only when you need the low-level token lifecycle directly. ntnt stores only verifier hashes, applies a 15-minute default TTL (one-hour maximum), replaces older links on issuance, and atomically rejects expiry and replay.
 
 ```ntnt
@@ -2830,6 +2832,48 @@ let claims = unwrap(jwt_verify(token, "secret"))
 - `POST /auth/logout` — Clear the session and redirect to `logout_url`
 
 There is no `login_url` option. Local-only apps pass an empty provider array and mount their own login form (see the Local Auth Quickstart). Every call form (`enable_auth(providers)`, `enable_auth(providers, options)`, `enable_auth(providers, "preset")`, `enable_auth(providers, "preset", overrides)`) accepts the same option keys.
+
+### Returning to the Requested Page
+
+Set `return_to_requested_url: true` to send each sign-in back to the local page that asked for it instead of `after_login`. The option is off by default.
+
+```ntnt
+enable_auth([google], map {
+    "after_login": "/",
+    "return_to_requested_url": true,
+    "protected_paths": ["/reports/*"]
+})
+```
+
+A signed-out visitor who opens `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The sign-in page passes the destination on to `/auth/{provider}`, which stores it with that attempt's OAuth state on the server. The provider receives only the opaque state. After the callback, the browser lands on `/reports/42?view=history`, with repeated and encoded query parameters as they were.
+
+- Only GET and HEAD requests carry their page. A signed-out form POST still goes to sign in and then to `after_login`, so a write is never repeated.
+- Each attempt keeps its own destination and uses it once, so two tabs can finish signing in in either order.
+- `safe_return_to` checks every destination. Off-site targets (`//host`, `/\host`, `https://...`), control characters, dot segments, anything over 2048 bytes and std/auth's own routes under `route_prefix` fall back to `after_login`.
+- The page runs its own checks with the new session. Returning there grants no access.
+- Browsers never send the URL fragment (`#section`). To keep one, capture it in the page and include it in `return_to` yourself.
+
+Custom guards and sign-in pages hand the destination on with `sign_in_url`:
+
+```ntnt
+import { get_user, sign_in_url } from "std/auth"
+import { html, redirect, text } from "std/http/server"
+
+fn members(req) {
+    let user = get_user(req) otherwise { return redirect(sign_in_url(req, "/login")) }
+    return text("Hello, #{user["name"]}")
+}
+
+fn login_page(req) {
+    // Forward the destination this page received to the provider's start route.
+    let google = sign_in_url(req.query_params.return_to, "/auth/google")
+    return html("<a href=\"#{google}\">Sign in with Google</a>")
+}
+```
+
+`magic_link_flow` follows the same option. Send visitors to the request page with `sign_in_url(req, "/email-login")`; the destination travels in the form, the emailed link and the confirmation. Code that signs in some other way can check a destination with `safe_return_to(value)` and use its own page when the result is None.
+
+A PostgreSQL store needs a nullable `auth_oauth_states.return_to` column for this option. New stores have it. An existing store gets it when the app first starts with the option as the schema owner; a runtime login without DDL rights reports the missing column until then. Apps without the option start as before on stores without the column.
 
 ---
 

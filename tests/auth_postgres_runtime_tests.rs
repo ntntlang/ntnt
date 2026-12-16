@@ -58,11 +58,19 @@ impl Fixture {
         Client::connect(&self.owner_url, NoTls).unwrap()
     }
     fn initialize(url: &str) -> Result<(), String> {
-        ensure_auth_session_store(&AuthConfig {
+        ensure_auth_session_store(&Self::config(url, false))
+    }
+    /// Startup for an app with `return_to_requested_url`.
+    fn initialize_with_return_to(url: &str) -> Result<(), String> {
+        ensure_auth_session_store(&Self::config(url, true))
+    }
+    fn config(url: &str, return_to_requested_url: bool) -> AuthConfig {
+        AuthConfig {
             session_secret: "fixture-only-session-secret".into(),
             session_store: SessionStore::Postgres(url.into()),
+            return_to_requested_url,
             ..AuthConfig::default()
-        })
+        }
     }
     fn bootstrap(&mut self) {
         Self::initialize(&self.owner_url).expect("owner bootstrap");
@@ -217,6 +225,121 @@ fn postgres_missing_and_legacy_schema_requires_bootstrap_authority() {
         f.grant_runtime();
         Fixture::initialize(&f.runtime_url).expect("runtime after owner upgrade");
     }
+}
+
+/// The OAuth state column behind `return_to_requested_url` is added and
+/// checked only for apps that enable it, so a store bootstrapped by an
+/// earlier release keeps starting under the runtime role for every other app.
+#[test]
+#[ignore = "requires disposable NTNT_AUTH_TEST_POSTGRES_URL (creates databases and roles)"]
+fn postgres_return_to_column_is_required_only_by_apps_that_enable_it() {
+    let mut f = Fixture::new();
+    f.bootstrap();
+    let has_column = |f: &mut Fixture| -> bool {
+        f.owner()
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid = 'auth_oauth_states'::regclass AND attname = 'return_to' AND NOT attisdropped)",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert!(has_column(&mut f), "a new store has the column");
+    // A store from before the column existed.
+    f.owner()
+        .batch_execute("ALTER TABLE auth_oauth_states DROP COLUMN return_to")
+        .unwrap();
+    let older = f.snapshot();
+
+    Fixture::initialize(&f.runtime_url).expect("an app without the option starts as before");
+    assert_eq!(
+        f.snapshot(),
+        older,
+        "startup without the option changed the store"
+    );
+    store_and_consume_oauth_state(&mut f, false);
+
+    let error = Fixture::initialize_with_return_to(&f.runtime_url)
+        .expect_err("the runtime role cannot add the column");
+    assert!(
+        error.contains("auth_oauth_states.return_to")
+            && error.contains("42501")
+            && error.contains("schema owner"),
+        "{error}"
+    );
+    assert_eq!(f.snapshot(), older, "denied migration changed the store");
+
+    Fixture::initialize_with_return_to(&f.owner_url).expect("the owner adds the column");
+    assert!(has_column(&mut f));
+    let upgraded = f.snapshot();
+    Fixture::initialize_with_return_to(&f.runtime_url).expect("runtime after the owner upgrade");
+    assert_eq!(f.snapshot(), upgraded, "an upgraded store needs no DDL");
+    store_and_consume_oauth_state(&mut f, true);
+
+    // A column of the wrong shape fails only an app that would use it.
+    f.owner()
+        .batch_execute(
+            "ALTER TABLE auth_oauth_states ALTER COLUMN return_to TYPE integer USING NULL",
+        )
+        .unwrap();
+    let error = Fixture::initialize_with_return_to(&f.runtime_url)
+        .expect_err("an incompatible column is reported");
+    assert!(
+        error.contains("auth_oauth_states.return_to (type, nullability or default)"),
+        "{error}"
+    );
+    Fixture::initialize(&f.runtime_url).expect("other apps keep starting");
+}
+
+/// Store and consume one OAuth state as the runtime role, checking the row
+/// the store wrote and that consuming it removes it.
+fn store_and_consume_oauth_state(f: &mut Fixture, return_to_requested_url: bool) {
+    use ntnt::stdlib::auth::{consume_oauth_state, init_auth, store_oauth_state};
+    let config = Fixture::config(&f.runtime_url, return_to_requested_url);
+    ensure_auth_session_store(&config).unwrap();
+    init_auth(config);
+    let state = format!("fixture-state-{}", uuid::Uuid::new_v4().simple());
+    let destination = "/reports/42?view=history&tag=a&tag=b";
+    store_oauth_state(
+        &state,
+        "github",
+        "https://app.example/auth/github/callback",
+        None,
+        Some("fixture-pkce-verifier"),
+        false,
+        None,
+        None,
+        None,
+        return_to_requested_url.then_some(destination),
+    );
+    let stored = f
+        .owner()
+        .query_one(
+            "SELECT pkce_verifier FROM auth_oauth_states WHERE state = $1",
+            &[&state],
+        )
+        .expect("the state was written to PostgreSQL, not memory")
+        .get::<_, Option<String>>(0);
+    assert_eq!(stored.as_deref(), Some("fixture-pkce-verifier"));
+    let consumed = consume_oauth_state(&state).expect("the state is consumed");
+    assert_eq!(
+        consumed.return_to.as_deref(),
+        return_to_requested_url.then_some(destination)
+    );
+    assert_eq!(
+        consumed.pkce_verifier.as_deref(),
+        Some("fixture-pkce-verifier")
+    );
+    assert!(consume_oauth_state(&state).is_none(), "one use");
+    let remaining: i64 = f
+        .owner()
+        .query_one(
+            "SELECT count(*) FROM auth_oauth_states WHERE state = $1",
+            &[&state],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining, 0);
 }
 
 fn auth_binary() -> PathBuf {

@@ -2,7 +2,65 @@ use super::cookies::{build_cleared_session_cookie, build_signed_session_cookie};
 use super::guards::{encode_url_path_segment, escape_html, request_target};
 use super::providers::{available_providers, suggest_provider};
 use super::request_helpers::{request_device_name, request_ip_hash, request_user_agent_hash};
+use super::return_to::{
+    encode_return_to, exchange_return_tag, return_to_param, safe_return_to,
+    verify_exchange_return_tag, with_return_to, RETURN_SIG_PARAM, RETURN_TO_PARAM,
+};
+use super::utils::set_response_header;
 use super::*;
+
+/// The checked `return_to` parameter of a sign-in request, when the app
+/// enabled `return_to_requested_url`.
+fn requested_destination(config: &AuthConfig, req: Option<&Value>) -> Option<String> {
+    if !config.return_to_requested_url {
+        return None;
+    }
+    safe_return_to(&return_to_param(req?)?, Some(config))
+}
+
+/// Where the exchange step of the OAuth callback sends a browser. A
+/// destination rides along signed for this one-time exchange token, so it
+/// cannot be swapped for another, and is checked again when it is used.
+fn exchange_url(
+    config: &AuthConfig,
+    callback_path: &str,
+    exchange_token: &str,
+    destination: Option<&str>,
+) -> String {
+    let mut url = format!("{callback_path}?exchange={exchange_token}");
+    if let Some(destination) = destination {
+        url.push_str(&format!(
+            "&{RETURN_TO_PARAM}={}&{RETURN_SIG_PARAM}={}",
+            encode_return_to(destination),
+            exchange_return_tag(&config.session_secret, exchange_token, destination)
+        ));
+    }
+    url
+}
+
+/// The destination the exchange step may redirect to: present, signed for
+/// `exchange_token` and still safe. Otherwise the caller uses `success_url`.
+fn exchange_destination(config: &AuthConfig, req: &Value, exchange_token: &str) -> Option<String> {
+    if !config.return_to_requested_url {
+        return None;
+    }
+    let Value::Map(req_map) = req else {
+        return None;
+    };
+    let Some(Value::Map(query)) = req_map.get("query_params") else {
+        return None;
+    };
+    let (Some(Value::String(destination)), Some(Value::String(tag))) =
+        (query.get(RETURN_TO_PARAM), query.get(RETURN_SIG_PARAM))
+    else {
+        return None;
+    };
+    if !verify_exchange_return_tag(&config.session_secret, exchange_token, destination, tag) {
+        eprintln!("[auth] Ignoring a sign-in destination with an invalid signature");
+        return None;
+    }
+    safe_return_to(destination, Some(config))
+}
 
 fn normalize_auth_route_prefix(prefix: &str) -> std::result::Result<String, String> {
     let trimmed = prefix.trim();
@@ -278,6 +336,9 @@ pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
         auth_route_path(&config, &format!("{}/callback", provider.name))
     );
 
+    // The destination stays with this attempt's state on the server; the
+    // provider sees only the opaque state, never the page.
+    let destination = requested_destination(&config, Some(req));
     store_oauth_state(
         &state,
         &provider.name,
@@ -288,6 +349,7 @@ pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
         request_device_name(req).as_deref(),
         request_user_agent_hash(req).as_deref(),
         request_ip_hash(req).as_deref(),
+        destination.as_deref(),
     );
 
     let mut provider_for_url = provider.clone();
@@ -313,7 +375,14 @@ pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
         pkce_challenge.as_deref(),
     );
 
-    Ok(redirect_response(&auth_url, None))
+    let mut response = redirect_response(&auth_url, None);
+    if config.return_to_requested_url {
+        // The page that linked here can name a destination in its URL. Keep
+        // that URL out of the Referer the provider receives, whatever policy
+        // the app set for its own pages.
+        set_response_header(&mut response, "Referrer-Policy", "no-referrer");
+    }
+    Ok(response)
 }
 
 pub fn handle_auth_protect(args: &[Value]) -> Result<Value> {
@@ -331,9 +400,11 @@ pub fn handle_auth_protect(args: &[Value]) -> Result<Value> {
     }
 }
 
-pub fn handle_auth_index(_args: &[Value]) -> Result<Value> {
+pub fn handle_auth_index(args: &[Value]) -> Result<Value> {
     let config = get_auth_config()
         .ok_or_else(|| IntentError::runtime_error("[auth] Auth not configured".to_string()))?;
+    // Pass a destination on to the provider's start route unchanged.
+    let destination = requested_destination(&config, args.first());
 
     if !config.login_page_enabled {
         return Ok(json_response(
@@ -362,7 +433,10 @@ pub fn handle_auth_index(_args: &[Value]) -> Result<Value> {
         let provider = &config.providers[0];
         let safe_provider = encode_url_path_segment(&provider.name);
         return Ok(redirect_response(
-            &auth_route_path(&config, &safe_provider),
+            &with_return_to(
+                &auth_route_path(&config, &safe_provider),
+                destination.as_deref(),
+            ),
             None,
         ));
     }
@@ -375,7 +449,10 @@ pub fn handle_auth_index(_args: &[Value]) -> Result<Value> {
             let safe_provider = encode_url_path_segment(&provider.name);
             format!(
                 r#"<li><a class="ntnt-auth-provider" href="{href}">Sign in with {label}</a></li>"#,
-                href = auth_route_path(&config, &safe_provider),
+                href = escape_html(&with_return_to(
+                    &auth_route_path(&config, &safe_provider),
+                    destination.as_deref()
+                )),
                 label = label
             )
         })
@@ -399,7 +476,7 @@ pub fn handle_auth_index(_args: &[Value]) -> Result<Value> {
         })
         .unwrap_or_default();
 
-    Ok(html_response(&format!(
+    let mut page = html_response(&format!(
         r#"<!doctype html>
 <html>
   <head>
@@ -433,7 +510,12 @@ pub fn handle_auth_index(_args: &[Value]) -> Result<Value> {
         copy = copy,
         logo_html = logo_html,
         provider_links = provider_links,
-    )))
+    ));
+    if destination.is_some() {
+        // This page's URL names the destination: send it to no other site.
+        set_response_header(&mut page, "Referrer-Policy", "same-origin");
+    }
+    Ok(page)
 }
 
 pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
@@ -501,7 +583,11 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
                 let cookie = build_signed_session_cookie(&config, &session_id, None)
                     .map_err(IntentError::runtime_error)?;
 
-                return Ok(redirect_response(&config.success_url, Some(&cookie)));
+                // A redirect is always followed with GET, and the page runs
+                // its own auth checks with the new session.
+                let destination = exchange_destination(&config, req, &exchange_token)
+                    .unwrap_or_else(|| config.success_url.clone());
+                return Ok(redirect_response(&destination, Some(&cookie)));
             } else {
                 eprintln!("[auth] Exchange token valid but session not found");
                 return Ok(redirect_response(&config.failure_url, None));
@@ -635,21 +721,31 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     let exchange_token = generate_session_id();
     store_exchange_token(&exchange_token, &session_id);
 
+    // The state was consumed above, so this attempt's destination is used
+    // at most once. Check it again: the configuration can have changed.
+    let destination = oauth_state
+        .return_to
+        .as_deref()
+        .filter(|_| config.return_to_requested_url)
+        .and_then(|destination| safe_return_to(destination, Some(&config)));
     let safe_provider = encode_url_path_segment(&provider_name);
-    let callback_url = format!(
-        "{}?exchange={}",
-        auth_route_path(&config, &format!("{}/callback", safe_provider)),
-        exchange_token
+    let callback_url = exchange_url(
+        &config,
+        &auth_route_path(&config, &format!("{}/callback", safe_provider)),
+        &exchange_token,
+        destination.as_deref(),
     );
+    // The URL holds only URL-safe characters; escape `&` for the attributes.
     let html = format!(
         r#"<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Completing login...</title>
-<meta http-equiv="refresh" content="0;url={url}"></head>
+<meta http-equiv="refresh" content="0;url={attribute_url}"></head>
 <body><p>Completing login...</p>
 <script>window.location.replace("{url}");</script>
-<noscript><a href="{url}">Click here to continue</a></noscript>
+<noscript><a href="{attribute_url}">Click here to continue</a></noscript>
 </body></html>"#,
-        url = callback_url
+        url = callback_url,
+        attribute_url = escape_html(&callback_url)
     );
 
     Ok(html_response(&html))
@@ -787,6 +883,7 @@ pub fn handle_auth_health(args: &[Value]) -> Result<Value> {
             "success_url": config.success_url,
             "failure_url": config.failure_url,
             "logout_url": config.logout_url,
+            "return_to_requested_url": config.return_to_requested_url,
         }),
     );
     response.insert(

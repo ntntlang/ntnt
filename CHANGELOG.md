@@ -10,6 +10,7 @@
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).
 - Prevent shutdown from missing a supervised child between launch and registration (#382).
 - Reap supervised children on macOS even if they exit between a status check and a termination signal (#382).
+- Add opt-in `return_to_requested_url`: after sign-in, return a visitor to the local page and query they requested. The destination is bound to one sign-in attempt and never sent to the identity provider. `sign_in_url` and `safe_return_to` pass and check destinations for custom guards, sign-in pages and magic links (#545).
 - Initialize SQLite auth tables, indexes and legacy reset tokens in one transaction so failed setup leaves no partial schema (#382).
 
 ## 0.6.8

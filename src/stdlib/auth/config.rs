@@ -2,10 +2,10 @@ use super::*;
 
 mod postgres_schema;
 
-pub(super) fn initialize_session_store(store: &SessionStore) -> std::result::Result<(), String> {
-    match store {
+pub(super) fn initialize_session_store(config: &AuthConfig) -> std::result::Result<(), String> {
+    match &config.session_store {
         SessionStore::Sqlite(path) => init_sqlite_sessions(path),
-        SessionStore::Postgres(url) => init_postgres_sessions(url),
+        SessionStore::Postgres(url) => init_postgres_sessions(url, config.return_to_requested_url),
         SessionStore::Redis(url) => init_redis_sessions(url),
         SessionStore::Memory => Ok(()),
     }
@@ -35,7 +35,7 @@ pub fn parse_auth_session_store(value: &str) -> std::result::Result<SessionStore
 }
 
 pub fn ensure_auth_session_store(config: &AuthConfig) -> std::result::Result<(), String> {
-    initialize_session_store(&config.session_store)
+    initialize_session_store(config)
 }
 
 pub(crate) const AUTH_OPTIONS: &[&str] = &[
@@ -65,6 +65,7 @@ pub(crate) const AUTH_OPTIONS: &[&str] = &[
     "store_tokens",
     "health_endpoint",
     "protected_paths",
+    "return_to_requested_url",
 ];
 
 pub(crate) fn auth_option_suggestion(key: &str) -> Option<String> {
@@ -336,7 +337,8 @@ fn ensure_sqlite_auth_schema(conn: &rusqlite::Transaction<'_>) -> std::result::R
             device_name TEXT,
             user_agent_hash TEXT,
             last_ip_hash TEXT,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            return_to TEXT
         )",
         [],
     )
@@ -344,6 +346,10 @@ fn ensure_sqlite_auth_schema(conn: &rusqlite::Transaction<'_>) -> std::result::R
 
     ignore_duplicate_column_sqlite(conn.execute(
         "ALTER TABLE auth_oauth_states ADD COLUMN remember_me INTEGER NOT NULL DEFAULT 0",
+        [],
+    ))?;
+    ignore_duplicate_column_sqlite(conn.execute(
+        "ALTER TABLE auth_oauth_states ADD COLUMN return_to TEXT",
         [],
     ))?;
     ignore_duplicate_column_sqlite(conn.execute(
@@ -534,8 +540,10 @@ pub(super) fn with_unbounded_init_lock_wait<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Initialize PostgreSQL session storage
-fn init_postgres_sessions(url: &str) -> std::result::Result<(), String> {
+/// Initialize PostgreSQL session storage. `oauth_return_to` adds and requires
+/// `auth_oauth_states.return_to`, which `return_to_requested_url` uses; an app
+/// without that option starts on an older store without DDL rights.
+fn init_postgres_sessions(url: &str, oauth_return_to: bool) -> std::result::Result<(), String> {
     // Serialize bootstrap/migration, including concurrent legacy-token upgrades.
     // Already-current startup below performs catalog reads only.
     let mut connection =
@@ -621,7 +629,8 @@ fn init_postgres_sessions(url: &str) -> std::result::Result<(), String> {
             device_name TEXT,
             user_agent_hash TEXT,
             last_ip_hash TEXT,
-            created_at BIGINT NOT NULL
+            created_at BIGINT NOT NULL,
+            return_to TEXT
         )",
     )?;
 
@@ -629,6 +638,14 @@ fn init_postgres_sessions(url: &str) -> std::result::Result<(), String> {
         &mut client, "auth_oauth_states", "remember_me",
         "ALTER TABLE auth_oauth_states ADD COLUMN IF NOT EXISTS remember_me BOOLEAN NOT NULL DEFAULT FALSE",
     )?;
+    if oauth_return_to {
+        ensure_postgres_column(
+            &mut client,
+            "auth_oauth_states",
+            "return_to",
+            "ALTER TABLE auth_oauth_states ADD COLUMN IF NOT EXISTS return_to TEXT",
+        )?;
+    }
     ensure_postgres_column(
         &mut client,
         "auth_oauth_states",
@@ -755,7 +772,7 @@ fn init_postgres_sessions(url: &str) -> std::result::Result<(), String> {
 
     ensure_postgres_index(&mut client, "auth_local_one_time_tokens", "idx_auth_local_one_time_tokens_one_magic_link", "CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_local_one_time_tokens_one_magic_link ON auth_local_one_time_tokens(local_user_id) WHERE purpose = 'magic_link'")?;
 
-    postgres_schema::validate(&mut client)?;
+    postgres_schema::validate(&mut client, oauth_return_to)?;
 
     let has_legacy_reset_table: bool = client
         .query_one(

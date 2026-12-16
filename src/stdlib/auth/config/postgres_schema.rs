@@ -191,12 +191,25 @@ const INDEXES: &[Index] = &[
     ),
 ];
 
+/// Required only by apps with `return_to_requested_url`, so an older store
+/// keeps starting under a runtime DML role for every other app.
+const OAUTH_RETURN_TO_COLUMNS: &[(&str, &[Column])] =
+    &[("auth_oauth_states", &[("return_to", "text", false, None)])];
+
 fn incompatible(object: &str) -> String {
     format!("PostgreSQL auth schema incompatible at {object}; bootstrap/migrate or repair with the schema owner before starting the runtime DML role")
 }
 
-pub(super) fn validate(client: &mut impl postgres::GenericClient) -> Result<(), String> {
-    for &(table, columns) in COLUMNS {
+pub(super) fn validate(
+    client: &mut impl postgres::GenericClient,
+    oauth_return_to: bool,
+) -> Result<(), String> {
+    let optional: &[(&str, &[Column])] = if oauth_return_to {
+        OAUTH_RETURN_TO_COLUMNS
+    } else {
+        &[]
+    };
+    for &(table, columns) in COLUMNS.iter().chain(optional) {
         let table_ok: bool = client.query_one(
             "SELECT EXISTS(SELECT 1 FROM pg_class WHERE oid = to_regclass($1) AND relkind IN ('r', 'p'))", &[&table]
         ).map_err(|e| postgres_schema_error(table, &e))?.get(0);

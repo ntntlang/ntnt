@@ -550,6 +550,7 @@ pub fn store_oauth_state(
     device_name: Option<&str>,
     user_agent_hash: Option<&str>,
     last_ip_hash: Option<&str>,
+    return_to: Option<&str>,
 ) {
     let oauth_state = OAuthState {
         state: state.to_string(),
@@ -561,6 +562,7 @@ pub fn store_oauth_state(
         device_name: device_name.map(|s| s.to_string()),
         user_agent_hash: user_agent_hash.map(|s| s.to_string()),
         last_ip_hash: last_ip_hash.map(|s| s.to_string()),
+        return_to: return_to.map(|s| s.to_string()),
         created_at: chrono::Utc::now().timestamp(),
     };
 
@@ -594,8 +596,8 @@ fn store_oauth_state_sqlite(state: &OAuthState) -> std::result::Result<(), Strin
 
     conn.execute(
         "INSERT OR REPLACE INTO auth_oauth_states
-         (state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, return_to, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         rusqlite::params![
             state.state,
             state.nonce,
@@ -606,6 +608,7 @@ fn store_oauth_state_sqlite(state: &OAuthState) -> std::result::Result<(), Strin
             state.device_name,
             state.user_agent_hash,
             state.last_ip_hash,
+            state.return_to,
             state.created_at,
         ],
     )
@@ -613,11 +616,45 @@ fn store_oauth_state_sqlite(state: &OAuthState) -> std::result::Result<(), Strin
     Ok(())
 }
 
+/// Whether PostgreSQL OAuth state rows carry `return_to`. Initialization adds
+/// that column only for an app with `return_to_requested_url` enabled, so a
+/// runtime login without DDL rights keeps working with an older store when
+/// the option is off (`config::init_postgres_sessions`).
+fn postgres_oauth_states_have_return_to() -> bool {
+    get_auth_config().is_some_and(|config| config.return_to_requested_url)
+}
+
 fn store_oauth_state_postgres(state: &OAuthState) -> std::result::Result<(), String> {
     let url_guard = POSTGRES_URL.lock().unwrap();
     let url = url_guard.as_ref().ok_or("PostgreSQL not initialized")?;
 
     let mut client = auth_postgres_client(url)?;
+
+    if postgres_oauth_states_have_return_to() {
+        client
+            .execute(
+                "INSERT INTO auth_oauth_states
+             (state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, return_to, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (state) DO UPDATE SET
+                nonce = $2, pkce_verifier = $3, provider = $4, redirect_url = $5, remember_me = $6, device_name = $7, user_agent_hash = $8, last_ip_hash = $9, return_to = $10, created_at = $11",
+                &[
+                    &state.state,
+                    &state.nonce,
+                    &state.pkce_verifier,
+                    &state.provider,
+                    &state.redirect_url,
+                    &state.remember_me,
+                    &state.device_name,
+                    &state.user_agent_hash,
+                    &state.last_ip_hash,
+                    &state.return_to,
+                    &state.created_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 
     client
         .execute(
@@ -656,6 +693,7 @@ fn store_oauth_state_redis(state: &OAuthState) -> std::result::Result<(), String
         "device_name": state.device_name,
         "user_agent_hash": state.user_agent_hash,
         "last_ip_hash": state.last_ip_hash,
+        "return_to": state.return_to,
         "created_at": state.created_at,
     })
     .to_string();
@@ -692,7 +730,7 @@ fn consume_oauth_state_sqlite(state: &str) -> std::result::Result<Option<OAuthSt
     let result = conn.query_row(
         "DELETE FROM auth_oauth_states
          WHERE state = ?1 AND created_at > ?2
-         RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at",
+         RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at, return_to",
         rusqlite::params![state, min_created],
         |row| {
             Ok(OAuthState {
@@ -706,6 +744,7 @@ fn consume_oauth_state_sqlite(state: &str) -> std::result::Result<Option<OAuthSt
                 user_agent_hash: row.get(7)?,
                 last_ip_hash: row.get(8)?,
                 created_at: row.get(9)?,
+                return_to: row.get(10)?,
             })
         },
     );
@@ -725,11 +764,18 @@ fn consume_oauth_state_postgres(state: &str) -> std::result::Result<Option<OAuth
 
     let mut client = auth_postgres_client(url)?;
 
+    let with_return_to = postgres_oauth_states_have_return_to();
     let rows = client
         .query(
-            "DELETE FROM auth_oauth_states
-         WHERE state = $1 AND created_at > $2
-         RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at",
+            if with_return_to {
+                "DELETE FROM auth_oauth_states
+             WHERE state = $1 AND created_at > $2
+             RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at, return_to"
+            } else {
+                "DELETE FROM auth_oauth_states
+             WHERE state = $1 AND created_at > $2
+             RETURNING state, nonce, pkce_verifier, provider, redirect_url, remember_me, device_name, user_agent_hash, last_ip_hash, created_at"
+            },
             &[&state, &min_created],
         )
         .map_err(|e| e.to_string())?;
@@ -746,6 +792,7 @@ fn consume_oauth_state_postgres(state: &str) -> std::result::Result<Option<OAuth
             user_agent_hash: row.get(7),
             last_ip_hash: row.get(8),
             created_at: row.get(9),
+            return_to: if with_return_to { row.get(10) } else { None },
         }))
     } else {
         Ok(None)
@@ -794,6 +841,7 @@ fn consume_oauth_state_redis(state: &str) -> std::result::Result<Option<OAuthSta
                 device_name: json["device_name"].as_str().map(|s| s.to_string()),
                 user_agent_hash: json["user_agent_hash"].as_str().map(|s| s.to_string()),
                 last_ip_hash: json["last_ip_hash"].as_str().map(|s| s.to_string()),
+                return_to: json["return_to"].as_str().map(|s| s.to_string()),
                 created_at: json["created_at"].as_i64().unwrap_or(0),
             }))
         }

@@ -5381,6 +5381,21 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
                 value_type: Box::new(Type::Any),
             };
             sig!("oauth_validate", ["token" => Type::String, "options" => claims_map.clone()], Type::Generic { name: "Result".into(), args: vec![claims_map, Type::String] });
+            // Destinations are strings, or None for a missing parameter.
+            sig!(
+                "safe_return_to",
+                ["destination" => Type::Any],
+                Type::Generic {
+                    name: "Option".to_string(),
+                    args: vec![Type::String],
+                }
+            );
+            sig!(
+                "sign_in_url",
+                ["destination" => Type::Any, "path" => Type::String],
+                Type::String,
+                required(1)
+            );
             sig!(
                 "totp_qr_svg",
                 ["uri" => Type::String],

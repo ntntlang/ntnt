@@ -1377,6 +1377,7 @@ let claims = oauth_validate_token(req.headers["authorization"], map {
 - [x] In-memory session storage (zero-config, works out of box)
 - [x] Provider-specific user info extraction (id, email, name, picture)
 - [x] Token storage in session (opt-in via `store_tokens: true`)
+- [x] Return to the requested page after sign-in (opt-in via `return_to_requested_url: true`; `sign_in_url`, `safe_return_to`) (#545)
 
 **Phase 7 Deliverables:**
 
