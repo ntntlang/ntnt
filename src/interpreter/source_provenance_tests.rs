@@ -612,7 +612,7 @@ fn imported_helper_checks_the_route_enum_it_receives() {
     let (dir, mut interp) = route_app();
     std::fs::write(
         dir.path().join("classify.tnt"),
-        "fn classify(v) { match v { Mode::Ready => 7 } }",
+        "enum Unrelated { Marker }\nfn classify(v) { match v { Mode::Ready => 7 } }",
     )
     .unwrap();
     let routes = crate::stdlib::http_server_async::AsyncServerState::new();
@@ -825,6 +825,71 @@ fn rediscovery_does_not_steal_a_temporarily_missing_alias() {
     assert_eq!(call_page(&mut interp, "/d"), 56);
 }
 
+#[test]
+fn removed_imported_method_retains_the_files_dependencies() {
+    let (dir, mut interp) = route_app();
+    let handlers = dir.path().join("handlers.tnt");
+    std::fs::write(&handlers, "fn get(req) { 1 }").unwrap();
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "import * from \"../handlers\"",
+    );
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 1);
+    edit(&handlers, "fn other() { 1 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    edit(&handlers, "fn get(req) { 2 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 2);
+}
+
+#[test]
+fn empty_last_mount_keeps_its_own_aliases_for_first_page() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    let pages = root.join("empty");
+    std::fs::create_dir(&pages).unwrap();
+    std::fs::create_dir(root.join("extras")).unwrap();
+    std::fs::write(root.join("extras/item.tnt"), "fn n() { 9 }").unwrap();
+    interp
+        .load_libs_from_directory(root.join("extras").to_str().unwrap())
+        .unwrap();
+    interp
+        .load_file_based_routes(pages.to_str().unwrap())
+        .unwrap();
+    std::fs::write(pages.join("new.tnt"), "fn get(req) { item.n() }").unwrap();
+    for stamp in interp.routes_dir_mtimes.values_mut() {
+        *stamp = std::time::UNIX_EPOCH;
+    }
+    assert!(interp.check_and_reload_routes_dir());
+    assert_eq!(call_page(&mut interp, "/new"), 9);
+}
+
+#[test]
+fn failed_nested_libs_does_not_leave_aliases_or_watched_roots() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::create_dir(root.join("extras")).unwrap();
+    std::fs::write(root.join("extras/item.tnt"), "fn n() { 9 }").unwrap();
+    std::fs::write(
+        root.join("nested.tnt"),
+        "libs(\"extras\")\nfn read() { n() }",
+    )
+    .unwrap();
+    let roots = interp.libs_directories.clone();
+    edit(
+        &root.join("routes/a.tnt"),
+        "import { read } from \"../nested\"\nlet n = missing()\nfn get(req) { read() }",
+    );
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+    assert_eq!(interp.libs_directories, roots);
+    assert!(interp.libs_flat_directories.is_empty());
+    assert!(!interp.lib_modules.contains_key("item"));
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");
@@ -918,6 +983,7 @@ fn route_reload_records_changed_input_despite_temporary_import_tracking() {
     let (_, _, handler, _, imports, _) = interpreter
         .process_route_file(&route, "/", &parent)
         .unwrap()
+        .handlers
         .pop()
         .unwrap();
     edit(&route, "fn get(req) { 3 }");
