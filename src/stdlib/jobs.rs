@@ -1931,6 +1931,8 @@ impl Drop for ConcurrencyGuard {
 ///           these names; if None, process all queues.
 /// Sleep for `dur`; returns `true` if the task was cancelled (caller should `break`).
 fn sleep_or_break(dur: std::time::Duration) -> bool {
+    #[cfg(test)]
+    tests::before_idle();
     sleep_cancellable(dur)
 }
 
@@ -7483,6 +7485,138 @@ pub(crate) mod tests {
         );
     }
 
+    struct IdleGate {
+        idle: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+
+    thread_local! {
+        static IDLE_GATE: RefCell<Option<IdleGate>> = const { RefCell::new(None) };
+    }
+
+    /// Hold a gated worker before it waits for more work. It owns no store
+    /// lock or lease here, so the test can read committed state uncontended.
+    pub(super) fn before_idle() {
+        IDLE_GATE.with_borrow(|gate| {
+            if let Some(gate) = gate {
+                if gate.idle.send(()).is_ok() {
+                    // A message resumes this wait; a dropped sender, every wait.
+                    let _ = gate.resume.recv();
+                }
+            }
+        });
+    }
+
+    /// Runs `worker_loop`, holding it whenever it is about to wait for more
+    /// work. It waits after a claim pass that started nothing (or a contended
+    /// claim), so by then the outcome of every earlier claim has committed.
+    struct IdleWorker {
+        cancel: Arc<CancelToken>,
+        idle: std::sync::mpsc::Receiver<()>,
+        resume: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl IdleWorker {
+        fn start(band: BandConfig) -> Self {
+            let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+            let kv_info = extract_kv_handle_info(&handle).unwrap();
+            let cancel = Arc::new(CancelToken::new());
+            let token = Arc::clone(&cancel);
+            let (idle_tx, idle) = std::sync::mpsc::channel();
+            let (resume, held) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                CURRENT_CANCEL_TOKEN.with(|cell| *cell.borrow_mut() = Some(token));
+                IDLE_GATE.set(Some(IdleGate {
+                    idle: idle_tx,
+                    resume: held,
+                }));
+                worker_loop(kv_info, band, None);
+            });
+            Self {
+                cancel,
+                idle,
+                resume: Some(resume),
+                thread: Some(thread),
+            }
+        }
+
+        /// Hold the worker at the first wait by which `id` has been handled;
+        /// an earlier wait (after a contended claim, say) lets it continue.
+        fn wait_idle_after(&self, module: &HashMap<String, Value>, id: &str) {
+            let limit = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
+            loop {
+                self.idle
+                    .recv_timeout(crate::system_fixture::HANG_GUARD)
+                    .expect("worker never finished a claim pass");
+                let data = job_record(module, id);
+                if !matches!(data.get("status"), Some(Value::String(s)) if s == "pending") {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < limit,
+                    "worker never handled {id}"
+                );
+                self.resume.as_ref().unwrap().send(()).unwrap();
+            }
+        }
+
+        /// Cancel before releasing the worker, so its wait returns at once.
+        fn stop(mut self) {
+            self.cancel.cancel();
+            self.resume.take();
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    impl Drop for IdleWorker {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            self.resume.take();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn job_record(module: &HashMap<String, Value>, id: &str) -> HashMap<String, Value> {
+        match get_fn(module, "job_status")(&[Value::String(id.into())]).unwrap() {
+            Value::EnumValue {
+                variant, values, ..
+            } if variant == "Ok" => match &values[0] {
+                Value::Map(data) => data.clone(),
+                other => panic!("expected job map, got {other:?}"),
+            },
+            other => panic!("expected Ok from job_status, got {other:?}"),
+        }
+    }
+
+    fn assert_status(data: &HashMap<String, Value>, expected: &str) {
+        assert!(
+            matches!(data.get("status"), Some(Value::String(s)) if s == expected),
+            "expected {expected}, got {data:?}"
+        );
+    }
+
+    /// Unclaimed and unattempted, with its own entry still in the ready queue.
+    fn assert_still_queued(module: &HashMap<String, Value>, id: &str, status: &str) {
+        let data = job_record(module, id);
+        assert_status(&data, status);
+        assert!(
+            matches!(data.get("attempts"), Some(Value::Int(0))),
+            "{data:?}"
+        );
+        let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+        let Some(Value::String(pending)) = data.get("pending_key") else {
+            panic!("no pending key: {data:?}")
+        };
+        assert!(
+            matches!(kv::kv_get(&handle, pending).unwrap(), Value::String(owner) if owner == id),
+            "queue entry {pending} no longer names {id}"
+        );
+        assert!(kv::job_leases::get(&handle, id).unwrap().is_none());
+    }
+
     #[test]
     fn test_worker_loop_end_to_end() {
         with_clean_runtime(|| {
@@ -7522,55 +7656,21 @@ pub(crate) mod tests {
                 _ => panic!("Expected Ok"),
             };
 
-            // Run worker_loop in a thread for one iteration, then cancel
-            let kv_handle = JOB_RUNTIME.get_or_init_kv().unwrap();
-            let kv_info = extract_kv_handle_info(&kv_handle).unwrap();
-            let cancel = std::sync::Arc::new(crate::stdlib::concurrent::CancelToken::new());
-            let cancel_clone = cancel.clone();
-            let handle = std::thread::spawn(move || {
-                // Set cancel token so the loop can be stopped
-                crate::stdlib::concurrent::CURRENT_CANCEL_TOKEN.with(|cell| {
-                    *cell.borrow_mut() = Some(cancel_clone);
-                });
-                let band = BandConfig {
-                    name: "test".to_string(),
-                    min_priority: 0,
-                    max_priority: 99,
-                    concurrency: 1,
-                    poll_interval_ms: 50,
-                };
-                worker_loop(kv_info, band, None);
+            // The worker waits for more work only between claim passes, so
+            // once it has handled this job, the job's final state has committed.
+            let worker = IdleWorker::start(BandConfig {
+                name: "test".to_string(),
+                min_priority: 0,
+                max_priority: 99,
+                concurrency: 1,
+                poll_interval_ms: 50,
             });
-
-            // Give the worker time to process
-            std::thread::sleep(std::time::Duration::from_millis(300));
-
-            // Cancel the worker
-            cancel.cancel();
-            handle.join().unwrap();
-
-            // Check job status — should be "completed"
-            let status_fn = match module.get("job_status").unwrap() {
-                Value::NativeFunction { func, .. } => func,
-                _ => panic!("Expected NativeFunction"),
-            };
-            let status = status_fn(&[Value::String(job_id)]).unwrap();
-            match status {
-                Value::EnumValue {
-                    variant, values, ..
-                } if variant == "Ok" => match &values[0] {
-                    Value::Map(data) => {
-                        assert!(
-                            matches!(data.get("status"), Some(Value::String(s)) if s == "completed"),
-                            "Expected 'completed', got {:?}",
-                            data.get("status")
-                        );
-                        assert!(data.get("completed_at").is_some());
-                    }
-                    _ => panic!("Expected Map"),
-                },
-                _ => panic!("Expected Ok from job_status"),
-            }
+            worker.wait_idle_after(&module, &job_id);
+            let data = job_record(&module, &job_id);
+            assert_status(&data, "completed");
+            assert!(data.contains_key("completed_at"));
+            worker.stop();
+            assert_status(&job_record(&module, &job_id), "completed");
         });
     }
 
@@ -8090,56 +8190,26 @@ pub(crate) mod tests {
                 _ => panic!("Expected Ok"),
             };
 
-            // Run worker for a short time — it should NOT claim the future job
-            let kv_handle = JOB_RUNTIME.get_or_init_kv().unwrap();
-            let kv_info = extract_kv_handle_info(&kv_handle).unwrap();
-            let cancel = std::sync::Arc::new(crate::stdlib::concurrent::CancelToken::new());
-            let cancel_clone = cancel.clone();
-            let handle = std::thread::spawn(move || {
-                crate::stdlib::concurrent::CURRENT_CANCEL_TOKEN.with(|cell| {
-                    *cell.borrow_mut() = Some(cancel_clone);
-                });
-                let band = BandConfig {
-                    name: "test".to_string(),
-                    min_priority: 0,
-                    max_priority: 99,
-                    concurrency: 1,
-                    poll_interval_ms: 50,
-                };
-                worker_loop(kv_info, band, None);
+            // An eligible control at the same priority sorts ahead of the
+            // future job, so the worker runs it and then reaches the future job.
+            JOB_RUNTIME
+                .register_job(test_job_def("DueJob", "default"))
+                .unwrap();
+            let control = enqueue_job(&module, "DueJob", HashMap::new());
+
+            let worker = IdleWorker::start(BandConfig {
+                name: "test".to_string(),
+                min_priority: 0,
+                max_priority: 99,
+                concurrency: 1,
+                poll_interval_ms: 50,
             });
-
-            // Let worker poll a few times
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            cancel.cancel();
-            handle.join().unwrap();
-
-            // Job should still be pending (not claimed, not completed)
-            let status_fn = match module.get("job_status").unwrap() {
-                Value::NativeFunction { func, .. } => func,
-                _ => panic!("Expected NativeFunction"),
-            };
-            let status = status_fn(&[Value::String(job_id)]).unwrap();
-            match status {
-                Value::EnumValue {
-                    variant, values, ..
-                } if variant == "Ok" => match &values[0] {
-                    Value::Map(data) => {
-                        // enqueue_at sets status to "scheduled" (not "pending")
-                        let job_status = match data.get("status") {
-                            Some(Value::String(s)) => s.as_str(),
-                            _ => "unknown",
-                        };
-                        assert!(
-                            job_status == "pending" || job_status == "scheduled",
-                            "Future job should still be pending/scheduled, got {:?}",
-                            data.get("status")
-                        );
-                    }
-                    _ => panic!("Expected Map"),
-                },
-                _ => panic!("Expected Ok from job_status"),
-            }
+            worker.wait_idle_after(&module, &control);
+            assert_status(&job_record(&module, &control), "completed");
+            // enqueue_at sets status to "scheduled" (not "pending")
+            assert_still_queued(&module, &job_id, "scheduled");
+            worker.stop();
+            assert_still_queued(&module, &job_id, "scheduled");
         });
     }
 
@@ -9269,50 +9339,29 @@ pub(crate) mod tests {
                 _ => panic!("Expected Ok"),
             };
 
-            // Run a critical-band worker (range 0-9) for a short time
-            let kv_handle = JOB_RUNTIME.get_or_init_kv().unwrap();
-            let kv_info = extract_kv_handle_info(&kv_handle).unwrap();
-            let cancel = std::sync::Arc::new(crate::stdlib::concurrent::CancelToken::new());
-            let cancel_clone = cancel.clone();
-            let handle = std::thread::spawn(move || {
-                crate::stdlib::concurrent::CURRENT_CANCEL_TOKEN.with(|cell| {
-                    *cell.borrow_mut() = Some(cancel_clone);
-                });
-                let band = BandConfig {
-                    name: "critical".to_string(),
-                    min_priority: 0,
-                    max_priority: 9,
-                    concurrency: 1,
-                    poll_interval_ms: 50,
-                };
-                worker_loop(kv_info, band, None);
+            // An eligible critical control shows the worker claims in its band.
+            let mut opts = HashMap::new();
+            opts.insert("priority".to_string(), JobOptionValue::Int(5));
+            JOB_RUNTIME
+                .register_job(test_job_def_with_opts("CriticalJob", "default", opts))
+                .unwrap();
+            let control = enqueue_job(&module, "CriticalJob", HashMap::new());
+
+            // Run a critical-band worker (range 0-9) through a pass that finds
+            // nothing more to run after the control.
+            let worker = IdleWorker::start(BandConfig {
+                name: "critical".to_string(),
+                min_priority: 0,
+                max_priority: 9,
+                concurrency: 1,
+                poll_interval_ms: 50,
             });
-
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            cancel.cancel();
-            handle.join().unwrap();
-
+            worker.wait_idle_after(&module, &control);
+            assert_status(&job_record(&module, &control), "completed");
             // Job at priority 50 should still be pending — critical worker should not have claimed it
-            let status_fn = get_fn(&module, "job_status");
-            let status = status_fn(&[Value::String(job_id)]).unwrap();
-            match status {
-                Value::EnumValue {
-                    variant, values, ..
-                } if variant == "Ok" => match &values[0] {
-                    Value::Map(data) => {
-                        let s = match data.get("status") {
-                            Some(Value::String(s)) => s.clone(),
-                            _ => panic!("Expected status string"),
-                        };
-                        assert_eq!(
-                            s, "pending",
-                            "Priority-50 job should remain pending after critical-band worker run"
-                        );
-                    }
-                    _ => panic!("Expected Map in Ok"),
-                },
-                _ => panic!("Expected Ok from job_status"),
-            }
+            assert_still_queued(&module, &job_id, "pending");
+            worker.stop();
+            assert_still_queued(&module, &job_id, "pending");
         });
     }
 

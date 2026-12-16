@@ -25,10 +25,7 @@ src/stdlib/concurrent/structured_tests.rs::race_returns_before_uncooperative_los
 src/stdlib/crypto.rs::tests::large_file_hash_cancellation_does_not_join_blocked_io | recv_timeout 30s
 src/stdlib/http_server_async/send_file_tests.rs::body | timeout 10s
 src/stdlib/http_server_async/send_file_tests.rs::request | timeout 10s
-src/stdlib/jobs.rs::tests::test_band_isolation_worker_ignores_outside_range | sleep std :: time :: Duration :: from_millis (250)
-src/stdlib/jobs.rs::tests::test_scheduled_job_not_claimed_by_worker | sleep std :: time :: Duration :: from_millis (200)
 src/stdlib/jobs.rs::tests::test_timestamp_key_ordering | sleep std :: time :: Duration :: from_millis (1)
-src/stdlib/jobs.rs::tests::test_worker_loop_end_to_end | sleep std :: time :: Duration :: from_millis (300)
 src/stdlib/jobs/history_tests.rs::history_ttl_worker_terminal_paths | deadline 10s
 src/stdlib/jobs/history_tests.rs::history_ttl_worker_terminal_paths | sleep Duration :: from_millis (10)
 src/stdlib/jobs/lease_tests.rs::expired_child_stops_even_when_backend_cannot_renew | wait_timeout 0s
@@ -181,9 +178,3 @@ tests/tcp_listener_tests.rs::tcp_bytes_eof_timeout_alias_and_independent_progres
 tests/tcp_listener_tests.rs::tcp_bytes_eof_timeout_alias_and_independent_progress | set_read_timeout 2s
 tests/worker_startup_tests.rs::isolated | deadline 20s
 tests/worker_startup_tests.rs::isolated | sleep Duration :: from_millis (20)
-tests/worker_startup_tests.rs::scenario | deadline 3s
-tests/worker_startup_tests.rs::scenario | set_read_timeout 3s
-tests/worker_startup_tests.rs::scenario | sleep Duration :: from_millis (1)
-tests/worker_startup_tests.rs::scenario | sleep Duration :: from_millis (10)
-tests/worker_startup_tests.rs::scenario | sleep Duration :: from_millis (10)
-tests/worker_startup_tests.rs::scenario | sleep Duration :: from_millis (150)
