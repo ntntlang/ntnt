@@ -504,6 +504,36 @@ fn ensure_sqlite_auth_schema(conn: &rusqlite::Transaction<'_>) -> std::result::R
 /// Longest a PostgreSQL auth initialization waits for any lock.
 const AUTH_INIT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The `lock_timeout` of this initialization in milliseconds:
+/// [`AUTH_INIT_LOCK_TIMEOUT`], or in unit tests none (0) on a thread inside
+/// `with_unbounded_init_lock_wait`.
+fn init_lock_timeout_ms() -> u128 {
+    #[cfg(test)]
+    if UNBOUNDED_INIT_LOCK_WAIT.with(std::cell::Cell::get) {
+        return 0;
+    }
+    AUTH_INIT_LOCK_TIMEOUT.as_millis()
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNBOUNDED_INIT_LOCK_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with no lock timeout for auth initialization on this thread, so a
+/// test that holds the initialization lock itself decides when the wait ends.
+#[cfg(test)]
+pub(super) fn with_unbounded_init_lock_wait<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNBOUNDED_INIT_LOCK_WAIT.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(UNBOUNDED_INIT_LOCK_WAIT.with(|cell| cell.replace(true)));
+    f()
+}
+
 /// Initialize PostgreSQL session storage
 fn init_postgres_sessions(url: &str) -> std::result::Result<(), String> {
     // Serialize bootstrap/migration, including concurrent legacy-token upgrades.
@@ -519,7 +549,7 @@ fn init_postgres_sessions(url: &str) -> std::result::Result<(), String> {
     client
         .batch_execute(&format!(
             "SET LOCAL lock_timeout = '{}ms'",
-            AUTH_INIT_LOCK_TIMEOUT.as_millis()
+            init_lock_timeout_ms()
         ))
         .map_err(|e| postgres_schema_error("set lock timeout", &e))?;
     client.execute(

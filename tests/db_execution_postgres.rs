@@ -570,25 +570,35 @@ fn upgrade_fixture_with_limits(limits: Option<&str>) -> (Fixture, Value) {
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn competing_migrators_serialize_and_execute_captured_bytes_only_once() {
-    let (mut f, plan) = upgrade_fixture();
-    let mut locker = f.target();
-    locker
-        .batch_execute("BEGIN; LOCK TABLE app.t IN ACCESS EXCLUSIVE MODE")
+    // Each migrator may wait 300 seconds for the migrator lock (the most a
+    // manifest allows), five hang guards: only a hang lets that wait time out.
+    let (mut f, plan) = upgrade_fixture_with_limits(Some("migrator_wait_seconds = 300"));
+    // The test holds the migrator lock, so both migrators queue for it.
+    let mut gate = f.target();
+    gate.batch_execute("SELECT pg_advisory_lock(1853124212,245)")
         .unwrap();
-    let first = spawn_apply(&f, &plan);
-    wait_locked(&mut f, 1);
-    let second = spawn_apply(&f, &plan);
-    wait_locked(&mut f, 2);
+    let mut first = spawn_apply(&f, &plan);
+    wait_for_migrator_lock_waiters(&mut f, 1, &mut [&mut first]);
+    let mut second = spawn_apply(&f, &plan);
+    wait_for_migrator_lock_waiters(&mut f, 2, &mut [&mut first, &mut second]);
+    // Both read their inputs before connecting; what is on disk now must
+    // never run.
     std::fs::remove_file(f.root.path().join("migrations/0002_expand.sql")).unwrap();
-    f.sql("0002_expand.sql", "SELECT pg_sleep(30)");
+    f.sql(
+        "0002_expand.sql",
+        "ALTER TABLE app.t ADD COLUMN replaced TEXT;",
+    );
     std::fs::write(f.root.path().join("ntnt.toml"), "invalid manifest").unwrap();
-    locker.batch_execute("COMMIT").unwrap();
-    let a = result(first);
-    let b = result(second);
+    // The lock goes to the migrator that queued first; the other waits for
+    // it to finish.
+    gate.batch_execute("SELECT pg_advisory_unlock(1853124212,245)")
+        .unwrap();
+    let a = result_within(first);
+    let b = result_within(second);
     assert_eq!(a["outcome"], "pass", "{a}");
     assert_eq!(b["outcome"], "pass", "{b}");
-    assert_eq!(a["progress"][1]["state"], "committed");
-    assert_eq!(b["progress"][1]["state"], "already_applied");
+    assert_eq!(a["progress"][1]["state"], "committed", "{a}");
+    assert_eq!(b["progress"][1]["state"], "already_applied", "{b}");
     assert_eq!(
         f.target()
             .query_one("SELECT label FROM app.t WHERE id=17", &[])
@@ -596,21 +606,65 @@ fn competing_migrators_serialize_and_execute_captured_bytes_only_once() {
             .get::<_, String>(0),
         "once"
     );
-    assert_eq!(
-        f.target()
-            .query_one("SELECT count(*) FROM _ntnt.schema_migrations_v2", &[])
+    assert_eq!(ledger_rows(&f), 2);
+    assert!(f
+        .target()
+        .query_one(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'app.t'::regclass AND attname = 'replaced')",
+            &[]
+        )
+        .unwrap()
+        .get::<_, bool>(0));
+}
+
+/// Wait until `count` target sessions wait for NTNT's migrator lock
+/// (advisory lock 1853124212/245). A child in `migrators` that exits first
+/// fails the test with its report.
+fn wait_for_migrator_lock_waiters(
+    f: &mut Fixture,
+    count: i64,
+    migrators: &mut [&mut std::process::Child],
+) {
+    wait_for("migrators waiting for the migrator lock", || {
+        for migrator in migrators.iter_mut() {
+            exited_first(migrator, "migrators waiting for the migrator lock");
+        }
+        let waiting: i64 = f
+            .admin
+            .query_one(
+                "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                 WHERE d.datname = $1 AND l.locktype = 'advisory' AND l.classid = 1853124212 \
+                 AND l.objid = 245 AND l.objsubid = 2 AND NOT l.granted",
+                &[&f.target],
+            )
             .unwrap()
-            .get::<_, i64>(0),
-        2
-    );
+            .get(0);
+        (waiting == count).then_some(())
+    });
+}
+
+/// Fail with `child`'s report if it has exited while the test still waits
+/// for `what`: a finished process is not a stalled one.
+fn exited_first(child: &mut std::process::Child, what: &str) {
+    if child.try_wait().unwrap().is_some() {
+        let mut report = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut out, &mut report);
+        }
+        panic!("{what}: migrate exited first: {report}");
+    }
 }
 
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI execution lane"]
 fn native_and_ownership_timeouts_discard_sessions() {
     for advisory in [false, true] {
-        let (f, plan) = upgrade_fixture();
+        let (mut f, plan) = upgrade_fixture();
         let mut locker = f.target();
+        let locker_pid: i32 = locker
+            .query_one("SELECT pg_backend_pid()", &[])
+            .unwrap()
+            .get(0);
         locker
             .batch_execute(if advisory {
                 "SELECT pg_advisory_lock(1853124212,245)"
@@ -618,11 +672,58 @@ fn native_and_ownership_timeouts_discard_sessions() {
                 "BEGIN; LOCK TABLE app.t IN ACCESS EXCLUSIVE MODE"
             })
             .unwrap();
-        let start = std::time::Instant::now();
-        let r = f.apply("upgrade.json", plan["plan_digest"].as_str());
-        assert_ne!(r["outcome"], "pass");
-        assert!(start.elapsed() < std::time::Duration::from_secs(8));
-        locker.batch_execute("ROLLBACK; SELECT pg_advisory_unlock_all(); SET lock_timeout='2s'; SELECT pg_advisory_lock(1853124212,245); ALTER TABLE app.t ADD COLUMN canary INTEGER").unwrap();
+        // The lock is held until migrate has returned, so only migrate's own
+        // limits can end its wait.
+        let r = result_within(spawn_apply(&f, &plan));
+        // PostgreSQL's lock_timeout ended it (55P03), not a statement limit
+        // (57014) or a client deadline (DB_TIMEOUT), and nothing ran.
+        assert_eq!(r["outcome"], "fail", "{r}");
+        let diagnostics = r["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{r}");
+        assert_eq!(diagnostics[0]["code"], "DB_LOCK_CONFLICT", "{r}");
+        assert!(
+            diagnostics[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("(SQLSTATE 55P03)"),
+            "{r}"
+        );
+        assert_eq!(r["progress"][1]["state"], "not_run", "{r}");
+        // Every session migrate opened on the target ends while the lock is
+        // still held: none stays queued for it.
+        wait_for(
+            "migrate's target sessions to end while the lock is held",
+            || {
+                let others: i64 = f
+                    .admin
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 \
+                     AND backend_type = 'client backend' AND pid <> $2",
+                        &[&f.target, &locker_pid],
+                    )
+                    .unwrap()
+                    .get(0);
+                (others == 0).then_some(())
+            },
+        );
+        assert_eq!(ledger_rows(&f), 1, "nothing was committed");
+        locker
+            .batch_execute("ROLLBACK; SELECT pg_advisory_unlock_all()")
+            .unwrap();
+        // An independent session takes the migrator lock at once and the
+        // table's lock, and changes the table; that lock timeout only bounds a
+        // hang.
+        let mut c = f.target();
+        assert!(c
+            .query_one("SELECT pg_try_advisory_lock(1853124212,245)", &[])
+            .unwrap()
+            .get::<_, bool>(0));
+        c.batch_execute(&format!(
+            "BEGIN; SET LOCAL lock_timeout = '{}s'; LOCK TABLE app.t IN ACCESS EXCLUSIVE MODE; \
+             ALTER TABLE app.t ADD COLUMN canary INTEGER; COMMIT",
+            HANG_GUARD.as_secs()
+        ))
+        .unwrap();
     }
 }
 
@@ -2528,17 +2629,87 @@ fn concurrent_index_builds_while_writes_continue() {
     let (mut f, plan) = concurrent_fixture("CREATE INDEX CONCURRENTLY t_id ON app.t(id);");
     // An open writer makes the build wait. A plain CREATE INDEX would queue
     // new writes behind it; a concurrent build must not.
-    let mut writer = f.target();
-    writer
+    let mut blocker = f.target();
+    let blocker_pid: i32 = blocker
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    blocker
         .batch_execute("BEGIN; INSERT INTO app.t VALUES (3)")
         .unwrap();
-    let child = spawn_apply(&f, &plan);
-    wait_locked(&mut f, 1);
-    f.target()
-        .batch_execute("SET statement_timeout='3s'; INSERT INTO app.t VALUES (4)")
-        .expect("writes must continue while the index builds");
-    writer.batch_execute("COMMIT").unwrap();
-    let r = result(child);
+    let mut child = spawn_apply(&f, &plan);
+    // The build waits for the open writer: its own phase and locker, not a
+    // stalled migrate.
+    let build_waiting = "SELECT pid FROM pg_stat_progress_create_index WHERE datname = $1 \
+         AND command = 'CREATE INDEX CONCURRENTLY' AND phase = 'waiting for writers before build' \
+         AND current_locker_pid = $2::integer";
+    let build: i32 = wait_for("the index build waiting for the open writer", || {
+        exited_first(&mut child, "the index build waiting for the open writer");
+        // A concurrent build's lock never conflicts with the writer's: a
+        // wait for a table lock is contention, not the build's own wait.
+        if let Some(row) = f
+            .admin
+            .query(
+                "SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity WHERE datname = $1 \
+                 AND pid <> $2 AND wait_event_type = 'Lock' AND wait_event = 'relation'",
+                &[&f.target, &blocker_pid],
+            )
+            .unwrap()
+            .first()
+        {
+            let (pid, blockers): (i32, Vec<i32>) = (row.get(0), row.get(1));
+            panic!("session {pid} waits for a table lock behind {blockers:?}");
+        }
+        f.admin
+            .query_opt(build_waiting, &[&f.target, &blocker_pid])
+            .unwrap()
+            .map(|row| row.get(0))
+    });
+    // A second writer, on a thread of its own: if it waits for a lock, that
+    // is contention with the build, reported as such.
+    let mut writer = f.target();
+    let writer_pid: i32 = writer
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let (written, write) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = written.send(writer.batch_execute("INSERT INTO app.t VALUES (4)"));
+    });
+    wait_for("the second write while the build waits", || {
+        if let Ok(result) = write.try_recv() {
+            result.expect("the second write");
+            return Some(());
+        }
+        let blocked: Option<Vec<i32>> = f
+            .admin
+            .query_opt(
+                "SELECT pg_blocking_pids(pid) FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'",
+                &[&writer_pid],
+            )
+            .unwrap()
+            .map(|row| row.get(0));
+        if let Some(blockers) = blocked {
+            panic!("the second write waits for a lock behind {blockers:?}; the build is {build}");
+        }
+        None
+    });
+    // It committed before the blocker let the build go on.
+    assert_eq!(
+        f.target()
+            .query_one("SELECT count(*) FROM app.t WHERE id = 4", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    let still: Option<i32> = f
+        .admin
+        .query_opt(build_waiting, &[&f.target, &blocker_pid])
+        .unwrap()
+        .map(|row| row.get(0));
+    assert_eq!(still, Some(build), "the build still waits for the blocker");
+    blocker.batch_execute("COMMIT").unwrap();
+    let r = result_within(child);
     assert_eq!(r["outcome"], "pass", "{r}");
     assert_eq!(r["progress"][1]["state"], "committed", "{r}");
     assert_eq!(r["progress"][1]["non_transactional"], true, "{r}");

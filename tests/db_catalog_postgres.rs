@@ -800,11 +800,57 @@ fn ledger_views_rls_and_missing_privileges_are_never_executed_as_history() {
     ))
     .unwrap();
     assert!(has_code(&f.command("verify"), "DB_LEDGER_UNKNOWN"));
-    c.batch_execute("DROP TABLE _ntnt.schema_migrations_v1; CREATE VIEW _ntnt.schema_migrations_v1 AS SELECT 1 AS sleeper FROM pg_sleep(30)").unwrap();
-    let before = std::time::Instant::now();
-    assert!(has_code(&f.command("verify"), "DB_LEDGER_UNKNOWN"));
-    assert!(before.elapsed() < std::time::Duration::from_secs(4));
+    // A view in the ledger's place, with the ledger's columns, so verify's own
+    // history read would parse and run against it. Every execution scans
+    // public.ledger_reads, which nothing else reads, and the server counts
+    // each scan.
+    c.batch_execute(
+        "DROP TABLE _ntnt.schema_migrations_v1; \
+         CREATE TABLE public.ledger_reads(position bigint, id text, name text, checksum text, state text); \
+         CREATE VIEW _ntnt.schema_migrations_v1 AS SELECT position, id, name, checksum, state FROM public.ledger_reads",
+    )
+    .unwrap();
+    let scans = |c: &mut Client| -> i64 {
+        c.query_one(
+            "SELECT pg_stat_get_numscans('public.ledger_reads'::regclass)",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+    };
+    let before = scans(&mut c);
+    // Control: the history read, in verify's transaction and as its role,
+    // executes the view once. Forcing the flush publishes the count before
+    // this batch returns.
+    f.target()
+        .batch_execute(&format!(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path=pg_catalog; \
+             SET LOCAL row_security=off; {HISTORY_READ}; COMMIT; SELECT pg_stat_force_next_flush()"
+        ))
+        .unwrap();
+    assert_eq!(scans(&mut c), before + 1, "a read of the view is counted");
+    let r = f.command("verify");
+    assert!(has_code(&r, "DB_LEDGER_UNKNOWN"), "{r}");
+    // A backend publishes its counts as it exits, before it leaves
+    // pg_stat_activity: once verify's sessions are gone, so are pending counts.
+    let own: i32 = c.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+    Probe::new(&f).wait(
+        &format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = '{}' \
+             AND backend_type = 'client backend' AND pid <> {own})",
+            f.target
+        ),
+        "verify's target sessions to end",
+    );
+    assert_eq!(
+        scans(&mut c),
+        before + 1,
+        "verify read the ledger view: {r}"
+    );
 }
+
+/// The ledger read in `history` (src/migrations/postgres.rs), for v1.
+const HISTORY_READ: &str = "SELECT position,pg_catalog.left(id,21),pg_catalog.left(name,256),pg_catalog.left(checksum,65),pg_catalog.left(state,32),octet_length(id)<=20 AND octet_length(name)<=255 AND octet_length(checksum)=64 AND octet_length(state)<=31 FROM ONLY _ntnt.schema_migrations_v1 ORDER BY position LIMIT 10001";
 
 #[test]
 #[ignore = "requires disposable PostgreSQL; mandatory CI db catalog lane"]
@@ -850,15 +896,59 @@ fn partial_catalog_coverage_and_nonempty_unadopted_scope_are_not_passes() {
 fn target_lock_wait_is_bounded_and_session_is_discarded() {
     let f = Fixture::new();
     f.seed_first("CREATE TABLE app.t(id INTEGER);");
+    // Control: the same ledger verifies while nothing holds it.
+    let r = f.command("verify");
+    assert_eq!(r["outcome"], "pass", "{r}");
     let mut locker = f.target();
+    let locker_pid: i32 = locker
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
     locker
         .batch_execute("BEGIN; LOCK TABLE _ntnt.schema_migrations_v1 IN ACCESS EXCLUSIVE MODE")
         .unwrap();
-    let start = std::time::Instant::now();
-    let r = f.command("verify");
-    assert_ne!(r["outcome"], "pass");
-    assert!(start.elapsed() < std::time::Duration::from_secs(8));
-    locker.batch_execute("ROLLBACK; SET lock_timeout='1s'; ALTER TABLE _ntnt.schema_migrations_v1 ADD COLUMN canary integer").unwrap();
+    // The lock is held until verify has returned, so only verify's own
+    // limits can end its wait.
+    let verify = f
+        .process("verify")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let r = report_within(verify, "verify of a locked ledger");
+    // The server ended the blocked ledger read and the session then took
+    // verify's ROLLBACK. Had only a client deadline ended the wait, the read
+    // would still be queued for the lock, the ROLLBACK behind it would time
+    // out too, and verify would report DB_TIMEOUT.
+    assert_eq!(r["outcome"], "unknown", "{r}");
+    let codes: Vec<&str> = r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["DB_LEDGER_UNKNOWN"], "{r}");
+    // Every session verify opened on the target ends while the lock is
+    // still held: none stays queued for it.
+    Probe::new(&f).wait(
+        &format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = '{}' \
+             AND backend_type = 'client backend' AND pid <> {locker_pid})",
+            f.target
+        ),
+        "verify's target sessions to end while the ledger is locked",
+    );
+    locker.batch_execute("ROLLBACK").unwrap();
+    // An independent session takes the lock and changes the ledger; the
+    // lock timeout only bounds a hang.
+    f.target()
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL lock_timeout = '{}s'; \
+             LOCK TABLE _ntnt.schema_migrations_v1 IN ACCESS EXCLUSIVE MODE; \
+             ALTER TABLE _ntnt.schema_migrations_v1 ADD COLUMN canary integer; COMMIT",
+            LOCK_WAIT_DEADLINE.as_secs()
+        ))
+        .unwrap();
 }
 
 #[test]

@@ -47,6 +47,14 @@ fn destination(addr: SocketAddr, path: &str, values: &Values) -> Result<Url, Fai
     Ok(url)
 }
 
+fn request_timeout() -> Duration {
+    #[cfg(test)]
+    if crate::session_journey_tests::in_child() {
+        return crate::system_fixture::HANG_GUARD;
+    }
+    Duration::from_secs(5)
+}
+
 fn request(
     addr: SocketAddr,
     step: &Step,
@@ -63,7 +71,7 @@ fn request(
                 .no_proxy()
                 .redirect(Policy::none())
                 .retry(reqwest::retry::never())
-                .timeout(Duration::from_secs(5))
+                .timeout(request_timeout())
                 .build()
                 .map_err(|_| Failure::Transport)?,
         ),

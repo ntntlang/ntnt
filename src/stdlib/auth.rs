@@ -9519,6 +9519,7 @@ mod tests {
                 .unwrap();
         }
 
+        const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
         let mut migration_lock_client = auth_postgres_client(&url).unwrap();
         let mut migration_lock = migration_lock_client.transaction().unwrap();
         migration_lock
@@ -9527,12 +9528,26 @@ mod tests {
                 &[],
             )
             .unwrap();
+        let holder: i32 = migration_lock
+            .query_one("SELECT pg_backend_pid()", &[])
+            .unwrap()
+            .get(0);
 
+        // The migrators connect under a name of their own, so the observer
+        // counts exactly their sessions. The setting takes the syntax of the
+        // connection string: a URI or libpq keyword/value pairs.
+        let migrators = format!("ntnt-auth-migrator-{unique}");
+        let migrator_url = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{separator}application_name={migrators}")
+        } else {
+            format!("{url} application_name={migrators}")
+        };
         reset_auth_test_state();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let mut workers = Vec::new();
         for _ in 0..2 {
-            let url = url.clone();
+            let url = migrator_url.clone();
             let result_tx = result_tx.clone();
             workers.push(std::thread::spawn(move || {
                 let config = AuthConfig {
@@ -9541,19 +9556,60 @@ mod tests {
                     session_store: SessionStore::Postgres(url),
                     ..AuthConfig::default()
                 };
-                result_tx.send(ensure_auth_session_store(&config)).unwrap();
+                // Only the release below ends the wait: no lock timeout can
+                // fire first, however long this test takes to get there.
+                result_tx
+                    .send(super::config::with_unbounded_init_lock_wait(|| {
+                        ensure_auth_session_store(&config)
+                    }))
+                    .unwrap();
             }));
         }
         drop(result_tx);
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert!(
-            result_rx.try_recv().is_err(),
-            "PostgreSQL token migrations must wait for the transaction-scoped migration lock"
-        );
+        // Both migrators wait on the held lock, blocked by this transaction.
+        let mut observer = auth_postgres_client(&url).unwrap();
+        let hang_guard = std::time::Instant::now() + HANG_GUARD;
+        loop {
+            let waiting: i64 = observer
+                .query_one(
+                    "SELECT count(*) FROM pg_catalog.pg_stat_activity a
+                     JOIN pg_catalog.pg_locks l ON l.pid = a.pid
+                     WHERE a.application_name = $1 AND l.locktype = 'advisory' AND NOT l.granted
+                       AND l.database = (SELECT oid FROM pg_catalog.pg_database
+                                         WHERE datname = pg_catalog.current_database())
+                       AND l.objsubid = 1
+                       AND ((l.classid::bigint << 32) | l.objid::bigint)
+                           = hashtextextended('ntnt:auth:local-one-time-token-migration', 0)
+                       AND $2 = ANY (pg_catalog.pg_blocking_pids(a.pid))",
+                    &[&migrators, &holder],
+                )
+                .unwrap()
+                .get(0);
+            if waiting == 2 {
+                break;
+            }
+            if let Ok(result) = result_rx.try_recv() {
+                panic!("a migrator returned while the migration lock was held: {result:?}");
+            }
+            assert!(
+                std::time::Instant::now() < hang_guard,
+                "{waiting} of 2 migrators waited on the migration lock within {HANG_GUARD:?}"
+            );
+            std::thread::yield_now();
+        }
+        // Neither has migrated: the legacy table and its token are untouched.
+        assert!(observer
+            .query_one(
+                "SELECT to_regclass('auth_local_password_reset_tokens') IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM auth_local_one_time_tokens WHERE selector = $1)",
+                &[&selector],
+            )
+            .unwrap()
+            .get::<_, bool>(0));
         migration_lock.commit().unwrap();
         for _ in 0..2 {
             result_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(HANG_GUARD)
                 .expect("concurrent PostgreSQL auth initialization should complete")
                 .expect("concurrent PostgreSQL auth initialization should succeed");
         }
