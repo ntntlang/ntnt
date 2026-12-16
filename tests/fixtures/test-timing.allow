@@ -40,8 +40,6 @@ src/stdlib/jobs/lease_tests.rs::expired_child_stops_even_when_backend_cannot_ren
 src/stdlib/kv.rs::tests::open_gives_up_on_a_stalled_tls_handshake_at_the_default_deadline | with_default_connect_timeout 1s
 src/stdlib/kv.rs::tests::redis_close_drains_the_acquired_connection_without_replaying_a_write | set_read_timeout 30s
 src/stdlib/kv.rs::tests::redis_close_drains_the_acquired_connection_without_replaying_a_write | set_write_timeout 30s
-src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_skips_database_lock_and_restores_timeout | busy_timeout 2s
-src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_skips_database_lock_and_restores_timeout | elapsed assertion start . elapsed () < Duration :: from_secs (1)
 src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_while_idle | deadline 6s
 src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_while_idle | sleep std :: time :: Duration :: from_millis (50)
 src/stdlib/net/dns_deadline.rs::tests::Fixture::drop_first | sleep timeout / 3
@@ -167,8 +165,6 @@ tests/sqlite_options_tests.rs::Process::finish | deadline 15s
 tests/sqlite_options_tests.rs::Process::finish | sleep Duration :: from_millis (10)
 tests/sqlite_options_tests.rs::accept | deadline 15s
 tests/sqlite_options_tests.rs::accept | sleep Duration :: from_millis (10)
-tests/sqlite_options_tests.rs::sqlite_immediate_serializes_two_process_migration_check_and_ddl | set_read_timeout 0.3s
-tests/sqlite_options_tests.rs::sqlite_immediate_serializes_two_process_migration_check_and_ddl | set_read_timeout 10s
 tests/std_net_tests.rs::configure_tls_fixture_stream | set_read_timeout 2s
 tests/std_net_tests.rs::configure_tls_fixture_stream | set_write_timeout 2s
 tests/std_net_tests.rs::port_scan_reports_open_and_closed_ports_sorted | deadline 2s

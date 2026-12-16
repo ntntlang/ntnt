@@ -118,6 +118,32 @@ impl Running {
                 .stdin(std::process::Stdio::piped()),
         )
     }
+    /// This test binary re-executed to run only `test`, with `env` and the
+    /// fixture's configuration. Its stdin is a pipe that [`Running::release`]
+    /// writes to.
+    pub fn spawn_test(f: &Fixture, test: &str, env: &[(&str, &std::ffi::OsStr)]) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        f.configure(&mut child);
+        Self::start(
+            child
+                .args(["--exact", test, "--nocapture"])
+                .envs(env.iter().copied())
+                .stdin(std::process::Stdio::piped()),
+        )
+    }
+    /// Let a child that waits for a line on its stdin continue.
+    pub fn release(&mut self) {
+        use std::io::Write;
+        let stdin = self
+            .0
+            .as_mut()
+            .unwrap()
+            .stdin
+            .as_mut()
+            .expect("child stdin");
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
     fn start(command: &mut Command) -> Self {
         Self(Some(
             command
@@ -134,6 +160,10 @@ impl Running {
                 return;
             }
             if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+                // The child may have reached the boundary just before it exited.
+                if predicate() {
+                    return;
+                }
                 let out = self.0.take().unwrap().wait_with_output().unwrap();
                 panic!(
                     "CLI exited before the controlled boundary: {} {}",
@@ -152,6 +182,10 @@ impl Running {
         let mut child = self.0.take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+    /// Reap a child that has finished its work and collect what it printed.
+    pub fn output(mut self) -> std::process::Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
     }
     pub fn result(mut self) -> Value {
         let out = self.0.take().unwrap().wait_with_output().unwrap();

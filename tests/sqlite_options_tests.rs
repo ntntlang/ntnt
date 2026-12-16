@@ -1,10 +1,13 @@
 //! Public SQLite options and real cross-process migration serialization.
+#[path = "support/sqlite_busy_gate.rs"]
+mod sqlite_busy_gate;
 use ntnt::interpreter::{Interpreter, Value};
 use ntnt::stdlib::sqlite;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 fn opts(key: &str, value: Value) -> Value {
@@ -240,36 +243,28 @@ fn sqlite_immediate_serializes_two_process_migration_check_and_ddl() {
 
     first.send("begin");
     first.expect("acquired 0");
+    // The contender reports from inside its busy handler: its BEGIN IMMEDIATE
+    // has found the holder's write lock, and it is the only statement the
+    // contender has started, so the ledger is still unread.
     second.send("begin");
-    second.expect("attempting");
-    second
-        .0
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    let error = second
-        .receive()
-        .expect_err("contender must not read the migration ledger before holder commits");
-    assert!(
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ),
-        "{error}"
-    );
-    second
-        .0
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    second.expect("busy BEGIN IMMEDIATE");
     first.send("commit");
     first.expect("applied");
+    // Only now does the contender's busy handler try the lock again.
+    second.send("release");
     second.expect("acquired 1");
     second.expect("skipped");
     holder.finish();
     contender.finish();
 
     let verify = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        verify
+            .query_row("SELECT count(*) FROM migrations", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     assert_eq!(
         verify
             .query_row("SELECT count(*) FROM migrations WHERE version=1", [], |r| r
@@ -289,12 +284,72 @@ fn sqlite_immediate_serializes_two_process_migration_check_and_ddl() {
     );
 }
 
+/// Bounds a stalled fixture; no product wait depends on it.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The worker's control connection. The contender's busy gate uses it too, on
+/// the same thread, while `begin` waits inside SQLite.
+static CONTROL: OnceLock<Mutex<Control>> = OnceLock::new();
+fn control() -> MutexGuard<'static, Control> {
+    CONTROL.get().expect("control connection").lock().unwrap()
+}
+
+/// The SQL of each statement the worker's connection starts (SQLITE_TRACE_STMT).
+static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn trace_statements(
+    db: *mut rusqlite::ffi::sqlite3,
+    error: *mut *mut std::ffi::c_char,
+    _: *const rusqlite::ffi::sqlite3_api_routines,
+) -> std::ffi::c_int {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    // SAFETY: SQLite owns this handle. The callback only installs a trace
+    // callback; it never closes the handle, opens another connection or
+    // changes the extension registry.
+    unsafe {
+        rusqlite::auto_extension::init_auto_extension(db, error, |mut conn| {
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        STATEMENTS.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+        })
+    }
+}
+
 #[test]
 #[ignore = "helper runs only in the two-process parent regression"]
 fn sqlite_migration_process_worker() {
     let role = std::env::var("NTNT_SQLITE_MIGRATION_ROLE").expect("worker role");
     let path = std::env::var("NTNT_SQLITE_MIGRATION_PATH").expect("worker database");
     let address = std::env::var("NTNT_SQLITE_MIGRATION_CONTROL").expect("control address");
+    assert!(CONTROL
+        .set(Mutex::new(Control::new(
+            TcpStream::connect(address).unwrap()
+        )))
+        .is_ok());
+    if role == "contender" {
+        // SAFETY: registered once, before this process opens its connection.
+        unsafe { rusqlite::auto_extension::register_auto_extension(trace_statements).unwrap() };
+        // Each busy-handler wait names the statements started since `begin`
+        // and waits for the parent. Its connection's 5-second budget is
+        // charged one short sleep per wait, never the time spent here.
+        sqlite_busy_gate::install(|| {
+            let started = STATEMENTS.lock().unwrap().join("; ");
+            let mut control = control();
+            control.send(&format!("busy {started}"));
+            // The release follows the holder's commit; only a hang stops it.
+            control
+                .0
+                .get_ref()
+                .set_read_timeout(Some(HANG_GUARD))
+                .unwrap();
+            control.expect("release");
+        });
+    }
     let db = Db(ok(call(
         "connect",
         &[
@@ -302,12 +357,9 @@ fn sqlite_migration_process_worker() {
             opts("busy_timeout_ms", Value::Int(5000)),
         ],
     )));
-    let mut control = Control::new(TcpStream::connect(address).unwrap());
-    control.send(&format!("ready {role}"));
-    control.expect("begin");
-    if role == "contender" {
-        control.send("attempting");
-    }
+    control().send(&format!("ready {role}"));
+    control().expect("begin");
+    STATEMENTS.lock().unwrap().clear();
     ok(call(
         "begin",
         &[
@@ -316,9 +368,9 @@ fn sqlite_migration_process_worker() {
         ],
     ));
     let count = applied(&db);
-    control.send(&format!("acquired {count}"));
+    control().send(&format!("acquired {count}"));
     if role == "holder" {
-        control.expect("commit");
+        control().expect("commit");
     }
     if count == 0 {
         // No IF NOT EXISTS: a second application of this DDL must fail the test.
@@ -329,5 +381,5 @@ fn sqlite_migration_process_worker() {
         call("commit", std::slice::from_ref(&db.0)),
         Value::Bool(true)
     ));
-    control.send(if count == 0 { "applied" } else { "skipped" });
+    control().send(if count == 0 { "applied" } else { "skipped" });
 }
