@@ -1,7 +1,12 @@
 //! End-to-end tests for bounded SNMPv2c GETNEXT WALK.
 //!
 //! The UDP fixture hand-encodes responses and independently parses request BER;
-//! it does not reuse the production codec.
+//! it does not reuse the production codec. Each response is triggered by the
+//! request it answers. Retry budgets are tested on a controlled clock in
+//! `src/stdlib/netmon_deadline_tests.rs`.
+
+#[path = "support/system_fixture.rs"]
+mod system_fixture;
 
 use std::fs;
 use std::io::Write;
@@ -9,7 +14,7 @@ use std::net::UdpSocket;
 use std::ops::Range;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use system_fixture::HANG_GUARD;
 
 const SECRET_CANARY: &str = "walk-community-canary-never-render";
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -269,7 +274,6 @@ enum Action {
         oid: Vec<u32>,
         value: ValueSpec,
     },
-    Drop,
 }
 
 fn encoded_value(value: &ValueSpec) -> Vec<u8> {
@@ -360,9 +364,10 @@ struct AgentReport {
 
 fn start_agent(actions: Vec<Action>) -> (u16, std::thread::JoinHandle<AgentReport>) {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind mock WALK agent");
+    // A slow CLI launch must not make the agent give up; only a hang reaches this.
     socket
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("set fixture timeout");
+        .set_read_timeout(Some(HANG_GUARD))
+        .expect("set fixture hang guard");
     let port = socket.local_addr().expect("fixture address").port();
     let handle = std::thread::spawn(move || {
         let mut report = AgentReport {
@@ -414,7 +419,6 @@ fn start_agent(actions: Vec<Action>) -> (u16, std::thread::JoinHandle<AgentRepor
                     let _ = attacker.send_to(&response, peer);
                     let _ = socket.send_to(&response, peer);
                 }
-                Action::Drop => {}
             }
         }
         report
@@ -805,24 +809,27 @@ fn snmp_walk_discards_prior_rows_when_a_later_response_is_invalid() {
     assert!(!stderr.contains(SECRET_CANARY));
 }
 
+// The 30 s maximum is never waited for: each attempt ends on a rejected reply.
 #[test]
-fn snmp_walk_retry_budget_remains_inside_one_global_deadline() {
-    let (port, agent) = start_agent(vec![Action::Drop, Action::Drop]);
+fn snmp_walk_retries_the_same_cursor_after_rejected_replies() {
+    let root = vec![1, 3, 6, 1, 2, 1, 2, 2];
+    let row = vec![1, 3, 6, 1, 2, 1, 2, 2, 1];
+    let rejected = || corrupted_response(&row, ValueSpec::Integer(1), Corruption::WrongCommunity);
+    let (port, agent) = start_agent(vec![rejected(), rejected()]);
     let source = walk_source(
         port,
-        r#""max_results": 10, "retries": 1, "timeout_ms": 150"#,
+        r#""max_results": 10, "retries": 1, "timeout_ms": 30000"#,
         r#"print("unexpected success")"#,
     );
-    let started = Instant::now();
     let (stdout, stderr, code) = run_ntnt_code(&source, &enabled_env());
-    let elapsed = started.elapsed();
     let report = agent.join().expect("fixture thread");
-    assert_eq!(report.requests, 2);
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    assert!(stdout.contains("global timeout") || stdout.contains("bounded attempt"));
-    assert!(
-        elapsed < Duration::from_millis(700),
-        "deadline multiplied across retries: {elapsed:?}"
+    assert_eq!(report.requests, 2);
+    assert_eq!(report.pdu_tags, [0xa1, 0xa1]);
+    assert_eq!(report.cursors, [root.clone(), root]);
+    assert_eq!(
+        stdout.trim(),
+        "ERR: SNMP WALK request failed after 2 bounded attempt(s): SNMP response community mismatch"
     );
     assert!(!stdout.contains(SECRET_CANARY));
     assert!(!stderr.contains(SECRET_CANARY));

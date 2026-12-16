@@ -6,6 +6,9 @@
 
 #[path = "netmon_codec.rs"]
 mod codec;
+#[cfg(test)]
+#[path = "netmon_deadline_tests.rs"]
+mod deadline_tests;
 
 use self::codec::{
     decode_response, decode_response_allow_stale, encode_get_next_request, encode_get_request,
@@ -20,6 +23,9 @@ use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
+
+#[cfg(test)]
+use self::deadline_tests::{now, receive, send, set_read_timeout};
 
 const DEFAULT_SNMP_PORT: u16 = 161;
 const DEFAULT_TIMEOUT_MS: u64 = 2_000;
@@ -216,7 +222,7 @@ fn snmp_walk(
         options.common.allow_private,
     )?;
 
-    let started = Instant::now();
+    let started = now();
     let deadline = started + options.common.timeout;
     let mut cursor = root.arcs.clone();
     let mut values = Vec::with_capacity(options.max_results);
@@ -314,7 +320,7 @@ fn walk_cursor_request(
         let remaining = remaining_until(deadline, "SNMP WALK global timeout expired")?;
         let remaining_attempts = attempt_limit - attempt;
         let attempt_budget = remaining / remaining_attempts as u32;
-        let attempt_deadline = Instant::now()
+        let attempt_deadline = now()
             .checked_add(attempt_budget)
             .map(|candidate| candidate.min(deadline))
             .unwrap_or(deadline);
@@ -648,12 +654,14 @@ fn snmp_get<'a>(
     let auth = parse_v2c_auth(auth)?;
     let options = parse_options(opts)?;
     let guard = SendDeadline::parse(opts)?;
+    #[cfg(test)]
+    let guard = deadline_tests::attach_admission_clock(guard);
     let mut start_deadline = Some(&guard);
     let parsed_oids = parse_oids(oid_values)?;
     let address = SocketAddr::new(target_ip, options.port);
     enforce_resolved_target_policy(&[(options.port, address)], options.allow_private)?;
 
-    let started = Instant::now();
+    let started = now();
     let deadline = started + options.timeout;
     let attempt_limit = options.retries.saturating_add(1).clamp(1, MAX_ATTEMPTS);
     let oid_arcs: Vec<Vec<u32>> = parsed_oids.iter().map(|oid| oid.arcs.clone()).collect();
@@ -664,7 +672,7 @@ fn snmp_get<'a>(
         let remaining = remaining_until(deadline, "global timeout expired")?;
         let remaining_attempts = attempt_limit - attempt;
         let attempt_budget = remaining / remaining_attempts as u32;
-        let attempt_deadline = Instant::now()
+        let attempt_deadline = now()
             .checked_add(attempt_budget)
             .map(|candidate| candidate.min(deadline))
             .unwrap_or(deadline);
@@ -674,7 +682,7 @@ fn snmp_get<'a>(
         attempts_made += 1;
         match send_and_receive(address, request, attempt_deadline, &mut start_deadline) {
             Ok(packet) => {
-                if Instant::now() >= deadline {
+                if now() >= deadline {
                     last_error = "global timeout expired after receiving response".to_string();
                     break;
                 }
@@ -718,7 +726,7 @@ fn snmp_get<'a>(
                     }
                     values.push(normalize_varbind(&expected.canonical, varbind.value)?);
                 }
-                if Instant::now() >= deadline {
+                if now() >= deadline {
                     return Err(
                         "SNMP global timeout expired while normalizing response".to_string()
                     );
@@ -784,8 +792,7 @@ fn send_walk_and_receive(
             "attempt timeout expired before send",
         )?))
         .map_err(|error| format!("SNMP UDP write-timeout setup failed: {error}"))?;
-    let sent = socket
-        .send(request.as_slice())
+    let sent = send(&socket, request.as_slice())
         .map_err(|error| format!("SNMP UDP send failed: {error}"))?;
     if sent != request.len() {
         return Err(format!(
@@ -797,14 +804,13 @@ fn send_walk_and_receive(
 
     let mut packet = Zeroizing::new(vec![0_u8; MAX_RESPONSE_BYTES + 1]);
     loop {
-        socket
-            .set_read_timeout(Some(remaining_until(
-                attempt_deadline,
-                "attempt timeout expired after send",
-            )?))
-            .map_err(|error| format!("SNMP UDP read-timeout setup failed: {error}"))?;
+        set_read_timeout(
+            &socket,
+            remaining_until(attempt_deadline, "attempt timeout expired after send")?,
+        )
+        .map_err(|error| format!("SNMP UDP read-timeout setup failed: {error}"))?;
         packet.resize(MAX_RESPONSE_BYTES + 1, 0);
-        let received = match socket.recv(packet.as_mut_slice()) {
+        let received = match receive(&socket, packet.as_mut_slice()) {
             Ok(received) => received,
             Err(error) if is_oversized_datagram_error(&error) => {
                 *received_bytes = add_walk_budget(
@@ -823,7 +829,7 @@ fn send_walk_and_receive(
             MAX_WALK_RESPONSE_BYTES,
             "cumulative responses",
         )?;
-        if Instant::now() >= attempt_deadline {
+        if now() >= attempt_deadline {
             return Err("SNMP attempt timeout expired while receiving response".to_string());
         }
         if received > MAX_RESPONSE_BYTES {
@@ -900,7 +906,7 @@ fn send_and_receive(
         )?))
         .map_err(|error| format!("SNMP UDP write-timeout setup failed: {error}"))?;
     #[cfg(test)]
-    tests::delay_before_get_send();
+    deadline_tests::before_get_send();
     // Last userspace authorization after encoding, policy, bind/connect and setup.
     // OS scheduling can preempt before send: this does not guarantee NIC wire-time.
     if let Some(guard) = start_deadline.as_ref() {
@@ -908,8 +914,7 @@ fn send_and_receive(
     }
     // Only the first attempted datagram starts this sampling window.
     *start_deadline = None;
-    let sent = socket
-        .send(request.as_slice())
+    let sent = send(&socket, request.as_slice())
         .map_err(|error| format!("SNMP UDP send failed: {error}"))?;
     if sent != request.len() {
         return Err(format!(
@@ -919,17 +924,15 @@ fn send_and_receive(
     }
     drop(request);
 
-    socket
-        .set_read_timeout(Some(remaining_until(
-            attempt_deadline,
-            "attempt timeout expired after send",
-        )?))
-        .map_err(|error| format!("SNMP UDP read-timeout setup failed: {error}"))?;
+    set_read_timeout(
+        &socket,
+        remaining_until(attempt_deadline, "attempt timeout expired after send")?,
+    )
+    .map_err(|error| format!("SNMP UDP read-timeout setup failed: {error}"))?;
     let mut packet = Zeroizing::new(vec![0_u8; MAX_RESPONSE_BYTES + 1]);
-    let received = socket
-        .recv(packet.as_mut_slice())
+    let received = receive(&socket, packet.as_mut_slice())
         .map_err(|error| format!("SNMP UDP receive failed: {error}"))?;
-    if Instant::now() >= attempt_deadline {
+    if now() >= attempt_deadline {
         return Err("SNMP attempt timeout expired while receiving response".to_string());
     }
     if received > MAX_RESPONSE_BYTES {
@@ -939,9 +942,30 @@ fn send_and_receive(
     Ok(packet)
 }
 
+// Unit tests replace these with a controlled clock and observed socket calls.
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(not(test))]
+fn send(socket: &UdpSocket, datagram: &[u8]) -> std::io::Result<usize> {
+    socket.send(datagram)
+}
+
+#[cfg(not(test))]
+fn set_read_timeout(socket: &UdpSocket, timeout: Duration) -> std::io::Result<()> {
+    socket.set_read_timeout(Some(timeout))
+}
+
+#[cfg(not(test))]
+fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> std::io::Result<usize> {
+    socket.recv(buffer)
+}
+
 fn remaining_until(deadline: Instant, message: &str) -> std::result::Result<Duration, String> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now())
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| message.to_string())
 }
@@ -1261,7 +1285,7 @@ fn format_oid(arcs: &[u32]) -> String {
 }
 
 fn elapsed_ms(started: Instant) -> i64 {
-    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
+    i64::try_from(now().saturating_duration_since(started).as_millis()).unwrap_or(i64::MAX)
 }
 
 fn expect_string<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
@@ -1299,113 +1323,6 @@ mod tests {
     use super::*;
     use crate::interpreter::SecretValue;
 
-    thread_local! {
-        static GET_SETUP_EXPIRY: std::cell::RefCell<Option<SendDeadline>> = const { std::cell::RefCell::new(None) };
-    }
-    pub(super) fn delay_before_get_send() {
-        if let Some(guard) = GET_SETUP_EXPIRY.with(|slot| slot.borrow_mut().take()) {
-            // Last-setup barrier waits for the actual guard, not a guessed sleep.
-            while guard.check().is_ok() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-
-    #[test]
-    fn snmp_start_deadline_get_expiry_escapes_retries() {
-        // Keep opt-in policy flags isolated from parallel tests in this process.
-        const CHILD: &str = "NTNT_SNMP_DEADLINE_FIXTURE_CHILD";
-        if env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "stdlib::netmon::tests::snmp_start_deadline_get_expiry_escapes_retries",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("NTNT_NETMON_ENABLE", "1")
-                .env("NTNT_NET_ALLOW_PRIVATE", "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        peer.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let auth = HashMap::from([
-            ("version".into(), Value::String("2c".into())),
-            (
-                "community".into(),
-                Value::Secret(SecretValue::new("SNMP_COMMUNITY", "fixture").unwrap()),
-            ),
-        ]);
-        for (retries, key) in [
-            (0, "start_deadline_ms"),
-            (3, "start_deadline_ms"),
-            (0, "start_monotonic_deadline_ms"),
-        ] {
-            let now = if key == "start_deadline_ms" {
-                chrono::Utc::now().timestamp_millis()
-            } else {
-                crate::stdlib::time::monotonic_millis()
-            };
-            let opts = HashMap::from([
-                (
-                    "port".into(),
-                    Value::Int(peer.local_addr().unwrap().port().into()),
-                ),
-                ("timeout_ms".into(), Value::Int(1000)),
-                ("allow_private".into(), Value::Bool(true)),
-                ("retries".into(), Value::Int(retries)),
-                (key.into(), Value::Int(now + 1000)),
-            ]);
-            let guard = SendDeadline::parse(Some(&opts)).unwrap();
-            guard.check().unwrap();
-            GET_SETUP_EXPIRY.with(|slot| *slot.borrow_mut() = Some(guard));
-            let result = snmp_get(
-                "127.0.0.1",
-                &auth,
-                &[Value::String("1.3.6.1.2.1.1.1.0".into())],
-                Some(&opts),
-            );
-            let mut packet = [0u8; 2048];
-            let received = peer.recv_from(&mut packet);
-            assert!(
-                matches!(received, Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
-                "unexpected send: {received:?}"
-            );
-            assert_eq!(result.unwrap_err(), "start_deadline_expired");
-        }
-        for key in ["start_deadline_ms", "start_monotonic_deadline_ms"] {
-            let opts = HashMap::from([
-                (
-                    "port".into(),
-                    Value::Int(peer.local_addr().unwrap().port().into()),
-                ),
-                ("allow_private".into(), Value::Bool(true)),
-                (key.into(), Value::String("bad".into())),
-            ]);
-            let error = snmp_get(
-                "127.0.0.1",
-                &auth,
-                &[Value::String("1.3.6.1.2.1.1.1.0".into())],
-                Some(&opts),
-            )
-            .unwrap_err();
-            assert!(error.contains(key), "{error}");
-            let mut packet = [0u8; 2048];
-            assert!(
-                matches!(peer.recv_from(&mut packet), Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
-            );
-        }
-    }
-
     #[test]
     fn v2c_auth_requires_opaque_community_and_never_renders_plaintext() {
         let canary = "netmon-community-plain-canary";
@@ -1427,114 +1344,6 @@ mod tests {
             parse_v2c_auth(&opaque).expect("opaque community").community,
             canary
         );
-    }
-
-    #[test]
-    fn snmp_start_deadline_in_budget_get_completes_later() {
-        const CHILD: &str = "NTNT_SNMP_COMPLETION_FIXTURE_CHILD";
-        if env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "stdlib::netmon::tests::snmp_start_deadline_in_budget_get_completes_later",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("NTNT_NETMON_ENABLE", "1")
-                .env("NTNT_NET_ALLOW_PRIVATE", "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let auth = HashMap::from([
-            ("version".into(), Value::String("2c".into())),
-            (
-                "community".into(),
-                Value::Secret(SecretValue::new("SNMP_COMMUNITY", "fixture").unwrap()),
-            ),
-        ]);
-        // Guarded, absent and explicit None callers all retain response timeout semantics.
-        for mode in 0..4 {
-            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut opts = HashMap::from([
-                (
-                    "port".into(),
-                    Value::Int(peer.local_addr().unwrap().port().into()),
-                ),
-                (
-                    "timeout_ms".into(),
-                    Value::Int(if mode == 3 { 100 } else { 3000 }),
-                ),
-                ("allow_private".into(), Value::Bool(true)),
-                ("retries".into(), Value::Int(0)),
-            ]);
-            if mode == 0 || mode == 3 {
-                opts.insert(
-                    "start_deadline_ms".into(),
-                    Value::Int(chrono::Utc::now().timestamp_millis() + 1000),
-                );
-            } else if mode == 2 {
-                opts.insert("start_deadline_ms".into(), Value::none());
-                opts.insert("start_monotonic_deadline_ms".into(), Value::none());
-            }
-            let reply_guard = SendDeadline::parse(Some(&opts)).unwrap();
-            let fixture = std::thread::spawn(move || {
-                let mut packet = [0u8; 2048];
-                let (len, from) = peer.recv_from(&mut packet).unwrap();
-                // Fixture requests use short-form BER lengths. Preserve ID/OIDs and
-                // turn GetRequest's NULL varbind into a valid NULL-valued response.
-                assert!(packet[1] < 128);
-                let mut pdu = 2;
-                for _ in 0..2 {
-                    assert!(packet[pdu + 1] < 128);
-                    pdu += 2 + packet[pdu + 1] as usize;
-                }
-                assert_eq!(packet[pdu], 0xa0);
-                packet[pdu] = 0xa2;
-                if mode == 0 {
-                    while reply_guard.check().is_ok() {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                } else if mode == 3 {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                peer.send_to(&packet[..len], from).unwrap();
-            });
-            let result = snmp_get(
-                "127.0.0.1",
-                &auth,
-                &[Value::String("1.3.6.1.2.1.1.1.0".into())],
-                Some(&opts),
-            );
-            fixture.join().unwrap();
-            if mode == 3 {
-                let error = result.unwrap_err();
-                assert_ne!(error, "start_deadline_expired");
-                assert!(
-                    error.contains("receive") || error.contains("timeout"),
-                    "{error}"
-                );
-            } else {
-                let result = result.unwrap();
-                assert!(matches!(result.get("attempts"), Some(Value::Int(1))));
-                assert!(
-                    matches!(result.get("values"), Some(Value::Array(values)) if values.len() == 1)
-                );
-                if mode == 0 {
-                    assert_eq!(
-                        SendDeadline::parse(Some(&opts)).unwrap().check(),
-                        Err("start_deadline_expired".into())
-                    );
-                }
-            }
-        }
     }
 
     #[test]
