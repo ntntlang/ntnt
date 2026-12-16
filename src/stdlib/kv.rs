@@ -193,6 +193,8 @@ pub struct RedisKV {
     /// The URL the store was opened with: reconnects return to the same
     /// server, whatever a copied handle's `_url` says.
     url: String,
+    /// Why the last background reconnect failed, reported by later calls.
+    reconnect_error: Option<String>,
 }
 
 /// The handle's Redis/Valkey store, locked for one operation. A connection
@@ -212,9 +214,12 @@ impl<'a> RedisOp<'a> {
             .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
         let mut op = Self { shared, store };
         if op.store.reconnecting || op.reconnect_if_broken() {
-            return Err(IntentError::runtime_error(
-                "Redis connection lost; reconnecting in the background, try again",
-            ));
+            let mut message =
+                "Redis connection lost; reconnecting in the background, try again".to_string();
+            if let Some(reason) = &op.store.reconnect_error {
+                message.push_str(&format!(" (the last reconnect failed: {reason})"));
+            }
+            return Err(IntentError::runtime_error(message));
         }
         Ok(op)
     }
@@ -268,8 +273,12 @@ fn start_reconnect(shared: &Arc<Mutex<RedisKV>>, store: &mut RedisKV, timeout: D
         .spawn(move || {
             let result = crate::stdlib::redis_tls::connect(&url, timeout);
             if let Ok(mut store) = shared.lock() {
-                if let Ok(conn) = result {
-                    store.conn = conn;
+                match result {
+                    Ok(conn) => {
+                        store.conn = conn;
+                        store.reconnect_error = None;
+                    }
+                    Err(error) => store.reconnect_error = Some(error),
                 }
                 store.reconnecting = false;
             }
@@ -876,6 +885,7 @@ impl RedisKV {
             reconnecting: false,
             connect_timeout: timeout,
             url: url.to_string(),
+            reconnect_error: None,
         })
     }
 
@@ -3030,6 +3040,43 @@ mod tests {
         assert!(
             matches!(event, Event::Served { connection: 0, ref commands, .. } if commands.is_empty()),
             "{event:?}"
+        );
+    }
+
+    /// After a background reconnect fails, later calls say why, so a lasting
+    /// failure (a rotated password, a server still down) is not reported as a
+    /// passing blip.
+    #[test]
+    fn a_failed_reconnect_is_reported_by_later_calls() {
+        use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
+        // Connection 0 is the store's; reconnects stall in setup and never
+        // answer, so their real deadline can only end them one way.
+        let server = stand_in::start(vec![Plan::Serve, Plan::StallSetup], None);
+        let owned =
+            open_owned_kv(&format!("redis://127.0.0.1:{}/0", server.port), HANG_GUARD).unwrap();
+        let handle = owned.value().clone();
+        let store = get_redis_kv(&handle).unwrap();
+        {
+            let mut store = store.lock().unwrap();
+            store.connect_timeout = Duration::from_secs(1);
+            redis::cmd("QUIT").query::<String>(&mut store.conn).unwrap();
+        }
+        assert!(matches!(server.next(), Event::Served { connection: 0, .. }));
+        // The closed connection fails this call and starts a reconnect.
+        assert!(kv_get(&handle, "key").is_err());
+        assert!(matches!(
+            server.next(),
+            Event::Stalled { connection: 1, .. }
+        ));
+        assert!(matches!(
+            server.next(),
+            Event::ClosedByClient { connection: 1 }
+        ));
+        conditional::wait_for_reconnect(&handle);
+        let error = kv_get(&handle, "key").unwrap_err().to_string();
+        assert!(
+            error.contains("the last reconnect failed: connection timed out: the TCP connect, TLS handshake and setup commands did not finish within 1s"),
+            "{error}"
         );
     }
 

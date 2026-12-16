@@ -194,6 +194,33 @@ fn the_connect_deadline_covers_an_address_that_never_answers() {
     drop((listener, queued));
 }
 
+/// A peer that accepts the connection but never reads it: a setup pipeline
+/// larger than the socket buffers (an AUTH with a huge password) blocks in the
+/// write, which the connect deadline ends just as it ends a read. Whichever
+/// wait the deadline ends (the write, or the reply if the buffers took the
+/// whole pipeline), the attempt fails at it, since the peer never answers.
+#[test]
+fn the_connect_deadline_covers_a_write_the_server_never_reads() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release, released) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // Accept and hold the connection, never reading it, until released.
+        let (stream, _) = listener.accept().unwrap();
+        let _ = released.recv();
+        drop(stream);
+    });
+    // More than the socket buffers hold (Linux allows at most 4 + 6 MiB).
+    let password = "p".repeat(16 << 20);
+    let url = format!("redis://:{password}@127.0.0.1:{port}/0");
+    let attempt =
+        in_background(move || open_url(&url, DEADLINE, no_lookups(), no_trust()).map(|_| ()));
+    let error = finished(attempt).unwrap_err();
+    assert!(error.contains("did not finish within 1s"), "{error}");
+    assert!(!error.contains("ppp"), "the error echoed the password");
+    drop(release);
+}
+
 /// A setup reply that keeps coming a byte at a time, each byte well inside any
 /// per-read timeout, still ends the attempt at its deadline.
 #[test]
