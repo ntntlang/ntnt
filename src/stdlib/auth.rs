@@ -9534,12 +9534,15 @@ mod tests {
             .get(0);
 
         // The migrators connect under a name of their own, so the observer
-        // counts exactly their sessions.
+        // counts exactly their sessions. The setting takes the syntax of the
+        // connection string: a URI or libpq keyword/value pairs.
         let migrators = format!("ntnt-auth-migrator-{unique}");
-        let migrator_url = format!(
-            "{url}{}application_name={migrators}",
-            if url.contains('?') { '&' } else { '?' }
-        );
+        let migrator_url = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{separator}application_name={migrators}")
+        } else {
+            format!("{url} application_name={migrators}")
+        };
         reset_auth_test_state();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let mut workers = Vec::new();
