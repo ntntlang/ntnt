@@ -295,6 +295,8 @@ fn isolated(name: &str, test: impl FnOnce()) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--nocapture"])
         .env(CHILD, "1")
+        // The fixture's environment secret provider is development-only.
+        .env("NTNT_ENV", "development")
         .env("NTNT_SECRETS_PROVIDER", "env")
         .env("SNMP_TEST_COMMUNITY", SECRET_CANARY)
         .env("NTNT_NETMON_ENABLE", "1")
