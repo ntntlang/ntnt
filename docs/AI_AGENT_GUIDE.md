@@ -3567,7 +3567,7 @@ job ImportUser on imports {
 }
 ```
 
-`enqueue_into()` atomically increments the batch's pending and total counters. Callbacks only fire after all jobs (including dynamically added ones) reach terminal state.
+`enqueue_into()` commits the job, ready entry, optional uniqueness key and both counters together. If it wins a race with the final completion, the batch waits for the new job. If completion wins, the add is refused. A lost reply can leave the result unknown to the caller. Inspect the job ID from the error and the batch before resubmitting: another call is a new operation, not an acknowledgement check. Completion callbacks are queued with the final terminal write; this does not make external effects exactly-once.
 
 **Batch status:**
 

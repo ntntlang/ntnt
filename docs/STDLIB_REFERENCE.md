@@ -9328,7 +9328,7 @@ enqueue_into(batch_id_or_handle: String | Map, job_type: String, args: Map) -> R
 
 Dynamically add a job to a sealed batch.
 
-Writes the job directly to KV and atomically increments the batch's pending and total counters. Use this from within a batch job's perform block to add more work to the same batch.
+Publishes the job, ready entry, optional uniqueness key and both counters together. If the batch closes first the add is rejected. A lost reply can mean the job is already queued: inspect the reported job ID before submitting another add. A new call is a new operation.
 
 **Parameters:**
 

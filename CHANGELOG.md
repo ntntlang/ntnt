@@ -9,6 +9,7 @@
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).
 - Prevent shutdown from missing a supervised child between launch and registration (#382).
+- Publish dynamically added jobs and batch counters together so an interrupted `enqueue_into()` cannot strand completion (#209).
 - Commit batch completion counters and callback jobs with the terminal job write on SQLite and Redis/Valkey (#209).
 - Reap supervised children on macOS even if they exit between a status check and a termination signal (#382).
 - Initialize SQLite auth tables, indexes and legacy reset tokens in one transaction so failed setup leaves no partial schema (#382).

@@ -38,6 +38,10 @@ If Ctrl-C arrived just as `std/process` started a child, `ntnt run` could exit b
 
 On macOS, a child can exit between the last status check and the signal. If macOS reports a permission error, `std/process` now checks that the child has exited and no live group members remain before treating the signal as unnecessary. Shutdown still collects the exit status.
 
+## Adding jobs to a running batch
+
+`enqueue_into()` now checks the batch and commits a new job, its ready entry, uniqueness key and counters together. A failed add no longer leaves a phantom job blocking completion. If the reply is lost, inspect the reported job ID before trying again: the add may have committed. The queue does not resend a timed-out command.
+
 ## Batch completion
 
 When a job succeeds, dies or is cancelled, SQLite and Redis/Valkey now save the terminal record, update batch counters and queue any due callbacks in one transaction. If the store rejects a callback write, it also rejects the terminal write. A lost acknowledgement cannot publish another callback when the worker confirms that same write. This protects queue state, not external side effects performed by a callback. Jobs with an unknown execution outcome still need operator attention.

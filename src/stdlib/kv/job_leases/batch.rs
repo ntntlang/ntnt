@@ -9,6 +9,16 @@ const COUNTERS: [&str; 5] = ["pending", "total", "succeeded", "dead", "cancelled
 type Record = HashMap<String, Value>;
 
 impl Store<'_> {
+    fn prefetch_records<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>) -> R<()> {
+        if self.redis.is_none() {
+            return Ok(());
+        }
+        let keys: Vec<_> = keys
+            .into_iter()
+            .flat_map(|key| [key.clone(), format!("{key}:__type")])
+            .collect();
+        self.prefetch(&keys, false)
+    }
     fn put_for(&mut self, key: &str, value: &Value, seconds: i64) -> R<()> {
         let snapshot = self.snapshot(value)?;
         // Redis scripts cannot undo an earlier write after an invalid EX.
@@ -60,6 +70,116 @@ fn change<T>(handle: &Value, mut apply: impl FnMut(&mut Store<'_>) -> R<T>) -> R
     let result = apply(&mut Store::sql(&tx, clock)).map_err(conditional::error)?;
     tx.commit().map_err(conditional::error)?;
     Ok(result)
+}
+
+/// The ID and serialized job are prepared before any store reads. Retrying a
+/// conflicted plan never chooses a new identity or reapplies a counter delta.
+pub(crate) struct Admission<'a> {
+    pub batch: &'a str,
+    pub id: &'a str,
+    pub pending: &'a str,
+    pub next: &'a Snapshot,
+    pub unique: Option<(&'a str, i64)>,
+}
+
+enum Decision {
+    Publish,
+    Existing(String),
+    Reject(&'static str),
+}
+
+impl Admission<'_> {
+    pub(crate) fn commit(&self, handle: &Value) -> Result<Option<String>> {
+        let decision = change(handle, |store| self.stage(store)).map_err(|e| {
+            IntentError::runtime_error(format!(
+                "batch '{}' admission unconfirmed for job '{}'; inspect before retrying: {e}",
+                self.batch, self.id
+            ))
+        })?;
+        match decision {
+            Decision::Publish => Ok(None),
+            Decision::Existing(id) => Ok(Some(id)),
+            Decision::Reject(why) => Err(IntentError::runtime_error(format!(
+                "batch '{}' {why}",
+                self.batch
+            ))),
+        }
+    }
+
+    fn stage(&self, store: &mut Store<'_>) -> R<Decision> {
+        let root = format!("jobs:batch:{}", self.batch);
+        let closed = format!("{root}:closed");
+        let done = format!("{root}:done:{}", self.id);
+        let pending = format!("{root}:counter:pending");
+        let total = format!("{root}:counter:total");
+        let primary = data_key(self.id);
+        let mut keys = vec![&root, &closed, &done, &pending, &total, &primary];
+        let unique = self.unique.map(|(k, _)| k.to_owned());
+        keys.extend(unique.as_ref());
+        store.prefetch_records(keys)?;
+        // Even a no-op dedup result must describe one consistent generation.
+        store.fence = true;
+        if let Some(current) = store.read(&primary)? {
+            return if current == *self.next {
+                Ok(Decision::Existing(self.id.into()))
+            } else {
+                Ok(Decision::Reject(
+                    "job identity already in use; inspect before retrying",
+                ))
+            };
+        }
+        if store.flag(&done)? {
+            return Ok(Decision::Reject("job is already complete"));
+        }
+        let Some(Value::Map(mut meta)) = store.read_value(&root)? else {
+            return Ok(Decision::Reject("not found or invalid"));
+        };
+        match text(&meta, "status") {
+            Some("sealing" | "sealed") => (),
+            Some("complete") => return Ok(Decision::Reject("is complete")),
+            _ => {
+                return Ok(Decision::Reject(
+                    "cannot accept jobs outside sealing or sealed state",
+                ))
+            }
+        }
+        if store.flag(&closed)? {
+            return Ok(Decision::Reject("is closing"));
+        }
+        if let Some((key, _)) = self.unique {
+            match store.read_value(key)? {
+                Some(Value::String(owner)) => {
+                    // A completed job can have aged out before the uniqueness
+                    // window. Only an explicit terminal release frees its key.
+                    let released = matches!(store.read_value(&data_key(&owner))?, Some(Value::Map(job))
+                        if matches!(text(&job,"status"), Some("cancelled" | "dead" | "expired" | "failed")));
+                    if !released {
+                        return Ok(Decision::Existing(owner));
+                    }
+                }
+                None => (),
+                _ => return Err(err(())),
+            }
+        }
+        let remaining = counter(store, &pending, None)?;
+        if remaining == 0 {
+            return Ok(Decision::Reject("is closing"));
+        }
+        let count = counter(store, &total, meta.get("total"))?;
+        let increment = |n: i64| n.checked_add(1).map(Value::Int).ok_or_else(|| err(()));
+        meta.insert("pending".into(), increment(remaining)?);
+        meta.insert("total".into(), increment(count)?);
+        let owner = Value::String(self.id.into());
+        if let Some((key, ttl)) = self.unique {
+            store.put_for(key, &owner, ttl)?;
+        }
+        store.put_for(&pending, &meta["pending"], OPEN_TTL)?;
+        store.put_for(&total, &meta["total"], OPEN_TTL)?;
+        store.put_for(&root, &Value::Map(meta), OPEN_TTL)?;
+        store.put(&primary, self.next)?;
+        store.put(self.pending, &store.snapshot(&owner)?)?;
+        Ok(Decision::Publish)
+    }
 }
 
 /// `seal` publishes the metadata before flushing. Only change its phase;
@@ -198,8 +318,7 @@ pub(super) fn finish(store: &mut Store<'_>, key: &str, next: &Snapshot) -> R<Eve
     let closed = format!("{root}:closed");
     let mut keys = vec![root.clone(), done.clone(), closed.clone()];
     keys.extend(COUNTERS.map(|name| format!("{root}:counter:{name}")));
-    keys.extend(keys.clone().iter().map(|k| format!("{k}:__type")));
-    store.prefetch(&keys, false)?;
+    store.prefetch_records(&keys)?;
     if store.flag(&done)? || store.flag(&closed)? {
         return Ok(events);
     }
