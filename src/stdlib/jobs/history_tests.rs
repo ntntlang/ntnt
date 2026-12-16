@@ -267,6 +267,70 @@ fn history_configuration_is_validated_and_reuses_store() {
 }
 
 #[test]
+fn batch_cancel_is_atomic_with_callback_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("batch.db");
+    with_store(file.to_str().unwrap(), |handle| {
+        let meta = build_batch_meta("atomic", "test", "0", "sealed", 1, 1);
+        kv::kv_set(handle, "jobs:batch:atomic", &Value::Map(meta), None).unwrap();
+        kv::kv_set(
+            handle,
+            "jobs:batch:atomic:counter:pending",
+            &Value::Int(1),
+            None,
+        )
+        .unwrap();
+        let mut job = data("last", "pending");
+        job.insert("batch_id".into(), Value::String("atomic".into()));
+        let key = "jobs:data:last";
+        let pending = "jobs:pending:50:00000000000000000000:last";
+        job.insert("pending_key".into(), Value::String(pending.into()));
+        let create = history::Prepared::new(handle, key, None, job).unwrap();
+        assert!(create.apply(handle).unwrap());
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_callback BEFORE INSERT ON _kv
+            WHEN NEW.key='jobs:data:cb-atomic-on_complete'
+            BEGIN SELECT RAISE(ABORT,'reject callback'); END",
+        )
+        .unwrap();
+        let result = cancel_job_by_id("last", false);
+        assert_eq!(
+            kv::conditional::read(handle, key).unwrap(),
+            Some(create.next),
+            "a rejected callback must roll back the terminal job write"
+        );
+        assert!(result.is_err());
+        assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::String(id) if id == "last"));
+        assert!(matches!(
+            kv::kv_get(handle, "jobs:batch:atomic:counter:pending").unwrap(),
+            Value::Int(1)
+        ));
+        for suffix in ["done:last", "closed", "fired:on_complete"] {
+            assert!(matches!(
+                kv::kv_get(handle, &format!("jobs:batch:atomic:{suffix}")).unwrap(),
+                Value::Unit
+            ));
+        }
+        db.execute_batch("DROP TRIGGER reject_callback").unwrap();
+        cancel_job_by_id("last", false).unwrap();
+        assert!(matches!(
+            kv::kv_get(handle, "jobs:batch:atomic:counter:pending").unwrap(),
+            Value::Int(0)
+        ));
+        assert!(matches!(
+            kv::kv_get(handle, "jobs:batch:atomic:closed").unwrap(),
+            Value::Bool(true)
+        ));
+        assert!(matches!(
+            kv::kv_get(handle, "jobs:data:cb-atomic-on_complete").unwrap(),
+            Value::Map(_)
+        ));
+        assert_eq!(kv::kv_list(handle, Some("jobs:pending:")).unwrap().len(), 1);
+    });
+}
+
+#[test]
 fn history_expiry_keeps_existing_dedup_and_callback_guards() {
     with_store("sqlite::memory:", |handle| {
         let def = JobDefinition {
@@ -323,8 +387,21 @@ fn history_expiry_keeps_existing_dedup_and_callback_guards() {
         );
 
         let batch = "ttl-batch";
-        let snapshot = build_batch_meta(batch, "test", "0", "sealed", 1, 0);
-        fire_batch_callback(batch, "on_complete", &snapshot).unwrap();
+        let seed = |id: &str| {
+            let snapshot = build_batch_meta(batch, "test", "0", "sealed", 1, 1);
+            kv::kv_set(handle, "jobs:batch:ttl-batch", &Value::Map(snapshot), None).unwrap();
+            kv::kv_set(
+                handle,
+                "jobs:batch:ttl-batch:counter:pending",
+                &Value::Int(1),
+                None,
+            )
+            .unwrap();
+            let mut job = data(id, "pending");
+            job.insert("batch_id".into(), Value::String(batch.into()));
+            update_batch_on_terminal(handle, &job, id, "cancelled").unwrap();
+        };
+        seed("initial");
         let cb_key = format!("jobs:data:cb-{batch}-on_complete");
         let Value::Map(cb) = kv::kv_get(handle, &cb_key).unwrap() else {
             panic!()
@@ -341,7 +418,9 @@ fn history_expiry_keeps_existing_dedup_and_callback_guards() {
         )
         .unwrap();
         kv::kv_expire(handle, &cb_key, -1).unwrap();
-        fire_batch_callback(batch, "on_complete", &snapshot).unwrap();
+        // Even without a closed marker or callback history, the fired flag fences dispatch.
+        kv::kv_del(handle, "jobs:batch:ttl-batch:closed").unwrap();
+        seed("later");
         assert!(matches!(kv::kv_get(handle, &cb_key).unwrap(), Value::Unit));
         assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::Unit));
     });

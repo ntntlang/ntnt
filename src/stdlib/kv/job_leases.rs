@@ -12,6 +12,7 @@ pub(super) const READY: &str = "jobs:ready";
 const READY_INITIALIZED: &str = "jobs:ready:initialized";
 const READY_MIGRATION_LOCK: &str = "jobs:ready:migration_lock";
 const READY_MIGRATION_TTL: Duration = Duration::from_secs(5);
+
 const READY_SENTINEL: &str = "__ntnt_ready_index__";
 /// Ready-index members read per claim attempt, and how many all-stale
 /// windows one claim may prune before giving up (bounds work per claim).
@@ -371,6 +372,8 @@ fn deadline(now: i64, duration: i64) -> R<i64> {
     }
     now.checked_add(duration).ok_or_else(|| err(()))
 }
+
+pub(crate) mod batch;
 
 /// Redis commit script. Reads happen before it without WATCH; the script
 /// then applies every buffered write only if (1) each guarded key still holds
@@ -1190,7 +1193,7 @@ pub(super) fn redis_write(
     pending: Option<&str>,
     require_lease: bool,
     receipt: impl Fn(&Snapshot) -> bool,
-) -> R<bool> {
+) -> R<(bool, batch::Events)> {
     let mut store = Store::redis(conn);
     let mut keys = vec![key.to_owned(), format!("{key}:__type")];
     keys.extend(remove.iter().cloned());
@@ -1206,7 +1209,7 @@ pub(super) fn redis_write(
     if current.as_ref() == Some(next) {
         if require_lease && receipt(next) {
             if !transition(&mut store, key, expected, next, true)? {
-                return Ok(false);
+                return Ok((false, batch::Events::default()));
             }
             // A receipt must not replay writes, but it still runs the commit
             // so expiry or a changed snapshot since the reads rejects it.
@@ -1214,13 +1217,13 @@ pub(super) fn redis_write(
             store.fence = true;
             store.commit()?;
         }
-        return Ok(true);
+        return Ok((true, batch::Events::default()));
     }
     if current.as_ref() != expected {
-        return Ok(false);
+        return Ok((false, batch::Events::default()));
     }
     if !transition(&mut store, key, expected, next, require_lease)? {
-        return Ok(false);
+        return Ok((false, batch::Events::default()));
     }
     store.writes.cmd("SET").arg(key).arg(&next.raw);
     if let Some(ttl) = ttl {
@@ -1241,8 +1244,9 @@ pub(super) fn redis_write(
         store.writes.set(key, owner);
         add_ready(&mut store.writes, key);
     }
+    let events = batch::finish(&mut store, key, next)?;
     store.commit()?;
-    Ok(true)
+    Ok((true, events))
 }
 #[cfg(test)]
 mod tests {
@@ -1400,6 +1404,9 @@ mod tests {
         assert!(matches!(kv_get(handle, &unique).unwrap(), Value::String(s) if s == "new-owner"));
         assert!(kv_ttl(handle, &unique).unwrap().unwrap() > 0);
         assert!(matches!(kv_get(handle, batch).unwrap(), Value::Int(9)));
+        // Later contract fixtures reuse this batch ID. Don't leave the
+        // intentionally malformed sentinel for their terminal writes.
+        kv_del(handle, batch).unwrap();
         assert!(get(handle, &id).unwrap().is_none());
         assert!(!renew(handle, &id, &claim.token, 60_000).unwrap());
     }
@@ -2908,6 +2915,85 @@ mod tests {
             kv_del(&handle, &get_pending(&handle, &claim.id)).unwrap();
         }
     }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_lost_terminal_ack_closes_batch_and_publishes_once() {
+        let (url, handle) = redis_fixture();
+        let (id, pending) = fixture(&handle, "pending");
+        let root = "jobs:batch:untouched-batch";
+        let mut meta = HashMap::from([("status".into(), Value::String("sealing".into()))]);
+        for (field, n) in [
+            ("pending", 1),
+            ("total", 1),
+            ("dead", 0),
+            ("cancelled", 0),
+            ("succeeded", 0),
+        ] {
+            meta.insert(field.into(), Value::Int(n));
+            kv_set(
+                &handle,
+                &format!("{root}:counter:{field}"),
+                &Value::Int(n),
+                None,
+            )
+            .unwrap();
+        }
+        kv_set(&handle, root, &Value::Map(meta), None).unwrap();
+        let key = data_key(&id);
+        let expected = conditional::read(&handle, &key).unwrap().unwrap();
+        let mut record = state(&handle, &id);
+        set_text(&mut record, "status", "cancelled");
+        set_text(&mut record, "_job_write_id", "cancel-once");
+        let next = Snapshot::prepare(&handle, &Value::Map(record)).unwrap();
+        let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
+        let cancel = |store: &Value| {
+            conditional::write(
+                store,
+                &key,
+                Some(&expected),
+                &next,
+                None,
+                &id,
+                std::slice::from_ref(&pending),
+                None,
+                false,
+            )
+        };
+        assert!(gated_io(|| cancel(&proxy)).is_err());
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        assert_eq!(
+            conditional::read(&handle, &key).unwrap(),
+            Some(next.clone())
+        );
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:closed")).unwrap(),
+            Value::Bool(true)
+        ));
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:counter:pending")).unwrap(),
+            Value::Int(0)
+        ));
+        let callback = "cb-untouched-batch-on_complete";
+        let data = state(&handle, callback);
+        let ready = text(&data, "pending_key").unwrap();
+        assert!(matches!(kv_get(&handle,ready).unwrap(), Value::String(v) if v==callback));
+        // A late seal and a repeated receipt cannot reopen the batch or
+        // restore the callback's ready entry after it has been claimed.
+        batch::mark_sealed(&handle, "untouched-batch").unwrap();
+        let Some(Value::Map(closed)) = conditional::read(&handle, root).unwrap().map(|s| s.value())
+        else {
+            panic!()
+        };
+        assert_eq!(text(&closed, "status"), Some("complete"));
+        kv_del(&handle, ready).unwrap();
+        assert!(cancel(&handle).unwrap());
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:counter:cancelled")).unwrap(),
+            Value::Int(1)
+        ));
+        assert!(kv_list(&handle, Some("jobs:pending:")).unwrap().is_empty());
+    }
+
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_terminal_ready_lost_ack_receipts() {

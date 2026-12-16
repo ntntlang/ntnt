@@ -376,7 +376,7 @@ pub(crate) fn write(
     }) {
         return Err(error(()));
     }
-    match get_backend_type(handle)? {
+    let (applied, events) = match get_backend_type(handle)? {
         KVBackend::SQLite => {
             let store = get_sqlite_kv(handle)?;
             let mut store = store.lock().map_err(error)?;
@@ -409,8 +409,9 @@ pub(crate) fn write(
             if let Some(key) = pending {
                 tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,'string',NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type='string',expires_at=NULL",params![key,owner]).map_err(error)?;
             }
+            let events = job_leases::batch::finish_sql(&tx, clock, key, next)?;
             tx.commit().map_err(error)?;
-            Ok(true)
+            (true, events)
         }
         KVBackend::Redis => redis_call(handle, |conn| {
             job_leases::redis_write(
@@ -425,8 +426,10 @@ pub(crate) fn write(
                 require_lease,
                 execution_receipt,
             )
-        }),
-    }
+        })?,
+    };
+    events.emit();
+    Ok(applied)
 }
 
 #[cfg(test)]

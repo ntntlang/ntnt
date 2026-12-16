@@ -1,0 +1,270 @@
+//! Batch state lives in the same transaction as the job that changes it.
+//! Never infer that a timed-out write failed or compensate with a second write.
+use super::*;
+use crate::stdlib::jobs::{emit_job_event, pending_record, timestamp_key};
+
+const OPEN_TTL: i64 = 30 * 86400;
+const CLOSED_TTL: i64 = 86400;
+const COUNTERS: [&str; 5] = ["pending", "total", "succeeded", "dead", "cancelled"];
+type Record = HashMap<String, Value>;
+
+impl Store<'_> {
+    fn put_for(&mut self, key: &str, value: &Value, seconds: i64) -> R<()> {
+        let snapshot = self.snapshot(value)?;
+        // Redis scripts cannot undo an earlier write after an invalid EX.
+        let expiry = self
+            .expiry_clock
+            .now()
+            .checked_add(seconds)
+            .filter(|end| seconds > 0 && end.checked_mul(1000).is_some())
+            .ok_or_else(|| err(()))?;
+        if let Some(conn) = self.sql {
+            conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",
+                params![key, snapshot.raw, snapshot.kind, expiry]).map_err(err)?;
+        } else {
+            self.writes
+                .cmd("SET")
+                .arg(key)
+                .arg(snapshot.raw)
+                .arg("EX")
+                .arg(seconds)
+                .del(format!("{key}:__type"));
+        }
+        Ok(())
+    }
+    fn read_value(&mut self, key: &str) -> R<Option<Value>> {
+        Ok(self.read(key)?.map(|record| record.value()))
+    }
+    fn flag(&mut self, key: &str) -> R<bool> {
+        match self.read_value(key)? {
+            None => Ok(false),
+            Some(Value::Bool(set)) => Ok(set),
+            _ => Err(err(())),
+        }
+    }
+}
+
+/// These are foreground writes like `conditional::write`, not lease claims.
+/// Keep the normal SQLite busy policy when the TTL sweeper owns the handle.
+fn change<T>(handle: &Value, mut apply: impl FnMut(&mut Store<'_>) -> R<T>) -> Result<T> {
+    if get_backend_type(handle)? == KVBackend::Redis {
+        return transaction(handle, apply);
+    }
+    let shared = get_sqlite_kv(handle)?;
+    let mut db = shared.lock().map_err(conditional::error)?;
+    let clock = db.clock;
+    let tx = db
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(conditional::error)?;
+    let result = apply(&mut Store::sql(&tx, clock)).map_err(conditional::error)?;
+    tx.commit().map_err(conditional::error)?;
+    Ok(result)
+}
+
+/// `seal` publishes the metadata before flushing. Only change its phase;
+/// a fast worker may already have closed the batch or updated its counts.
+pub(crate) fn mark_sealed(handle: &Value, id: &str) -> Result<()> {
+    let key = format!("jobs:batch:{id}");
+    change(handle, |store| {
+        let Some(Value::Map(mut meta)) = store.read_value(&key)? else {
+            return Err(err(()));
+        };
+        match text(&meta, "status") {
+            Some("sealed" | "complete") => return Ok(()),
+            Some("sealing") => (),
+            _ => return Err(err(())),
+        }
+        set_text(&mut meta, "status", "sealed");
+        set_text(&mut meta, "sealed_at", &timestamp_key());
+        store.put_for(&key, &Value::Map(meta), OPEN_TTL)
+    })
+}
+
+/// These notifications describe committed writes, never speculative Redis attempts.
+#[derive(Default)]
+pub(in crate::stdlib::kv) struct Events {
+    batch: String,
+    callbacks: Vec<(&'static str, &'static str, String)>,
+}
+impl Events {
+    pub(in crate::stdlib::kv) fn emit(self) {
+        for (event, name, id) in self.callbacks {
+            let batch = Value::String(self.batch.clone());
+            emit_job_event(event, &[("batch_id", batch.clone())]);
+            emit_job_event(
+                "job.enqueued",
+                &[
+                    ("job_id", Value::String(id.clone())),
+                    ("type", Value::String("_BatchCallback".into())),
+                    ("queue", Value::String("_batch_callbacks".into())),
+                ],
+            );
+            emit_job_event(
+                "batch.callback.fired",
+                &[
+                    ("batch_id", batch),
+                    ("callback_type", Value::String(name.into())),
+                    ("job_id", Value::String(id)),
+                ],
+            );
+        }
+    }
+}
+
+fn callback(
+    store: &mut Store<'_>,
+    events: &mut Events,
+    meta: &mut Record,
+    name: &'static str,
+    event: &'static str,
+) -> R<()> {
+    let batch = &events.batch;
+    let id = format!("cb-{batch}-{name}");
+    let fired = format!("jobs:batch:{batch}:fired:{name}");
+    let field = format!("fired_{}", name.trim_start_matches("on_"));
+    let already = matches!(
+        meta.insert(field, Value::Bool(true)),
+        Some(Value::Bool(true))
+    );
+    // Expired callback history does not revoke an existing dispatch decision.
+    if already || store.flag(&fired)? || store.read(&data_key(&id))?.is_some() {
+        return Ok(());
+    }
+    let mut payload = meta.clone();
+    set_text(&mut payload, "batch_id", batch);
+    set_text(&mut payload, "callback_type", name);
+    let mut job = pending_record(
+        &id,
+        "_BatchCallback",
+        "_batch_callbacks",
+        Value::Map(payload),
+        50,
+    );
+    let pending = format!("jobs:pending:50:{}:{id}", timestamp_key());
+    set_text(&mut job, "pending_key", &pending);
+    set_text(&mut job, "_job_write_id", &uuid::Uuid::new_v4().to_string());
+    store.put(&data_key(&id), &store.snapshot(&Value::Map(job))?)?;
+    store.put(&pending, &store.snapshot(&Value::String(id.clone()))?)?;
+    store.put_for(&fired, &Value::Bool(true), OPEN_TTL)?;
+    events.callbacks.push((event, name, id));
+    Ok(())
+}
+
+fn counter(store: &mut Store<'_>, key: &str, fallback: Option<&Value>) -> R<i64> {
+    let n = match store.read_value(key)?.as_ref().or(fallback) {
+        Some(Value::Int(n)) => *n,
+        Some(Value::String(s)) => s.parse().map_err(err)?,
+        _ => return Err(err(())),
+    };
+    if n < 0 {
+        return Err(err(()));
+    }
+    Ok(n)
+}
+
+pub(in crate::stdlib::kv) fn finish_sql(
+    conn: &Connection,
+    clock: ExpiryClock,
+    key: &str,
+    next: &Snapshot,
+) -> Result<Events> {
+    finish(&mut Store::sql(conn, clock), key, next).map_err(conditional::error)
+}
+
+pub(super) fn finish(store: &mut Store<'_>, key: &str, next: &Snapshot) -> R<Events> {
+    let mut events = Events::default();
+    let Some(id) = key.strip_prefix("jobs:data:") else {
+        return Ok(events);
+    };
+    // Most job writes have no batch. Avoid decoding their payload twice.
+    if !next.raw.contains("\"batch_id\"") {
+        return Ok(events);
+    }
+    let Value::Map(job) = next.value() else {
+        return Err(err(()));
+    };
+    let Some(batch) = text(&job, "batch_id") else {
+        return Ok(events);
+    };
+    let outcome = match text(&job, "status") {
+        Some("completed") => "succeeded",
+        Some("dead") => "dead",
+        Some("cancelled") => "cancelled",
+        _ => return Ok(events), // Includes retrying and outcome_unknown.
+    };
+    let root = format!("jobs:batch:{batch}");
+    let done = format!("{root}:done:{id}");
+    let closed = format!("{root}:closed");
+    let mut keys = vec![root.clone(), done.clone(), closed.clone()];
+    keys.extend(COUNTERS.map(|name| format!("{root}:counter:{name}")));
+    keys.extend(keys.clone().iter().map(|k| format!("{k}:__type")));
+    store.prefetch(&keys, false)?;
+    if store.flag(&done)? || store.flag(&closed)? {
+        return Ok(events);
+    }
+    let mut meta = match store.read_value(&root)? {
+        None => return Ok(events), // Retention may have removed an old batch.
+        Some(Value::Map(meta)) => meta,
+        _ => return Err(err(())),
+    };
+    if text(&meta, "status") == Some("complete") {
+        return Ok(events);
+    }
+    // The total key is absent on legacy batches. Read the counters under the
+    // same guards as the admission/closure decision, not from a stale copy.
+    for field in COUNTERS {
+        let key = format!("{root}:counter:{field}");
+        let mut n = counter(store, &key, meta.get(field))?;
+        if field == "pending" {
+            if n == 0 {
+                return Err(err(()));
+            }
+            n -= 1;
+        } else if field == outcome {
+            n = n.checked_add(1).ok_or_else(|| err(()))?;
+        }
+        meta.insert(field.into(), Value::Int(n));
+    }
+    let closing = matches!(meta["pending"], Value::Int(0));
+    let ttl = if closing { CLOSED_TTL } else { OPEN_TTL };
+    store.put_for(&done, &Value::Bool(true), OPEN_TTL)?;
+    for field in COUNTERS {
+        store.put_for(&format!("{root}:counter:{field}"), &meta[field], ttl)?;
+    }
+    if closing {
+        set_text(&mut meta, "status", "complete");
+        let at = timestamp_key();
+        if text(&meta, "sealed_at").is_none() {
+            set_text(&mut meta, "sealed_at", &at);
+        }
+        set_text(&mut meta, "completed_at", &at);
+        store.put_for(&closed, &Value::Bool(true), ttl)?;
+    }
+    events.batch = batch.into();
+    if outcome == "dead" && matches!(meta["dead"], Value::Int(1)) {
+        callback(store, &mut events, &mut meta, "on_death", "batch.death")?;
+    }
+    if closing {
+        callback(
+            store,
+            &mut events,
+            &mut meta,
+            "on_complete",
+            "batch.complete",
+        )?;
+        if outcome == "succeeded"
+            && matches!((&meta["succeeded"], &meta["total"]), (Value::Int(a),Value::Int(b)) if a == b)
+        {
+            callback(
+                store,
+                &mut events,
+                &mut meta,
+                "on_success",
+                "batch.succeeded",
+            )?;
+        }
+    }
+    store.put_for(&root, &Value::Map(meta), ttl)?;
+    Ok(events)
+}

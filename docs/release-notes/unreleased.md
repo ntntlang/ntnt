@@ -38,6 +38,10 @@ If Ctrl-C arrived just as `std/process` started a child, `ntnt run` could exit b
 
 On macOS, a child can exit between the last status check and the signal. If macOS reports a permission error, `std/process` now checks that the child has exited and no live group members remain before treating the signal as unnecessary. Shutdown still collects the exit status.
 
+## Batch completion
+
+When a job succeeds, dies or is cancelled, SQLite and Redis/Valkey now save the terminal record, update batch counters and queue any due callbacks in one transaction. If the store rejects a callback write, it also rejects the terminal write. A lost acknowledgement cannot publish another callback when the worker confirms that same write. This protects queue state, not external side effects performed by a callback. Jobs with an unknown execution outcome still need operator attention.
+
 ## Run HTTP Intent checks in parallel
 
 Use `ntnt intent check server.intent --port 0` to let each app bind its own loopback port. The runner gets the port directly from the listening app, so parallel checks need no reserved port or fixed startup delay. Apps that explicitly request a non-loopback host cannot use this mode. The default remains 18081. Native-only checks and isolated journeys are unchanged.
