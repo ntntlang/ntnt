@@ -11,6 +11,7 @@
 - Tie each job `concurrency` slot to its job's execution lease. A killed worker's slot frees when its lease expires, even while other jobs of that type keep retrying, and a long-running job keeps its slot. Stop older workers before starting upgraded ones (#209).
 - Keep SSE subscribers connected if they resume delivery during a stalled-stream eviction pass (#382).
 - Let `ntnt intent check --port 0` run ordinary HTTP checks on an OS-assigned loopback port (#382).
+- Show due work in `ntnt jobs status`: queued jobs due now, the oldest wait since eligibility rather than creation, and expired claims that recovery has not processed yet, all at one sample of the store clock. Incomplete reads are shown as lower bounds.
 - Prevent shutdown from missing a supervised child between launch and registration (#382).
 - Reap supervised children on macOS even if they exit between a status check and a termination signal (#382).
 - Initialize SQLite auth tables, indexes and legacy reset tokens in one transaction so failed setup leaves no partial schema (#382).

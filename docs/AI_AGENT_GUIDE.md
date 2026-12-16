@@ -3331,7 +3331,7 @@ ntnt worker server.tnt --queues emails,payments # Specific queues
 
 **CLI — Observability & Management:**
 ```bash
-ntnt jobs status server.tnt                              # Counts by status
+ntnt jobs status server.tnt                              # Counts, due work, lag, expired claims
 ntnt jobs list server.tnt                                # List all jobs (newest first)
 ntnt jobs list server.tnt --status=dead --limit=20       # Filter by status
 ntnt jobs list server.tnt --queue=emails --format=json   # Filter by queue, JSON output
@@ -3440,6 +3440,12 @@ reading up to 64 due lease-index entries per pass, not scanning job history:
 `job_status`, `list_jobs`, and CLI `jobs inspect/list/status` expose these states.
 Inspection performs one bounded refresh if ownership changes; a sustained race
 returns an explicit retry error rather than silently omitting uncertain jobs.
+`ntnt jobs status` also shows **due work**: queued jobs due now and the oldest
+wait since eligibility (scheduled or retry time, not creation), plus expired
+claims awaiting recovery, split into unstarted claims and executions that will
+need reconciliation. It reads up to 256 due lease-index entries in one
+consistent read at one sample of the store clock, and recovers nothing.
+Incomplete reads print `at least N` or `unknown`.
 `retry_job` rejects unknown outcomes. Reconcile downstream effects before any
 manual replay; explicit force-cancellation can archive the job, but cannot undo
 an effect. A general reconciliation/replay API and idempotency policy are not

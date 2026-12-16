@@ -60,7 +60,11 @@ mod lease_tests;
 mod leases;
 #[cfg(test)]
 mod persistence_tests;
+mod status;
+#[cfg(test)]
+mod status_tests;
 use history::HistoryRetention;
+pub use status::{job_status_snapshot, DueWork, JobStatusSnapshot, RecoveryBacklog};
 
 // ============================================================================
 // Job Runtime — global singleton (mirrors ConcurrencyRuntime pattern)
@@ -3570,6 +3574,7 @@ pub struct DeleteJobsOpts {
 }
 
 /// Job status counts for the status summary
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobStatusCounts {
     pub pending: u64,
     pub scheduled: u64,
@@ -3581,6 +3586,9 @@ pub struct JobStatusCounts {
     pub dead: u64,
     pub cancelled: u64,
     pub expired: u64,
+    /// Listed records that could not be read, or whose lease could not be
+    /// read. Included in `total` only.
+    pub unreadable: u64,
     pub total: u64,
 }
 
@@ -3824,45 +3832,7 @@ pub fn delete_jobs_filtered(opts: DeleteJobsOpts) -> Result<i64> {
 
 /// Get job status counts across all jobs.
 pub fn job_status_counts() -> Result<JobStatusCounts> {
-    let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-    let data_keys = kv::kv_list(&kv_handle, Some("jobs:data:"))?;
-
-    let mut counts = JobStatusCounts {
-        pending: 0,
-        scheduled: 0,
-        active: 0,
-        claimed: 0,
-        outcome_unknown: 0,
-        completed: 0,
-        retrying: 0,
-        dead: 0,
-        cancelled: 0,
-        expired: 0,
-        total: data_keys.len() as u64,
-    };
-
-    for key in &data_keys {
-        if let Ok(Value::Map(mut data)) = kv::kv_get(&kv_handle, key) {
-            leases::inspect(&kv_handle, &mut data)?;
-            if let Some(Value::String(s)) = data.get("status") {
-                match s.as_str() {
-                    "pending" => counts.pending += 1,
-                    "scheduled" => counts.scheduled += 1,
-                    "active" => counts.active += 1,
-                    "claimed" => counts.claimed += 1,
-                    "outcome_unknown" => counts.outcome_unknown += 1,
-                    "completed" => counts.completed += 1,
-                    "retrying" => counts.retrying += 1,
-                    "dead" => counts.dead += 1,
-                    "cancelled" => counts.cancelled += 1,
-                    "expired" => counts.expired += 1,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    Ok(counts)
+    Ok(job_status_snapshot()?.counts)
 }
 
 // ============================================================================

@@ -540,10 +540,13 @@ enum IntentCommands {
 /// Job management subcommands
 #[derive(Subcommand)]
 enum JobsCommands {
-    /// Show job queue status (counts by status)
+    /// Show job queue status (counts by status, due work and lag)
     ///
     /// Loads the NTNT source file to get KV configuration, then displays
-    /// counts of pending, active, completed, failed, dead, and cancelled jobs.
+    /// counts of pending, active, completed, failed, dead, and cancelled jobs,
+    /// how many queued jobs are due now, how long the oldest has waited since
+    /// it became eligible, and expired claims that recovery has not processed.
+    /// Reads only: it never recovers or changes a job.
     ///
     /// Examples:
     ///   ntnt jobs status server.tnt
@@ -2041,7 +2044,8 @@ fn format_count(n: i64) -> String {
 fn run_jobs_status_command(path: &PathBuf) -> anyhow::Result<()> {
     let _kv_handle = jobs_load_kv(path)?; // init KV store
 
-    let counts = ntnt::stdlib::jobs::job_status_counts().map_err(|e| anyhow::anyhow!("{}", e))?;
+    let status = ntnt::stdlib::jobs::job_status_snapshot().map_err(|e| anyhow::anyhow!("{}", e))?;
+    let counts = &status.counts;
 
     println!("Job Queue Status");
     println!("================");
@@ -2060,6 +2064,15 @@ fn run_jobs_status_command(path: &PathBuf) -> anyhow::Result<()> {
     println!("  Expired:    {}", counts.expired);
     println!("  ────────────────");
     println!("  Total:      {}", counts.total);
+    if counts.unreadable > 0 {
+        println!("  Unreadable: {} (in total only)", counts.unreadable);
+    }
+    println!();
+    println!("Due Work");
+    println!("========");
+    for line in status.due_work_lines() {
+        println!("  {line}");
+    }
 
     Ok(())
 }
