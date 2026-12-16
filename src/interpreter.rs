@@ -3573,7 +3573,9 @@ impl Interpreter {
     // aliases across temporary deletion rather than borrowing another root's.
     fn retain_route_owners(&mut self, groups: &[RouteGlobals]) {
         if let Some(last) = groups.last() {
-            self.lib_modules.clone_from(&last.modules);
+            // Preserve newly registered names, but do not reassign an existing
+            // alias to another root while its owning file is absent.
+            self.lib_modules.extend(last.modules.clone());
         }
     }
 
@@ -9078,8 +9080,11 @@ impl Interpreter {
                 let value = self.eval_expression(scrutinee)?;
 
                 // Check exhaustiveness for enum values
-                if let Value::EnumValue { enum_name, .. } = &value {
-                    self.check_exhaustiveness(enum_name, arms)?;
+                if let Value::EnumValue {
+                    enum_name, variant, ..
+                } = &value
+                {
+                    self.check_exhaustiveness(enum_name, variant, arms)?;
                 }
 
                 for arm in arms {
@@ -10508,21 +10513,28 @@ impl Interpreter {
     }
 
     /// Check exhaustiveness of match arms against an enum type
-    fn check_exhaustiveness(&self, enum_name: &str, arms: &[MatchArm]) -> Result<()> {
+    fn check_exhaustiveness(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        arms: &[MatchArm],
+    ) -> Result<()> {
+        // A same-named declaration cannot describe this value if it does not
+        // declare its variant. Builtin Some/None and Ok/Err stay builtin in
+        // imported helpers even if the calling file shadows Option or Result.
         let local = self.environment.borrow().enclosing_types();
-        let variants = match local
-            .as_ref()
-            .and_then(|defs| defs.enums.get(enum_name))
-            .or_else(|| {
-                self.active_route_enums
-                    .iter()
-                    .rev()
-                    .find_map(|defs| defs.enums.get(enum_name))
-            })
-            .or_else(|| self.enums.get(enum_name))
-        {
-            Some(v) => v,
-            None => return Ok(()), // Unknown enum, skip check
+        let builtin = matches!(
+            (enum_name, variant),
+            ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
+        );
+        let variants = local
+            .iter()
+            .chain(self.active_route_enums.iter().rev().filter(|_| !builtin))
+            .filter_map(|defs| defs.enums.get(enum_name))
+            .find(|variants| variants.iter().any(|v| v.name == variant))
+            .or_else(|| self.enums.get(enum_name));
+        let Some(variants) = variants else {
+            return Ok(());
         };
 
         let variant_names: Vec<&str> = variants.iter().map(|v| v.name.as_str()).collect();

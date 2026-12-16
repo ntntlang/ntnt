@@ -858,12 +858,21 @@ fn empty_last_mount_keeps_its_own_aliases_for_first_page() {
     interp
         .load_file_based_routes(pages.to_str().unwrap())
         .unwrap();
-    std::fs::write(pages.join("new.tnt"), "fn get(req) { item.n() }").unwrap();
+    std::fs::create_dir(root.join("later")).unwrap();
+    std::fs::write(root.join("later/extra.tnt"), "fn n() { 4 }").unwrap();
+    interp
+        .load_libs_from_directory(root.join("later").to_str().unwrap())
+        .unwrap();
+    std::fs::write(
+        pages.join("new.tnt"),
+        "fn get(req) { item.n() + extra.n() }",
+    )
+    .unwrap();
     for stamp in interp.routes_dir_mtimes.values_mut() {
         *stamp = std::time::UNIX_EPOCH;
     }
     assert!(interp.check_and_reload_routes_dir());
-    assert_eq!(call_page(&mut interp, "/new"), 9);
+    assert_eq!(call_page(&mut interp, "/new"), 13);
 }
 
 #[test]
@@ -888,6 +897,20 @@ fn failed_nested_libs_does_not_leave_aliases_or_watched_roots() {
     assert_eq!(interp.libs_directories, roots);
     assert!(interp.libs_flat_directories.is_empty());
     assert!(!interp.lib_modules.contains_key("item"));
+}
+
+#[test]
+fn helper_builtins_do_not_borrow_an_unrelated_callers_variant_list() {
+    let (dir, mut interp) = route_app();
+    std::fs::write(
+        dir.path().join("classify.tnt"),
+        "enum Unrelated { Marker }\nfn classify() { match Some(1) { Some(x) => x, None => 0 } }",
+    )
+    .unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&dir.path().join("routes/a.tnt"), "import { classify } from \"../classify\"\nenum Option { Other }\nfn get(req) { classify() }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 1);
 }
 
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
