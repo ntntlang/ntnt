@@ -908,7 +908,7 @@ fn helper_builtins_do_not_borrow_an_unrelated_callers_variant_list() {
     )
     .unwrap();
     let routes = crate::stdlib::http_server_async::AsyncServerState::new();
-    edit(&dir.path().join("routes/a.tnt"), "import { classify } from \"../classify\"\nenum Option { Other }\nfn get(req) { classify() }");
+    edit(&dir.path().join("routes/a.tnt"), "enum Option { Some(Int), None, Other }\nimport { classify } from \"../classify\"\nfn get(req) { classify() }");
     interp.refresh_http_routes("GET", "/a", &routes);
     assert_eq!(call_page(&mut interp, "/a"), 1);
 }
@@ -945,6 +945,19 @@ fn populated_mount_keeps_builtins_across_rescan_and_rejects_partial_roots() {
     }
     assert!(interp.check_and_reload_routes_dir());
     assert_eq!(call_page(&mut interp, "/a"), 1);
+    let independent = root.join("independent");
+    std::fs::create_dir(&independent).unwrap();
+    std::fs::write(independent.join("d.tnt"), "fn get(req) { len.size() }").unwrap();
+    interp
+        .load_file_based_routes(independent.to_str().unwrap())
+        .unwrap();
+    assert_eq!(call_page(&mut interp, "/d"), 2);
+}
+
+#[test]
+fn rejected_rescan_discards_local_roots() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
     std::fs::create_dir(root.join("rejected")).unwrap();
     edit(
         &root.join("routes/a.tnt"),
@@ -975,6 +988,29 @@ fn custom_option_passed_to_a_helper_still_requires_its_extra_variant() {
         .unwrap_err()
         .to_string()
         .contains("Other"));
+}
+
+#[test]
+fn replaying_setup_keeps_middleware_and_refreshes_job_configured_helpers() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::create_dir(root.join("jobs")).unwrap();
+    let page = root.join("routes/a.tnt");
+    let module = root.join("lib/data.tnt");
+    let setup = "fn filter(req) { req }\nuse_middleware(filter)\n";
+    edit(&page, &format!("{setup}fn get(req) {{ data.count() }}"));
+    edit(&module, "jobs(\"../jobs\")\nfn count() { 3 }");
+    edit(&root.join("app.tnt"), "routes(\"routes\")");
+    assert!(interp.check_and_reload_main_source());
+    assert_eq!(interp.server_state.middleware.len(), 1);
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&page, &format!("{setup}fn get(req) {{ data.count() + 1 }}"));
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 4);
+    edit(&module, "jobs(\"../jobs\")\nfn count() { 9 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 10);
+    assert_eq!(interp.server_state.middleware.len(), 1);
 }
 
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
