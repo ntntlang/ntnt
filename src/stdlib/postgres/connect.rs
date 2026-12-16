@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
-use tokio_postgres::config::{Host, LoadBalanceHosts};
+use tokio_postgres::config::{Host, LoadBalanceHosts, TargetSessionAttrs};
 use tokio_postgres::{Config, NoTls};
 
 pub(super) type Pool = managed::Pool<Manager>;
@@ -54,6 +54,11 @@ impl Manager {
             limit,
             lookups,
         })
+    }
+
+    /// Each address's connection budget: connect_timeout, or 10 seconds.
+    pub(super) fn limit(&self) -> Duration {
+        self.limit
     }
 
     fn deadline(&self) -> Result<Instant, String> {
@@ -168,7 +173,7 @@ impl Manager {
         // Keep the driver in charge of socket options, TLS, startup and
         // target_session_attrs. No connection task exists until it succeeds.
         let connect = async {
-            match &self.tls {
+            let (client, task) = match &self.tls {
                 Some(tls) => {
                     ConfigConnectImpl {
                         tls: tls.clone().with_attempt_deadline(deadline),
@@ -178,7 +183,18 @@ impl Manager {
                 }
                 None => ConfigConnectImpl { tls: NoTls }.connect(&config).await,
             }
-            .map_err(|error| runtime_tls::connect_error(&error))
+            .map_err(|error| runtime_tls::connect_error(&error))?;
+            let task = Unpublished(Some(task));
+            // tokio-postgres returns from the session check once it has read
+            // the row, before ReadyForQuery. An empty query queued behind it
+            // completes only after the check has.
+            if config.get_target_session_attrs() != TargetSessionAttrs::Any {
+                client
+                    .batch_execute("")
+                    .await
+                    .map_err(|error| runtime_tls::connect_error(&error))?;
+            }
+            Ok::<_, String>((client, task))
         };
         let (client, task) = timeout_at(deadline, connect)
             .await
@@ -186,10 +202,27 @@ impl Manager {
         // Tokio polls the inner future first. Do not publish a late success
         // when the final reply and the deadline became ready together.
         if Instant::now() >= deadline {
-            task.abort();
             return Err(expired());
         }
-        Ok((client, task))
+        Ok((client, task.publish()))
+    }
+}
+
+/// The connection task of a session not yet returned: aborting it closes the
+/// socket of an attempt that fails or runs out of time.
+struct Unpublished(Option<JoinHandle<()>>);
+
+impl Unpublished {
+    fn publish(mut self) -> JoinHandle<()> {
+        self.0.take().expect("connection task")
+    }
+}
+
+impl Drop for Unpublished {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
 

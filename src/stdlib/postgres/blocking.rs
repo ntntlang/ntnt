@@ -6,7 +6,8 @@
 //! (10 seconds by default), and the next address or host gets a fresh one. A
 //! stalled attempt is closed and the caller gets the error; nothing is retried.
 //! Statements then run to completion on the database runtime with no deadline
-//! of their own, as they did through the synchronous `postgres` crate.
+//! of their own, as they did through the synchronous `postgres` crate. Ending a
+//! session waits for its close, as that crate did, but at most that budget.
 #[cfg(test)]
 #[path = "blocking_tests.rs"]
 mod blocking_tests;
@@ -15,12 +16,17 @@ use super::connect::Manager;
 use super::{runtime_tls, DB_RUNTIME};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Error, Row, ToStatement};
 
-/// An open session. Dropping it ends the session: the connection task sends
-/// Terminate and closes the socket.
-pub(crate) struct Client(tokio_postgres::Client);
+/// An open session. Dropping it ends the session; see [`close_within`].
+pub(crate) struct Client {
+    open: Option<(tokio_postgres::Client, JoinHandle<()>)>,
+    limit: Duration,
+}
 
 /// A transaction on a [`Client`]. Dropping it without `commit` rolls back.
 pub(crate) struct Transaction<'a>(Option<tokio_postgres::Transaction<'a>>);
@@ -70,7 +76,7 @@ pub(crate) trait GenericClient {
 
 impl GenericClient for Client {
     fn client(&self) -> &tokio_postgres::Client {
-        &self.0
+        &self.open.as_ref().expect("open session").0
     }
 }
 
@@ -82,9 +88,31 @@ impl GenericClient for Transaction<'_> {
 
 impl Client {
     pub(crate) fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        let (session, _) = self.open.as_mut().expect("open session");
         DB_RUNTIME
-            .block_on(self.0.transaction())
+            .block_on(session.transaction())
             .map(|transaction| Transaction(Some(transaction)))
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some((session, connection)) = self.open.take() {
+            drop(session);
+            DB_RUNTIME.block_on(close_within(self.limit, connection));
+        }
+    }
+}
+
+/// Wait for an ended session's connection task. It answers any statement
+/// cleanup still queued (tokio-postgres closes each prepared statement), then
+/// sends Terminate. A server that stops answering gets the session's connect
+/// budget; then the socket is closed anyway.
+pub(super) async fn close_within(limit: Duration, mut connection: JoinHandle<()>) {
+    if timeout(limit, &mut connection).await.is_err() {
+        connection.abort();
+        // Cancelled, as requested: the task and its socket are gone.
+        let _ = connection.await;
     }
 }
 
@@ -111,8 +139,11 @@ impl Drop for Transaction<'_> {
 pub(crate) fn connect(connection_string: &str) -> Result<Client, String> {
     let manager = prepared(connection_string)?;
     // The connection task runs on the database runtime until the session ends.
-    let (client, _connection) = DB_RUNTIME.block_on(manager.connect())?;
-    Ok(Client(client))
+    let session = DB_RUNTIME.block_on(manager.connect())?;
+    Ok(Client {
+        open: Some(session),
+        limit: manager.limit(),
+    })
 }
 
 /// The connector for a connection string. Its configuration and trust anchors

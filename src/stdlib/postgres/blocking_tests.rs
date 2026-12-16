@@ -199,7 +199,8 @@ fn a_dropped_session_ends_its_server_backend() {
         .unwrap()
         .get(0);
     drop(session);
-    // The connection task ends the session on its own after the drop.
+    // Terminate went out before the drop returned; the server may still be
+    // removing the backend.
     let end = Instant::now() + HANG_GUARD;
     while observer
         .query_one(
