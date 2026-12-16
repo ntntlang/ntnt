@@ -2849,7 +2849,7 @@ A signed-out visitor who opens `/reports/42?view=history` is redirected to `/aut
 
 - Only GET and HEAD requests carry their page. A signed-out form POST still goes to sign in and then to `after_login`, so a write is never repeated.
 - Each attempt keeps its own destination and uses it once, so two tabs can finish signing in in either order.
-- `safe_return_to` checks every destination. Off-site targets (`//host`, `/\host`, `https://...`), control characters, dot segments, anything over 2048 bytes and std/auth's own routes under `route_prefix` fall back to `after_login`.
+- `safe_return_to` checks every destination and never rewrites one. Off-site targets (`//host`, `/\host`, `https://...`), control characters, `"`, `<` and `>`, dot segments, anything over 2048 bytes and paths under `route_prefix`, where std/auth's sign-in routes live, fall back to `after_login`.
 - The page runs its own checks with the new session. Returning there grants no access.
 - Browsers never send the URL fragment (`#section`). To keep one, capture it in the page and include it in `return_to` yourself.
 

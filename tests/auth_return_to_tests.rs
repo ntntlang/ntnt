@@ -402,6 +402,36 @@ fn signed_out_visitor_returns_to_the_requested_page_and_query() {
 }
 
 #[test]
+fn characters_browsers_send_unescaped_come_back_as_sent() {
+    let provider = Provider::start();
+    let markers = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve(&oauth_app(
+        provider.port,
+        true,
+        &markers.path().join("archived"),
+    ));
+    let mut browser = Browser::new(addr);
+
+    // Browsers leave `|` unescaped in a path and `{`, `}` in a query; the
+    // route parameter and raw query must match a direct visit.
+    let page = "/reports/a|b?q={x}&r=a%7Cb";
+    let guarded = browser.get(page);
+    assert_eq!(
+        guarded.location(),
+        "/auth?return_to=/reports/a%7Cb%3Fq%3D%7Bx%7D%26r%3Da%257Cb"
+    );
+    let start = browser.get(guarded.location()).location().to_string();
+    let attempt = browser.start(&start);
+    let landed = browser.finish(&attempt, "reader");
+    assert_eq!(landed.location(), page);
+    let reply = browser.get(landed.location());
+    assert!(
+        reply.body.contains("report a|b query=q={x}&r=a%7Cb"),
+        "{reply}"
+    );
+}
+
+#[test]
 fn tabs_finishing_out_of_order_each_return_to_their_own_page() {
     let provider = Provider::start();
     let markers = tempfile::tempdir().unwrap();

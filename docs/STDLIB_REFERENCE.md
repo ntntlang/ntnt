@@ -3474,7 +3474,7 @@ safe_return_to(destination: String?) -> Option<String>
 
 Check a page to send a visitor to after sign-in.
 
-Returns the destination unchanged if it is a local absolute path, with an optional query and fragment, that cannot leave the site: one leading `/`, only URL characters and valid `%` escapes, no empty or `.`/`..` path segments, at most 2048 bytes, and not under the auth route prefix, where signing in would start again. Otherwise returns None, so you fall back to your own page. Built-in OAuth sign-in and `magic_link_flow` apply the same check when `return_to_requested_url` is enabled. Use it for a destination your own sign-in code receives.
+Returns the destination unchanged if it is a local absolute path, with an optional query and fragment, that cannot leave the site: one leading `/`, printable ASCII other than `"`, `<` and `>`, no `\` in the path, valid `%` escapes, no empty or `.`/`..` path segments, at most 2048 bytes, and not under the auth route prefix, where signing in would start again. Otherwise returns None, so you fall back to your own page. Built-in OAuth sign-in and `magic_link_flow` apply the same check when `return_to_requested_url` is enabled. Use it for a destination your own sign-in code receives.
 
 **Parameters:**
 
@@ -3489,6 +3489,10 @@ safe_return_to("/reports/42?view=history")  // => Some("/reports/42?view=history
 safe_return_to("//evil.example/")  // => None  // Off-site targets are rejected
 sign_in_session(redirect(safe_return_to(form["return_to"] ?? "") ?? "/dashboard"), req, map { "subject_id": user["id"] })  // Finish a custom sign-in on the requested page
 ```
+
+**Errors:**
+
+- **TypeError**: destination must be a string or None — *Fix: Pass a string or an optional string, such as req.query_params.return_to*
 
 **See also:** `sign_in_url`, `sign_in_session`, `magic_link_flow`
 
@@ -3661,7 +3665,7 @@ Use it in a custom guard or sign-in page when `return_to_requested_url` is enabl
 
 **Parameters:**
 
-- `destination` — The current request, or a destination string; None for no destination
+- `destination` — The current request, or a destination string or optional string (such as safe_return_to's result); None for no destination
 - `path` — Local route to send the visitor to for signing in (default: the auth route prefix)
 
 **Returns:** The sign-in URL

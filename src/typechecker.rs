@@ -5385,10 +5385,7 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!(
                 "safe_return_to",
                 ["destination" => Type::Any],
-                Type::Generic {
-                    name: "Option".to_string(),
-                    args: vec![Type::String],
-                }
+                Type::Optional(Box::new(Type::String))
             );
             sig!(
                 "sign_in_url",

@@ -99,6 +99,27 @@ enable_auth([], map {
 }
 
 #[test]
+fn destination_helpers_type_check_with_their_documented_idioms() {
+    // safe_return_to returns an optional string: `??`, `otherwise` and
+    // passing it on to sign_in_url all type-check.
+    lint(
+        r#"import { safe_return_to, sign_in_url } from "std/auth"
+import { redirect } from "std/http/server"
+fn finish(value: String) -> Response {
+    return redirect(safe_return_to(value) ?? "/dashboard")
+}
+fn finish_or_fail(value: String) -> Response {
+    let next = safe_return_to(value) otherwise { return redirect("/") }
+    return redirect(next)
+}
+fn hand_off(value: String) -> String {
+    return sign_in_url(safe_return_to(value), "/login")
+}"#,
+        true,
+    );
+}
+
+#[test]
 fn diagnoses_overloads_and_missing_provider_fields() {
     for (call, expected) in [
         (r#"[], "auth", map {}"#, "preset"),

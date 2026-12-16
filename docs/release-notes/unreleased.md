@@ -39,7 +39,7 @@ enable_auth([google], map {
 })
 ```
 
-The auth guard sends the page of a signed-out GET or HEAD request to the sign-in page as `return_to`. `/auth/{provider}` stores it with that attempt's OAuth state on the server, so the identity provider never receives it and two tabs can finish in either order. Path and query come back exactly, including repeated and encoded parameters. Form submissions, off-site or malformed targets and std/auth's own routes fall back to `after_login`, and the page still runs its own checks with the new session. The option is off by default.
+The auth guard sends the page of a signed-out GET or HEAD request to the sign-in page as `return_to`. `/auth/{provider}` stores it with that attempt's OAuth state on the server, so the identity provider never receives it and two tabs can finish in either order. Path and query come back exactly as the browser sent them, including repeated and encoded parameters. Form submissions, off-site or malformed targets and paths under the auth route prefix fall back to `after_login`, and the page still runs its own checks with the new session. The option is off by default.
 
 For a custom guard or sign-in page, `sign_in_url(req, "/login")` and `sign_in_url(req.query_params.return_to, "/auth/google")` pass the destination on. `magic_link_flow` carries it in the emailed link. `safe_return_to(value)` applies the same check to a destination your own code receives.
 

@@ -4980,14 +4980,16 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Returns the destination unchanged if it is a local absolute path, with
     // an optional query and fragment, that cannot leave the site: one leading
-    // `/`, only URL characters and valid `%` escapes, no empty or `.`/`..`
-    // path segments, at most 2048 bytes, and not under the auth route prefix,
-    // where signing in would start again. Otherwise returns None, so you
-    // fall back to your own page. Built-in OAuth sign-in and
-    // `magic_link_flow` apply the same check when `return_to_requested_url`
-    // is enabled. Use it for a destination your own sign-in code receives.
+    // `/`, printable ASCII other than `"`, `<` and `>`, no `\` in the path,
+    // valid `%` escapes, no empty or `.`/`..` path segments, at most 2048
+    // bytes, and not under the auth route prefix, where signing in would
+    // start again. Otherwise returns None, so you fall back to your own page.
+    // Built-in OAuth sign-in and `magic_link_flow` apply the same check when
+    // `return_to_requested_url` is enabled. Use it for a destination your own
+    // sign-in code receives.
     // @param destination Candidate page, such as a `return_to` form field; None returns None
     // @returns Some(destination) when it is safe to redirect to, otherwise None
+    // @error TypeError ~ "destination must be a string or None" fix: "Pass a string or an optional string, such as req.query_params.return_to"
     // @see_also sign_in_url, sign_in_session, magic_link_flow
     // @since v0.6.9
     // @tags #auth, #security, #redirect
@@ -5033,7 +5035,7 @@ pub fn init() -> HashMap<String, Value> {
     // sign-in page, `{route_prefix}/{provider}` and `magic_link_flow` read
     // that parameter. Without the option or a safe destination it returns
     // `path` unchanged. The destination route still runs its own checks.
-    // @param destination The current request, or a destination string; None for no destination
+    // @param destination The current request, or a destination string or optional string (such as safe_return_to's result); None for no destination
     // @param path Local route to send the visitor to for signing in (default: the auth route prefix)
     // @returns The sign-in URL
     // @error TypeError ~ "path must be a local path" fix: "Pass a path on this site, such as /login"

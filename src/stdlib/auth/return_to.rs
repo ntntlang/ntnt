@@ -18,33 +18,19 @@ pub(super) const RETURN_SIG_PARAM: &str = "return_sig";
 /// configured page: it is carried through several URLs during sign-in.
 pub(super) const MAX_RETURN_TO_BYTES: usize = 2048;
 
-/// RFC 3986 characters a destination may contain besides `%` escapes.
-fn is_destination_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'-' | b'.'
-                | b'_'
-                | b'~'
-                | b':'
-                | b'/'
-                | b'?'
-                | b'#'
-                | b'['
-                | b']'
-                | b'@'
-                | b'!'
-                | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-        )
+/// Whether the byte at `index` may appear in a destination; `in_path` says
+/// it comes before the query and fragment. Printable ASCII is accepted, so
+/// every character a browser sends unescaped in a request target (`|` and
+/// `^` in a path, `{` and `}` in a query) comes back as sent. Browsers always
+/// escape `"`, `<` and `>`. They read `\` in a path as `/`, so it could
+/// leave the site. A `%` must start a valid escape.
+fn is_destination_byte(bytes: &[u8], index: usize, in_path: bool) -> bool {
+    match bytes[index] {
+        b'%' => is_escape_at(bytes, index),
+        b'"' | b'<' | b'>' => false,
+        b'\\' => !in_path,
+        byte => byte.is_ascii_graphic(),
+    }
 }
 
 fn is_escape_at(bytes: &[u8], index: usize) -> bool {
@@ -68,12 +54,13 @@ fn auth_prefix(config: Option<&AuthConfig>) -> String {
 
 /// `value` if std/auth may redirect there after sign-in, otherwise None.
 ///
-/// Accepts a local absolute path with an optional query and fragment, made
-/// of URL characters and valid `%` escapes, at most [`MAX_RETURN_TO_BYTES`].
-/// Rejects anything that can leave the site (`//host`, `/\host`, schemes),
-/// control and other non-URL characters, empty and dot path segments, and
-/// paths under the auth route prefix, where std/auth's sign-in routes live:
-/// returning there would start signing in again.
+/// Accepts a local absolute path with an optional query and fragment, at
+/// most [`MAX_RETURN_TO_BYTES`], unchanged: std/auth never rewrites a
+/// destination. Rejects anything that can leave the site (`//host`,
+/// `/\host`, schemes), the characters [`is_destination_byte`] refuses,
+/// empty and dot path segments, and paths under the auth route prefix, where
+/// std/auth's sign-in routes live: returning there would start signing in
+/// again.
 pub(super) fn safe_return_to(value: &str, config: Option<&AuthConfig>) -> Option<String> {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_RETURN_TO_BYTES {
@@ -82,21 +69,17 @@ pub(super) fn safe_return_to(value: &str, config: Option<&AuthConfig>) -> Option
     if bytes[0] != b'/' || matches!(bytes.get(1), Some(b'/' | b'\\')) {
         return None;
     }
-    for (index, &byte) in bytes.iter().enumerate() {
-        let allowed = if byte == b'%' {
-            is_escape_at(bytes, index)
-        } else {
-            is_destination_byte(byte)
-        };
-        if !allowed {
-            return None;
-        }
-    }
-    let (location, fragment) = value.split_once('#').unwrap_or((value, ""));
-    if fragment.contains('#') {
+    let path_end = value.find(['?', '#']).unwrap_or(value.len());
+    if !(0..bytes.len()).all(|index| is_destination_byte(bytes, index, index < path_end)) {
         return None;
     }
-    let path = location.split_once('?').map_or(location, |(path, _)| path);
+    if value
+        .split_once('#')
+        .is_some_and(|(_, fragment)| fragment.contains('#'))
+    {
+        return None;
+    }
+    let path = &value[..path_end];
     if path.contains("//") || path.split('/').any(is_dot_segment) {
         return None;
     }
@@ -107,28 +90,10 @@ pub(super) fn safe_return_to(value: &str, config: Option<&AuthConfig>) -> Option
     Some(value.to_string())
 }
 
-/// `text` with every byte that may not appear in a destination escaped, and
-/// `%` escaped where it does not start an escape. Request targets can carry
-/// characters such as `|` or `{` that browsers send unencoded.
-fn escape_target(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut escaped = String::with_capacity(text.len());
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte == b'#' || (byte == b'%' && !is_escape_at(bytes, index)) {
-            escaped.push_str(&format!("%{byte:02X}"));
-        } else if byte == b'%' || is_destination_byte(byte) {
-            escaped.push(byte as char);
-        } else {
-            escaped.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    escaped
-}
-
 /// The page a GET or HEAD request asked for, as a destination: its canonical
-/// path and raw query, repeated and encoded parameters included. None for
-/// other methods, so signing in never repeats a form submission or other
-/// write, and for a page [`safe_return_to`] rejects.
+/// path and raw query as sent, repeated and encoded parameters included.
+/// None for other methods, so signing in never repeats a form submission or
+/// other write, and for a page [`safe_return_to`] rejects.
 pub(super) fn request_return_to(request: &Value, config: Option<&AuthConfig>) -> Option<String> {
     let Value::Map(map) = request else {
         return None;
@@ -140,7 +105,7 @@ pub(super) fn request_return_to(request: &Value, config: Option<&AuthConfig>) ->
     if method != "GET" && method != "HEAD" {
         return None;
     }
-    safe_return_to(&escape_target(&request_target(request)), config)
+    safe_return_to(&request_target(request), config)
 }
 
 /// The `return_to` query parameter of a request, unchecked.
@@ -181,8 +146,9 @@ pub(super) fn is_local_sign_in_path(path: &str) -> bool {
             .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\' || ch == '#')
 }
 
-/// A destination argument, unchecked: a string, or None for an absent value
-/// such as a missing query parameter. `expected` names the accepted types.
+/// A destination argument, unchecked: a string or an optional string, such
+/// as a missing query parameter or `safe_return_to`'s result. `expected`
+/// names the accepted types.
 pub(super) fn destination_arg(
     function: &str,
     expected: &str,
@@ -192,8 +158,17 @@ pub(super) fn destination_arg(
         Value::String(value) => Ok(Some(value.clone())),
         Value::Unit => Ok(None),
         Value::EnumValue {
-            enum_name, variant, ..
-        } if enum_name == "Option" && variant == "None" => Ok(None),
+            enum_name,
+            variant,
+            values,
+        } if enum_name == "Option" => match (variant.as_str(), values.as_slice()) {
+            ("None", _) => Ok(None),
+            ("Some", [Value::String(value)]) => Ok(Some(value.clone())),
+            _ => Err(IntentError::type_error(format!(
+                "[auth] {function}() destination must be {expected}, got Option of {}",
+                values.first().map_or("nothing", Value::type_name)
+            ))),
+        },
         other => Err(IntentError::type_error(format!(
             "[auth] {function}() destination must be {expected}, got {}",
             other.type_name()
@@ -274,6 +249,9 @@ mod tests {
             "/authors",
             "/auth-help",
             "/reports?return_to=/auth",
+            // Characters browsers send unescaped come back as sent.
+            "/files/a|b^c?q={x}&r=`t`&s=^",
+            "/x?path=C:\\Users&ids=[1]#notes\\2",
         ] {
             assert_eq!(
                 safe_return_to(destination, None).as_deref(),
@@ -310,10 +288,9 @@ mod tests {
             "/caf\u{e9}",
             "/a<script>",
             "/a\"b",
-            "/a`b",
-            "/a{b}",
-            "/a|b",
-            "/a^b",
+            "/x?q=<b>",
+            "/x?q=a\"b",
+            "/x?q=a b",
             "/a%",
             "/a%2",
             "/a%zz",
@@ -376,10 +353,14 @@ mod tests {
             ),
             (
                 "GET",
-                "/files/a|b",
-                "q={x}&p=100%",
-                Some("/files/a%7Cb?q=%7Bx%7D&p=100%25"),
+                "/files/a|b^c",
+                "q={x}&r=`t`&s=C:\\Users",
+                Some("/files/a|b^c?q={x}&r=`t`&s=C:\\Users"),
             ),
+            // A target std/auth would have to rewrite is not carried.
+            ("GET", "/x", "p=100%", None),
+            ("GET", "/x", "q=<b>", None),
+            ("GET", "/x\\y", "", None),
             ("POST", "/reports/42", "view=history", None),
             ("PUT", "/reports/42", "", None),
             ("DELETE", "/reports/42", "", None),
@@ -393,12 +374,6 @@ mod tests {
                 "{method} {path}?{query}"
             );
         }
-        // Every escaped target is itself a valid destination.
-        let odd = request("GET", "/x", "a=\"<>\\^`{|}");
-        assert_eq!(
-            request_return_to(&odd, None).as_deref(),
-            Some("/x?a=%22%3C%3E%5C%5E%60%7B%7C%7D")
-        );
     }
 
     #[test]

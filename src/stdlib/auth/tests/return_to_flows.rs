@@ -389,7 +389,13 @@ fn public_helpers_share_the_destination_check() {
         );
     }
     assert_eq!(safe_return_to(&[Value::none()]), None);
+    assert_eq!(
+        safe_return_to(&[Value::some(text(PAGE))]).as_deref(),
+        Some(PAGE),
+        "an optional destination, such as safe_return_to's own result"
+    );
     assert!(module_fn(&module, "safe_return_to")(&[Value::Int(1)]).is_err());
+    assert!(module_fn(&module, "safe_return_to")(&[Value::some(Value::Int(1))]).is_err());
     assert!(
         sign_in_url(&[text(PAGE)]).is_err(),
         "sign_in_url needs enable_auth"
@@ -415,6 +421,10 @@ fn public_helpers_share_the_destination_check() {
     );
     assert_eq!(url(&[text("//evil.example"), text("/login")]), "/login");
     assert_eq!(url(&[Value::none(), text("/login")]), "/login");
+    assert_eq!(
+        url(&[Value::some(text(PAGE)), text("/login")]),
+        format!("/login?return_to={ENCODED_PAGE}")
+    );
     for path in [
         "https://evil.example/login",
         "//evil.example",
