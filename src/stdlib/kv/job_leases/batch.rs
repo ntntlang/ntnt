@@ -48,7 +48,14 @@ impl Store<'_> {
 /// Keep the normal SQLite busy policy when the TTL sweeper owns the handle.
 fn change<T>(handle: &Value, mut apply: impl FnMut(&mut Store<'_>) -> R<T>) -> Result<T> {
     if get_backend_type(handle)? == KVBackend::Redis {
-        return transaction(handle, apply);
+        // A stalled producer must not hold the global claim/renewal gate.
+        // Conflicts retry only the guarded store plan, with a fresh read set.
+        return conditional::redis_call(handle, |conn| {
+            let mut store = Store::redis(conn);
+            let result = apply(&mut store)?;
+            store.commit()?;
+            Ok(result)
+        });
     }
     let shared = get_sqlite_kv(handle)?;
     let mut db = shared.lock().map_err(conditional::error)?;
@@ -267,4 +274,31 @@ pub(super) fn finish(store: &mut Store<'_>, key: &str, next: &Snapshot) -> R<Eve
     }
     store.put_for(&root, &Value::Map(meta), ttl)?;
     Ok(events)
+}
+
+#[test]
+#[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS; run serially"]
+fn redis_foreground_batch_writes_leave_the_lease_gate_free() {
+    let url = std::env::var("NTNT_RETENTION_TEST_REDIS").unwrap();
+    let handle = open_kv(&url).unwrap();
+    let other = open_kv(&url).unwrap();
+    let key = format!("batch:gate:{}", uuid::Uuid::new_v4());
+    kv_set(&handle, &key, &Value::Int(1), None).unwrap();
+    let mut reads = Vec::new();
+    change(&handle, |store| {
+        // Observe the lock during the producer call, not after it returns.
+        assert!(
+            REDIS_TRANSACTION_GATE.try_lock().is_ok(),
+            "producer holds the worker lease gate"
+        );
+        let n = counter(store, &key, None)?;
+        reads.push(n);
+        if reads.len() == 1 {
+            kv_set(&other, &key, &Value::Int(2), None).map_err(err)?;
+        }
+        store.put_for(&key, &Value::Int(n + 1), OPEN_TTL)
+    })
+    .unwrap();
+    assert_eq!(reads, [1, 2]);
+    assert!(matches!(kv_get(&handle, &key).unwrap(), Value::Int(3)));
 }
