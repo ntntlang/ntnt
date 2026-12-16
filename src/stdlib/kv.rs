@@ -2891,17 +2891,40 @@ mod tests {
     }
 
     /// Run `open` on another thread and return its error; a missing deadline
-    /// fails the test at the hang guard instead of hanging it.
-    fn open_error(open: impl FnOnce() -> Result<()> + Send + 'static) -> String {
+    /// fails the test at the hang guard instead of hanging it. Its clock stands
+    /// still until the stand-in has the client's `first` byte, so no runner
+    /// pause before that can end the attempt; the stand-in then sends `wake`,
+    /// a byte that is not an answer, and the waiting read reaches `deadline`.
+    fn open_error(
+        server: &crate::stdlib::redis_test_server::StandIn,
+        first: u8,
+        wake: u8,
+        deadline: Duration,
+        open: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> String {
+        use crate::stdlib::redis_io::clock;
+        use crate::stdlib::redis_test_server::{Event, HANG_GUARD};
+        let (start, started) = std::sync::mpsc::channel();
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(match open() {
+            let opened = clock::controlled(clock::still_until(started, deadline), open);
+            let _ = done.send(match opened {
                 Ok(()) => "opened a store on a stand-in that never answers".to_string(),
                 Err(error) => error.to_string(),
             });
         });
+        let release = match server.next() {
+            Event::Stalled {
+                first: seen,
+                release,
+                ..
+            } if seen == first => release,
+            event => panic!("{event:?}"),
+        };
+        start.send(()).unwrap();
+        release.send(wake);
         result
-            .recv_timeout(crate::stdlib::redis_test_server::HANG_GUARD)
+            .recv_timeout(HANG_GUARD)
             .unwrap_or_else(|_| panic!("still connecting at the hang guard"))
     }
 
@@ -2910,17 +2933,14 @@ mod tests {
         use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan};
         let server = stand_in::start(vec![Plan::StallHandshake], None);
         let url = format!("rediss://127.0.0.1:{}/0", server.port);
-        // The default is 10 seconds; the stand-in never answers, so 1 is hit too.
-        let error = open_error(move || {
+        // The default is 10 seconds; the stand-in never answers, so 1 is hit
+        // too. The ClientHello arrives, then the start of a record header.
+        let second = Duration::from_secs(1);
+        let error = open_error(&server, 0x16, 0x16, second, move || {
             crate::stdlib::redis_tls::with_default_connect_timeout(Duration::from_secs(1), || {
                 open_kv(&url).map(|_| ())
             })
         });
-        let event = server.next();
-        assert!(
-            matches!(event, Event::Stalled { first: 0x16, .. }),
-            "{event:?}"
-        );
         assert!(error.contains("Failed to connect to Redis"), "{error}");
         assert!(error.contains("did not finish within 1s"), "{error}");
         let event = server.next();
@@ -2932,13 +2952,11 @@ mod tests {
         use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan};
         let server = stand_in::start(vec![Plan::StallSetup], None);
         let url = format!("redis://127.0.0.1:{}/0", server.port);
-        let error =
-            open_error(move || open_owned_kv(&url, Duration::from_millis(1500)).map(|_| ()));
-        let event = server.next();
-        assert!(
-            matches!(event, Event::Stalled { first: b'*', .. }),
-            "{event:?}"
-        );
+        // The setup pipeline arrives, then the start of a reply.
+        let budget = Duration::from_millis(1500);
+        let error = open_error(&server, b'*', b'+', budget, move || {
+            open_owned_kv(&url, Duration::from_millis(1500)).map(|_| ())
+        });
         assert!(error.contains("did not finish within 1.5s"), "{error}");
         let event = server.next();
         assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");

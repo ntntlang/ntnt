@@ -106,30 +106,13 @@ fn trickling<T>(gate: mpsc::Sender<()>, f: impl FnOnce() -> T) -> T {
 }
 
 /// Run `attempt` in the background on a test clock that stands still until
-/// `started` is signalled, then reaches [`DEADLINE`] at the next read. No
-/// runner pause before that signal can end the attempt; a read already waiting
-/// reaches the clock once the stand-in sends it a byte that is not an answer.
+/// `started` is signalled, then reaches [`DEADLINE`] at the next read (see
+/// [`clock::still_until`]).
 fn frozen_until<T: Send + 'static>(
     started: mpsc::Receiver<()>,
     attempt: impl FnOnce() -> T + Send + 'static,
 ) -> mpsc::Receiver<T> {
-    in_background(move || {
-        let mut moving = false;
-        clock::controlled(
-            move |wait| {
-                if wait != Wait::Read {
-                    return Duration::ZERO;
-                }
-                moving = moving || started.try_recv().is_ok();
-                if moving {
-                    DEADLINE
-                } else {
-                    Duration::ZERO
-                }
-            },
-            attempt,
-        )
-    })
+    in_background(move || clock::controlled(clock::still_until(started, DEADLINE), attempt))
 }
 
 fn ping(connection: &mut Connection) -> redis::RedisResult<String> {

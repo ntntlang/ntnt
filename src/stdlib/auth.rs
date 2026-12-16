@@ -9705,6 +9705,7 @@ mod tests {
 
     #[test]
     fn test_redis_store_init_gives_up_on_a_stalled_tls_handshake() {
+        use crate::stdlib::redis_io::clock;
         use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
         let _guard = AUTH_TEST_MUTEX.lock().unwrap();
         reset_auth_test_state();
@@ -9713,18 +9714,28 @@ mod tests {
             session_store: SessionStore::Redis(format!("rediss://127.0.0.1:{}/0", server.port)),
             ..AuthConfig::default()
         };
-        // The default is 10 seconds; the stand-in never answers, so 1 is hit too.
+        // The default is 10 seconds; the stand-in never answers, so 1 is hit
+        // too. The clock stands still until the ClientHello has arrived.
+        let second = std::time::Duration::from_secs(1);
+        let (start, started) = std::sync::mpsc::channel();
         let init = in_background(move || {
-            crate::stdlib::redis_tls::with_default_connect_timeout(
-                std::time::Duration::from_secs(1),
-                || ensure_auth_session_store(&config),
-            )
+            clock::controlled(clock::still_until(started, second), || {
+                crate::stdlib::redis_tls::with_default_connect_timeout(second, || {
+                    ensure_auth_session_store(&config)
+                })
+            })
         });
-        let event = server.next();
-        assert!(
-            matches!(event, Event::Stalled { first: 0x16, .. }),
-            "{event:?}"
-        );
+        let release = match server.next() {
+            Event::Stalled {
+                first: 0x16,
+                release,
+                ..
+            } => release,
+            event => panic!("{event:?}"),
+        };
+        start.send(()).unwrap();
+        // The start of a record header wakes the waiting handshake read.
+        release.send(0x16);
         let error = init
             .recv_timeout(HANG_GUARD)
             .expect("the auth store was still connecting at the hang guard")
@@ -9739,6 +9750,7 @@ mod tests {
 
     #[test]
     fn test_redis_store_operation_gives_up_on_stalled_setup() {
+        use crate::stdlib::redis_io::clock;
         use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan, HANG_GUARD};
         let _guard = AUTH_TEST_MUTEX.lock().unwrap();
         reset_auth_test_state();
@@ -9753,24 +9765,27 @@ mod tests {
             matches!(event, Event::Served { connection: 0, .. }),
             "{event:?}"
         );
-        let lookup = in_background(|| {
-            crate::stdlib::redis_tls::with_default_connect_timeout(
-                std::time::Duration::from_secs(1),
-                || get_auth_challenge_record("stalled"),
-            )
+        // The clock stands still until the setup pipeline has arrived.
+        let second = std::time::Duration::from_secs(1);
+        let (start, started) = std::sync::mpsc::channel();
+        let lookup = in_background(move || {
+            clock::controlled(clock::still_until(started, second), || {
+                crate::stdlib::redis_tls::with_default_connect_timeout(second, || {
+                    get_auth_challenge_record("stalled")
+                })
+            })
         });
-        let event = server.next();
-        assert!(
-            matches!(
-                event,
-                Event::Stalled {
-                    connection: 1,
-                    first: b'*',
-                    ..
-                }
-            ),
-            "{event:?}"
-        );
+        let release = match server.next() {
+            Event::Stalled {
+                connection: 1,
+                first: b'*',
+                release,
+            } => release,
+            event => panic!("{event:?}"),
+        };
+        start.send(()).unwrap();
+        // The start of a reply wakes the waiting setup read.
+        release.send(b'+');
         let error = lookup
             .recv_timeout(HANG_GUARD)
             .expect("the auth store was still connecting at the hang guard")

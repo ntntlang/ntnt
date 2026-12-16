@@ -190,6 +190,30 @@ pub(crate) mod clock {
         let _reset = Reset;
         f()
     }
+
+    /// Waits for [`controlled`] that keep the clock still until `started` is
+    /// signalled, then move it `step` at each read. A test signals once the
+    /// stand-in has seen the client's first bytes, so no runner pause before
+    /// that can reach the deadline; a byte that is not an answer then wakes a
+    /// read already waiting, which reaches the clock.
+    #[cfg(test)]
+    pub(crate) fn still_until(
+        started: std::sync::mpsc::Receiver<()>,
+        step: Duration,
+    ) -> impl FnMut(Wait) -> Duration + 'static {
+        let mut moving = false;
+        move |wait| {
+            if wait != Wait::Read {
+                return Duration::ZERO;
+            }
+            moving = moving || started.try_recv().is_ok();
+            if moving {
+                step
+            } else {
+                Duration::ZERO
+            }
+        }
+    }
 }
 
 /// A TCP stream whose reads and writes must each start before its deadline and
