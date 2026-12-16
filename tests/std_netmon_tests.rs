@@ -2,8 +2,7 @@
 //!
 //! Retry and deadline budgets are tested on a controlled clock in
 //! `src/stdlib/netmon_deadline_tests.rs`. Here the CLI runs against a real UDP
-//! agent whose requests and replies are gated by the test, so each attempt ends
-//! on an agent event rather than on a race with the clock.
+//! agent for the public command, response shape, redaction and policy checks.
 
 #[path = "support/system_fixture.rs"]
 mod system_fixture;
@@ -14,7 +13,6 @@ use std::net::{SocketAddr, UdpSocket};
 use std::ops::Range;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use system_fixture::HANG_GUARD;
 
 const SECRET_CANARY: &str = "netmon-community-canary-never-render";
@@ -103,7 +101,6 @@ fn read_tlv(bytes: &[u8], offset: &mut usize) -> Option<(u8, usize, Range<usize>
 struct RequestLayout {
     pdu_tag_offset: usize,
     version_value_offset: usize,
-    request_id: Range<usize>,
     error_index_value_offset: usize,
 }
 
@@ -172,7 +169,6 @@ fn inspect_get_request(bytes: &[u8]) -> Option<RequestLayout> {
     Some(RequestLayout {
         pdu_tag_offset,
         version_value_offset: version.start,
-        request_id,
         error_index_value_offset: error_index.start,
     })
 }
@@ -182,29 +178,6 @@ fn validated_response(request: &[u8]) -> Option<Vec<u8>> {
     let mut response = request.to_vec();
     response[layout.pdu_tag_offset] = 0xa2;
     Some(response)
-}
-
-fn ber_integer(bytes: &[u8]) -> i64 {
-    let sign = if bytes[0] & 0x80 == 0 { 0 } else { -1 };
-    bytes
-        .iter()
-        .fold(sign, |value, byte| (value << 8) | i64::from(*byte))
-}
-
-fn request_id(request: &[u8]) -> i64 {
-    let layout = inspect_get_request(request).expect("valid GetRequest");
-    ber_integer(&request[layout.request_id])
-}
-
-/// A well-formed response to another request ID, returned with that ID. SNMP
-/// rejects it at once, so the attempt ends on an agent event, not on its timer.
-fn stale_response(request: &[u8]) -> (Vec<u8>, i64) {
-    let layout = inspect_get_request(request).expect("valid GetRequest");
-    let mut response = validated_response(request).expect("valid GetRequest");
-    // Flip the lowest bit of the last byte: same length, sign and minimal form.
-    response[layout.request_id.end - 1] ^= 1;
-    let id = ber_integer(&response[layout.request_id]);
-    (response, id)
 }
 
 /// A loopback SNMP agent with request and reply gates. A request waits until
@@ -257,21 +230,6 @@ impl Agent {
             .expect("send SNMP reply");
         assert_eq!(sent, response.len());
     }
-
-    /// Call after the CLI has exited: fail on any request the test did not take.
-    fn assert_no_other_request(&self) {
-        self.socket
-            .set_nonblocking(true)
-            .expect("nonblocking agent");
-        let mut buffer = [0u8; 65_535];
-        loop {
-            match self.socket.recv_from(&mut buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-                other => panic!("unexpected SNMP request: {other:?}"),
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -323,25 +281,6 @@ fn start_mock_snmp_agent(behavior: AgentBehavior) -> (u16, std::thread::JoinHand
         1
     });
     (port, handle)
-}
-
-/// The CLI runs on its own thread while the test drives the agent's gates.
-struct Cli(mpsc::Receiver<(String, String, i32)>);
-
-impl Cli {
-    fn spawn(code: String) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(run_ntnt_code(&code, &enabled_env()));
-        });
-        Self(receiver)
-    }
-
-    fn finish(self) -> (String, String, i32) {
-        self.0
-            .recv_timeout(HANG_GUARD)
-            .expect("ntnt CLI exits within the hang guard")
-    }
 }
 
 fn snmp_source(port: u16, timeout_ms: u64, retries: u64, body: &str) -> String {
@@ -415,61 +354,6 @@ print(values[1]["oid"])
             "1.3.6.1.2.1.1.5.0"
         ]
     );
-}
-
-// In both retry tests the 30 s maximum is never waited for: each attempt ends
-// when the agent answers another request ID.
-#[test]
-fn snmp_get_reports_a_retry_after_a_rejected_reply() {
-    let agent = Agent::bind();
-    let cli = Cli::spawn(snmp_source(
-        agent.port(),
-        30_000,
-        1,
-        r#"print(result["attempts"])"#,
-    ));
-    let first = agent.request();
-    agent.reply(&first, &stale_response(&first.bytes).0);
-    let second = agent.request();
-    let response = validated_response(&second.bytes).expect("valid retry");
-    agent.reply(&second, &response);
-    let (stdout, stderr, code) = cli.finish();
-    agent.assert_no_other_request();
-    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    assert_eq!(stdout.trim(), "2", "stdout: {stdout}");
-    assert!(!stdout.contains(SECRET_CANARY));
-    assert!(!stderr.contains(SECRET_CANARY));
-}
-
-#[test]
-fn snmp_get_reports_every_rejected_attempt() {
-    let agent = Agent::bind();
-    let cli = Cli::spawn(snmp_source(
-        agent.port(),
-        30_000,
-        3,
-        r#"print("unexpected success")"#,
-    ));
-    let mut last = None;
-    for _ in 0..4 {
-        let request = agent.request();
-        let (response, stale_id) = stale_response(&request.bytes);
-        agent.reply(&request, &response);
-        last = Some((request_id(&request.bytes), stale_id));
-    }
-    let (stdout, stderr, code) = cli.finish();
-    agent.assert_no_other_request();
-    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    let (expected, got) = last.expect("four requests");
-    assert_eq!(
-        stdout.trim(),
-        format!(
-            "ERR: SNMP request failed after 4 bounded attempt(s): \
-             SNMP response request id mismatch: expected {expected}, got {got}"
-        )
-    );
-    assert!(!stdout.contains(SECRET_CANARY));
-    assert!(!stderr.contains(SECRET_CANARY));
 }
 
 #[test]

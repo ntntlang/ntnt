@@ -809,32 +809,6 @@ fn snmp_walk_discards_prior_rows_when_a_later_response_is_invalid() {
     assert!(!stderr.contains(SECRET_CANARY));
 }
 
-// The 30 s maximum is never waited for: each attempt ends on a rejected reply.
-#[test]
-fn snmp_walk_retries_the_same_cursor_after_rejected_replies() {
-    let root = vec![1, 3, 6, 1, 2, 1, 2, 2];
-    let row = vec![1, 3, 6, 1, 2, 1, 2, 2, 1];
-    let rejected = || corrupted_response(&row, ValueSpec::Integer(1), Corruption::WrongCommunity);
-    let (port, agent) = start_agent(vec![rejected(), rejected()]);
-    let source = walk_source(
-        port,
-        r#""max_results": 10, "retries": 1, "timeout_ms": 30000"#,
-        r#"print("unexpected success")"#,
-    );
-    let (stdout, stderr, code) = run_ntnt_code(&source, &enabled_env());
-    let report = agent.join().expect("fixture thread");
-    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    assert_eq!(report.requests, 2);
-    assert_eq!(report.pdu_tags, [0xa1, 0xa1]);
-    assert_eq!(report.cursors, [root.clone(), root]);
-    assert_eq!(
-        stdout.trim(),
-        "ERR: SNMP WALK request failed after 2 bounded attempt(s): SNMP response community mismatch"
-    );
-    assert!(!stdout.contains(SECRET_CANARY));
-    assert!(!stderr.contains(SECRET_CANARY));
-}
-
 #[test]
 fn snmp_walk_preflight_and_policy_fail_before_transport() {
     let source = walk_source(

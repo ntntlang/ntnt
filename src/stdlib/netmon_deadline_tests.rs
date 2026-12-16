@@ -253,6 +253,7 @@ impl Request {
     }
 }
 
+const SECRET_CANARY: &str = "netmon-community-canary-never-render";
 const OID: &str = "1.3.6.1.2.1.1.1.0";
 const START_DEADLINE: i64 = 1_000_000;
 
@@ -294,11 +295,15 @@ fn isolated(name: &str, test: impl FnOnce()) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--nocapture"])
         .env(CHILD, "1")
+        .env("NTNT_SECRETS_PROVIDER", "env")
+        .env("SNMP_TEST_COMMUNITY", SECRET_CANARY)
         .env("NTNT_NETMON_ENABLE", "1")
         .env("NTNT_NET_ALLOW_PRIVATE", "1")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains(SECRET_CANARY));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(SECRET_CANARY));
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "{stdout}{}",
@@ -520,6 +525,11 @@ fn snmp_get_retries_within_one_global_deadline() {
     });
 }
 
+const ROOT_CURSOR: &[u8] = &[
+    0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x30, 0x0d, 0x30, 0x0b, 0x06, 0x07, 0x2b, 0x06, 0x01, 0x02,
+    0x01, 0x02, 0x02, 0x05, 0x00,
+];
+
 /// Both GETNEXT attempts for the root cursor spend exactly one global deadline.
 #[test]
 fn snmp_walk_retry_budget_remains_inside_one_global_deadline() {
@@ -535,13 +545,9 @@ fn snmp_walk_retry_budget_remains_inside_one_global_deadline() {
             let budgets: Vec<_> = attempts.iter().map(|(budget, _)| *budget).collect();
             assert_eq!(budgets, [Duration::from_millis(75); 2]);
             // Both are GETNEXT for the root cursor: 1.3.6.1.2.1.2.2 with a NULL value.
-            let root_cursor = [
-                0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x30, 0x0d, 0x30, 0x0b, 0x06, 0x07, 0x2b, 0x06,
-                0x01, 0x02, 0x01, 0x02, 0x02, 0x05, 0x00,
-            ];
             for (_, request) in &attempts {
                 assert_eq!(request.pdu_tag(), 0xa1);
-                assert_eq!(request.fields_after_id(), root_cursor);
+                assert_eq!(request.fields_after_id(), ROOT_CURSOR);
             }
             assert_eq!(run.sends, 2);
             assert_eq!(run.advanced, Duration::from_millis(150));
@@ -553,5 +559,128 @@ fn snmp_walk_retry_budget_remains_inside_one_global_deadline() {
                 "{error}"
             );
         },
+    );
+}
+
+// These NTNT programs used to race a separate CLI's per-attempt timeout. Run
+// the interpreter on the controlled thread instead, keeping the real secret,
+// codec and UDP socket. The CLI smoke cases still live in tests/std_netmon*.
+#[derive(Clone, Copy)]
+enum Replies {
+    RetrySucceeds,
+    WrongId,
+    WrongCommunity,
+}
+
+fn rejected_replies(case: Replies) {
+    let attempts = match case {
+        Replies::RetrySucceeds | Replies::WrongCommunity => 2,
+        Replies::WrongId => 4,
+    };
+    let walk = matches!(case, Replies::WrongCommunity);
+    let agent = Agent::bind();
+    let (function, target) = if walk {
+        ("snmp_walk", r#""1.3.6.1.2.1.2.2""#)
+    } else {
+        ("snmp_get", r#"["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"]"#)
+    };
+    let source = format!(
+        r#"
+import {{ require_secret }} from "std/secrets"
+import {{ {function} }} from "std/netmon"
+let auth = map {{ "version": "2c", "community": require_secret("SNMP_TEST_COMMUNITY") }}
+let result = {function}("127.0.0.1", auth, {target}, map {{
+  "port": {}, "timeout_ms": 500, "allow_private": true, "retries": {}
+}})
+let message = match result {{
+    Ok(data) => data["attempts"],
+    Err(error) => "ERR: " + error
+}}
+print(message)
+message
+"#,
+        agent.port(),
+        attempts - 1
+    );
+    let program = crate::parser::Parser::new(crate::lexer::Lexer::new(&source).collect())
+        .parse()
+        .unwrap();
+    let last_id = Rc::new(Cell::new(None));
+    let seen = last_id.clone();
+    let peer = agent.clone();
+    let mut count = 0;
+    let run = controlled(
+        0,
+        || {},
+        move |_| {
+            let request = peer.request();
+            count += 1;
+            assert!(count <= attempts);
+            let pdu = request.pdu();
+            let mut response = request.bytes.clone();
+            assert!(response[..pdu].ends_with(SECRET_CANARY.as_bytes()));
+            if walk {
+                assert_eq!(request.pdu_tag(), 0xa1);
+                assert_eq!(request.fields_after_id(), ROOT_CURSOR);
+                // Reject the community without changing the length of the message.
+                response[pdu - 1] ^= 1;
+            } else {
+                assert_eq!(request.pdu_tag(), 0xa0);
+                if !matches!(case, Replies::RetrySucceeds) || count != attempts {
+                    // Flip just the low bit of the non-negative request ID. The
+                    // returned error must identify the last request, not an earlier one.
+                    let start = pdu + 4;
+                    let end = start + usize::from(response[start - 1]);
+                    let id = response[start..end]
+                        .iter()
+                        .fold(0_i64, |id, b| (id << 8) | i64::from(*b));
+                    seen.set(Some(id));
+                    response[end - 1] ^= 1;
+                }
+            }
+            response[pdu] = 0xa2;
+            let sent = peer.socket.send_to(&response, request.peer).unwrap();
+            assert_eq!(sent, response.len());
+            Delivery::Queued
+        },
+        || {
+            crate::interpreter::Interpreter::new()
+                .eval(&program)
+                .unwrap()
+        },
+    );
+    assert_eq!(run.sends, attempts);
+    agent.assert_drained();
+    let expected = if matches!(case, Replies::RetrySucceeds) {
+        attempts.to_string()
+    } else if walk {
+        "ERR: SNMP WALK request failed after 2 bounded attempt(s): SNMP response community mismatch"
+            .into()
+    } else {
+        let expected = last_id.get().unwrap();
+        format!("ERR: SNMP request failed after 4 bounded attempt(s): SNMP response request id mismatch: expected {expected}, got {}", expected ^ 1)
+    };
+    assert_eq!(run.value.to_string(), expected);
+}
+
+#[test]
+fn snmp_get_reports_a_retry_after_a_rejected_reply() {
+    isolated("snmp_get_reports_a_retry_after_a_rejected_reply", || {
+        rejected_replies(Replies::RetrySucceeds)
+    });
+}
+
+#[test]
+fn snmp_get_reports_every_rejected_attempt() {
+    isolated("snmp_get_reports_every_rejected_attempt", || {
+        rejected_replies(Replies::WrongId)
+    });
+}
+
+#[test]
+fn snmp_walk_retries_the_same_cursor_after_rejected_replies() {
+    isolated(
+        "snmp_walk_retries_the_same_cursor_after_rejected_replies",
+        || rejected_replies(Replies::WrongCommunity),
     );
 }
