@@ -39,7 +39,7 @@ Source files:
 | Document | Description |
 |----------|-------------|
 | [Roadmap](../ROADMAP.md) | Implementation phases and progress |
-| [v0.6.9 Release Notes](release-notes/v0.6.9.md) | Job scheduling and recovery, PostgreSQL connection deadlines and OAuth redirects |
+| [v0.6.9 Release Notes](release-notes/v0.6.9.md) | File-route memory use, job scheduling and recovery, PostgreSQL deadlines and OAuth redirects |
 | [v0.6.8 Release Notes](release-notes/v0.6.8.md) | Streaming uploads and downloads, signed-in Intent journeys and HTTP test compatibility |
 | [v0.6.7 Release Notes](release-notes/v0.6.7.md) | JSON and email security fixes, Redis update, bundled IANA 2026f rules |
 | [v0.6.6 Release Notes](release-notes/v0.6.6.md) | OAuth validation, upload memory and limits, and PostgreSQL and SQLite migration recovery |
