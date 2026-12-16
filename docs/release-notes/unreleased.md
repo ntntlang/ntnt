@@ -30,6 +30,16 @@ Drain old workers before upgrading the pool together. No offline migration is ne
 
 On Unix, a supervisor could send SIGTERM as soon as it received `NTNT_READY` and stop the process before `on_shutdown` handlers ran. The HTTP server now listens for SIGTERM before it reports readiness, so an immediate stop follows the normal graceful shutdown path.
 
+## Job concurrency slots after a worker crash
+
+A job's `concurrency` limit counted running jobs in a shared counter that expired 310 seconds after it was last touched. Each refused attempt touched it again. If a worker died while holding a slot and other jobs of that type kept retrying, the slot was never freed. A job that ran past 310 seconds with no other attempts could lose its slot, so another job of the same type started beside it.
+
+Each slot now belongs to the execution lease of the job holding it. Lease renewal keeps the slot for as long as the job runs. If the worker dies, the slot frees when its lease expires, at most `lease_seconds` (300 by default) after the last renewal. As before, the interrupted job becomes `outcome_unknown` and is not run again. A refused attempt extends nothing, and a worker that lost its lease cannot free a slot another job now holds.
+
+The limit counts jobs that hold a live lease. A job body that ignores cancellation and keeps running after its worker loses the lease no longer counts. Force-cancelling a running job frees its slot at once. If the store cannot read a type's slot record, no job of that type runs, and each attempt emits a `job.concurrency_error` event.
+
+Stop workers from earlier releases before starting upgraded ones, as the lease upgrade notes already require. Older workers count slots in `jobs:concurrency:<type>`, which upgraded workers ignore, so while both run each version enforces the limit separately.
+
 ## SSE subscriber eviction
 
 Under payload pressure, a publisher could disconnect an SSE subscriber that had resumed reading while the publisher was deciding which streams to evict. The publisher now rechecks progress under the receiver lock. Streams that still have a backlog and have made no progress for two seconds remain eligible for eviction.
