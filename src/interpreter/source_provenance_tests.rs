@@ -1013,6 +1013,41 @@ fn replaying_setup_keeps_middleware_and_refreshes_job_configured_helpers() {
     assert_eq!(interp.server_state.middleware.len(), 1);
 }
 
+#[test]
+fn route_enum_survives_capture_and_container_arguments() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    std::fs::write(
+        dir.path().join("classify.tnt"),
+        "fn classify(v) { return fn() { match v[0][\"key\"] { Mode::Ready => 7 } } }",
+    )
+    .unwrap();
+    edit(&dir.path().join("routes/a.tnt"), "import { classify } from \"../classify\"\nenum Mode { Ready, Failed }\nfn get(req) { classify([map { \"key\": Mode::Ready }]) }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    let handler = interp.server_state.find_route("GET", "/a").unwrap().0;
+    let nested = interp.call_function(handler, vec![Value::Unit]).unwrap();
+    assert!(interp
+        .call_function(nested, vec![])
+        .unwrap_err()
+        .to_string()
+        .contains("Failed"));
+}
+
+#[test]
+fn rejected_route_cannot_switch_the_job_watcher() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    std::fs::create_dir(dir.path().join("jobs")).unwrap();
+    edit(
+        &dir.path().join("routes/a.tnt"),
+        "jobs(\"../jobs\")\nlet n = missing()\nfn get(req) { n }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+    assert!(interp.jobs_dir.is_none());
+    assert!(interp.jobs_dir_mtimes.is_empty());
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");
