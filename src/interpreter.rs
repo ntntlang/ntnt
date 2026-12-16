@@ -461,6 +461,9 @@ pub struct Environment {
     values: HashMap<String, Value>,
     mutable_vars: std::collections::HashSet<String>,
     parent: Option<Rc<RefCell<Environment>>>,
+    // Keep a file route's enum definitions with its lexical generation.
+    // An edited route must not change exhaustiveness in a live sibling.
+    route_enums: Option<Rc<HashMap<String, Vec<EnumVariant>>>>,
     /// Source file of a module scope, set once by the file loader that
     /// creates it (`module_scope`); `None` for every other scope. Read only
     /// to name the file of a runtime error's line (#412).
@@ -479,6 +482,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: None,
             origin: None,
+            route_enums: None,
         }
     }
 
@@ -497,6 +501,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
+            route_enums: None,
         }
     }
 
@@ -509,6 +514,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
+            route_enums: None,
         }
     }
 
@@ -681,6 +687,17 @@ impl Environment {
             bindings.insert(k.clone(), v.clone());
         }
         bindings
+    }
+
+    fn enclosing_route_enums(&self) -> Option<Rc<HashMap<String, Vec<EnumVariant>>>> {
+        if let Some(enums) = &self.route_enums {
+            return Some(enums.clone());
+        }
+        self.parent.as_ref()?.borrow().enclosing_route_enums()
+    }
+
+    fn is_route_scope(&self) -> bool {
+        self.origin.is_some() && self.parent.is_some()
     }
 
     fn contains_binding(&self, name: &str) -> bool {
@@ -1458,6 +1475,8 @@ pub struct Interpreter {
     current_result: Option<Value>,
     /// Loaded modules cache
     loaded_modules: HashMap<String, HashMap<String, Value>>,
+    /// A file import may populate the cache before a later routes() watches its directory.
+    imported_module_mtimes: HashMap<String, std::time::SystemTime>,
     /// Exact parsed inputs, separate from mtime-based reload detection.
     loaded_sources: crate::source::SourceLedger,
     /// Source fingerprint where setup first reached `listen`. The primary
@@ -1788,6 +1807,7 @@ impl Interpreter {
             current_old_values: None,
             current_result: None,
             loaded_modules: HashMap::new(),
+            imported_module_mtimes: HashMap::new(),
             loaded_sources: crate::source::SourceLedger::default(),
             listen_source: None,
             ws_endpoints: HashMap::new(),
@@ -2664,10 +2684,15 @@ impl Interpreter {
         if !self.libs_directories.iter().any(|d| d == &canonical_dir) {
             self.libs_directories.push(canonical_dir.clone());
         }
-        let route_local = {
-            let env = self.environment.borrow();
-            env.origin.is_some() && env.parent.is_some()
-        };
+        let route_local = self.environment.borrow().is_route_scope();
+        // Track membership, including an empty directory. A new nested file
+        // can override a flat export without changing a known file's mtime.
+        if route_local {
+            if let Ok(mtime) = fs::metadata(&canonical_dir).and_then(|m| m.modified()) {
+                self.imported_files
+                    .insert(canonical_dir.to_string_lossy().into_owned(), mtime);
+            }
+        }
         if !route_local
             && !self
                 .libs_flat_directories
@@ -2692,32 +2717,18 @@ impl Interpreter {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| source_key.clone());
 
-            if !self.loaded_modules.contains_key(&source_key) {
-                let exports = self.load_module_exports(&canonical_path).map_err(|e| {
+            self.cache_library(&canonical_path, &source_key)
+                .map_err(|e| {
                     IntentError::runtime_error(format!(
-                        "Error loading lib file '{}': {}",
-                        display_name, e
+                        "Error loading lib file '{display_name}': {e}"
                     ))
                 })?;
-                self.loaded_modules.insert(source_key.clone(), exports);
-            }
-            if !route_local {
+            if route_local {
+                self.track_route_import(&source_key);
+            } else {
                 let module_name = Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
                 self.lib_modules.insert(module_name, source_key.clone());
                 self.libs_flat_files.insert(source_key.clone());
-            }
-
-            // Track file mtime for hot-reload
-            if let Ok(metadata) = fs::metadata(&canonical_path) {
-                if let Ok(mtime) = metadata.modified() {
-                    let cached = self
-                        .lib_module_files
-                        .entry(source_key.clone())
-                        .or_insert(mtime);
-                    if route_local {
-                        self.imported_files.insert(source_key.clone(), *cached);
-                    }
-                }
             }
 
             // Inject exports into the current environment (flat)
@@ -3164,6 +3175,7 @@ impl Interpreter {
 
         // Clear loaded modules and imported file tracking to force reimport
         self.loaded_modules.clear();
+        self.imported_module_mtimes.clear();
         self.imported_files.clear();
         self.route_globals.clear();
         self.lib_modules.clear();
@@ -3326,6 +3338,7 @@ impl Interpreter {
         Self::register_new_libs(&mut self.lib_modules, &self.libs_directories, &new_files);
         for file in deleted_files {
             self.lib_module_files.remove(&file);
+            self.imported_module_mtimes.remove(&file);
             self.libs_flat_files.remove(&file);
         }
         for (file, mtime, _) in replacements {
@@ -3424,10 +3437,11 @@ impl Interpreter {
                         self.server_state
                             .get_route_source(file.start)
                             .is_some_and(|source| {
-                                source
-                                    .imported_files
-                                    .keys()
-                                    .any(|key| modified.contains(key))
+                                source.imported_files.keys().any(|key| {
+                                    modified
+                                        .iter()
+                                        .any(|path| std::path::Path::new(path).starts_with(key))
+                                })
                             });
                     if explicit_edit || self.server_state.needs_reload(file.start) {
                         refresh.push((vec![file.clone()], group.env.clone()));
@@ -5783,6 +5797,19 @@ impl Interpreter {
         )
     }
 
+    // Use the stamp of the cached exports, not that of a newer save on disk.
+    fn track_route_import(&mut self, key: &str) {
+        if self.environment.borrow().is_route_scope() {
+            if let Some(stamp) = self
+                .lib_module_files
+                .get(key)
+                .or_else(|| self.imported_module_mtimes.get(key))
+            {
+                self.imported_files.insert(key.to_owned(), *stamp);
+            }
+        }
+    }
+
     /// Handle import statement
     fn handle_import(
         &mut self,
@@ -5798,6 +5825,7 @@ impl Interpreter {
         }
 
         // Check if it's already loaded
+        self.track_route_import(source);
         if let Some(module) = self.loaded_modules.get(source) {
             #[cfg(test)]
             {
@@ -5815,6 +5843,7 @@ impl Interpreter {
         };
         let file_path = Self::canonicalize_path(&file_path);
         let canonical_source = file_path.to_string_lossy().to_string();
+        self.track_route_import(&canonical_source);
         if let Some(module) = self.loaded_modules.get(&canonical_source) {
             #[cfg(test)]
             {
@@ -5914,7 +5943,10 @@ impl Interpreter {
         alias: Option<&str>,
         wildcard: bool,
     ) -> Result<Value> {
-        // Read and parse the file
+        // A save during evaluation must not stamp old exports with the new mtime.
+        let read_mtime = std::fs::metadata(&file_path)
+            .and_then(|m| m.modified())
+            .ok();
         let source_file =
             crate::source::SourceFile::read_resolved(file_path.clone()).map_err(|e| {
                 IntentError::runtime_error(format!(
@@ -5944,7 +5976,9 @@ impl Interpreter {
         // A module that starts the listener remains a reload dependency even
         // though its caller never reaches the export bindings.
         if eval_result.is_ok() || self.block_replay == BlockReplay::Complete {
-            if let Ok(mtime) = std::fs::metadata(&file_path).and_then(|m| m.modified()) {
+            if let Some(mtime) = read_mtime {
+                self.imported_module_mtimes
+                    .insert(source_key.clone(), mtime);
                 self.imported_files.insert(source_key.clone(), mtime);
             }
         }
@@ -6054,18 +6088,8 @@ impl Interpreter {
                     let module_name =
                         Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
 
-                    if !self.loaded_modules.contains_key(&source_key) {
-                        let Ok(exports) = self.load_module_exports(&canonical_path) else {
-                            continue;
-                        };
-                        self.loaded_modules.insert(source_key.clone(), exports);
-                    }
-                    self.lib_modules.insert(module_name, source_key.clone());
-                    // Track file mtime for hot-reload
-                    if let Ok(metadata) = std::fs::metadata(&canonical_path) {
-                        if let Ok(mtime) = metadata.modified() {
-                            self.lib_module_files.entry(source_key).or_insert(mtime);
-                        }
+                    if self.cache_library(&canonical_path, &source_key).is_ok() {
+                        self.lib_modules.insert(module_name, source_key);
                     }
                 }
             }
@@ -6202,6 +6226,24 @@ impl Interpreter {
         self.routes_dir_mtimes = Self::collect_dir_mtimes(&base_dir);
 
         Ok(Value::Int(routes.len() as i64))
+    }
+
+    /// Both libs() and routes() may reuse an earlier import. Only a real
+    /// evaluation may advance the cached generation's last-modified time.
+    fn cache_library(&mut self, path: &std::path::Path, key: &str) -> Result<()> {
+        if !self.loaded_modules.contains_key(key) {
+            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            let exports = self.load_module_exports(path)?;
+            self.loaded_modules.insert(key.to_owned(), exports);
+            if let Some(stamp) = stamp {
+                self.lib_module_files.insert(key.to_owned(), stamp);
+            }
+        } else if let Some(stamp) = self.imported_module_mtimes.get(key) {
+            self.lib_module_files
+                .entry(key.to_owned())
+                .or_insert(*stamp);
+        }
+        Ok(())
     }
 
     /// Load a module and return its exports
@@ -6437,31 +6479,60 @@ impl Interpreter {
             .and_then(|m| m.modified())
             .ok()
             .or(source.mtime);
-        let handlers = match self.process_route_file(std::path::Path::new(&file), &pattern, parent)
-        {
+        // Declarations used for exhaustiveness and invariants live outside
+        // the lexical scope. A rejected setup must not change live handlers.
+        let types = (
+            self.enums.clone(),
+            self.structs.clone(),
+            self.type_aliases.clone(),
+            self.struct_invariants.clone(),
+            self.trait_implementations.clone(),
+            self.trait_definitions.clone(),
+        );
+        let replacement = self
+            .process_route_file(std::path::Path::new(&file), &pattern, parent)
+            .and_then(|handlers| {
+                // Validate the whole file before updating the first method. A
+                // retry of a missing POST must not keep resetting a healthy GET.
+                let mut next = Vec::new();
+                for index in indices {
+                    let Some((route, _, source)) = self.server_state.routes.get(index) else {
+                        return Err(IntentError::runtime_error("Route removed during reload"));
+                    };
+                    if route.pattern != pattern || source.file_path.as_ref() != Some(&file) {
+                        return Err(IntentError::runtime_error("Route replaced during reload"));
+                    }
+                    let handler =
+                        handlers
+                            .iter()
+                            .find(|h| h.0 == route.method)
+                            .ok_or_else(|| {
+                                IntentError::runtime_error(format!(
+                                    "Handler '{}' not found in {file}",
+                                    route.method
+                                ))
+                            })?;
+                    next.push((index, handler.clone()));
+                }
+                Ok(next)
+            });
+        let handlers = match replacement {
             Ok(handlers) => handlers,
             Err(e) => {
+                (
+                    self.enums,
+                    self.structs,
+                    self.type_aliases,
+                    self.struct_invariants,
+                    self.trait_implementations,
+                    self.trait_definitions,
+                ) = types;
                 eprintln!("[hot-reload] Error reloading {file}: {e}");
+                cycles::collect(true);
                 return false;
             }
         };
-        let mut changed = false;
-        for index in indices {
-            let Some((route, _, source)) = self.server_state.routes.get(index) else {
-                continue;
-            };
-            if route.pattern != pattern || source.file_path.as_ref() != Some(&file) {
-                continue;
-            }
-            let Some((method, _, handler, _, imports, options)) =
-                handlers.iter().find(|h| h.0 == route.method)
-            else {
-                eprintln!(
-                    "[hot-reload] Handler '{}' not found in {file}",
-                    route.method
-                );
-                continue;
-            };
+        for (index, (method, _, handler, _, imports, options)) in handlers {
             let current = self
                 .server_state
                 .route_rates
@@ -6472,19 +6543,12 @@ impl Interpreter {
                     "[hot-reload] {method} {pattern}: rate limit change takes effect after restart"
                 );
             }
-            self.server_state.update_route_handler_at(
-                index,
-                handler.clone(),
-                imports.clone(),
-                read_mtime,
-            );
+            self.server_state
+                .update_route_handler_at(index, handler, imports, read_mtime);
             self.server_state.routes[index].0.body = options.body;
-            changed = true;
         }
-        if changed {
-            println!("[hot-reload] Reloaded: {file}");
-        }
-        changed
+        println!("[hot-reload] Reloaded: {file}");
+        true
     }
 
     /// Convert a file path to a URL pattern
@@ -7112,8 +7176,13 @@ impl Interpreter {
                 attributes: _,
                 type_params: _,
             } => {
-                // Register the enum type
-                self.enums.insert(name.clone(), variants.clone());
+                if self.environment.borrow().is_route_scope() {
+                    let mut env = self.environment.borrow_mut();
+                    let enums = env.route_enums.get_or_insert_with(Default::default);
+                    Rc::make_mut(enums).insert(name.clone(), variants.clone());
+                } else {
+                    self.enums.insert(name.clone(), variants.clone());
+                }
 
                 // Create constructors for each variant
                 for variant in variants {
@@ -10258,8 +10327,12 @@ impl Interpreter {
 
     /// Check exhaustiveness of match arms against an enum type
     fn check_exhaustiveness(&self, enum_name: &str, arms: &[MatchArm]) -> Result<()> {
-        // Get the enum variants
-        let variants = match self.enums.get(enum_name) {
+        let local = self.environment.borrow().enclosing_route_enums();
+        let variants = match local
+            .as_ref()
+            .and_then(|defs| defs.get(enum_name))
+            .or_else(|| self.enums.get(enum_name))
+        {
             Some(v) => v,
             None => return Ok(()), // Unknown enum, skip check
         };

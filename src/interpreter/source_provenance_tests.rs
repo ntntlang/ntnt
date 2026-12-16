@@ -469,6 +469,148 @@ fn library_change_keeps_setup_and_request_on_the_same_generation() {
     assert_eq!(call_page(&mut interp, "/a"), 24);
 }
 
+#[test]
+fn file_import_tracks_a_library_cached_by_a_different_route() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::create_dir(root.join("extras")).unwrap();
+    let helper = root.join("extras/util.tnt");
+    std::fs::write(&helper, "fn n() { 7 }").unwrap();
+    edit(
+        &root.join("routes/a.tnt"),
+        "libs(\"../extras\")\nfn get(req) { n() }",
+    );
+    edit(
+        &root.join("routes/b.tnt"),
+        "import { n } from \"../extras/util\"\nfn get(req) { n() }",
+    );
+    edit(&root.join("app.tnt"), "routes(\"routes\")");
+    assert!(interp.check_and_reload_main_source());
+    assert_eq!(call_page(&mut interp, "/b"), 7);
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&helper, "fn n() { 8 }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/b"), 8);
+}
+
+#[test]
+fn file_local_libs_track_directory_membership() {
+    let (dir, mut interp) = route_app();
+    let extras = dir.path().join("extras");
+    std::fs::create_dir_all(extras.join("sub")).unwrap();
+    let page = dir.path().join("routes/a.tnt");
+    edit(
+        &page,
+        "fn n() { 0 }\nlibs(\"../extras\")\nfn get(req) { n() }",
+    );
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 0);
+    let helper = extras.join("sub/util.tnt");
+    for n in [6, 7] {
+        std::fs::write(&helper, format!("fn n() {{ {n} }}")).unwrap();
+        interp.refresh_http_routes("GET", "/a", &routes);
+        assert_eq!(call_page(&mut interp, "/a"), n);
+        std::fs::remove_file(&helper).unwrap();
+        interp.refresh_http_routes("GET", "/a", &routes);
+        assert_eq!(call_page(&mut interp, "/a"), 0);
+    }
+}
+
+#[test]
+fn rejected_method_cannot_reset_other_methods_in_the_file() {
+    let (dir, mut interp) = route_app();
+    let page = dir.path().join("routes/a.tnt");
+    edit(&page, "fn get(req) { 1 }\nfn post(req) { 2 }");
+    edit(&dir.path().join("app.tnt"), "routes(\"routes\")");
+    assert!(interp.check_and_reload_main_source());
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let old = interp.server_state.find_route("GET", "/a").unwrap().0;
+    edit(&page, "fn get(req) { 3 }");
+    interp.refresh_http_routes("POST", "/a", &routes);
+    let current = interp.server_state.find_route("GET", "/a").unwrap().0;
+    assert!(Rc::ptr_eq(capture(&old), capture(&current)));
+    edit(&page, "fn get(req) { 3 }\nfn post(req) { 4 }");
+    interp.refresh_http_routes("POST", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+}
+
+#[test]
+fn rejected_setup_preserves_live_enum_metadata() {
+    let (dir, mut interp) = route_app();
+    let page = dir.path().join("routes/c.tnt");
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(
+        &page,
+        "enum Mode { Ready }\nfn get(req) { match Mode::Ready { Mode::Ready => 7 } }",
+    );
+    interp.refresh_http_routes("GET", "/c", &routes);
+    assert_eq!(call_page(&mut interp, "/c"), 7);
+    edit(
+        &page,
+        "enum Mode { Other }\nlet n = missing()\nfn get(req) { n }",
+    );
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 9 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 9);
+    assert_eq!(call_page(&mut interp, "/c"), 7);
+}
+
+#[test]
+fn cached_route_import_before_sibling_lib_registration_observes_edits() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("other/lib")).unwrap();
+    std::fs::create_dir_all(root.join("other/pages")).unwrap();
+    let data = root.join("other/lib/n.tnt");
+    std::fs::write(&data, "fn n() { 1 }").unwrap();
+    for name in ["a", "b"] {
+        edit(
+            &root.join(format!("routes/{name}.tnt")),
+            "import { n } from \"../other/lib/n\"\nfn get(req) { n() }",
+        );
+    }
+    edit(&root.join("app.tnt"), "routes(\"routes\")");
+    assert!(interp.check_and_reload_main_source());
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&data, "fn n() { 12 }");
+    // Registration must not acknowledge a save that happened after the import.
+    interp
+        .load_file_based_routes(root.join("other/pages").to_str().unwrap())
+        .unwrap();
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 12);
+    assert_eq!(call_page(&mut interp, "/b"), 12);
+}
+
+#[test]
+fn reloading_a_route_enum_does_not_overwrite_main_or_escaped_handlers() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    let page = root.join("routes/a.tnt");
+    edit(
+        &page,
+        "enum Status { Other }\nfn get(req) { match Status::Other { Status::Other => 5 } }",
+    );
+    edit(&root.join("app.tnt"), "routes(\"routes\")\nenum Status { Ready, Failed }\nget(\"/direct\", fn(req) { match Status::Ready { Status::Ready => 1, Status::Failed => 0 } })");
+    assert!(interp.check_and_reload_main_source());
+    assert_eq!(call_page(&mut interp, "/direct"), 1);
+    let old = interp.server_state.find_route("GET", "/a").unwrap().0;
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(
+        &page,
+        "enum Status { New }\nfn get(req) { match Status::New { Status::New => 6 } }",
+    );
+    edit(&root.join("lib/data.tnt"), "fn count() { 9 }");
+    interp.refresh_http_routes("GET", "/direct", &routes);
+    assert_eq!(call_page(&mut interp, "/direct"), 1);
+    assert_eq!(call_page(&mut interp, "/a"), 6);
+    assert!(matches!(
+        interp.call_function(old, vec![Value::Unit]).unwrap(),
+        Value::Int(5)
+    ));
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");
