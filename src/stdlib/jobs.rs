@@ -3181,8 +3181,24 @@ pub fn retry_job_by_id(job_id: &str) -> Result<RetryResult> {
         "pending_key".to_string(),
         Value::String(new_pending_key.clone()),
     );
-    // Preserve the accounting receipt (if any). A death during a partial
-    // seal may not have counted; status alone does not prove membership.
+    // Older workers wrote only the expiring done key. Preserve positive
+    // evidence with the retry; status alone does not prove a job counted.
+    if !matches!(job_data.get("_batch_counted"), Some(Value::Bool(true))) {
+        if let Some(Value::String(batch)) = job_data.get("batch_id") {
+            let done = format!("jobs:batch:{batch}:done:{job_id}");
+            match kv::conditional::read(&kv_handle, &done)?.map(|s| s.value()) {
+                Some(Value::Bool(true)) => {
+                    job_data.insert("_batch_counted".into(), Value::Bool(true));
+                }
+                None | Some(Value::Bool(false)) => (),
+                Some(_) => {
+                    return Err(IntentError::runtime_error(format!(
+                        "invalid batch receipt for job '{job_id}'"
+                    )))
+                }
+            }
+        }
+    }
     job_data.insert("retry_manually".to_string(), Value::Int(retry_manually));
     job_data.remove("error");
     job_data.remove("failed_at");
@@ -9929,6 +9945,52 @@ pub(crate) mod tests {
             ));
             assert!(matches!(
                 kv::kv_get(kv, "jobs:batch:gap:closed").unwrap(),
+                Value::Bool(true)
+            ));
+        });
+    }
+
+    #[test]
+    fn manual_retry_carries_a_legacy_done_receipt_through_expiry() {
+        with_temp_kv("legacy-receipt.db", |kv| {
+            kv::set_sqlite_test_time(kv, 100);
+            let mut meta = build_batch_meta("legacy", "test", "0", "sealed", 2, 1);
+            meta.insert("dead".into(), Value::Int(1));
+            kv::kv_set(kv, "jobs:batch:legacy", &Value::Map(meta), None).unwrap();
+            init_batch_counters(kv, "legacy", 1);
+            kv::kv_set(kv, "jobs:batch:legacy:counter:dead", &Value::Int(1), None).unwrap();
+            let mut job = batch_job_data("old", "legacy");
+            job.insert("status".into(), Value::String("dead".into()));
+            kv::kv_set(kv, "jobs:data:old", &Value::Map(job), None).unwrap();
+            kv::kv_set(
+                kv,
+                "jobs:batch:legacy:done:old",
+                &Value::Bool(true),
+                Some(1),
+            )
+            .unwrap();
+            assert!(matches!(
+                retry_job_by_id("old").unwrap(),
+                RetryResult::Requeued(_)
+            ));
+            kv::set_sqlite_test_time(kv, 101);
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:legacy:done:old").unwrap(),
+                Value::Unit
+            ));
+            cancel_job_by_id("old", false).unwrap();
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:legacy:counter:pending").unwrap(),
+                Value::Int(1)
+            ));
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:legacy:closed").unwrap(),
+                Value::Unit
+            ));
+            update_batch_on_terminal(kv, &batch_job_data("last", "legacy"), "last", "succeeded")
+                .unwrap();
+            assert!(matches!(
+                kv::kv_get(kv, "jobs:batch:legacy:closed").unwrap(),
                 Value::Bool(true)
             ));
         });
