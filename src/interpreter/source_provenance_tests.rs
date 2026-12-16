@@ -913,6 +913,70 @@ fn helper_builtins_do_not_borrow_an_unrelated_callers_variant_list() {
     assert_eq!(call_page(&mut interp, "/a"), 1);
 }
 
+#[test]
+fn rejected_or_nested_partial_setup_cannot_change_the_live_registry() {
+    let (dir, mut interp) = route_app();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let page = dir.path().join("routes/a.tnt");
+    edit(&page, "new_server()\nlet n = missing()\nfn get(req) { 0 }");
+    edit(&dir.path().join("lib/data.tnt"), "fn count() { 12 }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    assert_eq!(call_page(&mut interp, "/b"), 12);
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+    std::fs::create_dir(dir.path().join("other")).unwrap();
+    std::fs::write(dir.path().join("other/x.tnt"), "fn get(req) { 77 }").unwrap();
+    edit(&page, "routes(\"../other\")\nfn get(req) { 0 }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert!(interp.server_state.find_route("GET", "/x").is_none());
+}
+
+#[test]
+fn populated_mount_keeps_builtins_across_rescan_and_rejects_partial_roots() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::create_dir(root.join("late")).unwrap();
+    std::fs::write(root.join("late/len.tnt"), "fn size() { 2 }").unwrap();
+    interp
+        .load_libs_from_directory(root.join("late").to_str().unwrap())
+        .unwrap();
+    edit(&root.join("routes/a.tnt"), "fn get(req) { len([1]) }");
+    for stamp in interp.routes_dir_mtimes.values_mut() {
+        *stamp = std::time::UNIX_EPOCH;
+    }
+    assert!(interp.check_and_reload_routes_dir());
+    assert_eq!(call_page(&mut interp, "/a"), 1);
+    std::fs::create_dir(root.join("rejected")).unwrap();
+    edit(
+        &root.join("routes/a.tnt"),
+        "libs(\"../rejected\")\nfn get(req) { 3 }",
+    );
+    edit(&root.join("routes/c.tnt"), "fn bad(");
+    for stamp in interp.routes_dir_mtimes.values_mut() {
+        *stamp = std::time::UNIX_EPOCH;
+    }
+    assert!(!interp.check_and_reload_routes_dir());
+    assert!(interp.watched_local_libs.is_empty());
+}
+
+#[test]
+fn custom_option_passed_to_a_helper_still_requires_its_extra_variant() {
+    let (dir, mut interp) = route_app();
+    std::fs::write(
+        dir.path().join("classify.tnt"),
+        "fn classify(v) { match v { Some(x) => x, None => 0 } }",
+    )
+    .unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(&dir.path().join("routes/a.tnt"), "import { classify } from \"../classify\"\nenum Option { Some(Int), None, Other }\nfn get(req) { classify(Option::Some(1)) }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    let handler = interp.server_state.find_route("GET", "/a").unwrap().0;
+    assert!(interp
+        .call_function(handler, vec![Value::Unit])
+        .unwrap_err()
+        .to_string()
+        .contains("Other"));
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");
