@@ -547,7 +547,7 @@ Manage and inspect the job queue. All subcommands take the .tnt file that has th
 ntnt jobs status <FILE>
 ```
 
-Show job queue status with counts by status (pending, scheduled, active, completed, retrying, dead, cancelled), then due work: queued jobs that are due now, how long the oldest has waited since it became eligible (its scheduled or retry time, not its creation), and expired claims that recovery has not processed yet. Every time-dependent number uses one sample of the job store's clock (Redis/Valkey server time, or the local clock for SQLite). A count that could not be read completely is shown as `at least N` or `unknown`. Reads only: it never recovers, changes or prints job payloads.
+Show job queue status with counts by status (pending, scheduled, active, completed, retrying, dead, cancelled), then due work: queued jobs that are due now, how long the oldest has waited since it became eligible (its scheduled or retry time, not its creation), and expired claims that recovery has not processed yet. Every time-dependent number uses one sample of the job store's clock (Redis/Valkey server time, or the local clock for SQLite). A count that could not be read completely is shown as `at least N` or `unknown`. Reads only: it never recovers or changes a job, and never prints payloads.
 
 **Example:**
 ```bash

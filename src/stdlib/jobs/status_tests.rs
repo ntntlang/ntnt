@@ -359,16 +359,42 @@ fn unreadable_records_make_every_count_a_lower_bound() {
 }
 
 #[test]
-fn unavailable_lease_index_keeps_the_counts() {
-    let handle = store();
-    queued(&handle, "due", "pending", NOW, None);
-    let mut status = read(&handle, NOW, 8);
-    status.recovery = Err("job state storage operation failed (wrong_type)".into());
+fn unreadable_lease_index_keeps_the_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jobs.db");
+    let handle = kv::open_kv(path.to_str().unwrap()).unwrap();
+    queued(&handle, "due", "pending", NOW - 3 * SECOND, None);
+    // A due entry whose value is not text fails the whole lease read, as it
+    // fails recovery's own selection.
+    let member = format!("jobs:lease_due:{:020}:blob:token", 1);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "INSERT INTO _kv (key, value, type) VALUES (?1, x'00ff', 'string')",
+        [&member],
+    )
+    .unwrap();
+    let status = read(&handle, NOW, 8);
+    assert_eq!(
+        status,
+        JobStatusSnapshot {
+            counts: JobStatusCounts {
+                pending: 1,
+                total: 1,
+                ..JobStatusCounts::default()
+            },
+            sampled_at_ns: NOW,
+            due: DueWork {
+                due_now: 1,
+                oldest_wait_ns: Some(3 * SECOND),
+                unclassified: 0,
+            },
+            recovery: Err("Runtime error: job state storage operation failed".into()),
+        }
+    );
     assert_eq!(
         lines(&status)[2],
-        "Recovery:   unavailable (job state storage operation failed (wrong_type))"
+        "Recovery:   unavailable (Runtime error: job state storage operation failed)"
     );
-    assert_eq!(status.counts.pending, 1);
 }
 
 #[test]
