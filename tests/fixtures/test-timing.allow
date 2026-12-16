@@ -174,10 +174,6 @@ tests/system_io_completeness_tests.rs::atomic_write_publishes_complete_bytes_and
 tests/system_io_completeness_tests.rs::monotonic_clock_checked_process_local_arithmetic | sleep std :: time :: Duration :: from_millis (3)
 tests/system_io_completeness_tests.rs::normal_mode_tcp_example_exercises_coalesced_and_fragmented_binary_frames | set_read_timeout 5s
 tests/system_io_completeness_tests.rs::normal_mode_tcp_example_exercises_coalesced_and_fragmented_binary_frames | sleep std :: time :: Duration :: from_millis (20)
-tests/system_io_completeness_tests.rs::tcp_reader_fragmented_delimiter_and_whole_call_trickle_timeout | elapsed assertion start . elapsed () < std :: time :: Duration :: from_secs (2)
-tests/system_io_completeness_tests.rs::tcp_reader_fragmented_delimiter_and_whole_call_trickle_timeout | sleep std :: time :: Duration :: from_millis (10)
-tests/system_io_completeness_tests.rs::tcp_reader_fragmented_delimiter_and_whole_call_trickle_timeout | sleep std :: time :: Duration :: from_millis (10)
-tests/system_io_completeness_tests.rs::tcp_reader_fragmented_delimiter_and_whole_call_trickle_timeout | sleep std :: time :: Duration :: from_millis (10)
 tests/system_primitives_tests.rs::initial_modes_obey_inherited_umask_in_an_exec_child | deadline 5s
 tests/system_primitives_tests.rs::initial_modes_obey_inherited_umask_in_an_exec_child | sleep std :: time :: Duration :: from_millis (10)
 tests/task_retention_cli.rs::run_fixture | deadline 20s

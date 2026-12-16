@@ -101,7 +101,7 @@ pub fn shutdown() -> R<()> {
         .iter()
         .filter_map(Weak::upgrade)
         .collect::<Vec<_>>();
-    let end = Instant::now() + Duration::from_secs(60);
+    let end = now() + Duration::from_secs(60);
     for owner in snapshot {
         loop {
             match owner.lock() {
@@ -129,12 +129,20 @@ fn integer(value: Option<&Value>, default: i64, low: i64, high: i64) -> R<i64> {
         )),
     }
 }
+// Every TCP deadline reads this clock. Reader tests control it on the
+// calling thread while bytes still cross real sockets.
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+#[cfg(test)]
+use tests::now;
 fn deadline(value: Option<&Value>) -> R<Instant> {
-    Ok(Instant::now() + Duration::from_millis(integer(value, 5000, 1, 60000)? as u64))
+    Ok(now() + Duration::from_millis(integer(value, 5000, 1, 60000)? as u64))
 }
 fn retry(end: Instant) -> R<()> {
     let remaining = end
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now())
         .ok_or("timeout: TCP operation deadline")?;
     std::thread::sleep(remaining.min(Duration::from_millis(1)));
     Ok(())
@@ -303,7 +311,7 @@ pub fn write(args: &[Value]) -> R<Value> {
             Ok(0) => Some("io: zero-length write".into()),
             Ok(n) => {
                 written += n;
-                if written < bytes.len() && Instant::now() >= end {
+                if written < bytes.len() && now() >= end {
                     Some("timeout: write deadline".into())
                 } else {
                     None
@@ -540,13 +548,13 @@ fn read_frame(
     let mut did_io = false;
     loop {
         let error = |message: &str, len: usize| format!("{message}; buffered_bytes={len}");
-        if did_io && Instant::now() >= end {
+        if did_io && now() >= end {
             return Err(error("timeout: frame deadline", frame.len));
         }
         let complete = if let Some((delimiter, prefix)) = delimiter {
             let mut complete = None;
             while scanned < frame.len.min(max) {
-                if did_io && scanned % 1024 == 0 && Instant::now() >= end {
+                if did_io && scanned % 1024 == 0 && now() >= end {
                     return Err(error("timeout: frame deadline", frame.len));
                 }
                 let byte = frame.bytes[scanned];
@@ -578,7 +586,7 @@ fn read_frame(
         if frame.eof {
             return Err(error("eof: incomplete frame", frame.len));
         }
-        if Instant::now() >= end {
+        if now() >= end {
             return Err(error("timeout: frame deadline", frame.len));
         }
         did_io = true;
@@ -591,6 +599,8 @@ fn read_frame(
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
+                #[cfg(test)]
+                tests::reader_waits(frame.len);
                 retry(end).map_err(|e| error(&e, frame.len))?;
             }
             Err(e) => return Err(error(&io_error(e), frame.len)),
@@ -774,6 +784,187 @@ mod tests {
             assert!(worker.join().unwrap().starts_with("timeout:"));
         });
         close(&[stream]).unwrap();
+    }
+
+    // Reader tests move only this module's clock, on the reading thread.
+    // Every byte still crosses real loopback TCP. The real-time guard fails a
+    // stalled fixture instead of letting it spin on one virtual instant.
+    type OnReaderWait = Box<dyn FnMut(usize)>;
+    thread_local! {
+        static CLOCK: std::cell::Cell<Option<(Instant, Instant)>> =
+            const { std::cell::Cell::new(None) };
+        static ON_READER_WAIT: std::cell::Cell<Option<OnReaderWait>> =
+            const { std::cell::Cell::new(None) };
+    }
+    pub(super) fn now() -> Instant {
+        match CLOCK.get() {
+            Some((at, guard)) => {
+                assert!(Instant::now() < guard, "stalled TCP reader fixture");
+                at
+            }
+            None => Instant::now(),
+        }
+    }
+    pub(super) fn reader_waits(buffered: usize) {
+        if let Some(mut on_wait) = ON_READER_WAIT.take() {
+            on_wait(buffered);
+            ON_READER_WAIT.set(Some(on_wait));
+        }
+    }
+    fn frozen<T>(run: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        CLOCK.set(Some((start, start + HANG_GUARD)));
+        let result = run();
+        CLOCK.set(None);
+        result
+    }
+    /// Make one reader call from the current virtual instant. Each time the
+    /// reader waits after buffering every byte queued so far (`expected`),
+    /// move the clock to the next fragment's offset from that instant, then
+    /// queue the fragment.
+    fn gated(
+        peer: &TcpStream,
+        mut expected: usize,
+        fragments: &[(Duration, &'static [u8])],
+        call: impl FnOnce() -> R<Value>,
+    ) -> R<Value> {
+        let start = now();
+        let mut peer = peer.try_clone().unwrap();
+        let mut pending: std::collections::VecDeque<_> = fragments.iter().copied().collect();
+        let released = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = released.clone();
+        ON_READER_WAIT.set(Some(Box::new(move |held| {
+            assert!(
+                held <= expected,
+                "reader holds bytes that were never queued"
+            );
+            if held < expected {
+                return; // A queued fragment has not arrived yet.
+            }
+            let (at, bytes) = pending
+                .pop_front()
+                .expect("reader waited after consuming every fragment");
+            let (current, guard) = CLOCK.get().unwrap();
+            assert!(start + at >= current, "reader clock only moves forward");
+            CLOCK.set(Some((start + at, guard)));
+            peer.write_all(bytes).unwrap();
+            expected += bytes.len();
+            count.set(count.get() + 1);
+        })));
+        let result = call();
+        ON_READER_WAIT.take();
+        assert_eq!(released.get(), fragments.len(), "every fragment was queued");
+        result
+    }
+    fn held(reader: &Value) -> usize {
+        let state = reader_owner(reader).unwrap().lock().unwrap();
+        state.as_ref().unwrap().framing.as_ref().unwrap().len
+    }
+    fn frame(bytes: &[u8]) -> String {
+        Value::byte_array(bytes.to_vec()).to_string()
+    }
+    const BUDGET_MS: i64 = 100;
+    const BUDGET: Duration = Duration::from_millis(BUDGET_MS as u64);
+
+    #[test]
+    fn reader_split_delimiter_keeps_one_call_budget() {
+        let _serial = TEST_LOCK.lock().unwrap();
+        let until = |reader: &Value| {
+            read_until(&[
+                reader.clone(),
+                Value::String("\r\n".into()),
+                Value::Int(32),
+                Value::Int(BUDGET_MS),
+            ])
+        };
+        // The first fragment ends inside the delimiter and arrives halfway
+        // through the budget. That progress must not renew the budget: the
+        // same suffix completes the frame just before the call's original
+        // deadline and is left unread at it.
+        for (last, expires) in [(BUDGET, true), (BUDGET - Duration::from_nanos(1), false)] {
+            frozen(|| {
+                let (stream, peer) = pair();
+                let reader = reader(&[stream]).unwrap();
+                let first = gated(
+                    &peer,
+                    0,
+                    &[(BUDGET / 2, b"binary\0\xff\r"), (last, b"\nnext")],
+                    || until(&reader),
+                );
+                if expires {
+                    let e = first.unwrap_err();
+                    assert!(
+                        e.starts_with("timeout:") && e.contains("buffered_bytes=9"),
+                        "{e}"
+                    );
+                    // A new call has its own budget. It buffers the queued
+                    // suffix however TCP splits it, then expires at its own
+                    // deadline.
+                    let e = gated(&peer, 14, &[(BUDGET, b"")], || {
+                        read_exact(&[reader.clone(), Value::Int(15), Value::Int(BUDGET_MS)])
+                    })
+                    .unwrap_err();
+                    assert!(
+                        e.starts_with("timeout:") && e.contains("buffered_bytes=14"),
+                        "{e}"
+                    );
+                    // The frame now comes from the buffer and leaves its
+                    // overread for the next one.
+                    let buffered = gated(&peer, 14, &[], || until(&reader)).unwrap();
+                    assert_eq!(buffered.to_string(), frame(b"binary\0\xff\r\n"));
+                    assert_eq!(held(&reader), 4);
+                } else {
+                    assert_eq!(first.unwrap().to_string(), frame(b"binary\0\xff\r\n"));
+                }
+                // Whatever part of `next` arrived with the delimiter, the next
+                // frame holds it exactly once.
+                let next = gated(&peer, 4, &[(Duration::ZERO, b"\r\n")], || until(&reader));
+                assert_eq!(next.unwrap().to_string(), frame(b"next\r\n"));
+                peer.shutdown(Shutdown::Write).unwrap();
+                let e = read_exact(&[reader.clone(), Value::Int(1)]).unwrap_err();
+                assert!(
+                    e.starts_with("eof:") && e.contains("buffered_bytes=0"),
+                    "{e}"
+                );
+                close(&[reader]).unwrap();
+            });
+        }
+    }
+    #[test]
+    fn reader_trickle_cannot_renew_the_call_budget() {
+        let _serial = TEST_LOCK.lock().unwrap();
+        let exact =
+            |reader: &Value| read_exact(&[reader.clone(), Value::Int(3), Value::Int(BUDGET_MS)]);
+        // Each byte arrives well within a budget measured from the previous
+        // one. Only the call's start decides whether the last is in time.
+        for (last, expires) in [(BUDGET, true), (BUDGET - Duration::from_nanos(1), false)] {
+            frozen(|| {
+                let (stream, peer) = pair();
+                let reader = reader(&[stream]).unwrap();
+                let trickle = gated(
+                    &peer,
+                    0,
+                    &[
+                        (BUDGET / 2, b"x"),
+                        (BUDGET - Duration::from_millis(1), b"y"),
+                        (last, b"z"),
+                    ],
+                    || exact(&reader),
+                );
+                if expires {
+                    let e = trickle.unwrap_err();
+                    assert!(
+                        e.starts_with("timeout:") && e.contains("buffered_bytes=2"),
+                        "{e}"
+                    );
+                    let retried = gated(&peer, 3, &[], || exact(&reader)).unwrap();
+                    assert_eq!(retried.to_string(), frame(b"xyz"));
+                } else {
+                    assert_eq!(trickle.unwrap().to_string(), frame(b"xyz"));
+                }
+                close(&[reader]).unwrap();
+            });
+        }
     }
     #[test]
     fn buffer_budget_and_owner_busy_are_bounded() {
