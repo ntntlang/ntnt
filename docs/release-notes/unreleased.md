@@ -1,5 +1,5 @@
 # Unreleased
 
-No changes are recorded since 0.6.10.
+## Live job worker statistics
 
-See [NTNT v0.6.10](v0.6.10.md) for the release announcement and upgrade guidance.
+On Unix, `ntnt workers status --json` reports each worker process separately. Check how many workers are running or active in each band, successful and failed executions, average duration and Redis transaction conflicts. With 0.6.11 workers the command reads process counters without querying the queue store. Older workers can still read the store and report no PID or sample time. The default table is unchanged.

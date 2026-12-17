@@ -3979,6 +3979,24 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
         .map(|keys| keys.len() as i64)
         .unwrap_or(0);
 
+    let mut result = worker_process_stats();
+    if let Ok(kv) = JOB_RUNTIME.get_or_init_kv() {
+        refresh_paused_cache(&kv, true);
+    }
+    let paused_queue_names: Vec<Value> =
+        read_paused_cache().into_iter().map(Value::String).collect();
+
+    result.insert("pending".to_string(), Value::Int(pending_count));
+    result.insert(
+        "paused_queues".to_string(),
+        Value::array(paused_queue_names),
+    );
+    Ok(Value::Map(result))
+}
+
+/// Read only local worker counters, without listing pending keys or
+/// refreshing paused queues from a potentially unavailable store.
+pub(crate) fn worker_process_stats() -> HashMap<String, Value> {
     // Snapshot related metadata under the same locks used for publication.
     // Release pool locks before taking band_stats to avoid a stats/IDs inversion.
     let (active_bands, task_ids) = {
@@ -4057,24 +4075,13 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
         band_entries.push(Value::Map(entry));
     }
 
-    if let Ok(kv) = JOB_RUNTIME.get_or_init_kv() {
-        refresh_paused_cache(&kv, true);
-    }
-    let paused_queue_names: Vec<Value> =
-        read_paused_cache().into_iter().map(Value::String).collect();
-
     let mut result = HashMap::new();
     result.insert("bands".to_string(), Value::array(band_entries));
-    result.insert("pending".to_string(), Value::Int(pending_count));
     result.insert(
         "redis_transaction_conflicts".to_string(),
         Value::Int(kv::conditional::redis_transaction_conflicts().min(i64::MAX as u64) as i64),
     );
-    result.insert(
-        "paused_queues".to_string(),
-        Value::array(paused_queue_names),
-    );
-    Ok(Value::Map(result))
+    result
 }
 
 /// Scale the number of worker threads for a named band up or down.

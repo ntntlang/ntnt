@@ -2,7 +2,7 @@
 
 On Unix, `ntnt worker`, `work_async()` and `work_jobs()` start a private control
 socket before starting job workers. Setup failure is an error to the caller.
-The newline JSON commands and their responses are unchanged.
+The protocol uses one newline-delimited JSON request and response per connection.
 
 ```bash
 ntnt worker app.tnt --worker-group emails
@@ -48,6 +48,37 @@ endpoint.
 An explicit `--control-socket` path (or `NTNT_CONTROL_SOCKET`) still selects
 exactly one endpoint with one owner. A second process using the same explicit
 path fails at startup, as before.
+
+## Machine-readable worker status
+
+```bash
+ntnt workers status --json --dir /srv/my-app --worker-group emails
+```
+
+On success, stdout contains one object with `schema_version: 1` and a
+`processes` array in socket discovery order. An explicit socket still produces
+an array with one entry. A process reports:
+
+- `pid` in its own PID namespace and `sampled_at_unix_ms` from its clock. The
+  time is null if unavailable. Processes answer sequentially, not at one shared
+  instant. PIDs and array positions are not durable identifiers.
+- `bands`, each with `name`, running `workers`, `active` executions, `completed`
+  and `failed` execution counts and `avg_duration_ms` for successful executions
+  (whole milliseconds; zero if none completed). These are live counters sampled
+  independently, not a transaction or proof of durable job outcomes.
+- `redis_transaction_conflicts`, a process counter, not a count per band.
+
+The CLI requests `{"cmd":"status","workers_only":true}`. Workers supporting
+this option read local counters without listing pending jobs or refreshing the
+pause cache. Older workers may still consult the store; fields they don't supply
+(`pid`, sample time or conflict count) are null. JSON omits the shared pending
+count and paused queues even for older workers. A failed pending lookup could
+otherwise look like an empty queue. Use `ntnt jobs status` for queue state.
+
+A failed live endpoint or an invalid response fails the command without a
+partial report. JSON mode omits socket paths and worker error text; use the
+ordinary table command for endpoint diagnostics. The default table and the
+plain `{"cmd":"status"}` request retain their existing behavior.
 
 ## Project identity and discovery
 

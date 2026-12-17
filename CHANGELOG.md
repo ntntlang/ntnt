@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.10.
+- Read live worker counts and execution statistics per process with `ntnt workers status --json` on Unix, without adding shared queue counts across workers.
 
 ## 0.6.10
 

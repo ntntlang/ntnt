@@ -573,9 +573,10 @@ description = "Manage live workers over their owner-locked Unix control socket. 
 options = [
     { name = "--dir", short = "", type = "DIR", description = "Project/source directory for discovery (default: CWD)" },
     { name = "--control-socket", short = "", type = "PATH", description = "Explicit endpoint; overrides NTNT_CONTROL_SOCKET. Relative to canonical project identity" },
-    { name = "--worker-group", short = "", type = "NAME", description = "Stable group; overrides NTNT_WORKER_GROUP (default: default)" }
+    { name = "--worker-group", short = "", type = "NAME", description = "Stable group; overrides NTNT_WORKER_GROUP (default: default)" },
+    { name = "--json", short = "", type = "flag", description = "Status only: one JSON object with per-process worker statistics, without shared queue data" }
 ]
-examples = ["ntnt workers status --dir /srv/app --worker-group emails", "ntnt workers scale normal 4 --dir /srv/app --worker-group emails"]
+examples = ["ntnt workers status --dir /srv/app --worker-group emails", "ntnt workers status --json", "ntnt workers scale normal 4 --dir /srv/app --worker-group emails"]
 
 # --- Jobs ---
 [cli.jobs]
