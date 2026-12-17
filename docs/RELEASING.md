@@ -55,6 +55,14 @@ with fresh data on both the previous published binary and the candidate. Record
 intentional differences in the upgrade guidance. Do not replace a running
 service as part of the release check.
 
+For route memory changes, measure startup and reloads separately. Run the same
+route files and libraries with both binaries, holding the worker count fixed.
+Check each response before sampling memory. On Linux, report `Anonymous` from
+`/proc/<pid>/smaps_rollup` separately from total RSS. For development reloads,
+verify that each edit actually triggered a full setup, not just a page refresh.
+Record the initial reading and the edit count with the final reading. Stop a
+growing baseline before it exhausts the test container's memory limit.
+
 When queue ordering or lease accounting changes, check the upgrade against
 an existing queue too. In an isolated app, use the previous published binary
 to enqueue a high-priority job scheduled well in the future and a lower-priority
