@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Share plain data exported by implicit route libraries within each worker instead of copying it into every route file (#583).
+- Collect unreachable scopes after a full development reload, including when the replacement setup fails (#583).
 
 ## 0.6.9
 

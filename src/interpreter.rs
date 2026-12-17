@@ -3255,6 +3255,8 @@ impl Interpreter {
 
         let result = match self.replay_http_setup(&parsed_source) {
             Ok(_) => {
+                // The rollback snapshot must not root the old setup during collection.
+                drop(previous_ws_endpoints);
                 self.main_source_reload_incomplete = false;
                 // A save during replay must remain visible to the next request.
                 self.main_source_mtime = Some(current_mtime);
@@ -3274,6 +3276,9 @@ impl Interpreter {
         };
 
         self.execution_mode = ExecutionMode::Normal;
+        // A full rebuild displaced a generation even if replay failed. Collect
+        // after rollback, leaving partial edits on the ordinary cycle budget.
+        cycles::collect(true);
         result
     }
 

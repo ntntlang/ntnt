@@ -91,6 +91,8 @@ fn implicit_route_data_is_not_copied_into_each_page() {
         "fn get(req) { data.ITEMS = [9]; data.count() + len(data.ITEMS) }",
     );
     let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    // A fixture reload must not invalidate WebSockets in other tests.
+    i.set_test_mode(0, 0, Default::default());
     i.refresh_http_routes("GET", "/a", &routes);
     let changed = route(&i, "/a");
     check(&changed);
@@ -188,6 +190,108 @@ server 0 { GET /health -> factory() }
         worker.listen_source.unwrap().unwrap()
     };
     assert_ne!(generation("v1"), generation("v2"));
+}
+
+#[test]
+fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.tnt");
+    let lib = dir.path().join("lib/data.tnt");
+    let pages = dir.path().join("routes");
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    std::fs::create_dir(&pages).unwrap();
+    std::fs::write(&lib, "fn value() { 1 }").unwrap();
+    for page in ["first.tnt", "second.tnt"] {
+        std::fs::write(pages.join(page), "fn get(req) { data.value() }").unwrap();
+    }
+    std::fs::write(
+        &main,
+        "import { value } from \"./lib/data.tnt\"\nroutes(\"routes\")",
+    )
+    .unwrap();
+    let mut i = Interpreter::new();
+    i.set_main_source_file(main.to_str().unwrap());
+    execute(&mut i, &main);
+    i.server_state.hot_reload = true;
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let handler = |i: &Interpreter, path| i.server_state.find_route("GET", path).unwrap().0;
+    let capture = |f: &Value| {
+        let Value::Function { closure, .. } = f else {
+            panic!("expected function")
+        };
+        Rc::downgrade(closure)
+    };
+    i.set_test_mode(0, 0, Default::default());
+    let scans = cycles::stats().2;
+    i.refresh_http_routes("GET", "/first", &routes);
+    edit(&pages.join("second.tnt"), "fn get(req) { 9 }");
+    i.refresh_http_routes("GET", "/second", &routes);
+    assert_eq!(
+        cycles::stats().2,
+        scans,
+        "unchanged and partial requests must not force a sweep"
+    );
+    let escaped = handler(&i, "/first");
+    let first = capture(&escaped);
+    let second = capture(&handler(&i, "/second"));
+    let library = capture(&i.lib_modules["data"].exports["value"]);
+
+    edit(&lib, "fn value() { 2 }");
+    i.refresh_http_routes("GET", "/first", &routes);
+    assert!(second.upgrade().is_none());
+    let current = handler(&i, "/first");
+    assert!(matches!(
+        i.call_function(current, vec![Value::Unit]).unwrap(),
+        Value::Int(2)
+    ));
+    assert!(matches!(
+        i.call_function(escaped, vec![Value::Unit]).unwrap(),
+        Value::Int(1)
+    ));
+
+    edit(&lib, "fn value() { 3 }");
+    i.refresh_http_routes("GET", "/first", &routes);
+    assert!(first.upgrade().is_none() && library.upgrade().is_none());
+}
+
+#[test]
+fn full_reload_retains_rollback_callbacks_only_until_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.tnt");
+    std::fs::write(&main, "fn callback(conn, msg, state) { state }").unwrap();
+    let mut i = Interpreter::new();
+    i.set_main_source_file(main.to_str().unwrap());
+    execute(&mut i, &main);
+    i.server_state.hot_reload = true;
+    let original = Rc::downgrade(&i.environment);
+    // Exercise the worker's rollback snapshot without a global endpoint registration.
+    i.ws_endpoints.insert(
+        "echo".into(),
+        WsEndpointFns {
+            on_message: i.environment.borrow().get("callback").unwrap(),
+            on_open: None,
+            on_close: None,
+        },
+    );
+    let scans = cycles::stats().2;
+    edit(&main, "fn broken(");
+    assert!(!i.check_and_reload_main_source());
+    assert_eq!(
+        cycles::stats().2,
+        scans,
+        "parse rejection discarded nothing"
+    );
+    edit(&main, "fn failed() { 2 }\nunwrap(Err(\"incomplete\"))");
+    assert!(!i.check_and_reload_main_source());
+    let failed = Rc::downgrade(&i.environment);
+    assert!(!i.check_and_reload_main_source());
+    assert!(i.main_source_reload_incomplete && failed.upgrade().is_none());
+    assert!(original.upgrade().is_some() && i.ws_endpoints.contains_key("echo"));
+    let last_attempt = Rc::downgrade(&i.environment);
+    edit(&main, "let repaired = 1");
+    assert!(i.check_and_reload_main_source());
+    assert!(!i.main_source_reload_incomplete && i.ws_endpoints.is_empty());
+    assert!(original.upgrade().is_none() && last_attempt.upgrade().is_none());
 }
 
 #[test]
