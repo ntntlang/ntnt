@@ -20,6 +20,144 @@ fn edit(path: &Path, source: &str) {
         .unwrap();
 }
 
+#[test]
+fn implicit_route_data_is_not_copied_into_each_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::create_dir(root.join("routes")).unwrap();
+    std::fs::write(
+        root.join("lib/data.tnt"),
+        r#"
+        let ITEMS = [map { "id": 1 }, map { "id": 2 }]
+        let INDEX = map { "first": [1, 2] }
+        fn count() { len(ITEMS) }
+        let callbacks = [map { "call": count }]
+    "#,
+    )
+    .unwrap();
+    let page = "fn get(req) { data.count() + len(data.ITEMS) }";
+    for file in ["a", "b"] {
+        std::fs::write(root.join(format!("routes/{file}.tnt")), page).unwrap();
+    }
+    let main = root.join("app.tnt");
+    std::fs::write(&main, "routes(\"routes\")").unwrap();
+    let mut i = Interpreter::new();
+    i.set_main_source_file(main.to_str().unwrap());
+    execute(&mut i, &main);
+    i.server_state.hot_reload = true;
+    let route = |i: &Interpreter, name: &str| {
+        let Value::Function { closure, .. } = i.server_state.find_route("GET", name).unwrap().0
+        else {
+            panic!()
+        };
+        Rc::clone(&closure)
+    };
+    let check = |env: &Rc<RefCell<Environment>>| {
+        for v in [
+            env.borrow().get("data").unwrap(),
+            Environment::resolve_owned(env, "data").unwrap().1,
+            env.borrow().all_bindings().remove("data").unwrap(),
+        ] {
+            let Value::Struct { fields, .. } = v else {
+                panic!()
+            };
+            assert!(matches!(&fields["ITEMS"], Value::Array(a) if a.len()==2));
+            assert!(matches!(&fields["INDEX"], Value::Map(m) if m.contains_key("first")));
+        }
+        let scope = env.borrow();
+        let Value::Struct { fields, .. } = &scope.values["data"] else {
+            panic!()
+        };
+        assert!(
+            fields.contains_key("count") && fields.contains_key("callbacks"),
+            "keep every capture visible to the cycle collector"
+        );
+        assert!(
+            !fields.contains_key("ITEMS") && !fields.contains_key("INDEX"),
+            "page retained private data"
+        );
+    };
+    let a = route(&i, "/a");
+    let b = route(&i, "/b");
+    check(&a);
+    check(&b);
+    let backing = |env: &Rc<RefCell<Environment>>| {
+        Rc::clone(&env.borrow().route_data.as_ref().unwrap()["data"])
+    };
+    assert!(Rc::ptr_eq(&backing(&a), &backing(&b)));
+    edit(
+        &root.join("routes/a.tnt"),
+        "fn get(req) { data.ITEMS = [9]; data.count() + len(data.ITEMS) }",
+    );
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    i.refresh_http_routes("GET", "/a", &routes);
+    let changed = route(&i, "/a");
+    check(&changed);
+    assert!(Rc::ptr_eq(&backing(&changed), &backing(&b)));
+    for (path, n) in [("/a", 3), ("/b", 4)] {
+        let f = i.server_state.find_route("GET", path).unwrap().0;
+        assert!(matches!(i.call_function(f,vec![Value::Unit]).unwrap(), Value::Int(x) if x==n));
+    }
+    check(&b);
+    assert!(!changed
+        .borrow()
+        .route_data
+        .as_ref()
+        .unwrap()
+        .contains_key("data"));
+    // A new library revision must not update the backing of a still-live reader.
+    edit(
+        &root.join("lib/data.tnt"),
+        "let ITEMS = [1,2,3]\nfn count() { len(ITEMS) }",
+    );
+    i.refresh_http_routes("GET", "/b", &routes);
+    let new_page = route(&i, "/b");
+    assert!(!Rc::ptr_eq(&backing(&b), &backing(&new_page)));
+    check(&b);
+    let f = i.server_state.find_route("GET", "/b").unwrap().0;
+    assert!(matches!(
+        i.call_function(f, vec![Value::Unit]).unwrap(),
+        Value::Int(6)
+    ));
+}
+
+#[test]
+fn route_data_stays_with_the_resolved_module_and_detaches_on_rebinding() {
+    let mut i = Interpreter::new();
+    let d = tempfile::tempdir().unwrap();
+    for (name, n) in [("first", 1), ("second", 2)] {
+        let root = d.path().join(name);
+        let pages = root.join("routes");
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::create_dir(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/data.tnt"), format!("let n = {n}")).unwrap();
+        std::fs::write(pages.join(format!("{name}.tnt")), "fn get(req) { data.n }").unwrap();
+        i.load_file_based_routes(pages.to_str().unwrap()).unwrap();
+    }
+    for (name, expected) in [("/first", 1), ("/second", 2)] {
+        let f = i.server_state.find_route("GET", name).unwrap().0;
+        assert!(
+            matches!(i.call_function(f.clone(), vec![Value::Unit]).unwrap(), Value::Int(n) if n==expected)
+        );
+        let Value::Function { closure, .. } = f else {
+            panic!()
+        };
+        let mut env = closure.borrow_mut();
+        let local = Value::Struct {
+            name: "local".into(),
+            fields: HashMap::new(),
+        };
+        if expected == 1 {
+            env.define_mutable("data".into(), local);
+        } else {
+            env.undefine("data");
+            env.define("data".into(), local);
+        }
+        assert!(matches!(env.get("data"),Some(Value::Struct{fields,..}) if fields.is_empty()));
+    }
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");

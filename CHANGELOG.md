@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.9.
+- Share plain data exported by implicit route libraries within each worker instead of copying it into every route file (#583).
 
 ## 0.6.9
 
