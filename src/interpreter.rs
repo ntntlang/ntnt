@@ -324,34 +324,42 @@ impl Value {
         }
     }
 
-    fn transfer_enum_arguments(&self, caller: &Environment, frame: &mut Environment) {
+    fn transfer_enum_arguments(
+        &self,
+        caller: &Environment,
+        binding: Option<&str>,
+        frame: &mut Environment,
+        param: &str,
+    ) {
         match self {
             Value::EnumValue {
                 enum_name,
                 variant,
                 values,
             } => {
-                if let Some(defs) = caller.enum_source(enum_name, variant) {
+                if let Some(variants) = caller.enum_variants(binding, enum_name, variant) {
                     frame
                         .local_types()
-                        .enums
+                        .arguments
+                        .entry(param.to_owned())
+                        .or_default()
                         .entry(enum_name.clone())
-                        .or_insert_with(|| defs.enums[enum_name].clone());
+                        .or_insert(variants);
                 }
                 for v in values {
-                    v.transfer_enum_arguments(caller, frame);
+                    v.transfer_enum_arguments(caller, binding, frame, param);
                 }
             }
             Value::Array(values) => {
                 if let Some(items) = values.dense_values() {
                     for v in items {
-                        v.transfer_enum_arguments(caller, frame);
+                        v.transfer_enum_arguments(caller, binding, frame, param);
                     }
                 }
             }
             Value::Map(fields) | Value::Struct { fields, .. } => {
                 for v in fields.values() {
-                    v.transfer_enum_arguments(caller, frame);
+                    v.transfer_enum_arguments(caller, binding, frame, param);
                 }
             }
             _ => {}
@@ -493,7 +501,9 @@ impl fmt::Display for Value {
 /// with the scope that defined it, not just the worker's latest definitions.
 #[derive(Debug, Clone, Default)]
 struct ModuleTypes {
-    enums: HashMap<String, Vec<EnumVariant>>,
+    enums: HashMap<String, Rc<[EnumVariant]>>,
+    // A parameter's enum is not a declaration in the receiving module.
+    arguments: HashMap<String, HashMap<String, Rc<[EnumVariant]>>>,
     invariants: HashMap<String, Vec<Expression>>,
 }
 
@@ -755,7 +765,7 @@ impl Environment {
     fn has_scoped_enums(&self) -> bool {
         self.module_types
             .as_ref()
-            .is_some_and(|defs| !defs.enums.is_empty())
+            .is_some_and(|defs| !defs.enums.is_empty() || !defs.arguments.is_empty())
             || (self.origin.is_none()
                 && self
                     .parent
@@ -763,19 +773,34 @@ impl Environment {
                     .is_some_and(|p| p.borrow().has_scoped_enums()))
     }
 
-    // Argument declarations belong to the captured frame. Leave the lexical
-    // parent live so closures can see later declarations in their own module.
-    fn enum_source(&self, name: &str, variant: &str) -> Option<Rc<ModuleTypes>> {
-        if let Some(defs) = &self.module_types {
-            if defs
-                .enums
-                .get(name)
-                .is_some_and(|items| items.iter().any(|v| v.name == variant))
+    // Prefer the parameter only for a match on that binding (including
+    // indexing a captured parameter). A value constructed by the callee uses
+    // its own lexical declaration, even when both types have the same name.
+    fn enum_variants(
+        &self,
+        binding: Option<&str>,
+        name: &str,
+        variant: &str,
+    ) -> Option<Rc<[EnumVariant]>> {
+        let compatible = |items: &&Rc<[EnumVariant]>| items.iter().any(|v| v.name == variant);
+        let types = self.module_types.as_ref();
+        if let Some(key) = binding {
+            if let Some(found) = types
+                .and_then(|t| t.arguments.get(key))
+                .and_then(|args| args.get(name))
+                .filter(compatible)
             {
-                return Some(defs.clone());
+                return Some(found.clone());
             }
         }
-        self.parent.as_ref()?.borrow().enum_source(name, variant)
+        if let Some(found) = types.and_then(|t| t.enums.get(name)).filter(compatible) {
+            return Some(found.clone());
+        }
+        let outer = binding.filter(|key| !self.values.contains_key(*key));
+        self.parent
+            .as_ref()?
+            .borrow()
+            .enum_variants(outer, name, variant)
     }
 
     fn local_types(&mut self) -> &mut ModuleTypes {
@@ -2079,15 +2104,10 @@ impl Interpreter {
     }
 
     fn has_runtime_capability(&self, cap: RuntimeCapability) -> bool {
-        if self.reloading_handlers
-            && matches!(
-                cap,
-                RuntimeCapability::HttpServer
-                    | RuntimeCapability::HttpConfig
-                    | RuntimeCapability::JobConfig
-            )
-        {
-            return false;
+        if self.reloading_handlers {
+            // Replay can load helpers, not start new workers or enqueue again.
+            // The jobs() directory reader handles its declaration-only pass separately.
+            return cap == RuntimeCapability::ServerAction && self.execution_mode.has(cap);
         }
         self.execution_mode.has(cap)
             || (self.execution_mode == ExecutionMode::Worker
@@ -2975,12 +2995,24 @@ impl Interpreter {
         roots: &[std::path::PathBuf],
         new_files: &[String],
     ) {
-        for root in roots.iter().rev() {
+        for (index, root) in roots.iter().enumerate() {
             for file in new_files {
                 let path = std::path::Path::new(file);
-                if path.starts_with(root) {
-                    let name = Self::lib_module_name_from_root(path, root);
-                    modules.entry(name).or_insert_with(|| file.clone());
+                if !path.starts_with(root) {
+                    continue;
+                }
+                let name = Self::lib_module_name_from_root(path, root);
+                // A later root wins at discovery. Do not let a newly added
+                // file in an earlier root steal a temporarily missing alias.
+                let shadowed = modules.get(&name).is_some_and(|owner| {
+                    let owner = std::path::Path::new(owner);
+                    roots[index + 1..].iter().any(|later| {
+                        owner.starts_with(later)
+                            && Self::lib_module_name_from_root(owner, later) == name
+                    })
+                });
+                if !shadowed {
+                    modules.insert(name, file.clone());
                 }
             }
         }
@@ -3597,8 +3629,7 @@ impl Interpreter {
             }
         }
 
-        // Keep a deleted alias's owner in its registration, but leave it
-        // unbound until that exact file comes back. Never switch roots.
+        // Preserve deleted owners so reappearing files follow mount precedence.
         let mut refresh = Vec::new();
         for group in &mut self.route_globals {
             Self::register_new_libs(&mut group.modules, &group.roots, &new_files);
@@ -6365,7 +6396,12 @@ impl Interpreter {
 
         // Select the parent once, before a file's own libs() can affect discovery.
         let modules = self.lib_modules.clone();
-        let roots = self.libs_directories.clone();
+        let mut roots = self.libs_directories.clone();
+        let sibling = Self::canonicalize_path(&lib_dir);
+        if let Some(index) = roots.iter().position(|r| r == &sibling) {
+            roots.remove(index);
+            roots.push(sibling);
+        }
         let parent = self
             .route_globals
             .iter()
@@ -7452,7 +7488,7 @@ impl Interpreter {
                     if env.origin.is_some() {
                         env.local_types()
                             .enums
-                            .insert(name.clone(), variants.clone());
+                            .insert(name.clone(), Rc::from(variants.as_slice()));
                     }
                     if !env.is_route_scope() {
                         self.enums.insert(name.clone(), variants.clone());
@@ -8500,7 +8536,7 @@ impl Interpreter {
                     .collect();
                 let args = args?;
 
-                self.call_function(callee, args)
+                self.call_with_sources(callee, args, arguments)
             }
 
             Expression::Array(elements) => {
@@ -9084,7 +9120,7 @@ impl Interpreter {
                         {
                             self.fast_path_hits.lib_method += 1;
                         }
-                        return self.call_function(callee, args);
+                        return self.call_with_sources(callee, args, arguments);
                     }
                 }
                 let obj = self.eval_expression(object)?;
@@ -9106,7 +9142,7 @@ impl Interpreter {
                     if name.starts_with("module:") || name.starts_with("lib:") {
                         // This is a module - look up method in its fields
                         if let Some(func) = fields.get(method) {
-                            return self.call_function(func.clone(), args);
+                            return self.call_with_sources(func.clone(), args, arguments);
                         } else {
                             let module_name = name
                                 .strip_prefix("module:")
@@ -9194,7 +9230,7 @@ impl Interpreter {
                     enum_name, variant, ..
                 } = &value
                 {
-                    self.check_exhaustiveness(enum_name, variant, arms)?;
+                    self.check_exhaustiveness(scrutinee, enum_name, variant, arms)?;
                 }
 
                 for arm in arms {
@@ -10622,19 +10658,33 @@ impl Interpreter {
         }
     }
 
+    fn binding_root(mut expr: &Expression) -> Option<&str> {
+        while let Expression::Index { object, .. } | Expression::FieldAccess { object, .. } = expr {
+            expr = object;
+        }
+        if let Expression::Identifier(name) = expr {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
     /// Check exhaustiveness of match arms against an enum type
     fn check_exhaustiveness(
         &self,
+        scrutinee: &Expression,
         enum_name: &str,
         variant: &str,
         arms: &[MatchArm],
     ) -> Result<()> {
-        // A declaration without this variant cannot describe the matched value.
-        let local = self.environment.borrow().enum_source(enum_name, variant);
+        let binding = Self::binding_root(scrutinee);
+        let local = self
+            .environment
+            .borrow()
+            .enum_variants(binding, enum_name, variant);
         let variants = local
-            .as_ref()
-            .and_then(|defs| defs.enums.get(enum_name))
-            .or_else(|| self.enums.get(enum_name));
+            .as_deref()
+            .or_else(|| self.enums.get(enum_name).map(Vec::as_slice));
         let Some(variants) = variants else {
             return Ok(());
         };
@@ -10749,6 +10799,15 @@ impl Interpreter {
     }
 
     fn call_function(&mut self, callee: Value, args: Vec<Value>) -> Result<Value> {
+        self.call_with_sources(callee, args, &[])
+    }
+
+    fn call_with_sources(
+        &mut self,
+        callee: Value,
+        args: Vec<Value>,
+        sources: &[Expression],
+    ) -> Result<Value> {
         match callee {
             Value::Function {
                 name,
@@ -10785,7 +10844,7 @@ impl Interpreter {
                         self.current_file = Some(source.clone());
                     }
                     let result = self
-                        .call_user_function(name, params, body, closure, contract, args)
+                        .call_user_function(name, params, body, closure, contract, (args, sources))
                         .map_err(|e| {
                             let line = e.line().unwrap_or(self.current_line);
                             IntentError::runtime_error(format!(
@@ -10799,7 +10858,7 @@ impl Interpreter {
                     self.current_line = previous_line;
                     result
                 } else {
-                    self.call_user_function(name, params, body, closure, contract, args)
+                    self.call_user_function(name, params, body, closure, contract, (args, sources))
                 };
                 self.call_depth -= 1;
                 result
@@ -10914,7 +10973,7 @@ impl Interpreter {
         body: Block,
         closure: Closure,
         contract: Option<FunctionContract>,
-        args: Vec<Value>,
+        (args, sources): (Vec<Value>, &[Expression]),
     ) -> Result<Value> {
         // Count required params (those without defaults)
         let required_count = params.iter().filter(|p| p.default.is_none()).count();
@@ -10945,8 +11004,9 @@ impl Interpreter {
         if !args.is_empty() {
             let caller = self.environment.borrow();
             if caller.has_scoped_enums() {
-                for arg in &args {
-                    arg.transfer_enum_arguments(&caller, &mut frame);
+                for (index, (param, arg)) in params.iter().zip(&args).enumerate() {
+                    let binding = sources.get(index).and_then(Self::binding_root);
+                    arg.transfer_enum_arguments(&caller, binding, &mut frame, &param.name);
                 }
             }
         }
@@ -11534,9 +11594,11 @@ impl Interpreter {
         if self.main_source_reload_incomplete {
             return;
         }
+        // Register newly discovered jobs before a simultaneous library edit
+        // re-evaluates route files that rely on those definitions.
+        self.check_and_reload_jobs_dir();
         let libs_changed = self.check_and_reload_lib_modules();
         reloaded |= self.check_and_reload_routes_dir();
-        self.check_and_reload_jobs_dir();
         reloaded |= self.check_and_reload_middleware();
 
         // A library batch has already checked pending edits across registrations.
