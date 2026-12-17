@@ -1570,6 +1570,8 @@ pub struct Interpreter {
     main_source_mtime: Option<std::time::SystemTime>,
     /// The previous setup was discarded, but its replacement did not finish.
     main_source_reload_incomplete: bool,
+    /// Only the single-worker development listener opts into extra sweeps.
+    collect_after_reload: bool,
     /// Tracked imported files for hot-reload (path -> mtime)
     imported_files: HashMap<String, std::time::SystemTime>,
     /// Request timeout in seconds for HTTP server
@@ -1880,6 +1882,7 @@ impl Interpreter {
             main_source_file: None,
             main_source_mtime: None,
             main_source_reload_incomplete: false,
+            collect_after_reload: false,
             imported_files: HashMap::new(),
             request_timeout_secs: 30,
             execution_mode: ExecutionMode::Normal,
@@ -3255,6 +3258,7 @@ impl Interpreter {
 
         let result = match self.replay_http_setup(&parsed_source) {
             Ok(_) => {
+                drop(previous_ws_endpoints);
                 self.main_source_reload_incomplete = false;
                 // A save during replay must remain visible to the next request.
                 self.main_source_mtime = Some(current_mtime);
@@ -3274,6 +3278,11 @@ impl Interpreter {
         };
 
         self.execution_mode = ExecutionMode::Normal;
+        // A failed replay also displaced scopes. The old callbacks have
+        // either been restored or released, not left in a rollback snapshot.
+        if self.collect_after_reload {
+            cycles::collect_after_reload();
+        }
         result
     }
 
@@ -3511,7 +3520,7 @@ impl Interpreter {
 
         // Middleware change requires full route re-discovery
         // (middleware is re-loaded during load_file_based_routes)
-        if let Some(dir_path) = self.routes_dir.clone() {
+        let reloaded = if let Some(dir_path) = self.routes_dir.clone() {
             let previous_server_state = self.server_state.clone();
             let previous_middleware_files = self.middleware_files.clone();
             let previous_lib_modules = self.lib_modules.clone();
@@ -3521,7 +3530,7 @@ impl Interpreter {
             match self.load_file_based_routes(&dir_path) {
                 Ok(_) => {
                     println!("[hot-reload] Middleware and routes reloaded.");
-                    return true;
+                    true
                 }
                 Err(e) => {
                     // Keep serving the previous routes rather than none, and
@@ -3530,10 +3539,17 @@ impl Interpreter {
                     self.middleware_files = previous_middleware_files;
                     self.lib_modules = previous_lib_modules;
                     eprintln!("[hot-reload] Error reloading: {}", e);
+                    false
                 }
             }
+        } else {
+            return false;
+        };
+        // The route snapshots must be restored or dropped before the sweep.
+        if self.collect_after_reload {
+            cycles::collect_after_reload();
         }
-        false
+        reloaded
     }
 
     /// Recursively collect mtimes for a directory and all its subdirectories.
@@ -3626,6 +3642,16 @@ impl Interpreter {
         let dir_path = self.routes_dir.clone().unwrap();
         println!("\n[hot-reload] Routes directory changed, re-discovering routes...");
 
+        // A save by rename can replace the whole route set. Let the rollback
+        // snapshots go out of scope in their original order before tracing.
+        let reloaded = self.rediscover_routes(&dir_path);
+        if self.collect_after_reload {
+            cycles::collect_after_reload();
+        }
+        reloaded
+    }
+
+    fn rediscover_routes(&mut self, dir_path: &str) -> bool {
         // Clear routes, route_index, and middleware (all re-discovered by load_file_based_routes).
         // Preserve static dirs and shutdown handlers.
         // IMPORTANT: route_index MUST be cleared alongside routes — if load_file_based_routes
@@ -3637,7 +3663,7 @@ impl Interpreter {
         self.server_state.clear_routes_and_middleware();
 
         // Re-discover routes from the directory
-        match self.load_file_based_routes(&dir_path) {
+        match self.load_file_based_routes(dir_path) {
             Ok(count) => {
                 println!(
                     "[hot-reload] Re-discovered {} routes.",
@@ -10802,6 +10828,8 @@ impl Interpreter {
                 }
             })
         };
+
+        self.collect_after_reload = !is_production && num_workers == 1;
 
         // Create server config
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
