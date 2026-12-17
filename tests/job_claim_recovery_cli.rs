@@ -477,3 +477,259 @@ fn redis_worker_crash_does_not_replay_recorded_effect() {
         .unwrap();
     assert_eq!(ttl, -1);
 }
+
+/// A sealed one-member batch whose job appends one effect line. The store
+/// comes from the environment, so a later process can use other credentials.
+fn batch_fixture(dir: &Path, store: &str) -> (PathBuf, String) {
+    let file = dir.join("batch.tnt");
+    let quote = |p: &Path| serde_json::to_string(p.to_str().unwrap()).unwrap();
+    let worker_group = if cfg!(unix) {
+        r#", "worker_group": unwrap(get_env("CLAIM_FIXTURE_GROUP"))"#
+    } else {
+        ""
+    };
+    let source = format!(
+        r#"
+import {{ batch, configure_queue, enqueue, seal, work_jobs }} from "std/jobs"
+import {{ write_file, append_file }} from "std/fs"
+import {{ get_env }} from "std/env"
+unwrap(configure_queue(map {{ "store": unwrap(get_env("CLAIM_FIXTURE_STORE")), "lease_seconds": 3600 }}))
+job Member on default (retry: 0) {{
+ perform() {{ unwrap(append_file({effect}, "effect\n")) }}
+}}
+if unwrap(get_env("CLAIM_FIXTURE_MODE")) == "seed" {{
+ let b = batch("probe")
+ unwrap(enqueue(b, "Member", map {{ "n": 1 }}))
+ unwrap(seal(b))
+ unwrap(write_file({batch_id}, b["_batch_id"]))
+}} else {{ work_jobs(map {{ "concurrency": 1, "poll_interval": 50{worker_group} }}) }}
+"#,
+        effect = quote(&dir.join("effect.txt")),
+        batch_id = quote(&dir.join("batch-id.txt")),
+    );
+    std::fs::write(&file, source).unwrap();
+    let out = command(&file, "seed")
+        .env("CLAIM_FIXTURE_STORE", store)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = std::fs::read_to_string(dir.join("batch-id.txt")).unwrap();
+    (file, id)
+}
+fn start_batch_worker(file: &Path, store: &str, log: &Path) -> Worker {
+    Worker(
+        command(file, "work")
+            .env("CLAIM_FIXTURE_STORE", store)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+/// Reads decoded values and key lists back from either store.
+trait Durable {
+    fn value(&mut self, key: &str) -> Option<serde_json::Value>;
+    fn keys(&mut self, prefix: &str) -> Vec<String>;
+}
+impl Durable for rusqlite::Connection {
+    fn value(&mut self, key: &str) -> Option<serde_json::Value> {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = self
+            .query_row("SELECT value FROM _kv WHERE key=?", [key], |r| r.get(0))
+            .optional()
+            .unwrap();
+        raw.map(|raw| serde_json::from_str(&raw).unwrap())
+    }
+    fn keys(&mut self, prefix: &str) -> Vec<String> {
+        let mut query = self
+            .prepare("SELECT key FROM _kv WHERE substr(key,1,length(?1))=?1 ORDER BY key")
+            .unwrap();
+        let rows = query.query_map([prefix], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+}
+impl Durable for redis::Connection {
+    fn value(&mut self, key: &str) -> Option<serde_json::Value> {
+        let raw: Option<String> = redis::cmd("GET").arg(key).query(self).unwrap();
+        raw.map(|raw| serde_json::from_str::<serde_json::Value>(&raw).unwrap()["v"].clone())
+    }
+    fn keys(&mut self, prefix: &str) -> Vec<String> {
+        let mut keys: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("{prefix}*"))
+            .query(self)
+            .unwrap();
+        keys.retain(|key| !key.ends_with(":__type"));
+        keys.sort();
+        keys
+    }
+}
+
+/// The blocked store rejects only the member's on_complete callback job.
+/// The completed member keeps its result and accounting, with on_complete
+/// owed. After the fault clears, a restarted worker publishes that callback
+/// exactly once without running the member again.
+fn owed_callback_survives_restart(
+    dir: &Path,
+    (file, batch): (PathBuf, String),
+    (store, blocked): (&str, &str),
+    durable: &mut dyn Durable,
+    unblock: impl FnOnce(),
+) {
+    let effect = dir.join("effect.txt");
+    let callback = format!("jobs:data:cb-{batch}-on_complete");
+    let owed = format!("jobs:callback_owed:{batch}:on_complete");
+    let root = format!("jobs:batch:{batch}");
+    let member = durable
+        .keys("jobs:data:")
+        .into_iter()
+        .find(|key| !key.starts_with("jobs:data:cb-"))
+        .unwrap();
+    let first_log = dir.join("first.log");
+    let mut first = start_batch_worker(&file, blocked, &first_log);
+    // The worker reports the rejected publication after its terminal commit.
+    process_gate::until("the completed member and its owed callback", || {
+        let deferred = worker_log(&first_log).contains("on_complete callback is owed");
+        let done = durable
+            .value(&member)
+            .is_some_and(|job| job["status"] == "completed");
+        (deferred && done && durable.value(&owed).is_some()).then_some(())
+    });
+    kill(&mut first);
+    assert!(effect_written(&effect), "{}", worker_log(&first_log));
+    assert_eq!(
+        durable.value(&format!("{root}:counter:pending")),
+        Some(0.into())
+    );
+    assert_eq!(durable.value(&format!("{root}:closed")), Some(true.into()));
+    assert_eq!(
+        durable.value(&callback),
+        None,
+        "on_complete ran while blocked"
+    );
+    assert_eq!(durable.value(&format!("{root}:fired:on_complete")), None);
+    assert_eq!(
+        durable.value(&owed).unwrap()["id"],
+        format!("cb-{batch}-on_complete")
+    );
+
+    unblock();
+    let second_log = dir.join("second.log");
+    let mut second = start_batch_worker(&file, store, &second_log);
+    process_gate::until("the recovered callback to run", || {
+        let ran = durable
+            .value(&callback)
+            .is_some_and(|job| job["status"] == "completed");
+        (ran && durable.value(&owed).is_none()).then_some(())
+    });
+    kill(&mut second);
+    assert_eq!(std::fs::read_to_string(&effect).unwrap(), "effect\n");
+    assert_eq!(durable.value(&member).unwrap()["status"], "completed");
+    assert_eq!(
+        durable.value(&format!("{root}:fired:on_complete")),
+        Some(true.into())
+    );
+    assert!(durable.keys("jobs:callback_owed:").is_empty());
+    let callbacks = durable.keys(&format!("jobs:data:cb-{batch}-"));
+    assert!(
+        callbacks.contains(&callback) && callbacks.len() <= 2,
+        "{callbacks:?}"
+    );
+    let log = worker_log(&second_log);
+    let fired = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|e| e["event"] == "batch.callback.fired" && e["callback_type"] == "on_complete")
+        .count();
+    assert_eq!(fired, 1, "{log}");
+}
+
+#[test]
+fn owed_batch_callback_is_published_once_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jobs.db");
+    let store = db.to_str().unwrap();
+    let seeded = batch_fixture(dir.path(), store);
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER block_callback BEFORE INSERT ON _kv
+         WHEN NEW.key='jobs:data:cb-{}-on_complete'
+         BEGIN SELECT RAISE(ABORT,'callback unavailable'); END",
+        seeded.1
+    ))
+    .unwrap();
+    let release = rusqlite::Connection::open(&db).unwrap();
+    owed_callback_survives_restart(dir.path(), seeded, (store, store), &mut conn, || {
+        release
+            .execute_batch("DROP TRIGGER block_callback")
+            .unwrap()
+    });
+}
+
+#[test]
+#[ignore = "requires dedicated NTNT_CLAIMS_TEST_REDIS"]
+fn redis_owed_batch_callback_is_published_once_after_restart() {
+    let url = std::env::var("NTNT_CLAIMS_TEST_REDIS").expect("dedicated Redis required");
+    let mut conn = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    redis::cmd("FLUSHDB").query::<()>(&mut conn).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = batch_fixture(dir.path(), &url);
+    // The first worker may write anything except the on_complete callback
+    // job: Redis checks every command in the commit before running any.
+    let user = format!("ntnt-callback-{}", uuid::Uuid::new_v4());
+    let writable = [
+        "~jobs:[^d]*",
+        "~jobs:data:[^c]*",
+        "~jobs:data:c[^b]*",
+        "~jobs:data:cb[^-]*",
+        "~jobs:data:cb-*-on_s*",
+        "~jobs:data:cb-*-on_d*",
+        "~[^j]*",
+        "~j[^o]*",
+        "~jo[^b]*",
+        "~job[^s]*",
+        "~jobs[^:]*",
+    ];
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(&user)
+        .arg("reset")
+        .arg("on")
+        .arg(">callback-fixture")
+        .arg("~*")
+        .arg("&*")
+        .arg("+@all")
+        .arg("-set")
+        .arg(format!("(+set {})", writable.join(" ")))
+        .query::<()>(&mut conn)
+        .unwrap();
+    let mut blocked = reqwest::Url::parse(&url).unwrap();
+    blocked.set_username(&user).unwrap();
+    blocked.set_password(Some("callback-fixture")).unwrap();
+    let mut release = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    owed_callback_survives_restart(
+        dir.path(),
+        seeded,
+        (&url, blocked.as_str()),
+        &mut conn,
+        || {
+            redis::cmd("ACL")
+                .arg("DELUSER")
+                .arg(&user)
+                .query::<i64>(&mut release)
+                .unwrap();
+        },
+    );
+    // The on_success callback may still be queued; later cases share this database.
+    redis::cmd("FLUSHDB").query::<()>(&mut conn).unwrap();
+}

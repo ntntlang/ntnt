@@ -345,7 +345,7 @@ Batch DailyReport {
 - **Worker bands** — Independent thread pools per priority range
 - **KV-backed** — Jobs stored in `std/kv` (SQLite or Redis)
 - **Atomic dedup** — Content-hash deduplication with configurable TTL
-- **Batch system** — Dynamic adds, `batch_id()` context, TTL expiry, completion callbacks
+- **Batch system** — Dynamic adds, `batch_id()` context, TTL expiry, completion callbacks. A job's terminal transaction records each callback it makes due as an owed obligation (`kv/job_leases/batch.rs`); a separate guarded commit queues it, and workers retry owed callbacks in bounded passes
 - **Control socket** — Owner-locked Unix endpoint in private runtime storage; stable project/group identity ([details](docs/worker-control.md))
 
 ### CLI

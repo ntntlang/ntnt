@@ -435,7 +435,8 @@ pub(crate) fn write(
             )
         })?,
     };
-    events.emit();
+    // After commit: the result stands even if a due callback stays owed.
+    events.emit(handle);
     Ok(applied)
 }
 

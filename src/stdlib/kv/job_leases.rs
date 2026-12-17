@@ -1794,6 +1794,69 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_rejected_obligation_keeps_fail_closed_recovery() {
+        let handle = open_kv("sqlite::memory:").unwrap();
+        const NOW: i64 = 1_800_000_000;
+        set_sqlite_test_time(&handle, NOW);
+        let (id, _) = fixture(&handle, "pending");
+        let root = "jobs:batch:untouched-batch";
+        let meta = Value::Map(HashMap::from([
+            ("status".into(), Value::String("sealed".into())),
+            ("pending".into(), Value::Int(1)),
+            ("total".into(), Value::Int(1)),
+            ("succeeded".into(), Value::Int(0)),
+            ("dead".into(), Value::Int(0)),
+            ("cancelled".into(), Value::Int(0)),
+        ]));
+        kv_set(&handle, root, &meta, None).unwrap();
+        let mut claim = take(&handle);
+        let active = next(&handle, &claim, "active");
+        assert!(write(&handle, &claim, &active, true));
+        claim.snapshot = active;
+        let completed = next(&handle, &claim, "completed");
+        get_sqlite_kv(&handle)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_obligation BEFORE INSERT ON _kv
+             WHEN NEW.key='jobs:callback_owed:untouched-batch:on_complete'
+             BEGIN SELECT RAISE(ABORT,'store full'); END",
+            )
+            .unwrap();
+        // The terminal transaction itself failed: nothing about the member
+        // committed, so lease expiry still reports an unknown outcome.
+        assert!(conditional::write(
+            &handle,
+            &data_key(&id),
+            Some(&claim.snapshot),
+            &completed,
+            None,
+            &id,
+            &[],
+            None,
+            true,
+        )
+        .is_err());
+        set_sqlite_test_time(&handle, NOW + 61);
+        let recovered = recover(&handle, 1).unwrap();
+        assert_eq!((recovered.requeued, recovered.unknown), (0, 1));
+        assert_eq!(
+            text(&state(&handle, &id), "status"),
+            Some("outcome_unknown")
+        );
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:counter:pending")).unwrap(),
+            Value::Unit
+        ));
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:closed")).unwrap(),
+            Value::Unit
+        ));
+    }
+
+    #[test]
     fn sqlite_terminal_ready_lost_ack_receipts() {
         receipt_contract(&open_kv("sqlite::memory:").unwrap());
     }
@@ -2208,8 +2271,13 @@ mod tests {
     const REJECTED: &[u8] = b":0\r\n";
     enum ExecFault {
         Pass,
-        ExpireAuthorization { key: String, deadline: i64 },
+        ExpireAuthorization {
+            key: String,
+            deadline: i64,
+        },
         LoseAck,
+        /// Run another client's work after the reads, before the commit.
+        Before(Box<dyn FnOnce() + Send>),
     }
     impl ExecFault {
         fn expire(claim: &Claim) -> Self {
@@ -2263,6 +2331,7 @@ mod tests {
         let commit_prefix =
             commit_prefix[commit_prefix.iter().position(|&b| b == b'\n').unwrap() + 1..].to_vec();
         let thread = std::thread::spawn(move || {
+            let mut fault = fault;
             let (mut client, _) = listener.accept().unwrap();
             client.set_nonblocking(false).unwrap();
             client.set_read_timeout(Some(HANG_GUARD)).unwrap();
@@ -2300,6 +2369,13 @@ mod tests {
                             .arg(key)
                             .query::<bool>(&mut direct)
                             .unwrap());
+                    }
+                    if matches!(fault, ExecFault::Before(_)) {
+                        if let ExecFault::Before(run) =
+                            std::mem::replace(&mut fault, ExecFault::Pass)
+                        {
+                            run();
+                        }
                     }
                 }
                 upstream.write_all(&request).unwrap();
@@ -3243,13 +3319,11 @@ mod tests {
             kv_del(&handle, &get_pending(&handle, &claim.id)).unwrap();
         }
     }
-    #[test]
-    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
-    fn redis_lost_terminal_ack_closes_batch_and_publishes_once() {
-        let (url, handle) = redis_fixture();
-        let (id, pending) = fixture(&handle, "pending");
+    /// A sealed batch whose only pending member is a fresh fixture job.
+    fn one_member_batch(handle: &Value, status: &str) -> (String, String) {
+        let (id, pending) = fixture(handle, "pending");
         let root = "jobs:batch:untouched-batch";
-        let mut meta = HashMap::from([("status".into(), Value::String("sealing".into()))]);
+        let mut meta = HashMap::from([("status".into(), Value::String(status.into()))]);
         for (field, n) in [
             ("pending", 1),
             ("total", 1),
@@ -3259,14 +3333,28 @@ mod tests {
         ] {
             meta.insert(field.into(), Value::Int(n));
             kv_set(
-                &handle,
+                handle,
                 &format!("{root}:counter:{field}"),
                 &Value::Int(n),
                 None,
             )
             .unwrap();
         }
-        kv_set(&handle, root, &Value::Map(meta), None).unwrap();
+        kv_set(handle, root, &Value::Map(meta), None).unwrap();
+        (id, pending)
+    }
+    fn zscore(handle: &Value, index: &str, member: &str) -> Option<f64> {
+        conditional::redis_call(handle, |conn| {
+            redis::cmd("ZSCORE").arg(index).arg(member).query(conn)
+        })
+        .unwrap()
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_lost_terminal_ack_owes_the_callback_and_publishes_it_once() {
+        let (url, handle) = redis_fixture();
+        let (id, pending) = one_member_batch(&handle, "sealing");
+        let root = "jobs:batch:untouched-batch";
         let key = data_key(&id);
         let expected = conditional::read(&handle, &key).unwrap().unwrap();
         let mut record = state(&handle, &id);
@@ -3301,25 +3389,229 @@ mod tests {
             kv_get(&handle, &format!("{root}:counter:pending")).unwrap(),
             Value::Int(0)
         ));
+        // The lost reply also skipped publication: on_complete is owed.
+        let owed = batch::owed_key("untouched-batch", "on_complete");
         let callback = "cb-untouched-batch-on_complete";
-        let data = state(&handle, callback);
-        let ready = text(&data, "pending_key").unwrap();
-        assert!(matches!(kv_get(&handle,ready).unwrap(), Value::String(v) if v==callback));
-        // A late seal and a repeated receipt cannot reopen the batch or
-        // restore the callback's ready entry after it has been claimed.
+        assert!(conditional::read(&handle, &owed).unwrap().is_some());
+        assert_eq!(zscore(&handle, "jobs:callback_owed", &owed), Some(0.0));
+        assert!(matches!(
+            kv_get(&handle, &data_key(callback)).unwrap(),
+            Value::Unit
+        ));
+        // A late seal and the repeated receipt neither reopen the batch, count
+        // the member again nor publish the callback.
         batch::mark_sealed(&handle, "untouched-batch").unwrap();
         let Some(Value::Map(closed)) = conditional::read(&handle, root).unwrap().map(|s| s.value())
         else {
             panic!()
         };
         assert_eq!(text(&closed, "status"), Some("complete"));
-        kv_del(&handle, ready).unwrap();
         assert!(cancel(&handle).unwrap());
         assert!(matches!(
             kv_get(&handle, &format!("{root}:counter:cancelled")).unwrap(),
             Value::Int(1)
         ));
         assert!(kv_list(&handle, Some("jobs:pending:")).unwrap().is_empty());
+        let pass = batch::dispatch(&handle, &mut None, 16).unwrap();
+        assert_eq!((pass.published, pass.deferred), (1, 0));
+        let data = state(&handle, callback);
+        let ready = text(&data, "pending_key").unwrap();
+        assert!(matches!(kv_get(&handle,ready).unwrap(), Value::String(v) if v==callback));
+        assert_eq!(zscore(&handle, READY, ready), Some(0.0));
+        assert!(conditional::read(&handle, &owed).unwrap().is_none());
+        assert_eq!(zscore(&handle, "jobs:callback_owed", &owed), None);
+        // Once the callback is claimed, neither recovery nor the receipt
+        // restores its ready entry.
+        kv_del(&handle, ready).unwrap();
+        assert_eq!(
+            batch::dispatch(&handle, &mut None, 16).unwrap().published,
+            0
+        );
+        assert!(cancel(&handle).unwrap());
+        assert!(kv_list(&handle, Some("jobs:pending:")).unwrap().is_empty());
+    }
+
+    /// Record the batch's on_complete obligation without publishing it: the
+    /// immediate attempt is denied a ready-index write.
+    fn owe_unpublished(url: &str, handle: &Value) -> String {
+        let (id, pending) = one_member_batch(handle, "sealed");
+        let user = format!("ntnt-owed-{}", uuid::Uuid::new_v4());
+        conditional::redis_call(handle, |conn| {
+            redis::cmd("ACL")
+                .arg("SETUSER")
+                .arg(&user)
+                .arg("reset")
+                .arg("on")
+                .arg(">owed-fixture")
+                .arg("~*")
+                .arg("&*")
+                .arg("+@all")
+                .arg("-zadd")
+                .arg("(+zadd ~jobs:callback_owed)")
+                .query::<()>(conn)
+        })
+        .unwrap();
+        let mut restricted = reqwest::Url::parse(url).unwrap();
+        restricted.set_username(&user).unwrap();
+        restricted.set_password(Some("owed-fixture")).unwrap();
+        let restricted = open_kv(restricted.as_str()).unwrap();
+        let key = data_key(&id);
+        let expected = conditional::read(handle, &key).unwrap().unwrap();
+        let mut record = state(handle, &id);
+        set_text(&mut record, "status", "cancelled");
+        let next = Snapshot::prepare(handle, &Value::Map(record)).unwrap();
+        // The terminal commit may write the obligation index, not the ready one.
+        assert!(conditional::write(
+            &restricted,
+            &key,
+            Some(&expected),
+            &next,
+            None,
+            &id,
+            std::slice::from_ref(&pending),
+            None,
+            false,
+        )
+        .unwrap());
+        let owed = batch::owed_key("untouched-batch", "on_complete");
+        let denied = batch::dispatch(&restricted, &mut None, 16).unwrap();
+        assert_eq!((denied.published, denied.deferred), (0, 1));
+        assert!(denied.first_problem.unwrap().contains("permission"));
+        assert!(conditional::read(handle, &owed).unwrap().is_some());
+        assert!(matches!(
+            kv_get(handle, "jobs:batch:untouched-batch:fired:on_complete").unwrap(),
+            Value::Unit
+        ));
+        assert!(kv_list(handle, Some("jobs:pending:")).unwrap().is_empty());
+        conditional::redis_call(handle, |conn| {
+            redis::cmd("ACL")
+                .arg("DELUSER")
+                .arg(&user)
+                .query::<i64>(conn)
+        })
+        .unwrap();
+        owed
+    }
+    fn published_once(handle: &Value, owed: &str) {
+        let callback = "cb-untouched-batch-on_complete";
+        let data = state(handle, callback);
+        let ready = text(&data, "pending_key").unwrap();
+        assert_eq!(
+            kv_list(handle, Some("jobs:pending:")).unwrap(),
+            [ready.to_owned()]
+        );
+        assert_eq!(zscore(handle, READY, ready), Some(0.0));
+        assert!(conditional::read(handle, owed).unwrap().is_none());
+        assert_eq!(zscore(handle, "jobs:callback_owed", owed), None);
+        assert!(matches!(
+            kv_get(handle, "jobs:batch:untouched-batch:fired:on_complete").unwrap(),
+            Value::Bool(true)
+        ));
+        assert_eq!(
+            batch::publish(handle, owed).unwrap(),
+            batch::Outcome::Absent
+        );
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_denied_publication_stays_owed_until_recovery() {
+        let (url, handle) = redis_fixture();
+        let owed = owe_unpublished(&url, &handle);
+        let pass = batch::dispatch(&handle, &mut None, 16).unwrap();
+        assert_eq!((pass.published, pass.deferred), (1, 0));
+        published_once(&handle, &owed);
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_lost_publication_ack_retires_the_obligation_with_the_callback() {
+        let (url, handle) = redis_fixture();
+        let owed = owe_unpublished(&url, &handle);
+        let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
+        assert!(gated_io(|| batch::publish(&proxy, &owed)).is_err());
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        conditional::wait_for_reconnect(&proxy);
+        // Nothing is owed any more, so no retry or other worker publishes again.
+        assert_eq!(
+            batch::publish(&proxy, &owed).unwrap(),
+            batch::Outcome::Absent
+        );
+        assert_eq!(
+            batch::dispatch(&handle, &mut None, 16).unwrap().published,
+            0
+        );
+        published_once(&handle, &owed);
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_competing_publication_is_rejected_at_commit() {
+        let (url, handle) = redis_fixture();
+        let owed = owe_unpublished(&url, &handle);
+        // Another worker publishes between this attempt's reads and commit.
+        let (rival_url, rival_key) = (url.clone(), owed.clone());
+        let (proxy, thread) = exec_proxy(
+            &url,
+            ExecFault::Before(Box::new(move || {
+                let rival = open_kv(&rival_url).unwrap();
+                assert_eq!(
+                    batch::publish(&rival, &rival_key).unwrap(),
+                    batch::Outcome::Published
+                );
+            })),
+        );
+        // The proxy closes after its one commit, so the guarded retry fails
+        // to connect rather than observing the rival's publication.
+        assert!(gated_io(|| batch::publish(&proxy, &owed)).is_err());
+        assert_eq!(thread.join().unwrap(), REJECTED);
+        published_once(&handle, &owed);
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_corrupt_owed_index_rejects_the_whole_terminal_write() {
+        let (_, handle) = redis_fixture();
+        let (id, pending) = one_member_batch(&handle, "sealed");
+        kv_set(&handle, "jobs:callback_owed", &Value::Int(1), None).unwrap();
+        let key = data_key(&id);
+        let expected = conditional::read(&handle, &key).unwrap().unwrap();
+        let mut record = state(&handle, &id);
+        set_text(&mut record, "status", "cancelled");
+        let next = Snapshot::prepare(&handle, &Value::Map(record)).unwrap();
+        let cancel = || {
+            conditional::write(
+                &handle,
+                &key,
+                Some(&expected),
+                &next,
+                None,
+                &id,
+                std::slice::from_ref(&pending),
+                None,
+                false,
+            )
+        };
+        assert!(cancel().is_err());
+        assert_eq!(
+            conditional::read(&handle, &key).unwrap(),
+            Some(expected.clone())
+        );
+        assert!(matches!(kv_get(&handle, &pending).unwrap(), Value::String(s) if s == id));
+        assert!(matches!(
+            kv_get(&handle, "jobs:batch:untouched-batch:counter:pending").unwrap(),
+            Value::Int(1)
+        ));
+        assert!(batch::dispatch(&handle, &mut None, 16).is_err());
+        // Lease recovery does not depend on the callback index.
+        assert_eq!(recover(&handle, 16).unwrap().requeued, 0);
+        kv_del(&handle, "jobs:callback_owed").unwrap();
+        assert!(cancel().unwrap());
+        assert!(
+            conditional::read(&handle, &batch::owed_key("untouched-batch", "on_complete"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            state(&handle, "cb-untouched-batch-on_complete").get("status"),
+            Some(Value::String(s)) if s == "pending"
+        ));
     }
 
     #[test]

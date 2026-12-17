@@ -3631,6 +3631,8 @@ job ImportUser on imports {
 
 `enqueue_into()` atomically increments the batch's pending and total counters. Callbacks only fire after all jobs (including dynamically added ones) reach terminal state.
 
+A finished job keeps its result even if the store cannot queue its batch callback right away. The callback stays owed and a worker queues it later, at most once. `ntnt jobs batch app.tnt <batch-id>` lists owed callbacks.
+
 **Batch status:**
 
 ```ntnt

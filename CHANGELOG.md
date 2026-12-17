@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Commit batch completion counters and callback jobs with the terminal job write on SQLite and Redis/Valkey (#209).
+- Commit batch counters, closure and each callback owed with a job's terminal write on SQLite and Redis/Valkey. Workers queue owed callbacks after that commit and again after a restart, so a rejected callback job no longer undoes a finished job (#209).
 
 ## 0.6.10
 

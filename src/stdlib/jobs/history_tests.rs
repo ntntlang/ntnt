@@ -295,62 +295,124 @@ fn history_configuration_is_validated_and_reuses_store() {
     });
 }
 
+/// A sealed one-member batch in a file store, so a second connection can
+/// install faults. Returns the member's committed record.
+fn one_member_batch(handle: &Value) -> kv::conditional::Snapshot {
+    let meta = build_batch_meta("atomic", "test", "0", "sealed", 1, 1);
+    kv::kv_set(handle, "jobs:batch:atomic", &Value::Map(meta), None).unwrap();
+    kv::kv_set(
+        handle,
+        "jobs:batch:atomic:counter:pending",
+        &Value::Int(1),
+        None,
+    )
+    .unwrap();
+    let mut job = data("last", "pending");
+    job.insert("batch_id".into(), Value::String("atomic".into()));
+    job.insert("pending_key".into(), Value::String(LAST_READY.into()));
+    let create = history::Prepared::new(handle, "jobs:data:last", None, job).unwrap();
+    assert!(create.apply(handle).unwrap());
+    create.next
+}
+
+const LAST_READY: &str = "jobs:pending:50:00000000000000000000:last";
+const OWED_COMPLETE: &str = "jobs:callback_owed:atomic:on_complete";
+const CALLBACK: &str = "jobs:data:cb-atomic-on_complete";
+
+fn status(handle: &Value, key: &str) -> Option<String> {
+    match kv::kv_get(handle, key).unwrap() {
+        Value::Map(m) => match m.get("status") {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[test]
-fn batch_cancel_is_atomic_with_callback_publication() {
+fn rejected_callback_obligation_rolls_back_the_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("batch.db");
     with_store(file.to_str().unwrap(), |handle| {
-        let meta = build_batch_meta("atomic", "test", "0", "sealed", 1, 1);
-        kv::kv_set(handle, "jobs:batch:atomic", &Value::Map(meta), None).unwrap();
-        kv::kv_set(
-            handle,
-            "jobs:batch:atomic:counter:pending",
-            &Value::Int(1),
-            None,
-        )
-        .unwrap();
-        let mut job = data("last", "pending");
-        job.insert("batch_id".into(), Value::String("atomic".into()));
-        let key = "jobs:data:last";
-        let pending = "jobs:pending:50:00000000000000000000:last";
-        job.insert("pending_key".into(), Value::String(pending.into()));
-        let create = history::Prepared::new(handle, key, None, job).unwrap();
-        assert!(create.apply(handle).unwrap());
+        let created = one_member_batch(handle);
         let db = rusqlite::Connection::open(&file).unwrap();
-        db.execute_batch(
-            "CREATE TRIGGER reject_callback BEFORE INSERT ON _kv
-            WHEN NEW.key='jobs:data:cb-atomic-on_complete'
-            BEGIN SELECT RAISE(ABORT,'reject callback'); END",
-        )
-        .unwrap();
-        let result = cancel_job_by_id("last", false);
-        assert_eq!(
-            kv::conditional::read(handle, key).unwrap(),
-            Some(create.next),
-            "a rejected callback must roll back the terminal job write"
-        );
-        assert!(result.is_err());
-        assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::String(id) if id == "last"));
-        assert!(matches!(
-            kv::kv_get(handle, "jobs:batch:atomic:counter:pending").unwrap(),
-            Value::Int(1)
-        ));
-        for suffix in ["done:last", "closed", "fired:on_complete"] {
+        for action in ["ABORT,'reject the obligation'", "IGNORE"] {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER reject_obligation BEFORE INSERT ON _kv
+                WHEN NEW.key='{OWED_COMPLETE}' BEGIN SELECT RAISE({action}); END"
+            ))
+            .unwrap();
+            assert!(cancel_job_by_id("last", false).is_err(), "{action}");
+            // The terminal write and its batch accounting roll back together.
+            assert_eq!(
+                kv::conditional::read(handle, "jobs:data:last").unwrap(),
+                Some(created.clone()),
+                "{action}"
+            );
+            assert!(
+                matches!(kv::kv_get(handle, LAST_READY).unwrap(), Value::String(id) if id == "last")
+            );
             assert!(matches!(
-                kv::kv_get(handle, &format!("jobs:batch:atomic:{suffix}")).unwrap(),
-                Value::Unit
+                kv::kv_get(handle, "jobs:batch:atomic:counter:pending").unwrap(),
+                Value::Int(1)
             ));
+            for key in [
+                "jobs:batch:atomic:done:last",
+                "jobs:batch:atomic:closed",
+                "jobs:batch:atomic:fired:on_complete",
+                OWED_COMPLETE,
+                CALLBACK,
+            ] {
+                assert!(
+                    matches!(kv::kv_get(handle, key).unwrap(), Value::Unit),
+                    "{key}"
+                );
+            }
+            db.execute_batch("DROP TRIGGER reject_obligation").unwrap();
         }
-        db.execute_batch(
-            "DROP TRIGGER reject_callback;
-            CREATE TRIGGER skip_callback BEFORE INSERT ON _kv
-            WHEN NEW.key='jobs:data:cb-atomic-on_complete' BEGIN SELECT RAISE(IGNORE); END",
-        )
-        .unwrap();
-        assert!(cancel_job_by_id("last", false).is_err(), "skipped callback");
-        assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::String(id) if id == "last"));
-        db.execute_batch("DROP TRIGGER skip_callback").unwrap();
         cancel_job_by_id("last", false).unwrap();
+        assert_eq!(
+            status(handle, "jobs:data:last").as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(status(handle, CALLBACK).as_deref(), Some("pending"));
+        assert!(matches!(
+            kv::kv_get(handle, OWED_COMPLETE).unwrap(),
+            Value::Unit
+        ));
+    });
+}
+
+#[test]
+fn rejected_callback_publication_keeps_the_cancellation_and_owes_the_callback() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("batch.db");
+    with_store(file.to_str().unwrap(), |handle| {
+        one_member_batch(handle);
+        let db = rusqlite::Connection::open(&file).unwrap();
+        let reject = |action: &str| {
+            db.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS reject_callback;
+                CREATE TRIGGER reject_callback BEFORE INSERT ON _kv
+                WHEN NEW.key='{CALLBACK}' BEGIN SELECT RAISE({action}); END"
+            ))
+            .unwrap();
+        };
+        reject("ABORT,'callback unavailable'");
+        assert!(matches!(
+            cancel_job_by_id("last", false).unwrap(),
+            CancelResult::Cancelled { .. }
+        ));
+        // The decision is durable: the member is cancelled and accounted for,
+        // the batch closed, and on_complete owed but not fired.
+        assert_eq!(
+            status(handle, "jobs:data:last").as_deref(),
+            Some("cancelled")
+        );
+        assert!(matches!(
+            kv::kv_get(handle, LAST_READY).unwrap(),
+            Value::Unit
+        ));
         assert!(matches!(
             kv::kv_get(handle, "jobs:batch:atomic:counter:pending").unwrap(),
             Value::Int(0)
@@ -359,11 +421,149 @@ fn batch_cancel_is_atomic_with_callback_publication() {
             kv::kv_get(handle, "jobs:batch:atomic:closed").unwrap(),
             Value::Bool(true)
         ));
+        assert_eq!(status(handle, OWED_COMPLETE).as_deref(), Some("pending"));
+        // `ntnt jobs batch` shows the difference between owed and fired.
+        let detail = |kind: &str| get_batch_detail("atomic").unwrap().get(kind).cloned();
+        assert!(matches!(detail("owed_complete"), Some(Value::Bool(true))));
+        assert!(!matches!(detail("fired_complete"), Some(Value::Bool(true))));
+        let unfired = |handle: &Value| {
+            assert!(matches!(kv::kv_get(handle, CALLBACK).unwrap(), Value::Unit));
+            assert!(matches!(
+                kv::kv_get(handle, "jobs:batch:atomic:fired:on_complete").unwrap(),
+                Value::Unit
+            ));
+            assert!(kv::kv_list(handle, Some("jobs:pending:"))
+                .unwrap()
+                .is_empty());
+            let Value::Map(meta) = kv::kv_get(handle, "jobs:batch:atomic").unwrap() else {
+                panic!()
+            };
+            assert!(matches!(
+                meta.get("fired_complete"),
+                Some(Value::Bool(false))
+            ));
+        };
+        unfired(handle);
+        let pass = |handle: &Value| kv::job_leases::batch::dispatch(handle, &mut None, 16).unwrap();
+        // Neither a rejected nor a silently ignored callback write publishes it.
+        for action in ["ABORT,'still unavailable'", "IGNORE"] {
+            reject(action);
+            let failed = pass(handle);
+            assert_eq!((failed.published, failed.deferred), (0, 1), "{action}");
+            assert_eq!(status(handle, OWED_COMPLETE).as_deref(), Some("pending"));
+            unfired(handle);
+        }
+        // Publication retires the obligation in the same commit or not at all.
+        db.execute_batch(&format!(
+            "DROP TRIGGER reject_callback;
+            CREATE TRIGGER keep_obligation BEFORE DELETE ON _kv
+            WHEN OLD.key='{OWED_COMPLETE}' BEGIN SELECT RAISE(IGNORE); END"
+        ))
+        .unwrap();
+        assert_eq!(pass(handle).deferred, 1);
+        unfired(handle);
+        db.execute_batch("DROP TRIGGER keep_obligation").unwrap();
+        let recovered = pass(handle);
+        assert_eq!((recovered.published, recovered.deferred), (1, 0));
         assert!(matches!(
-            kv::kv_get(handle, "jobs:data:cb-atomic-on_complete").unwrap(),
-            Value::Map(_)
+            kv::kv_get(handle, OWED_COMPLETE).unwrap(),
+            Value::Unit
         ));
-        assert_eq!(kv::kv_list(handle, Some("jobs:pending:")).unwrap().len(), 1);
+        assert_eq!(status(handle, CALLBACK).as_deref(), Some("pending"));
+        assert!(matches!(
+            kv::kv_get(handle, "jobs:batch:atomic:fired:on_complete").unwrap(),
+            Value::Bool(true)
+        ));
+        let Value::Map(meta) = kv::kv_get(handle, "jobs:batch:atomic").unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            meta.get("fired_complete"),
+            Some(Value::Bool(true))
+        ));
+        assert!(matches!(detail("fired_complete"), Some(Value::Bool(true))));
+        assert!(!matches!(detail("owed_complete"), Some(Value::Bool(true))));
+        let ready = kv::kv_list(handle, Some("jobs:pending:")).unwrap();
+        assert_eq!(ready.len(), 1);
+        // Once claimed, nothing republishes it: no obligation remains.
+        kv::kv_del(handle, &ready[0]).unwrap();
+        assert_eq!(pass(handle).published, 0);
+        assert!(kv::kv_list(handle, Some("jobs:pending:"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            cancel_job_by_id("last", false).unwrap(),
+            CancelResult::NotCancellable(s) if s == "cancelled"
+        ));
+        assert_eq!(pass(handle).published, 0);
+    });
+}
+
+#[test]
+fn retried_dead_member_owes_on_death_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("batch.db");
+    with_store(file.to_str().unwrap(), |handle| {
+        let meta = build_batch_meta("retried", "test", "0", "sealed", 2, 2);
+        kv::kv_set(handle, "jobs:batch:retried", &Value::Map(meta), None).unwrap();
+        let counter =
+            |name: &str| kv::kv_get(handle, &format!("jobs:batch:retried:counter:{name}")).unwrap();
+        kv::kv_set(
+            handle,
+            "jobs:batch:retried:counter:pending",
+            &Value::Int(2),
+            None,
+        )
+        .unwrap();
+        let member = |id: &str| {
+            let mut job = data(id, "active");
+            job.insert("batch_id".into(), Value::String("retried".into()));
+            job
+        };
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_death BEFORE INSERT ON _kv
+            WHEN NEW.key='jobs:data:cb-retried-on_death'
+            BEGIN SELECT RAISE(ABORT,'callback unavailable'); END",
+        )
+        .unwrap();
+        update_batch_on_terminal(handle, &member("a"), "a", "dead").unwrap();
+        let owed = "jobs:callback_owed:retried:on_death";
+        assert_eq!(status(handle, owed).as_deref(), Some("pending"));
+        assert!(matches!(counter("dead"), Value::Int(1)));
+        // A manual retry that dies again is not counted or owed a second time.
+        assert!(matches!(
+            retry_job_by_id("a").unwrap(),
+            RetryResult::Requeued(_)
+        ));
+        let Value::Map(retried) = kv::kv_get(handle, "jobs:data:a").unwrap() else {
+            panic!()
+        };
+        update_batch_on_terminal(handle, &retried, "a", "dead").unwrap();
+        assert!(matches!(counter("dead"), Value::Int(1)));
+        assert!(matches!(counter("pending"), Value::Int(1)));
+        db.execute_batch("DROP TRIGGER reject_death").unwrap();
+        let pass = || kv::job_leases::batch::dispatch(handle, &mut None, 16).unwrap();
+        assert_eq!(pass().published, 1);
+        // Claim the published callback; nothing restores it.
+        let ready = kv::kv_list(handle, Some("jobs:pending:")).unwrap();
+        assert_eq!(ready.len(), 1);
+        kv::kv_del(handle, &ready[0]).unwrap();
+        assert_eq!(pass().published, 0);
+        update_batch_on_terminal(handle, &member("b"), "b", "succeeded").unwrap();
+        assert!(matches!(counter("pending"), Value::Int(0)));
+        let mut callbacks = kv::kv_list(handle, Some("jobs:data:cb-retried-")).unwrap();
+        callbacks.sort();
+        assert_eq!(
+            callbacks,
+            [
+                "jobs:data:cb-retried-on_complete",
+                "jobs:data:cb-retried-on_death"
+            ]
+        );
+        assert!(kv::kv_list(handle, Some("jobs:callback_owed:"))
+            .unwrap()
+            .is_empty());
     });
 }
 

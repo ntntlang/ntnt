@@ -1718,6 +1718,50 @@ fn retry_worker_resource<T>(
     None
 }
 
+/// Owed batch callbacks one recovery pass may publish.
+const OWED_CALLBACKS_PER_PASS: usize = 16;
+static OWED_CALLBACK_LOG: Mutex<LogThrottle> = Mutex::new(LogThrottle::new());
+
+/// Publish callbacks that committed batch decisions still owe. Never runs a
+/// job body. Returns true when a full page made progress, so more may wait.
+fn publish_owed_callbacks(handle: &Value, cursor: &mut Option<String>) -> bool {
+    let (published, more, problem) =
+        match kv::job_leases::batch::dispatch(handle, cursor, OWED_CALLBACKS_PER_PASS) {
+            Ok(pass) => (
+                pass.published,
+                pass.more,
+                pass.first_problem.map(|first| {
+                    format!(
+                        "owed batch callbacks: {} deferred, {} unreadable; first {first}",
+                        pass.deferred, pass.corrupt
+                    )
+                }),
+            ),
+            Err(error) => (
+                0,
+                false,
+                Some(format!("owed batch callbacks unavailable: {error}")),
+            ),
+        };
+    if published > 0 {
+        eprintln!("[ntnt] published {published} owed batch callbacks");
+    }
+    if let Some(problem) = problem {
+        let admitted = OWED_CALLBACK_LOG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(std::time::Instant::now(), WORKER_LOG_INTERVAL);
+        if let Some(suppressed) = admitted {
+            if suppressed > 0 {
+                eprintln!("[ntnt] {problem} ({suppressed} similar suppressed)");
+            } else {
+                eprintln!("[ntnt] {problem}");
+            }
+        }
+    }
+    more && published > 0
+}
+
 fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<String>>) {
     // Redis/Valkey workers own one bounded-lifetime connection per slot. The
     // control-plane handle remains shared, but no worker data-plane traffic is
@@ -1773,6 +1817,7 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
     // Claim progress is per worker: another slot draining its queue does not
     // mean this slot has acquired the store.
     let mut claim_busy = None;
+    let mut owed_cursor = None;
 
     loop {
         #[cfg(test)]
@@ -1813,19 +1858,19 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
         let ceiling = band.ceiling_key();
 
         if let Some(recovery) = JOB_RUNTIME.begin_recovery(std::time::Instant::now()) {
-            match kv::job_leases::recover(&kv_handle, 64) {
+            let mut retry_soon = match kv::job_leases::recover(&kv_handle, 64) {
                 Ok(recovered) => {
                     RECOVERY_DEFERRED_LOG
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .1 = None;
-                    recovery.finish(std::time::Instant::now(), recovered.more_due);
                     if recovered.requeued + recovered.unknown > 0 {
                         eprintln!(
                             "[ntnt] recovered {} unstarted jobs; {} need reconciliation",
                             recovered.requeued, recovered.unknown
                         );
                     }
+                    recovered.more_due
                 }
                 Err(error) => {
                     let label = kv::conditional::contention_label(&error);
@@ -1837,12 +1882,14 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
                         let (log, episode) = &mut *diagnostics;
                         log.record(now, "recovery", &band.name, episode, label, &error)
                     };
-                    recovery.finish(now, label.is_some());
                     if let Some(message) = message {
                         eprintln!("{message}");
                     }
+                    label.is_some()
                 }
-            }
+            };
+            retry_soon |= publish_owed_callbacks(&kv_handle, &mut owed_cursor);
+            recovery.finish(std::time::Instant::now(), retry_soon);
         }
         let sent = std::time::Instant::now();
         let claim = match kv::job_leases::claim(
@@ -3531,7 +3578,7 @@ pub fn get_batch_detail(batch_id: &str) -> Result<HashMap<String, Value>> {
         }
     }
 
-    // Include fired callback flags.
+    // Include fired callback flags, and callbacks decided but not yet published.
     let fired_prefix = format!("jobs:batch:{}:fired:", batch_id);
     for cb in &["on_death", "on_complete", "on_success"] {
         let fired_key = format!("{}{}", fired_prefix, cb);
@@ -3540,6 +3587,10 @@ pub fn get_batch_detail(batch_id: &str) -> Result<HashMap<String, Value>> {
                 format!("fired_{}", cb.replace("on_", "")),
                 Value::Bool(true),
             );
+        }
+        let owed = kv::job_leases::batch::owed_key(batch_id, cb);
+        if !matches!(kv::kv_get(&kv_handle, &owed)?, Value::Unit) {
+            m.insert(format!("owed_{}", cb.replace("on_", "")), Value::Bool(true));
         }
     }
 

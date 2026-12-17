@@ -2721,7 +2721,12 @@ fn run_jobs_batch_command(
         let fired_death = matches!(batch.get("fired_death"), Some(Value::Bool(true)));
         let fired_complete = matches!(batch.get("fired_complete"), Some(Value::Bool(true)));
         let fired_success = matches!(batch.get("fired_success"), Some(Value::Bool(true)));
-        if closed || fired_death || fired_complete || fired_success {
+        // Decided but not yet queued: a worker publishes these on recovery.
+        let owed: Vec<&str> = ["death", "complete", "success"]
+            .into_iter()
+            .filter(|kind| matches!(batch.get(&format!("owed_{kind}")), Some(Value::Bool(true))))
+            .collect();
+        if closed || fired_death || fired_complete || fired_success || !owed.is_empty() {
             println!();
             println!("  {}", "Callbacks".cyan().bold());
             if closed {
@@ -2735,6 +2740,13 @@ fn run_jobs_batch_command(
             }
             if fired_success {
                 println!("  {}  {}", "on_success:".bold(), "fired".green());
+            }
+            for kind in owed {
+                println!(
+                    "  {}  {}",
+                    format!("on_{kind}:").bold(),
+                    "owed (not yet queued)".yellow()
+                );
             }
         }
     }
