@@ -2,7 +2,7 @@
 
 > **Auto-generated from source code doc comments** - Do not edit directly.
 >
-> Last updated: v0.6.9
+> Last updated: v0.6.10
 
 ## Table of Contents
 
