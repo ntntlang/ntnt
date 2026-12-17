@@ -136,19 +136,42 @@ pub(super) fn bindings_changed<'a>(
             let mut work = 0;
             edges(value, &mut targets, &mut work);
             for target in targets {
-                if let Some(entry) = gc.environments.get_mut(&target) {
-                    entry.incoming = if add {
-                        entry.incoming.saturating_add(1)
-                    } else {
-                        entry.incoming.saturating_sub(1)
-                    };
-                }
+                update_incoming(&mut gc, target, add);
             }
         }
         releases
     });
     BindingMutation { releases }
 }
+fn update_incoming(gc: &mut Collector, target: usize, add: bool) {
+    if let Some(entry) = gc.environments.get_mut(&target) {
+        entry.incoming = if add {
+            entry.incoming.saturating_add(1)
+        } else {
+            entry.incoming.saturating_sub(1)
+        };
+    }
+}
+
+// The same scheduling hints as a function stored directly inside a Struct.
+// Removal runs within the binding's mutation guard, before the captures drop.
+pub(super) fn route_captures_changed(scope: &Environment, captures: &[Closure], add: bool) {
+    if captures.is_empty() {
+        return;
+    }
+    COLLECTOR.with(|cell| {
+        let mut gc = cell.borrow_mut();
+        if gc
+            .environments
+            .contains_key(&(scope as *const Environment as usize))
+        {
+            for closure in captures {
+                update_incoming(&mut gc, id(closure), add);
+            }
+        }
+    });
+}
+
 pub(super) struct BindingMutation {
     releases: usize,
 }
@@ -269,6 +292,20 @@ fn edges(value: &Value, output: &mut Vec<usize>, work: &mut usize) {
     }
 }
 
+// Direct library functions used to be ordinary fields of each route's Struct.
+// Keep counting each physical capture once, with the same unit of tracing work.
+fn binding_edges(env: &Environment, targets: &mut Vec<usize>, work: &mut usize) {
+    for value in env.values.values() {
+        edges(value, targets, work);
+    }
+    if let Some(bindings) = &env.route_data {
+        for binding in bindings.values() {
+            *work = work.saturating_add(binding.captures.len());
+            targets.extend(binding.captures.iter().map(|c| id(c)));
+        }
+    }
+}
+
 /// Trial-delete a single just-finished scope, without scanning any older scope.
 /// Scalar calls take only the strong-count check; local self-cycles release
 /// resources promptly even when execution then becomes idle. Cross-scope cycles
@@ -282,9 +319,7 @@ pub(super) fn retire(env: Env) {
     };
     let mut targets = Vec::new();
     let mut cost = 0;
-    for value in scope.values.values() {
-        edges(value, &mut targets, &mut cost);
-    }
+    binding_edges(&scope, &mut targets, &mut cost);
     let internal = targets
         .into_iter()
         .filter(|target| *target == id(&env))
@@ -296,7 +331,11 @@ pub(super) fn retire(env: Env) {
     let Ok(mut scope) = env.try_borrow_mut() else {
         return;
     };
-    let garbage = (std::mem::take(&mut scope.values), scope.parent.take());
+    let garbage = (
+        std::mem::take(&mut scope.values),
+        scope.route_data.take(),
+        scope.parent.take(),
+    );
     scope.mutable_vars.clear();
     drop(scope);
     let _ = COLLECTOR.try_with(|cell| {
@@ -390,9 +429,7 @@ fn sweep<const RELOAD: bool>(force: bool) {
             if let Some(parent) = &env.parent {
                 targets.push(id(parent));
             }
-            for value in env.values.values() {
-                edges(value, &mut targets, &mut costs[i]);
-            }
+            binding_edges(&env, &mut targets, &mut costs[i]);
             for target in targets {
                 if let Some(&j) = indices.get(&target) {
                     incoming[j] += 1;
@@ -440,7 +477,11 @@ fn sweep<const RELOAD: bool>(force: bool) {
         for (i, env) in environments.iter().enumerate() {
             if !live[i] {
                 if let Ok(mut env) = env.try_borrow_mut() {
-                    garbage.push((std::mem::take(&mut env.values), env.parent.take()));
+                    garbage.push((
+                        std::mem::take(&mut env.values),
+                        env.route_data.take(),
+                        env.parent.take(),
+                    ));
                     env.mutable_vars.clear();
                     gc.environments.remove(&id(&environments[i]));
                 }
