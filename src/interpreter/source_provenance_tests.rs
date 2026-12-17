@@ -196,16 +196,20 @@ server 0 { GET /health -> factory() }
 fn route_directory_rediscovery_reclaims_retired_pages() {
     let dir = tempfile::tempdir().unwrap();
     let pages = dir.path().join("routes");
+    let middleware = dir.path().join("middleware/first.tnt");
+    std::fs::create_dir(dir.path().join("middleware")).unwrap();
+    std::fs::write(&middleware, "fn middleware(req) { req }").unwrap();
     std::fs::create_dir(&pages).unwrap();
     std::fs::write(pages.join("a.tnt"), "fn get(req) { 1 }").unwrap();
     let mut i = Interpreter::new();
     i.set_test_mode(0, 0, Default::default());
     i.collect_after_reload = true;
     i.load_file_based_routes(pages.to_str().unwrap()).unwrap();
-    let old = match i.server_state.find_route("GET", "/a").unwrap().0 {
+    let page = |i: &Interpreter| match i.server_state.find_route("GET", "/a").unwrap().0 {
         Value::Function { closure, .. } => Rc::downgrade(&closure),
         _ => panic!("expected a page"),
     };
+    let old = page(&i);
     std::fs::write(pages.join("b.tnt"), "fn get(req) { 2 }").unwrap();
     for stamp in i.routes_dir_mtimes.values_mut() {
         *stamp = std::time::UNIX_EPOCH;
@@ -213,6 +217,12 @@ fn route_directory_rediscovery_reclaims_retired_pages() {
     let routes = crate::stdlib::http_server_async::AsyncServerState::new();
     i.refresh_http_routes("GET", "/b", &routes);
     assert!(i.server_state.find_route("GET", "/b").is_some());
+    assert!(old.upgrade().is_none());
+
+    let old = page(&i);
+    edit(&middleware, "fn middleware(req) { return req }");
+    assert!(i.check_and_reload_middleware());
+    assert!(!old.ptr_eq(&page(&i)));
     assert!(old.upgrade().is_none());
 }
 

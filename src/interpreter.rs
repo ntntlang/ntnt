@@ -3520,7 +3520,7 @@ impl Interpreter {
 
         // Middleware change requires full route re-discovery
         // (middleware is re-loaded during load_file_based_routes)
-        if let Some(dir_path) = self.routes_dir.clone() {
+        let reloaded = if let Some(dir_path) = self.routes_dir.clone() {
             let previous_server_state = self.server_state.clone();
             let previous_middleware_files = self.middleware_files.clone();
             let previous_lib_modules = self.lib_modules.clone();
@@ -3530,7 +3530,7 @@ impl Interpreter {
             match self.load_file_based_routes(&dir_path) {
                 Ok(_) => {
                     println!("[hot-reload] Middleware and routes reloaded.");
-                    return true;
+                    true
                 }
                 Err(e) => {
                     // Keep serving the previous routes rather than none, and
@@ -3539,10 +3539,17 @@ impl Interpreter {
                     self.middleware_files = previous_middleware_files;
                     self.lib_modules = previous_lib_modules;
                     eprintln!("[hot-reload] Error reloading: {}", e);
+                    false
                 }
             }
+        } else {
+            return false;
+        };
+        // The route snapshots must be restored or dropped before the sweep.
+        if self.collect_after_reload {
+            cycles::collect_after_reload();
         }
-        false
+        reloaded
     }
 
     /// Recursively collect mtimes for a directory and all its subdirectories.
