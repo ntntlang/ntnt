@@ -64,14 +64,17 @@ fn implicit_route_data_is_not_copied_into_each_page() {
             };
             assert!(matches!(&fields["ITEMS"], Value::Array(a) if a.len()==2));
             assert!(matches!(&fields["INDEX"], Value::Map(m) if m.contains_key("first")));
+            assert!(
+                matches!(&fields["count"], Value::Function {body,..} if !body.statements.is_empty())
+            );
         }
         let scope = env.borrow();
         let Value::Struct { fields, .. } = &scope.values["data"] else {
             panic!()
         };
         assert!(
-            fields.contains_key("count") && fields.contains_key("callbacks"),
-            "keep every capture visible to the cycle collector"
+            !fields.contains_key("count") && fields.contains_key("callbacks"),
+            "only direct function exports use shared syntax"
         );
         assert!(
             !fields.contains_key("ITEMS") && !fields.contains_key("INDEX"),
@@ -83,7 +86,7 @@ fn implicit_route_data_is_not_copied_into_each_page() {
     check(&a);
     check(&b);
     let backing = |env: &Rc<RefCell<Environment>>| {
-        Rc::clone(&env.borrow().route_data.as_ref().unwrap()["data"])
+        Rc::clone(&env.borrow().route_data.as_ref().unwrap()["data"].data)
     };
     assert!(Rc::ptr_eq(&backing(&a), &backing(&b)));
     edit(
@@ -122,6 +125,97 @@ fn implicit_route_data_is_not_copied_into_each_page() {
         i.call_function(f, vec![Value::Unit]).unwrap(),
         Value::Int(6)
     ));
+}
+
+#[test]
+fn implicit_route_functions_share_code_but_keep_distinct_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::create_dir(root.join("routes")).unwrap();
+    std::fs::write(
+        root.join("lib/math.tnt"),
+        r#"
+        fn make(n) { fn read() { n } return read }
+        let one = make(1)
+        let two = make(2)
+        fn checked<T>(x: T) -> T requires x > 0 ensures result == x { x }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(root.join("lib/other.tnt"), "fn checked(x) { x + 20 }").unwrap();
+    for file in ["a", "b"] {
+        std::fs::write(
+            root.join(format!("routes/{file}.tnt")),
+            r#"
+            import { spawn, await_task } from "std/concurrent"
+            fn get(req) {
+                let f = math.two
+                let pair = math.one() * 10 + unwrap(await_task(spawn(f)))
+                other.checked(math.checked(pair))
+            }
+        "#,
+        )
+        .unwrap();
+    }
+    let mut i = Interpreter::new();
+    i.load_file_based_routes(root.join("routes").to_str().unwrap())
+        .unwrap();
+    let mut scopes = Vec::new();
+    for path in ["/a", "/b"] {
+        let handler = i.server_state.find_route("GET", path).unwrap().0;
+        let Value::Function { ref closure, .. } = handler else {
+            panic!()
+        };
+        scopes.push(Rc::clone(closure));
+        assert!(matches!(
+            i.call_function(handler, vec![Value::Unit]).unwrap(),
+            Value::Int(32)
+        ));
+    }
+    let shared = i.lib_modules["math"].route_data();
+    assert!(shared
+        .functions
+        .iter()
+        .any(|f| f.key == "checked" && !f.body.statements.is_empty()));
+    for scope in &scopes {
+        assert!(Rc::ptr_eq(
+            &scope.borrow().route_data.as_ref().unwrap()["math"].data,
+            shared
+        ));
+        let Value::Struct { fields, .. } = Environment::resolve_owned(scope, "math").unwrap().1
+        else {
+            panic!()
+        };
+        let Value::Function {
+            body,
+            params,
+            type_params,
+            contract: Some(contract),
+            ..
+        } = &fields["checked"]
+        else {
+            panic!()
+        };
+        assert!(!body.statements.is_empty());
+        assert_eq!(
+            (
+                params.len(),
+                type_params.len(),
+                contract.requires.len(),
+                contract.ensures.len()
+            ),
+            (1, 1, 1, 1)
+        );
+        let env = scope.borrow();
+        let Value::Struct { fields, .. } = &env.values["math"] else {
+            panic!()
+        };
+        assert!(
+            !fields.contains_key("checked"),
+            "route retained a private function definition"
+        );
+    }
 }
 
 #[test]
@@ -270,10 +364,12 @@ fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
     let first = capture(&escaped);
     let second = capture(&handler(&i, "/second"));
     let library = capture(&i.lib_modules["data"].exports["value"]);
+    let syntax = Rc::downgrade(i.lib_modules["data"].route_data());
 
     edit(&lib, "fn value() { 2 }");
     i.refresh_http_routes("GET", "/first", &routes);
     assert!(second.upgrade().is_none());
+    assert!(syntax.upgrade().is_some());
     let current = handler(&i, "/first");
     assert!(matches!(
         i.call_function(current, vec![Value::Unit]).unwrap(),
@@ -287,6 +383,7 @@ fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
     edit(&lib, "fn value() { 3 }");
     i.refresh_http_routes("GET", "/first", &routes);
     assert!(first.upgrade().is_none() && library.upgrade().is_none());
+    assert!(syntax.upgrade().is_none());
 }
 
 #[test]

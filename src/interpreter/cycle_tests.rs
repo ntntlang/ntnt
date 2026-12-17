@@ -619,6 +619,32 @@ fn callback(env: &Rc<RefCell<Environment>>) -> Value {
 }
 
 #[test]
+fn route_captures_are_individual_edges_not_external_roots() {
+    let _interpreter = Interpreter::new();
+    let page = Environment::shared(Environment::new());
+    let library = Environment::shared(Environment::new());
+    let modules = ModuleCache::from([(
+        "helpers".into(),
+        CachedModule::new(Exports::from([
+            ("a".into(), callback(&library)),
+            ("b".into(), callback(&library)),
+        ])),
+    )]);
+    page.borrow_mut().bind_libraries(&modules);
+    // A library may retain a callback supplied by the page. Neither side is
+    // independently rooted once the module cache and host callback go away.
+    library.borrow_mut().define("back".into(), callback(&page));
+    let host = callback(&library);
+    let weak = [Rc::downgrade(&page), Rc::downgrade(&library)];
+    drop((modules, page, library));
+    cycles::collect(true);
+    assert!(weak.iter().all(|scope| scope.upgrade().is_some()));
+    drop(host);
+    cycles::collect(true);
+    assert!(weak.iter().all(|scope| scope.upgrade().is_none()));
+}
+
+#[test]
 fn indirect_parent_cycles_and_all_value_containers_are_traced() {
     let mut interpreter = Interpreter::new();
     let parent = Environment::shared(Environment::new());

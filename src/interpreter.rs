@@ -458,22 +458,68 @@ impl fmt::Display for Value {
 type Exports = HashMap<String, Value>;
 type ModuleCache = HashMap<String, Rc<CachedModule>>;
 
-// A cache entry is a single evaluated revision. Route files may share inert
-// fields, but not the entry itself: it may also contain closures and handles.
+// One evaluated revision. Sharing the whole module across route scopes would
+// hide which closure edges the cycle collector can subtract.
 struct CachedModule {
     exports: Exports,
-    plain: std::cell::OnceCell<Rc<Exports>>,
+    route_data: std::cell::OnceCell<Rc<RouteData>>,
+}
+
+#[derive(Debug, Default)]
+struct RouteData {
+    plain: Exports,
+    functions: Vec<RouteFunction>,
+}
+
+// Definition only: no reference back to any environment. An export can be
+// an alias or a factory result, so its key isn't necessarily its function name.
+#[derive(Debug)]
+struct RouteFunction {
+    key: String,
+    name: String,
+    params: Vec<Parameter>,
+    body: Block,
+    contract: Option<FunctionContract>,
+    type_params: Vec<TypeParam>,
+}
+
+#[derive(Debug, Clone)]
+struct RouteBinding {
+    data: Rc<RouteData>,
+    // Exactly one strong reference per function, in definition order. Never
+    // pair by function name or by iterating two independently ordered maps.
+    captures: Vec<Closure>,
+}
+
+impl RouteBinding {
+    fn materialize(&self, fields: &mut Exports) {
+        fields.reserve(self.data.plain.len() + self.data.functions.len());
+        fields.extend(self.data.plain.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for (f, closure) in self.data.functions.iter().zip(&self.captures) {
+            fields.insert(
+                f.key.clone(),
+                Value::Function {
+                    name: f.name.clone(),
+                    params: f.params.clone(),
+                    body: f.body.clone(),
+                    closure: closure.clone(),
+                    contract: f.contract.clone(),
+                    type_params: f.type_params.clone(),
+                },
+            );
+        }
+    }
 }
 
 impl CachedModule {
     fn new(exports: Exports) -> Rc<Self> {
         Rc::new(Self {
             exports,
-            plain: Default::default(),
+            route_data: Default::default(),
         })
     }
 
-    fn route_data(&self) -> &Rc<Exports> {
+    fn route_data(&self) -> &Rc<RouteData> {
         // The cycle collector counts one physical edge per owned closure.
         // Unknown, deeply nested and mixed fields stay on the owned path.
         fn plain(value: &Value, depth: usize) -> bool {
@@ -493,14 +539,31 @@ impl CachedModule {
                 _ => false,
             }
         }
-        self.plain.get_or_init(|| {
-            Rc::new(
-                self.exports
-                    .iter()
-                    .filter(|(_, value)| plain(value, 32))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            )
+        self.route_data.get_or_init(|| {
+            let mut data = RouteData::default();
+            for (key, value) in &self.exports {
+                if let Value::Function {
+                    name,
+                    params,
+                    body,
+                    contract,
+                    type_params,
+                    ..
+                } = value
+                {
+                    data.functions.push(RouteFunction {
+                        key: key.clone(),
+                        name: name.clone(),
+                        params: params.clone(),
+                        body: body.clone(),
+                        contract: contract.clone(),
+                        type_params: type_params.clone(),
+                    });
+                } else if plain(value, 32) {
+                    data.plain.insert(key.clone(), value.clone());
+                }
+            }
+            Rc::new(data)
         })
     }
 }
@@ -514,7 +577,7 @@ pub struct Environment {
         clippy::box_collection,
         reason = "avoid an inline HashMap in every lexical scope"
     )]
-    route_data: Option<Box<HashMap<String, Rc<Exports>>>>,
+    route_data: Option<Box<HashMap<String, RouteBinding>>>,
     mutable_vars: std::collections::HashSet<String>,
     parent: Option<Rc<RefCell<Environment>>>,
     /// Source file of a module scope, set once by the file loader that
@@ -589,11 +652,13 @@ impl Environment {
 
     fn bind_libraries(&mut self, modules: &ModuleCache) {
         for (name, module) in modules {
-            let plain = module.route_data();
+            let data = module.route_data();
             let fields = module
                 .exports
                 .iter()
-                .filter(|(k, _)| !plain.contains_key(*k))
+                .filter(|(k, v)| {
+                    !matches!(v, Value::Function { .. }) && !data.plain.contains_key(*k)
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             self.define(
@@ -603,10 +668,25 @@ impl Environment {
                     fields,
                 },
             );
-            if !plain.is_empty() {
-                self.route_data
-                    .get_or_insert_with(Default::default)
-                    .insert(name.clone(), Rc::clone(plain));
+            if !data.plain.is_empty() || !data.functions.is_empty() {
+                let captures: Vec<_> = data
+                    .functions
+                    .iter()
+                    .map(|f| {
+                        let Value::Function { closure, .. } = &module.exports[&f.key] else {
+                            unreachable!("definition came from this immutable export")
+                        };
+                        closure.clone()
+                    })
+                    .collect();
+                cycles::route_captures_changed(self, &captures, true);
+                self.route_data.get_or_insert_with(Default::default).insert(
+                    name.clone(),
+                    RouteBinding {
+                        data: Rc::clone(data),
+                        captures,
+                    },
+                );
             }
         }
     }
@@ -616,33 +696,33 @@ impl Environment {
     fn copy_binding(&self, name: &str, value: &Value) -> Value {
         let mut copy = value.clone();
         if let Value::Struct { fields, .. } = &mut copy {
-            if let Some(data) = self.route_data.as_ref().and_then(|m| m.get(name)) {
-                fields.extend(data.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if let Some(binding) = self.route_data.as_ref().and_then(|m| m.get(name)) {
+                binding.materialize(fields);
             }
         }
         copy
     }
 
     fn detach_data(&mut self, name: &str) {
-        if let Some(data) = &mut self.route_data {
-            data.remove(name);
+        if let Some(binding) = self.route_data.as_mut().and_then(|m| m.remove(name)) {
+            cycles::route_captures_changed(self, &binding.captures, false);
         }
     }
 
     pub fn define(&mut self, name: String, value: Value) {
-        self.detach_data(&name);
         let _mutation = cycles::bindings_changed(
             self as *const Self as usize,
             self.values.get(&name),
             Some(&value),
         );
+        self.detach_data(&name);
         self.values.insert(name, value);
     }
 
     pub fn undefine(&mut self, name: &str) {
-        self.detach_data(name);
         let _mutation =
             cycles::bindings_changed(self as *const Self as usize, self.values.get(name), None);
+        self.detach_data(name);
         self.values.remove(name);
         self.mutable_vars.remove(name);
     }
@@ -682,18 +762,22 @@ impl Environment {
         let _mutation =
             cycles::bindings_changed(self as *const Self as usize, self.values.values(), None);
         self.values.clear();
-        self.route_data = None;
+        if let Some(bindings) = self.route_data.take() {
+            for binding in bindings.values() {
+                cycles::route_captures_changed(self, &binding.captures, false);
+            }
+        }
         self.mutable_vars.clear();
         self.parent = None;
     }
 
     pub fn define_mutable(&mut self, name: String, value: Value) {
-        self.detach_data(&name);
         let _mutation = cycles::bindings_changed(
             self as *const Self as usize,
             self.values.get(&name),
             Some(&value),
         );
+        self.detach_data(&name);
         self.values.insert(name.clone(), value);
         self.mutable_vars.insert(name);
     }
@@ -790,12 +874,12 @@ impl Environment {
 
     pub fn set(&mut self, name: &str, value: Value) -> bool {
         if self.values.contains_key(name) {
-            self.detach_data(name);
             let _mutation = cycles::bindings_changed(
                 self as *const Self as usize,
                 self.values.get(name),
                 Some(&value),
             );
+            self.detach_data(name);
             self.values.insert(name.to_string(), value);
             true
         } else if let Some(ref parent) = self.parent {
