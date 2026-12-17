@@ -1500,6 +1500,28 @@ struct FastPathHits {
     import_canonical: usize,
 }
 
+/// Worker 0 owns the published mounts until replacement or listener exit.
+/// A failed setup must neither retire them nor add its own temporary paths.
+#[derive(Default)]
+struct PublishedRoutes {
+    registry: std::sync::Arc<crate::stdlib::http_server_async::AsyncServerState>,
+    temp_dirs: Vec<std::sync::Arc<crate::stdlib::fs::owned::TempOwner>>,
+}
+
+impl PublishedRoutes {
+    fn publish(&mut self, state: &crate::stdlib::http_server::ServerState) {
+        let owners = if state.hot_reload && !state.static_dirs.is_empty() {
+            crate::stdlib::fs::owned::temp_dir_owners(
+                state.static_dirs.iter().map(|m| m.directory.as_str()),
+            )
+        } else {
+            Vec::new()
+        };
+        self.registry.replace_from(state);
+        self.temp_dirs = owners;
+    }
+}
+
 /// The Intent interpreter
 pub struct Interpreter {
     #[cfg(test)]
@@ -10740,9 +10762,7 @@ impl Interpreter {
         options: crate::stdlib::http_server::ListenOptions,
     ) -> Result<Value> {
         use crate::stdlib::http_bridge::{BridgeConfig, InterpreterHandle};
-        use crate::stdlib::http_server_async::{
-            start_server_with_headers, AsyncServerConfig, AsyncServerState,
-        };
+        use crate::stdlib::http_server_async::{start_server_with_headers, AsyncServerConfig};
         use std::sync::Arc;
         use std::thread;
 
@@ -10784,9 +10804,8 @@ impl Interpreter {
         let (tx, rx) = flume::bounded(config.channel_buffer);
 
         // Create async server state with registered routes
-        let async_routes = Arc::new(AsyncServerState::new());
-
-        async_routes.replace_from(&self.server_state);
+        let mut published = PublishedRoutes::default();
+        published.publish(&self.server_state);
 
         // Determine worker count: --workers flag > NTNT_WORKERS env > mode default
         let num_workers = if test.is_some() {
@@ -10930,7 +10949,7 @@ impl Interpreter {
         // Spawn async server in a separate thread
         // Note: We move interpreter_handle into the thread (not clone) so it's dropped
         // when the server shuts down, which closes the channel and signals the main loop to exit
-        let routes_clone = async_routes.clone();
+        let routes_clone = published.registry.clone();
         let defaults = self.server_state.response_headers.async_headers();
         let intent_port_report = self.intent_port_report.take();
         let server_handle = thread::spawn(move || -> std::result::Result<(), String> {
@@ -10998,7 +11017,7 @@ impl Interpreter {
                 ServeWork::Http(handler_request) => {
                     self.handle_http_work(
                         handler_request,
-                        Some(&async_routes),
+                        Some(&mut published),
                         primary_rx.as_ref().map(|_| serving.as_ref()),
                     );
                 }
@@ -11084,7 +11103,7 @@ impl Interpreter {
     fn handle_http_work(
         &mut self,
         work: WorkerRequest,
-        routes: Option<&crate::stdlib::http_server_async::AsyncServerState>,
+        routes: Option<&mut PublishedRoutes>,
         serving: Option<&std::sync::atomic::AtomicBool>,
     ) {
         match work {
@@ -11099,6 +11118,7 @@ impl Interpreter {
                 let _ = ready.send(!self.main_source_reload_incomplete);
             }
             WorkerRequest::Handle(request, prepared) => {
+                let secondary = routes.is_none();
                 if let Some(routes) = routes {
                     if prepared.as_ref().is_some_and(|p| {
                         p.refresh == crate::stdlib::http_bridge::RouteRefresh::AtDispatch
@@ -11113,7 +11133,7 @@ impl Interpreter {
                 if let Some(flag) = serving {
                     flag.store(true, std::sync::atomic::Ordering::Release);
                 }
-                let stale = routes.is_none()
+                let stale = secondary
                     && prepared.as_ref().is_some_and(|p| {
                         p.refresh == crate::stdlib::http_bridge::RouteRefresh::Published
                     })
@@ -11139,12 +11159,7 @@ impl Interpreter {
     }
 
     /// Refresh before reading an upload, or at dispatch for empty reads.
-    fn refresh_http_routes(
-        &mut self,
-        method: &str,
-        path: &str,
-        routes: &crate::stdlib::http_server_async::AsyncServerState,
-    ) {
+    fn refresh_http_routes(&mut self, method: &str, path: &str, routes: &mut PublishedRoutes) {
         let mut reloaded = self.check_and_reload_main_source();
         if self.main_source_reload_incomplete {
             return;
@@ -11179,7 +11194,7 @@ impl Interpreter {
             }
         }
         if reloaded {
-            routes.replace_from(&self.server_state);
+            routes.publish(&self.server_state);
         }
         // Open WebSockets must not run callbacks against changed code.
         if (reloaded || libs_changed) && self.test_mode.is_none() {

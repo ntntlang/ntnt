@@ -190,6 +190,38 @@ impl Drop for TempOwner {
         }
     }
 }
+/// A static mount may name a subdirectory of an owned temporary directory.
+/// Keep just its ancestors alive, never arbitrary temporary files inside a mount.
+pub(crate) fn temp_dir_owners<'a>(mounts: impl Iterator<Item = &'a str>) -> Vec<Arc<TempOwner>> {
+    let Some(registry) = OWNERS.get() else {
+        return Vec::new();
+    };
+    // Take a snapshot first: dropping the final Arc can re-enter unregister().
+    let mut owners: Vec<_> = registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    if owners.is_empty() {
+        return owners;
+    }
+    // A child may not exist yet, or a link in an owned directory may point
+    // elsewhere. Retain the configured ancestors as well as the resolved target.
+    let paths: Vec<_> = mounts
+        .flat_map(|m| Path::new(m).ancestors())
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    owners.retain(|owner| {
+        let root = match &*owner.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            TempState::Open(Resource::Dir(dir), _) => dir.path().to_owned(),
+            _ => return false,
+        };
+        fs::canonicalize(root).is_ok_and(|root| paths.iter().any(|p| p.starts_with(&root)))
+    });
+    owners
+}
+
 /// Close resources still captured by interpreter closure cycles. Snapshot before locking owners.
 pub fn shutdown() -> R<()> {
     let owners = OWNERS

@@ -90,10 +90,10 @@ fn implicit_route_data_is_not_copied_into_each_page() {
         &root.join("routes/a.tnt"),
         "fn get(req) { data.ITEMS = [9]; data.count() + len(data.ITEMS) }",
     );
-    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let mut routes = PublishedRoutes::default();
     // A fixture reload must not invalidate WebSockets in other tests.
     i.set_test_mode(0, 0, Default::default());
-    i.refresh_http_routes("GET", "/a", &routes);
+    i.refresh_http_routes("GET", "/a", &mut routes);
     let changed = route(&i, "/a");
     check(&changed);
     assert!(Rc::ptr_eq(&backing(&changed), &backing(&b)));
@@ -113,7 +113,7 @@ fn implicit_route_data_is_not_copied_into_each_page() {
         &root.join("lib/data.tnt"),
         "let ITEMS = [1,2,3]\nfn count() { len(ITEMS) }",
     );
-    i.refresh_http_routes("GET", "/b", &routes);
+    i.refresh_http_routes("GET", "/b", &mut routes);
     let new_page = route(&i, "/b");
     assert!(!Rc::ptr_eq(&backing(&b), &backing(&new_page)));
     check(&b);
@@ -213,7 +213,7 @@ fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
     i.set_main_source_file(main.to_str().unwrap());
     execute(&mut i, &main);
     i.server_state.hot_reload = true;
-    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let mut routes = PublishedRoutes::default();
     let handler = |i: &Interpreter, path| i.server_state.find_route("GET", path).unwrap().0;
     let capture = |f: &Value| {
         let Value::Function { closure, .. } = f else {
@@ -223,9 +223,9 @@ fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
     };
     i.set_test_mode(0, 0, Default::default());
     let scans = cycles::stats().2;
-    i.refresh_http_routes("GET", "/first", &routes);
+    i.refresh_http_routes("GET", "/first", &mut routes);
     edit(&pages.join("second.tnt"), "fn get(req) { 9 }");
-    i.refresh_http_routes("GET", "/second", &routes);
+    i.refresh_http_routes("GET", "/second", &mut routes);
     assert_eq!(
         cycles::stats().2,
         scans,
@@ -237,7 +237,7 @@ fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
     let library = capture(&i.lib_modules["data"].exports["value"]);
 
     edit(&lib, "fn value() { 2 }");
-    i.refresh_http_routes("GET", "/first", &routes);
+    i.refresh_http_routes("GET", "/first", &mut routes);
     assert!(second.upgrade().is_none());
     let current = handler(&i, "/first");
     assert!(matches!(
@@ -250,7 +250,7 @@ fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
     ));
 
     edit(&lib, "fn value() { 3 }");
-    i.refresh_http_routes("GET", "/first", &routes);
+    i.refresh_http_routes("GET", "/first", &mut routes);
     assert!(first.upgrade().is_none() && library.upgrade().is_none());
 }
 
@@ -370,20 +370,20 @@ fn route_reload_records_changed_input_despite_temporary_import_tracking() {
 #[tokio::test]
 async fn incomplete_reload_refuses_upload_before_polling_body() {
     use crate::stdlib::http_bridge::InterpreterHandle;
-    use crate::stdlib::http_server_async::{dispatch_request, AppState, AsyncServerState};
+    use crate::stdlib::http_server_async::{dispatch_request, AppState};
     use axum::{
         body::Body,
         extract::{ConnectInfo, State},
         http::Request,
     };
     use std::sync::Arc;
-    let routes = Arc::new(AsyncServerState::new());
+    let mut routes = PublishedRoutes::default();
     let (tx, rx) = flume::bounded(1);
     let state = AppState {
         interpreter: Arc::new(
             InterpreterHandle::for_workers(tx, None, Default::default(), true).unwrap(),
         ),
-        routes: routes.clone(),
+        routes: routes.registry.clone(),
         is_production: false,
         csp_header: None,
     };
@@ -401,7 +401,7 @@ async fn incomplete_reload_refuses_upload_before_polling_body() {
     );
     let worker = async {
         let work = rx.recv_async().await.unwrap();
-        interpreter.handle_http_work(work, Some(&routes), None);
+        interpreter.handle_http_work(work, Some(&mut routes), None);
     };
     let (result, ()) = tokio::join!(request, worker);
     assert_eq!(result.status(), 503);
@@ -410,7 +410,7 @@ async fn incomplete_reload_refuses_upload_before_polling_body() {
 #[tokio::test]
 async fn upload_cannot_cross_a_body_policy_reload() {
     use crate::stdlib::http_bridge::InterpreterHandle;
-    use crate::stdlib::http_server_async::{dispatch_request, AppState, AsyncServerState};
+    use crate::stdlib::http_server_async::{dispatch_request, AppState};
     use axum::{
         body::Body,
         extract::{ConnectInfo, State},
@@ -438,8 +438,8 @@ async fn upload_cannot_cross_a_body_policy_reload() {
     let mut interpreter = load();
     let mut stale = load();
     stale.server_state.hot_reload = false;
-    let routes = Arc::new(AsyncServerState::new());
-    routes.replace_from(&interpreter.server_state);
+    let mut routes = PublishedRoutes::default();
+    routes.publish(&interpreter.server_state);
     let (shared, shared_rx) = flume::bounded(4);
     let (primary, rx) = flume::bounded(4);
     let state = AppState {
@@ -447,13 +447,13 @@ async fn upload_cannot_cross_a_body_policy_reload() {
             InterpreterHandle::for_workers(shared, Some(primary), Default::default(), true)
                 .unwrap(),
         ),
-        routes: routes.clone(),
+        routes: routes.registry.clone(),
         is_production: false,
         csp_header: None,
     };
     let worker = async {
         while let Ok(work) = rx.recv_async().await {
-            interpreter.handle_http_work(work, Some(&routes), None);
+            interpreter.handle_http_work(work, Some(&mut routes), None);
         }
     };
     // Force the stale interpreter to win every race for the shared queue.

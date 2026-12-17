@@ -321,7 +321,11 @@ impl AsyncServerState {
     /// @since v0.3.14
     pub async fn find_static_file(&self, path: &str) -> Option<(String, String)> {
         let dirs = self.static_dirs.read().await;
-        for dir in dirs.iter() {
+        Self::resolve_static_file(&dirs, path)
+    }
+
+    fn resolve_static_file(dirs: &[StaticDir], path: &str) -> Option<(String, String)> {
+        for dir in dirs {
             if let Some(relative) = path.strip_prefix(&dir.url_prefix) {
                 // Match a whole mount path, not a sibling such as /assets-img
                 // when the registered prefix is /assets.
@@ -1800,7 +1804,13 @@ pub(crate) async fn dispatch_request(
             // No dynamic route - check static files (GET and HEAD)
             let file_request = FileRequest::from_request(&req);
             if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
-                if let Some((file_path, _prefix)) = state.routes.find_static_file(&path).await {
+                let dirs = state.routes.static_dirs.read().await;
+                if let Some((file_path, _)) = AsyncServerState::resolve_static_file(&dirs, &path) {
+                    // Development publication can drop a mounted TempDir. Keep the
+                    // read guard until open; the stream itself owns the descriptor.
+                    if state.is_production {
+                        drop(dirs);
+                    }
                     let mut response =
                         serve_file(FileSource::Static(&file_path), &file_request).await;
                     apply_csp(&mut response, csp_ref);

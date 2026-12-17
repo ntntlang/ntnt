@@ -198,6 +198,85 @@ listen(0, map { "fixture": true, "readiness": "json" })
 }
 
 #[test]
+fn failed_reload_keeps_published_temporary_mount_until_replacement() {
+    const APP: &str = r#"
+import { temp_dir, temp_path, mkdir, write_file } from "std/fs"
+let owned = unwrap(temp_dir(map { "parent": ".", "prefix": "assets-" }))
+let root = unwrap(temp_path(owned))
+fn populate() {
+    unwrap(mkdir(root + "/public"))
+    unwrap(write_file(root + "/public/test.txt", "original"))
+    text("ready")
+}
+serve_static("/assets", root + "/public")
+fn ping(req) { populate() }
+get("/ping", ping)
+listen(0, map { "fixture": true, "readiness": "json" })
+"#;
+    let mut server = fixture::Fixture::start_with_command(
+        APP,
+        &[("NTNT_WORKERS", "1"), ("NTNT_TYPE_MODE", "warn")],
+        |file| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"));
+            cmd.current_dir(file.parent().unwrap()).arg("run").arg(file);
+            cmd
+        },
+    );
+    let addr = server.ready();
+    // The mount's parent already exists at publication; the contents arrive later.
+    assert_eq!(send(addr, "GET", "/ping", &[]).status, 200);
+    let file = server.dir.path().join("fixture.tnt");
+    let save = |source: &str| {
+        let time = file.metadata().unwrap().modified().unwrap() + Duration::from_secs(2);
+        fs::write(&file, source).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    let roots = || {
+        fs::read_dir(server.dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("assets-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let [original]: [_; 1] = roots().try_into().unwrap();
+    let asset = "/assets/test.txt";
+    assert_eq!(send(addr, "GET", asset, &[]).status, 200);
+    save(
+        &APP.replace("original", "unpublished")
+            .replace("listen(0", "unwrap(Err(\"broken\"))\nlisten(0"),
+    );
+    for _ in 0..3 {
+        assert_eq!(send(addr, "GET", "/ping", &[]).status, 503);
+        let reply = send(addr, "GET", asset, &[]);
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.windows(8).any(|s| s == b"original"));
+        assert_eq!(send(addr, "HEAD", asset, &[]).status, 200);
+        assert_eq!(roots().len(), 2, "published and current failed setup only");
+    }
+    save(&APP.replace("original", "repaired"));
+    assert_eq!(send(addr, "GET", "/ping", &[]).status, 200);
+    let repaired = send(addr, "GET", asset, &[]);
+    assert_eq!(repaired.status, 200);
+    assert!(repaired.body.windows(8).any(|s| s == b"repaired"));
+    assert_eq!(roots().len(), 1);
+    assert!(
+        !original.exists(),
+        "obsolete mount stayed pinned after publication"
+    );
+}
+
+#[test]
 fn video_and_audio_answer_single_byte_ranges() {
     let clip: Vec<u8> = (0..100u8).collect();
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
