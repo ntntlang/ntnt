@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+No changes recorded since 0.6.10.
+
+## 0.6.10
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.10.md).
+
 - Share parsed definitions of functions exported directly by implicit route libraries within a worker, without sharing route-local bindings (#591).
 - Share plain data exported by implicit route libraries within each worker instead of copying it into every route file (#583).
 - Reclaim discarded data and closures sooner after full setup attempts and route directory rescans in single-worker development servers (#583).
