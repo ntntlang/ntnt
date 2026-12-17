@@ -55,6 +55,17 @@ with fresh data on both the previous published binary and the candidate. Record
 intentional differences in the upgrade guidance. Do not replace a running
 service as part of the release check.
 
+When queue ordering or lease accounting changes, check the upgrade against
+an existing queue too. In an isolated app, use the previous published binary
+to enqueue a high-priority job scheduled well in the future and a lower-priority
+job due now in the same band. Stop the producer. Create a `queue.tnt` file
+that only imports and calls `configure_queue` for the same persistent store.
+The CLI evaluates this file, so leave out startup actions. With the candidate,
+run `ntnt jobs status queue.tnt` and compare job records before and after
+inspection. Then run only the candidate worker with the app's job definitions.
+Verify the due job runs once and the scheduled job stays queued. Keep old and
+new workers separate; a fresh queue alone cannot exercise old entries.
+
 ## Unix installer
 
 `install.sh` downloads release binaries for Linux x86-64, Linux ARMv7 hard-float
