@@ -1094,6 +1094,142 @@ fn callback_sees_later_declarations_and_helper_accepts_a_foreign_variant() {
         .contains("Failed"));
 }
 
+#[test]
+fn partial_job_setup_cannot_replay_enqueue_or_worker_start() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::create_dir(root.join("jobs")).unwrap();
+    // Exercise the real native gates without starting a pool or writing to a queue.
+    for (name, capability) in [
+        ("enqueue", RuntimeCapability::JobEnqueue),
+        ("work_async", RuntimeCapability::JobWorkers),
+    ] {
+        let Value::NativeFunction { requires, func, .. } = interp
+            .loaded_modules
+            .get_mut("std/jobs")
+            .unwrap()
+            .get_mut(name)
+            .unwrap()
+        else {
+            panic!("expected native job function")
+        };
+        assert_eq!(*requires, Some(capability));
+        *func = |_| {
+            Err(IntentError::runtime_error(
+                "job side effect ran during replay",
+            ))
+        };
+    }
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let page = root.join("routes/a.tnt");
+    for (call, n) in [("enqueue(\"NeverSent\", map {})", 7), ("work_async()", 8)] {
+        std::fs::write(
+            root.join("jobs/one.tnt"),
+            format!(
+                "import {{ enqueue, work_async }} from \"std/jobs\"\n{call}\nfn value() {{ {n} }}"
+            ),
+        )
+        .unwrap();
+        edit(&page, "jobs(\"../jobs\")\nfn get(req) { value() }");
+        interp.refresh_http_routes("GET", "/a", &routes);
+        assert_eq!(call_page(&mut interp, "/a"), n);
+    }
+    assert!(interp.has_runtime_capability(RuntimeCapability::JobWorkers));
+    assert!(interp.has_runtime_capability(RuntimeCapability::JobEnqueue));
+}
+
+#[test]
+fn watched_job_is_registered_before_simultaneous_library_replay() {
+    let _guard = crate::stdlib::jobs::tests::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::create_dir(root.join("jobs")).unwrap();
+    edit(
+        &root.join("routes/a.tnt"),
+        "jobs(\"../jobs\")\nfn get(req) { data.count() }",
+    );
+    edit(&root.join("app.tnt"), "routes(\"routes\")");
+    assert!(interp.check_and_reload_main_source());
+    std::fs::write(
+        root.join("jobs/new.tnt"),
+        "job NewAlongsideRouteEdit on default { perform() { 1 } }",
+    )
+    .unwrap();
+    edit(&root.join("lib/data.tnt"), "fn count() { 11 }");
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert!(crate::stdlib::jobs::JOB_RUNTIME
+        .get_job("NewAlongsideRouteEdit")
+        .unwrap()
+        .is_some());
+    assert_eq!(call_page(&mut interp, "/a"), 11);
+}
+
+#[test]
+fn argument_does_not_redefine_its_helpers_own_enum() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    std::fs::write(
+        root.join("helper.tnt"),
+        r#"
+        enum Mode { Ready, Done }
+        fn inspect(arg) { match arg { Mode::Ready => 2, Mode::Failed => 3 } }
+        fn classify(v) {
+            let local = Mode::Ready
+            let a = match local { Mode::Ready => 7, Mode::Done => 8 }
+            a + inspect(v)
+        }
+    "#,
+    )
+    .unwrap();
+    edit(&root.join("routes/a.tnt"), "import { classify } from \"../helper\"\nenum Mode { Ready, Failed }\nfn get(req) { classify(Mode::Ready) }");
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 9);
+}
+
+#[test]
+fn builtin_and_custom_option_can_be_matched_in_the_same_helper() {
+    let (dir, mut interp) = route_app();
+    std::fs::write(
+        dir.path().join("helper.tnt"),
+        r#"
+        fn classify(v) {
+            let own = Some(1)
+            let a = match own { Some(x) => x, None => 0 }
+            let b = match v { Some(x) => x, None => 0, Other => 2 }
+            a + b
+        }
+    "#,
+    )
+    .unwrap();
+    edit(&dir.path().join("routes/a.tnt"), "import { classify } from \"../helper\"\nenum Option { Some(Int), None, Other }\nfn get(req) { classify(Option::Some(7)) }");
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 8);
+}
+
+#[test]
+fn new_sibling_library_overrides_an_inherited_alias_only_in_its_own_mount() {
+    let (dir, mut interp) = route_app();
+    let second = dir.path().join("second");
+    let pages = second.join("routes");
+    std::fs::create_dir_all(&pages).unwrap();
+    std::fs::create_dir(second.join("lib")).unwrap();
+    std::fs::write(pages.join("d.tnt"), "fn get(req) { data.count() }").unwrap();
+    interp
+        .load_file_based_routes(pages.to_str().unwrap())
+        .unwrap();
+    assert_eq!(call_page(&mut interp, "/d"), 3);
+    std::fs::write(second.join("lib/data.tnt"), "fn count() { 22 }").unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    interp.refresh_http_routes("GET", "/d", &routes);
+    assert_eq!(call_page(&mut interp, "/d"), 22);
+    assert_eq!(call_page(&mut interp, "/a"), 3);
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");
