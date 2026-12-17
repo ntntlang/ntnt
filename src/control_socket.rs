@@ -705,6 +705,19 @@ fn dispatch_command(line: &str) -> String {
     };
 
     match cmd.get("cmd").and_then(|v| v.as_str()) {
+        Some("status") if cmd.get("workers_only").and_then(|v| v.as_bool()) == Some(true) => {
+            let stats = crate::stdlib::jobs::worker_process_stats();
+            let mut response = crate::stdlib::json::intent_value_to_json(
+                &crate::interpreter::Value::Map(stats),
+            );
+            response["pid"] = std::process::id().into();
+            response["sampled_at_unix_ms"] = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+                .into();
+            response.to_string()
+        }
         Some("status") => cmd_status(),
         Some("scale") => {
             let band = match cmd.get("band").and_then(|v| v.as_str()) {
@@ -817,6 +830,16 @@ mod tests {
     fn test_dispatch_invalid_json() {
         let resp = dispatch_command("not json");
         assert!(resp.contains("invalid JSON"));
+    }
+
+    #[test]
+    fn worker_only_status_excludes_store_fields_at_the_source() {
+        let reply = dispatch_command(r#"{"cmd":"status","workers_only":true}"#);
+        let status: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(status["pid"], std::process::id());
+        assert!(status["bands"].is_array());
+        assert!(status.get("pending").is_none());
+        assert!(status.get("paused_queues").is_none());
     }
 
     #[test]
