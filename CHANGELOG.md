@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Read live worker counts and execution statistics per process with `ntnt workers status --json` on Unix, without adding shared queue counts across workers.
 - Commit batch counters, closure and each callback owed with a job's terminal write on SQLite and Redis/Valkey. Workers queue owed callbacks after that commit and again after a restart, so a rejected callback job no longer undoes a finished job (#209).
 
 ## 0.6.10

@@ -1,5 +1,9 @@
 # Unreleased
 
+## Live job worker statistics
+
+On Unix, `ntnt workers status --json` reports each worker process separately. Check how many workers are running or active in each band, successful and failed executions, average duration and Redis transaction conflicts. With 0.6.11 workers the command reads process counters without querying the queue store. Older workers can still read the store and report no PID or sample time. The default table is unchanged.
+
 ## Batch completion
 
 When a batch job succeeds, dies or is cancelled, SQLite and Redis/Valkey now commit its terminal record, the batch counters, any closure and each callback the result makes due in one transaction. The callback is first recorded as owed. The worker then queues the callback job in a second transaction, which also removes the owed record. If the store rejects the callback job, the finished job keeps its result and the callback stays owed. Workers try again when they start and every few seconds between jobs. `ntnt jobs batch app.tnt <batch-id>` shows such a callback as `owed (not yet queued)`.

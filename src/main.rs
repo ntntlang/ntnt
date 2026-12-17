@@ -720,7 +720,11 @@ enum WorkersCommands {
     /// Examples:
     ///   ntnt workers status
     ///   ntnt workers status --dir /var/app
+    ///   ntnt workers status --json
     Status {
+        /// Print per-process worker statistics as JSON, without shared queue data
+        #[arg(long)]
+        json: bool,
         /// Project/source directory for socket discovery (default: current directory)
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
@@ -1736,7 +1740,13 @@ fn run_worker_command(
 
 fn run_workers_command(cmd: WorkersCommands) -> anyhow::Result<()> {
     match cmd {
-        WorkersCommands::Status { dir, control } => run_workers_status(dir, control),
+        WorkersCommands::Status { dir, control, json } => {
+            if json {
+                run_workers_status_json(dir, control)
+            } else {
+                run_workers_status(dir, control)
+            }
+        }
         WorkersCommands::Scale {
             band,
             count,
@@ -1896,6 +1906,50 @@ fn workers_ok(
         }
     }
     Ok(responses)
+}
+
+// Older workers ignore workers_only and send the whole status response. Only
+// expose the process-local fields, never their fallible shared queue counts.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct WorkerProcessStatus {
+    pid: Option<u32>,
+    sampled_at_unix_ms: Option<u64>,
+    redis_transaction_conflicts: Option<u64>,
+    bands: Vec<WorkerBandStatus>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct WorkerBandStatus {
+    name: String,
+    workers: u64,
+    active: u64,
+    completed: u64,
+    failed: u64,
+    avg_duration_ms: u64,
+}
+
+fn run_workers_status_json(dir: Option<PathBuf>, control: ControlArgs) -> anyhow::Result<()> {
+    if cfg!(windows) {
+        anyhow::bail!("Worker control sockets are unsupported on Windows");
+    }
+    let responses = workers_socket_call(dir, control, r#"{"cmd":"status","workers_only":true}"#)
+        .map_err(|_| {
+            anyhow::anyhow!("worker status unavailable; check the group and control socket")
+        })?;
+    let mut processes = Vec::with_capacity(responses.len());
+    for (_, response) in responses {
+        if response.get("error").is_some() {
+            anyhow::bail!("worker status unavailable: a worker reported an error");
+        }
+        let process: WorkerProcessStatus = serde_json::from_value(response)
+            .map_err(|_| anyhow::anyhow!("worker status unavailable: invalid worker response"))?;
+        processes.push(process);
+    }
+    println!(
+        "{}",
+        serde_json::json!({"schema_version": 1, "processes": processes})
+    );
+    Ok(())
 }
 
 fn run_workers_status(dir: Option<PathBuf>, control: ControlArgs) -> anyhow::Result<()> {

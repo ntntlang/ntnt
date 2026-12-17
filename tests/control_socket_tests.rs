@@ -188,6 +188,34 @@ mod unix {
         for row in normal_rows {
             assert_eq!(row.split_whitespace().nth(1), Some("3"), "{table}");
         }
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&output(&["status", "--json"])).unwrap();
+        assert_eq!(snapshot["schema_version"], 1);
+        let processes = snapshot["processes"].as_array().unwrap();
+        let mut pids: Vec<_> = processes
+            .iter()
+            .map(|p| p["pid"].as_u64().unwrap())
+            .collect();
+        let mut expected = [a.0.id() as u64, b.0.id() as u64, c.0.id() as u64];
+        pids.sort();
+        expected.sort();
+        assert_eq!(pids, expected);
+        for process in processes {
+            assert!(process["sampled_at_unix_ms"].is_u64());
+            assert_eq!(process["redis_transaction_conflicts"], 0);
+            assert!(process.get("pending").is_none());
+            assert!(process.get("paused_queues").is_none());
+            let normal = process["bands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["name"] == "normal")
+                .unwrap();
+            assert_eq!(normal["workers"], 3);
+            for key in ["active", "completed", "failed", "avg_duration_ms"] {
+                assert_eq!(normal[key], 0, "{key}: {normal}");
+            }
+        }
         // A crashed process leaves a stale slot; clients skip it and a new
         // process reclaims a free slot instead of failing.
         b.0.kill().unwrap();
@@ -202,6 +230,25 @@ mod unix {
         assert_eq!(sockets(), 0);
         assert!(!status(d.path(), &args));
     }
+    #[test]
+    fn json_status_failure_does_not_print_a_socket_path_or_a_snapshot() {
+        let d = project();
+        let out = command(d.path())
+            .args([
+                "workers",
+                "status",
+                "--json",
+                "--control-socket",
+                "private-canary.sock",
+            ])
+            .bounded_output();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(message.contains("worker status unavailable"), "{message}");
+        assert!(!message.contains("private-canary"), "{message}");
+    }
+
     #[test]
     fn replacement_file_survives_shutdown() {
         let d = project();
@@ -738,4 +785,10 @@ fn windows_control_is_explicitly_unsupported() {
         .bounded_output();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported on Windows"));
+    let json = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(["workers", "status", "--json"])
+        .bounded_output();
+    assert!(!json.status.success());
+    assert!(json.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&json.stderr).contains("unsupported on Windows"));
 }

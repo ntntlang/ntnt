@@ -526,10 +526,12 @@ Manage live workers over their owner-locked Unix control socket. Startup cannot 
 | `--dir` | DIR | - | Project/source directory for discovery (default: CWD) |
 | `--control-socket` | PATH | - | Explicit endpoint; overrides NTNT_CONTROL_SOCKET. Relative to canonical project identity |
 | `--worker-group` | NAME | - | Stable group; overrides NTNT_WORKER_GROUP (default: default) |
+| `--json` | flag | - | Status only: one JSON object with per-process worker statistics, without shared queue data |
 
 **Examples:**
 ```bash
 ntnt workers status --dir /srv/app --worker-group emails
+ntnt workers status --json
 ntnt workers scale normal 4 --dir /srv/app --worker-group emails
 ```
 
