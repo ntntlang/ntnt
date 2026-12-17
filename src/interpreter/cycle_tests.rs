@@ -7,6 +7,59 @@ fn run(interpreter: &mut Interpreter, source: &str) -> Result<Value> {
 }
 
 #[test]
+fn reload_reclaims_unrelated_cycles_without_finalizing_native_owners() {
+    let mut i = Interpreter::new();
+    i.collect_after_reload = true;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "let new_data = 1").unwrap();
+    i.set_main_source_file(file.path().to_str().unwrap());
+    i.main_source_mtime = Some(std::time::UNIX_EPOCH);
+    run(&mut i, "fn old() { 1 }").unwrap();
+    let discarded = Rc::downgrade(&i.environment);
+
+    // Only the child has a cycle. Detaching its parent edge would also
+    // disconnect the sender nested in the otherwise unreferenced parent.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let parent = Environment::shared(Environment::new());
+    let sender = Value::TxChannelHandle(0, ChannelSender(std::sync::Arc::new(tx)));
+    parent
+        .borrow_mut()
+        .define("senders".into(), Value::array(vec![Value::some(sender)]));
+    let child = Environment::shared(Environment::with_parent(parent));
+    child.borrow_mut().define("again".into(), callback(&child));
+    drop(child);
+
+    assert!(i.check_and_reload_main_source());
+    assert!(discarded.upgrade().is_none());
+    assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    // A reload-only borrow must not block the final lifetime sweep.
+    let unrelated = Environment::shared(Environment::new());
+    let _borrow = unrelated.borrow_mut();
+    cycles::collect_after_reload();
+    drop(i);
+    assert_eq!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+}
+
+#[test]
+fn reload_defers_untracked_native_parent() {
+    let _i = Interpreter::new();
+    let parent = Rc::new(RefCell::new(Environment::new()));
+    let held = Rc::downgrade(&parent);
+    let child = Rc::new(RefCell::new(Environment::with_parent(parent)));
+    // The host supplies a raw scope. While it is borrowed, registration
+    // can see the closure's scope but cannot inspect its parent chain.
+    child.borrow_mut().define("again".into(), callback(&child));
+    drop(child);
+    cycles::collect_after_reload();
+    assert!(held.upgrade().is_some());
+    cycles::collect(true);
+    assert!(held.upgrade().is_none());
+}
+
+#[test]
 fn interpreter_root_function_cycle_is_reclaimed() {
     let root = {
         let mut interpreter = Interpreter::new();

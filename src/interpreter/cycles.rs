@@ -315,6 +315,16 @@ pub(super) fn retire(env: Env) {
 /// conservative: they cannot panic or clear a live environment. No user code
 /// runs between tracing and detaching unreachable edges.
 pub(super) fn collect(force: bool) {
+    sweep::<false>(force);
+}
+
+/// A reload can discard a large graph without spending the ordinary sweep
+/// budget. Don't advance native cleanup or restart that budget on each edit.
+pub(super) fn collect_after_reload() {
+    sweep::<true>(true);
+}
+
+fn sweep<const RELOAD: bool>(force: bool) {
     let _ = COLLECTOR.try_with(|cell| {
         let Ok(mut gc) = cell.try_borrow_mut() else {
             return;
@@ -338,9 +348,11 @@ pub(super) fn collect(force: bool) {
         if !force && gc.allocations.saturating_add(gc.releases) < gc.budget.max(MIN_BUDGET) {
             return;
         }
-        gc.allocations = 0;
-        gc.releases = 0;
-        gc.blocked.clear();
+        if !RELOAD {
+            gc.allocations = 0;
+            gc.releases = 0;
+            gc.blocked.clear();
+        }
         #[cfg(test)]
         {
             gc.collections += 1;
@@ -365,6 +377,11 @@ pub(super) fn collect(force: bool) {
         let mut costs = vec![1usize; environments.len()];
         for (i, env) in environments.iter().enumerate() {
             let Ok(env) = env.try_borrow() else {
+                // This optional pass must not install a blocker that might
+                // suppress the last interpreter's lifetime sweep.
+                if RELOAD {
+                    return;
+                }
                 borrowed[i] = true;
                 gc.blocked.push(Rc::downgrade(&environments[i]));
                 continue;
@@ -380,6 +397,10 @@ pub(super) fn collect(force: bool) {
                 if let Some(&j) = indices.get(&target) {
                     incoming[j] += 1;
                     outgoing[i].push(j);
+                } else if RELOAD {
+                    // An embedder's raw parent may not have been registered.
+                    // Its finalizers are unknown; leave this to normal GC.
+                    return;
                 }
             }
         }
@@ -409,6 +430,9 @@ pub(super) fn collect(force: bool) {
                 }
             }
         }
+        if RELOAD {
+            defer_native_components(&environments, &outgoing, &mut live);
+        }
         // Detach before dropping Values. Their closure notifications see the
         // collector already borrowed and do not recurse. Holding the upgraded
         // Rc vector also makes destruction independent of graph traversal order.
@@ -433,8 +457,61 @@ pub(super) fn collect(force: bool) {
         purge_dead(&mut gc);
         // Charge for values/edges too: a large live module or callback array
         // must not be rescanned on every ordinary scalar function invocation.
-        gc.budget = live_work.saturating_mul(2).max(MIN_BUDGET);
+        if !RELOAD {
+            gc.budget = live_work.saturating_mul(2).max(MIN_BUDGET);
+        }
     });
+}
+
+// A path published to the HTTP listener is not a strong reference. Nor can
+// tracing see a channel receiver waiting for the last sender to disconnect.
+// Only accelerate disposal of components known not to own native resources.
+fn defer_native_components(envs: &[Env], outgoing: &[Vec<usize>], live: &mut [bool]) {
+    fn inert(v: &Value) -> bool {
+        match v {
+            Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Range { .. }
+            | Value::EnumConstructor { .. }
+            | Value::NativeFunction { .. }
+            | Value::ContextFunction { .. }
+            | Value::Function { .. } => true,
+            Value::Array(a) => a.dense_values().is_none_or(|xs| xs.iter().all(inert)),
+            Value::EnumValue { values, .. } => values.iter().all(inert),
+            Value::Map(m) | Value::Struct { fields: m, .. } => m.values().all(inert),
+            Value::Return(x) => inert(x),
+            _ => false,
+        }
+    }
+    let mut pending = Vec::new();
+    for (i, env) in envs.iter().enumerate() {
+        if !live[i] && !env.borrow().values.values().all(inert) {
+            pending.push(i);
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    // Keep both directions within garbage: detaching a child can release
+    // its parent's last reference, and retained closures need their captures.
+    let mut sources = vec![Vec::new(); envs.len()];
+    for (i, targets) in outgoing.iter().enumerate() {
+        if !live[i] {
+            for &target in targets {
+                sources[target].push(i);
+            }
+        }
+    }
+    while let Some(i) = pending.pop() {
+        if !live[i] {
+            live[i] = true;
+            pending.extend(&sources[i]);
+            pending.extend(&outgoing[i]);
+        }
+    }
 }
 
 #[cfg(test)]
