@@ -1048,6 +1048,52 @@ fn rejected_route_cannot_switch_the_job_watcher() {
     assert!(interp.jobs_dir_mtimes.is_empty());
 }
 
+#[test]
+fn partial_setup_preserves_job_file_bindings_but_cannot_publish_a_new_job() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    let page = root.join("routes/a.tnt");
+    std::fs::create_dir(root.join("jobs")).unwrap();
+    std::fs::write(root.join("jobs/helpers.tnt"), "fn value() { 9 }").unwrap();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    edit(
+        &page,
+        "let count = jobs(\"../jobs\")\nfn get(req) { value() + count }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 10);
+    assert!(interp.jobs_dir.is_none());
+    edit(
+        &page,
+        "job UnregisteredPartialRouteJob on default { perform() { 1 } }\nfn get(req) { 99 }",
+    );
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 10);
+}
+
+#[test]
+fn callback_sees_later_declarations_and_helper_accepts_a_foreign_variant() {
+    let (dir, mut interp) = route_app();
+    let root = dir.path();
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    std::fs::write(
+        root.join("helper.tnt"),
+        "enum Mode { Other }\nfn classify(v) { match v { Mode::Ready => 7, Mode::Failed => 8 } }",
+    )
+    .unwrap();
+    edit(&root.join("routes/a.tnt"), "import { classify } from \"../helper\"\nenum Mode { Ready, Failed }\nfn get(req) { classify(Mode::Ready) }");
+    interp.refresh_http_routes("GET", "/a", &routes);
+    assert_eq!(call_page(&mut interp, "/a"), 7);
+    edit(&root.join("routes/b.tnt"), "enum First { A }\nfn make() { return fn() { match Later::Ready { Later::Ready => 7 } } }\nlet cb = make()\nenum Later { Ready, Failed }\nfn get(req) { cb() }");
+    interp.refresh_http_routes("GET", "/b", &routes);
+    let handler = interp.server_state.find_route("GET", "/b").unwrap().0;
+    assert!(interp
+        .call_function(handler, vec![Value::Unit])
+        .unwrap_err()
+        .to_string()
+        .contains("Failed"));
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");

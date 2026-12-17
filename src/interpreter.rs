@@ -324,18 +324,37 @@ impl Value {
         }
     }
 
-    fn carries_enum(&self, name: &str) -> bool {
+    fn transfer_enum_arguments(&self, caller: &Environment, frame: &mut Environment) {
         match self {
             Value::EnumValue {
-                enum_name, values, ..
-            } => enum_name == name || values.iter().any(|v| v.carries_enum(name)),
-            Value::Array(values) => values
-                .dense_values()
-                .is_some_and(|items| items.iter().any(|v| v.carries_enum(name))),
-            Value::Map(fields) | Value::Struct { fields, .. } => {
-                fields.values().any(|v| v.carries_enum(name))
+                enum_name,
+                variant,
+                values,
+            } => {
+                if let Some(defs) = caller.enum_source(enum_name, variant) {
+                    frame
+                        .local_types()
+                        .enums
+                        .entry(enum_name.clone())
+                        .or_insert_with(|| defs.enums[enum_name].clone());
+                }
+                for v in values {
+                    v.transfer_enum_arguments(caller, frame);
+                }
             }
-            _ => false,
+            Value::Array(values) => {
+                if let Some(items) = values.dense_values() {
+                    for v in items {
+                        v.transfer_enum_arguments(caller, frame);
+                    }
+                }
+            }
+            Value::Map(fields) | Value::Struct { fields, .. } => {
+                for v in fields.values() {
+                    v.transfer_enum_arguments(caller, frame);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -727,10 +746,36 @@ impl Environment {
     }
 
     fn enclosing_types(&self) -> Option<Rc<ModuleTypes>> {
-        if self.origin.is_some() || self.module_types.is_some() {
+        if self.origin.is_some() {
             return self.module_types.clone();
         }
         self.parent.as_ref()?.borrow().enclosing_types()
+    }
+
+    fn has_scoped_enums(&self) -> bool {
+        self.module_types
+            .as_ref()
+            .is_some_and(|defs| !defs.enums.is_empty())
+            || (self.origin.is_none()
+                && self
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| p.borrow().has_scoped_enums()))
+    }
+
+    // Argument declarations belong to the captured frame. Leave the lexical
+    // parent live so closures can see later declarations in their own module.
+    fn enum_source(&self, name: &str, variant: &str) -> Option<Rc<ModuleTypes>> {
+        if let Some(defs) = &self.module_types {
+            if defs
+                .enums
+                .get(name)
+                .is_some_and(|items| items.iter().any(|v| v.name == variant))
+            {
+                return Some(defs.clone());
+            }
+        }
+        self.parent.as_ref()?.borrow().enum_source(name, variant)
     }
 
     fn local_types(&mut self) -> &mut ModuleTypes {
@@ -2072,6 +2117,11 @@ impl Interpreter {
         if args.len() < arity_min || args.len() > arity_max {
             return None;
         }
+        if self.reloading_handlers && name == "jobs" {
+            // Evaluate file-local helpers and return the file count. The job
+            // watcher alone publishes definitions and advances its timestamps.
+            return Some(handler(self, args));
+        }
         if self.reloading_handlers && requires.is_none() {
             // Lifecycle hooks were already registered at startup. As with
             // HTTP configuration, replay them as no-ops, not setup errors.
@@ -2727,8 +2777,10 @@ impl Interpreter {
         // Track the jobs directory for hot-reload (detect new/changed/deleted files).
         // Uses collect_jobs_mtimes which tracks both directory AND file mtimes,
         // so editing a job file is detected even when the directory mtime doesn't change.
-        self.jobs_dir = Some(base_dir.to_string_lossy().to_string());
-        self.jobs_dir_mtimes = Self::collect_jobs_mtimes(&base_dir);
+        if !self.reloading_handlers {
+            self.jobs_dir = Some(base_dir.to_string_lossy().to_string());
+            self.jobs_dir_mtimes = Self::collect_jobs_mtimes(&base_dir);
+        }
 
         Ok(Value::Int(file_count))
     }
@@ -7125,6 +7177,11 @@ impl Interpreter {
             } => {
                 // Only job discovery or full setup may publish job definitions.
                 if self.reloading_handlers {
+                    if JOB_RUNTIME.get_job(name)?.is_none() {
+                        return Err(IntentError::runtime_error(format!(
+                            "New job '{name}' requires job discovery or a full reload"
+                        )));
+                    }
                     return Ok(Value::Unit);
                 }
 
@@ -10573,11 +10630,10 @@ impl Interpreter {
         arms: &[MatchArm],
     ) -> Result<()> {
         // A declaration without this variant cannot describe the matched value.
-        let local = self.environment.borrow().enclosing_types();
+        let local = self.environment.borrow().enum_source(enum_name, variant);
         let variants = local
-            .iter()
-            .filter_map(|defs| defs.enums.get(enum_name))
-            .find(|variants| variants.iter().any(|v| v.name == variant))
+            .as_ref()
+            .and_then(|defs| defs.enums.get(enum_name))
             .or_else(|| self.enums.get(enum_name));
         let Some(variants) = variants else {
             return Ok(());
@@ -10886,21 +10942,12 @@ impl Interpreter {
         // Parameter checks belong to the lexical frame: a returned callback
         // can still match its argument after the caller has gone away. Never
         // retain the caller's environment or copy its ordinary bindings.
-        if let Some(caller) = self.environment.borrow().enclosing_types() {
-            if !caller.enums.is_empty() {
-                let mut local = frame.enclosing_types();
-                for (name, variants) in &caller.enums {
-                    if !local
-                        .as_ref()
-                        .is_some_and(|defs| defs.enums.contains_key(name))
-                        && args.iter().any(|arg| arg.carries_enum(name))
-                    {
-                        Rc::make_mut(local.get_or_insert_with(Default::default))
-                            .enums
-                            .insert(name.clone(), variants.clone());
-                    }
+        if !args.is_empty() {
+            let caller = self.environment.borrow();
+            if caller.has_scoped_enums() {
+                for arg in &args {
+                    arg.transfer_enum_arguments(&caller, &mut frame);
                 }
-                frame.module_types = local;
             }
         }
         let func_env = Environment::shared(frame);
