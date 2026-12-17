@@ -1509,6 +1509,75 @@ mod tests {
         }
     }
     #[test]
+    fn sqlite_callback_rejection_preserves_completed_member() {
+        let handle = open_kv("sqlite::memory:").unwrap();
+        const NOW: i64 = 1_800_000_000;
+        set_sqlite_test_time(&handle, NOW);
+        let (id, _) = fixture(&handle, "pending");
+        let root = "jobs:batch:untouched-batch";
+        let meta = Value::Map(HashMap::from([
+            ("status".into(), Value::String("sealed".into())),
+            ("pending".into(), Value::Int(1)),
+            ("total".into(), Value::Int(1)),
+            ("succeeded".into(), Value::Int(0)),
+            ("dead".into(), Value::Int(0)),
+            ("cancelled".into(), Value::Int(0)),
+        ]));
+        kv_set(&handle, root, &meta, None).unwrap();
+        let mut claim = take(&handle);
+        let active = next(&handle, &claim, "active");
+        assert!(write(&handle, &claim, &active, true));
+        claim.snapshot = active;
+        let completed = next(&handle, &claim, "completed");
+        get_sqlite_kv(&handle)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_completion BEFORE INSERT ON _kv
+             WHEN NEW.key='jobs:data:cb-untouched-batch-on_complete'
+             BEGIN SELECT RAISE(ABORT,'callback unavailable'); END",
+            )
+            .unwrap();
+
+        // Only publication failed. Expiring the original lease must not turn
+        // a completed execution into unknown work or authorize another attempt.
+        let result = conditional::write(
+            &handle,
+            &data_key(&id),
+            Some(&claim.snapshot),
+            &completed,
+            None,
+            &id,
+            &[],
+            None,
+            true,
+        );
+        set_sqlite_test_time(&handle, NOW + 61);
+        let recovered = recover(&handle, 1).unwrap();
+        assert_eq!(
+            text(&state(&handle, &id), "status"),
+            Some("completed"),
+            "{result:?}"
+        );
+        assert!(result.unwrap());
+        assert_eq!((recovered.requeued, recovered.unknown), (0, 0));
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:counter:pending")).unwrap(),
+            Value::Int(0)
+        ));
+        assert!(matches!(
+            kv_get(&handle, &format!("{root}:closed")).unwrap(),
+            Value::Bool(true)
+        ));
+        assert!(matches!(
+            kv_get(&handle, "jobs:data:cb-untouched-batch-on_complete").unwrap(),
+            Value::Unit
+        ));
+    }
+
+    #[test]
     fn sqlite_terminal_ready_lost_ack_receipts() {
         receipt_contract(&open_kv("sqlite::memory:").unwrap());
     }
