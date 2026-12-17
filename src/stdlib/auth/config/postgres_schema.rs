@@ -2,6 +2,7 @@
 //! Keep these required shapes in sync with config.rs bootstrap SQL. Object names
 //! alone are insufficient: wrong columns or missing uniqueness can break auth safety.
 use super::postgres_schema_error;
+use crate::stdlib::postgres::blocking::GenericClient;
 
 type Column = (&'static str, &'static str, bool, Option<&'static str>);
 const COLUMNS: &[(&str, &[Column])] = &[
@@ -195,7 +196,10 @@ fn incompatible(object: &str) -> String {
     format!("PostgreSQL auth schema incompatible at {object}; bootstrap/migrate or repair with the schema owner before starting the runtime DML role")
 }
 
-pub(super) fn validate(client: &mut impl postgres::GenericClient) -> Result<(), String> {
+pub(super) fn validate(
+    client: &mut impl GenericClient,
+    oauth_return_to: bool,
+) -> Result<(), String> {
     for &(table, columns) in COLUMNS {
         let table_ok: bool = client.query_one(
             "SELECT EXISTS(SELECT 1 FROM pg_class WHERE oid = to_regclass($1) AND relkind IN ('r', 'p'))", &[&table]
@@ -209,7 +213,11 @@ pub(super) fn validate(client: &mut impl postgres::GenericClient) -> Result<(), 
              FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
              WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped", &[&table]
         ).map_err(|e| postgres_schema_error(table, &e))?;
-        for &(name, ty, not_null, default) in columns {
+        // Reuse the table's catalog read; an app with the option off may
+        // still use an older schema under a DML-only role.
+        let return_column: Option<Column> = (oauth_return_to && table == "auth_oauth_states")
+            .then_some(("return_to", "text", false, None));
+        for &(name, ty, not_null, default) in columns.iter().chain(return_column.as_ref()) {
             let Some(row) = actual.iter().find(|r| r.get::<_, String>(0) == name) else {
                 return Err(incompatible(&format!("{table}.{name} (missing column)")));
             };

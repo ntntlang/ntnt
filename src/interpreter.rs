@@ -455,10 +455,129 @@ impl fmt::Display for Value {
     }
 }
 
+type Exports = HashMap<String, Value>;
+type ModuleCache = HashMap<String, Rc<CachedModule>>;
+
+// One evaluated revision. Sharing the whole module across route scopes would
+// hide which closure edges the cycle collector can subtract.
+struct CachedModule {
+    exports: Exports,
+    route_data: std::cell::OnceCell<Rc<RouteData>>,
+}
+
+#[derive(Debug, Default)]
+struct RouteData {
+    plain: Exports,
+    functions: Vec<RouteFunction>,
+}
+
+// Definition only: no reference back to any environment. An export can be
+// an alias or a factory result, so its key isn't necessarily its function name.
+#[derive(Debug)]
+struct RouteFunction {
+    key: String,
+    name: String,
+    params: Vec<Parameter>,
+    body: Block,
+    contract: Option<FunctionContract>,
+    type_params: Vec<TypeParam>,
+}
+
+#[derive(Debug, Clone)]
+struct RouteBinding {
+    data: Rc<RouteData>,
+    // Exactly one strong reference per function, in definition order. Never
+    // pair by function name or by iterating two independently ordered maps.
+    captures: Vec<Closure>,
+}
+
+impl RouteBinding {
+    fn materialize(&self, fields: &mut Exports) {
+        fields.reserve(self.data.plain.len() + self.data.functions.len());
+        fields.extend(self.data.plain.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for (f, closure) in self.data.functions.iter().zip(&self.captures) {
+            fields.insert(
+                f.key.clone(),
+                Value::Function {
+                    name: f.name.clone(),
+                    params: f.params.clone(),
+                    body: f.body.clone(),
+                    closure: closure.clone(),
+                    contract: f.contract.clone(),
+                    type_params: f.type_params.clone(),
+                },
+            );
+        }
+    }
+}
+
+impl CachedModule {
+    fn new(exports: Exports) -> Rc<Self> {
+        Rc::new(Self {
+            exports,
+            route_data: Default::default(),
+        })
+    }
+
+    fn route_data(&self) -> &Rc<RouteData> {
+        // The cycle collector counts one physical edge per owned closure.
+        // Unknown, deeply nested and mixed fields stay on the owned path.
+        fn plain(value: &Value, depth: usize) -> bool {
+            let Some(next) = depth.checked_sub(1) else {
+                return false;
+            };
+            match value {
+                Value::Unit
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_) => true,
+                Value::Array(a) => a
+                    .dense_values()
+                    .is_some_and(|v| v.iter().all(|x| plain(x, next))),
+                Value::Map(m) => m.values().all(|x| plain(x, next)),
+                _ => false,
+            }
+        }
+        self.route_data.get_or_init(|| {
+            let mut data = RouteData::default();
+            for (key, value) in &self.exports {
+                if let Value::Function {
+                    name,
+                    params,
+                    body,
+                    contract,
+                    type_params,
+                    ..
+                } = value
+                {
+                    data.functions.push(RouteFunction {
+                        key: key.clone(),
+                        name: name.clone(),
+                        params: params.clone(),
+                        body: body.clone(),
+                        contract: contract.clone(),
+                        type_params: type_params.clone(),
+                    });
+                } else if plain(value, 32) {
+                    data.plain.insert(key.clone(), value.clone());
+                }
+            }
+            Rc::new(data)
+        })
+    }
+}
+
 /// Environment for variable bindings
 #[derive(Debug, Clone)]
 pub struct Environment {
     values: HashMap<String, Value>,
+    // Keep this to one pointer in ordinary call frames. Only route files need a table.
+    #[expect(
+        clippy::box_collection,
+        reason = "avoid an inline HashMap in every lexical scope"
+    )]
+    route_data: Option<Box<HashMap<String, RouteBinding>>>,
     mutable_vars: std::collections::HashSet<String>,
     parent: Option<Rc<RefCell<Environment>>>,
     /// Source file of a module scope, set once by the file loader that
@@ -476,6 +595,7 @@ impl Environment {
     pub fn new() -> Self {
         Environment {
             values: HashMap::new(),
+            route_data: None,
             mutable_vars: std::collections::HashSet::new(),
             parent: None,
             origin: None,
@@ -494,6 +614,7 @@ impl Environment {
     pub fn with_parent(parent: Rc<RefCell<Environment>>) -> Self {
         Environment {
             values: HashMap::new(),
+            route_data: None,
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
@@ -506,6 +627,7 @@ impl Environment {
     ) -> Self {
         Environment {
             values,
+            route_data: None,
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
@@ -528,18 +650,79 @@ impl Environment {
         }
     }
 
+    fn bind_libraries(&mut self, modules: &ModuleCache) {
+        for (name, module) in modules {
+            let data = module.route_data();
+            let fields = module
+                .exports
+                .iter()
+                .filter(|(k, v)| {
+                    !matches!(v, Value::Function { .. }) && !data.plain.contains_key(*k)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.define(
+                name.clone(),
+                Value::Struct {
+                    name: format!("lib:{name}"),
+                    fields,
+                },
+            );
+            if !data.plain.is_empty() || !data.functions.is_empty() {
+                let captures: Vec<_> = data
+                    .functions
+                    .iter()
+                    .map(|f| {
+                        let Value::Function { closure, .. } = &module.exports[&f.key] else {
+                            unreachable!("definition came from this immutable export")
+                        };
+                        closure.clone()
+                    })
+                    .collect();
+                cycles::route_captures_changed(self, &captures, true);
+                self.route_data.get_or_insert_with(Default::default).insert(
+                    name.clone(),
+                    RouteBinding {
+                        data: Rc::clone(data),
+                        captures,
+                    },
+                );
+            }
+        }
+    }
+
+    // An owned read (including a task capture or a template partial) sees the
+    // complete original value. Assignment replaces that binding in this file.
+    fn copy_binding(&self, name: &str, value: &Value) -> Value {
+        let mut copy = value.clone();
+        if let Value::Struct { fields, .. } = &mut copy {
+            if let Some(binding) = self.route_data.as_ref().and_then(|m| m.get(name)) {
+                binding.materialize(fields);
+            }
+        }
+        copy
+    }
+
+    fn detach_data(&mut self, name: &str) {
+        if let Some(binding) = self.route_data.as_mut().and_then(|m| m.remove(name)) {
+            cycles::route_captures_changed(self, &binding.captures, false);
+        }
+    }
+
     pub fn define(&mut self, name: String, value: Value) {
         let _mutation = cycles::bindings_changed(
             self as *const Self as usize,
             self.values.get(&name),
             Some(&value),
         );
+        self.detach_data(&name);
         self.values.insert(name, value);
     }
 
     pub fn undefine(&mut self, name: &str) {
         let _mutation =
             cycles::bindings_changed(self as *const Self as usize, self.values.get(name), None);
+        self.detach_data(name);
         self.values.remove(name);
         self.mutable_vars.remove(name);
     }
@@ -555,7 +738,7 @@ impl Environment {
         while let Some(scope) = current {
             let borrowed = scope.borrow();
             if let Some(value) = borrowed.values.get(name) {
-                let value = value.clone();
+                let value = borrowed.copy_binding(name, value);
                 let mutable = borrowed.mutable_vars.contains(name);
                 drop(borrowed);
                 return Some((scope, value, mutable));
@@ -579,6 +762,11 @@ impl Environment {
         let _mutation =
             cycles::bindings_changed(self as *const Self as usize, self.values.values(), None);
         self.values.clear();
+        if let Some(bindings) = self.route_data.take() {
+            for binding in bindings.values() {
+                cycles::route_captures_changed(self, &binding.captures, false);
+            }
+        }
         self.mutable_vars.clear();
         self.parent = None;
     }
@@ -589,6 +777,7 @@ impl Environment {
             self.values.get(&name),
             Some(&value),
         );
+        self.detach_data(&name);
         self.values.insert(name.clone(), value);
         self.mutable_vars.insert(name);
     }
@@ -605,14 +794,14 @@ impl Environment {
 
     pub fn get(&self, name: &str) -> Option<Value> {
         if let Some(value) = self.values.get(name) {
-            return Some(value.clone());
+            return Some(self.copy_binding(name, value));
         }
 
         let mut next = self.parent.clone();
         while let Some(env_rc) = next {
             let env = env_rc.borrow();
             if let Some(value) = env.values.get(name) {
-                return Some(value.clone());
+                return Some(env.copy_binding(name, value));
             }
             next = env.parent.clone();
         }
@@ -678,7 +867,7 @@ impl Environment {
         };
         // Current scope overrides parent
         for (k, v) in &self.values {
-            bindings.insert(k.clone(), v.clone());
+            bindings.insert(k.clone(), self.copy_binding(k, v));
         }
         bindings
     }
@@ -690,6 +879,7 @@ impl Environment {
                 self.values.get(name),
                 Some(&value),
             );
+            self.detach_data(name);
             self.values.insert(name.to_string(), value);
             true
         } else if let Some(ref parent) = self.parent {
@@ -1431,7 +1621,7 @@ pub struct Interpreter {
     /// Current function's result value (used in postconditions)
     current_result: Option<Value>,
     /// Loaded modules cache
-    loaded_modules: HashMap<String, HashMap<String, Value>>,
+    loaded_modules: ModuleCache,
     /// Exact parsed inputs, separate from mtime-based reload detection.
     loaded_sources: crate::source::SourceLedger,
     /// Source fingerprint where setup first reached `listen`. The primary
@@ -1464,6 +1654,8 @@ pub struct Interpreter {
     main_source_mtime: Option<std::time::SystemTime>,
     /// The previous setup was discarded, but its replacement did not finish.
     main_source_reload_incomplete: bool,
+    /// Only the single-worker development listener opts into extra sweeps.
+    collect_after_reload: bool,
     /// Tracked imported files for hot-reload (path -> mtime)
     imported_files: HashMap<String, std::time::SystemTime>,
     /// Request timeout in seconds for HTTP server
@@ -1473,7 +1665,7 @@ pub struct Interpreter {
     http_worker_phase: Option<HttpWorkerPhase>,
     block_replay: BlockReplay,
     /// Lib modules for file-based routing (stored for hot-reload)
-    lib_modules: HashMap<String, HashMap<String, Value>>,
+    lib_modules: ModuleCache,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
     lib_module_files: HashMap<String, std::time::SystemTime>,
     /// Snapshot of builtin/builtin-type bindings for restoring after hot-reload
@@ -1774,6 +1966,7 @@ impl Interpreter {
             main_source_file: None,
             main_source_mtime: None,
             main_source_reload_incomplete: false,
+            collect_after_reload: false,
             imported_files: HashMap::new(),
             request_timeout_secs: 30,
             execution_mode: ExecutionMode::Normal,
@@ -2657,7 +2850,7 @@ impl Interpreter {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| source_key.clone());
 
-            let exports = if let Some(module) = self.loaded_modules.get(&source_key).cloned() {
+            let library = if let Some(module) = self.loaded_modules.get(&source_key).cloned() {
                 module
             } else {
                 let module_exports = self.load_module_exports(&canonical_path).map_err(|e| {
@@ -2667,13 +2860,14 @@ impl Interpreter {
                         display_name, e
                     ))
                 })?;
+                let module = CachedModule::new(module_exports);
                 self.loaded_modules
-                    .insert(source_key.clone(), module_exports.clone());
-                module_exports
+                    .insert(source_key.clone(), Rc::clone(&module));
+                module
             };
 
             let module_name = Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
-            self.lib_modules.insert(module_name, exports.clone());
+            self.lib_modules.insert(module_name, Rc::clone(&library));
 
             // Track file mtime for hot-reload
             if let Ok(metadata) = fs::metadata(&canonical_path) {
@@ -2685,7 +2879,7 @@ impl Interpreter {
 
             // Inject exports into the current environment (flat)
             let mut injected: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (name, value) in &exports {
+            for (name, value) in &library.exports {
                 if let Some(prev_display) = seen_exports.get(name) {
                     if !is_production_mode() {
                         eprintln!(
@@ -3148,6 +3342,7 @@ impl Interpreter {
 
         let result = match self.replay_http_setup(&parsed_source) {
             Ok(_) => {
+                drop(previous_ws_endpoints);
                 self.main_source_reload_incomplete = false;
                 // A save during replay must remain visible to the next request.
                 self.main_source_mtime = Some(current_mtime);
@@ -3167,6 +3362,11 @@ impl Interpreter {
         };
 
         self.execution_mode = ExecutionMode::Normal;
+        // A failed replay also displaced scopes. The old callbacks have
+        // either been restored or released, not left in a rollback snapshot.
+        if self.collect_after_reload {
+            cycles::collect_after_reload();
+        }
         result
     }
 
@@ -3255,8 +3455,8 @@ impl Interpreter {
                 continue;
             }
             let module_name = self.lib_module_name_for_path(path);
-            if let Some(exports) = self.lib_modules.get(&module_name) {
-                let names = exports.keys().cloned().collect();
+            if let Some(library) = self.lib_modules.get(&module_name) {
+                let names = library.exports.keys().cloned().collect();
                 old_exports_by_file.insert(file_path.clone(), names);
             }
         }
@@ -3266,8 +3466,8 @@ impl Interpreter {
             let path = std::path::Path::new(file_path);
             let module_name = self.lib_module_name_for_path(path);
             if self.is_flat_lib_file(path) {
-                if let Some(exports) = self.lib_modules.get(&module_name) {
-                    for name in exports.keys() {
+                if let Some(library) = self.lib_modules.get(&module_name) {
+                    for name in library.exports.keys() {
                         deleted_export_names.insert(name.clone());
                     }
                 }
@@ -3296,9 +3496,9 @@ impl Interpreter {
                             stale_export_names.insert(name.clone());
                         }
                     }
-                    self.lib_modules.insert(module_name, exports.clone());
-                    self.loaded_modules
-                        .insert(file_path.clone(), exports.clone());
+                    let module = CachedModule::new(exports);
+                    self.lib_modules.insert(module_name, Rc::clone(&module));
+                    self.loaded_modules.insert(file_path.clone(), module);
                     if let Ok(metadata) = std::fs::metadata(path) {
                         if let Ok(mtime) = metadata.modified() {
                             self.lib_module_files.insert(file_path.clone(), mtime);
@@ -3345,12 +3545,14 @@ impl Interpreter {
                     if !self.libs_flat_files.contains(&source_key) {
                         continue;
                     }
-                    if let Some(exports) = self.loaded_modules.get(&source_key).cloned() {
+                    if let Some(library) = self.loaded_modules.get(&source_key) {
                         let mut injected: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
-                        for (name, value) in exports {
-                            self.environment.borrow_mut().define(name.clone(), value);
-                            injected.insert(name);
+                        for (name, value) in &library.exports {
+                            self.environment
+                                .borrow_mut()
+                                .define(name.clone(), value.clone());
+                            injected.insert(name.clone());
                         }
                         self.lib_injected_names.insert(source_key.clone(), injected);
                     }
@@ -3402,7 +3604,7 @@ impl Interpreter {
 
         // Middleware change requires full route re-discovery
         // (middleware is re-loaded during load_file_based_routes)
-        if let Some(dir_path) = self.routes_dir.clone() {
+        let reloaded = if let Some(dir_path) = self.routes_dir.clone() {
             let previous_server_state = self.server_state.clone();
             let previous_middleware_files = self.middleware_files.clone();
             let previous_lib_modules = self.lib_modules.clone();
@@ -3412,7 +3614,7 @@ impl Interpreter {
             match self.load_file_based_routes(&dir_path) {
                 Ok(_) => {
                     println!("[hot-reload] Middleware and routes reloaded.");
-                    return true;
+                    true
                 }
                 Err(e) => {
                     // Keep serving the previous routes rather than none, and
@@ -3421,10 +3623,17 @@ impl Interpreter {
                     self.middleware_files = previous_middleware_files;
                     self.lib_modules = previous_lib_modules;
                     eprintln!("[hot-reload] Error reloading: {}", e);
+                    false
                 }
             }
+        } else {
+            return false;
+        };
+        // The route snapshots must be restored or dropped before the sweep.
+        if self.collect_after_reload {
+            cycles::collect_after_reload();
         }
-        false
+        reloaded
     }
 
     /// Recursively collect mtimes for a directory and all its subdirectories.
@@ -3517,6 +3726,16 @@ impl Interpreter {
         let dir_path = self.routes_dir.clone().unwrap();
         println!("\n[hot-reload] Routes directory changed, re-discovering routes...");
 
+        // A save by rename can replace the whole route set. Let the rollback
+        // snapshots go out of scope in their original order before tracing.
+        let reloaded = self.rediscover_routes(&dir_path);
+        if self.collect_after_reload {
+            cycles::collect_after_reload();
+        }
+        reloaded
+    }
+
+    fn rediscover_routes(&mut self, dir_path: &str) -> bool {
         // Clear routes, route_index, and middleware (all re-discovered by load_file_based_routes).
         // Preserve static dirs and shutdown handlers.
         // IMPORTANT: route_index MUST be cleared alongside routes — if load_file_based_routes
@@ -3528,7 +3747,7 @@ impl Interpreter {
         self.server_state.clear_routes_and_middleware();
 
         // Re-discover routes from the directory
-        match self.load_file_based_routes(&dir_path) {
+        match self.load_file_based_routes(dir_path) {
             Ok(count) => {
                 println!(
                     "[hot-reload] Re-discovered {} routes.",
@@ -5615,16 +5834,16 @@ impl Interpreter {
     /// Modules and function names are sorted for deterministic resolution (rule 26).
     fn define_stdlib(&mut self) {
         use crate::stdlib;
-        let modules = stdlib::init_all_modules();
+        let mut modules = stdlib::init_all_modules();
+        context_builtins::install_module_overrides(&mut modules);
         // Sort module names for deterministic insertion order
         let mut module_names: Vec<String> = modules.keys().cloned().collect();
         module_names.sort();
         for name in module_names {
-            if let Some(module) = modules.get(&name) {
-                self.loaded_modules.insert(name, module.clone());
+            if let Some(module) = modules.remove(&name) {
+                self.loaded_modules.insert(name, CachedModule::new(module));
             }
         }
-        context_builtins::install_module_overrides(&mut self.loaded_modules);
     }
 
     fn define_prelude(&mut self) {
@@ -5671,7 +5890,7 @@ impl Interpreter {
         for (module_name, func_names) in prelude_modules {
             if let Some(module) = self.loaded_modules.get(module_name) {
                 for func_name in func_names {
-                    if let Some(value) = module.get(*func_name) {
+                    if let Some(value) = module.exports.get(*func_name) {
                         self.environment
                             .borrow_mut()
                             .define(func_name.to_string(), value.clone());
@@ -5719,7 +5938,7 @@ impl Interpreter {
             {
                 self.fast_path_hits.import_exact += 1;
             }
-            return self.bind_imports(items, &module, source, alias, wildcard);
+            return self.bind_imports(items, &module.exports, source, alias, wildcard);
         }
 
         // Use the declaration's path for both cache lookup and file loading.
@@ -5736,7 +5955,7 @@ impl Interpreter {
             {
                 self.fast_path_hits.import_canonical += 1;
             }
-            return self.bind_imports(items, &module, &canonical_source, alias, wildcard);
+            return self.bind_imports(items, &module.exports, &canonical_source, alias, wildcard);
         }
 
         // Try to load from file
@@ -5760,7 +5979,7 @@ impl Interpreter {
             IntentError::runtime_error(msg)
         })?;
 
-        self.bind_imports(items, &module, source, alias, wildcard)
+        self.bind_imports(items, &module.exports, source, alias, wildcard)
     }
 
     fn bind_imports(
@@ -5887,10 +6106,10 @@ impl Interpreter {
         self.current_file = previous_file;
 
         // Cache the module
+        let module = CachedModule::new(module_exports);
         self.loaded_modules
-            .insert(source_key.clone(), module_exports.clone());
-
-        self.bind_imports(items, &module_exports, &source_key, alias, wildcard)
+            .insert(source_key.clone(), Rc::clone(&module));
+        self.bind_imports(items, &module.exports, &source_key, alias, wildcard)
     }
 
     fn resolve_import_path(
@@ -5952,7 +6171,7 @@ impl Interpreter {
             .map(|p| p.join("lib"))
             .unwrap_or_else(|| std::path::PathBuf::from("lib"));
 
-        let mut lib_modules: HashMap<String, HashMap<String, Value>> = self.lib_modules.clone();
+        let mut lib_modules: ModuleCache = self.lib_modules.clone();
 
         if lib_dir.exists() && lib_dir.is_dir() {
             let canonical_dir = Self::canonicalize_path(&lib_dir);
@@ -5972,9 +6191,10 @@ impl Interpreter {
                     {
                         module
                     } else if let Ok(module_exports) = self.load_module_exports(&canonical_path) {
+                        let module = CachedModule::new(module_exports);
                         self.loaded_modules
-                            .insert(source_key.clone(), module_exports.clone());
-                        module_exports
+                            .insert(source_key.clone(), Rc::clone(&module));
+                        module
                     } else {
                         continue;
                     };
@@ -6156,7 +6376,7 @@ impl Interpreter {
         &mut self,
         dir: &std::path::Path,
         base_dir: &std::path::Path,
-        lib_modules: &HashMap<String, HashMap<String, Value>>,
+        lib_modules: &ModuleCache,
     ) -> Result<Vec<DiscoveredRoute>> {
         use std::fs;
 
@@ -6211,7 +6431,7 @@ impl Interpreter {
         &mut self,
         file_path: &std::path::Path,
         base_dir: &std::path::Path,
-        lib_modules: &HashMap<String, HashMap<String, Value>>,
+        lib_modules: &ModuleCache,
     ) -> Result<Vec<DiscoveredRoute>> {
         let mut routes = Vec::new();
 
@@ -6242,20 +6462,7 @@ impl Interpreter {
 
         self.define_route_globals();
 
-        // Inject lib modules into the environment
-        for (name, exports) in lib_modules {
-            let mut fields = HashMap::new();
-            for (fn_name, value) in exports {
-                fields.insert(fn_name.clone(), value.clone());
-            }
-            self.environment.borrow_mut().define(
-                name.clone(),
-                Value::Struct {
-                    name: format!("lib:{}", name),
-                    fields,
-                },
-            );
-        }
+        self.environment.borrow_mut().bind_libraries(lib_modules);
 
         // Evaluate the module; restore interpreter state on every error path.
         if let Err(e) = self.eval_file_source(&parsed_source) {
@@ -6332,20 +6539,9 @@ impl Interpreter {
         // The same globals as the first load, prelude included (#357).
         self.define_route_globals();
 
-        // Inject lib modules (same as initial route processing)
-        for (name, exports) in &self.lib_modules {
-            let mut fields = HashMap::new();
-            for (fn_name, value) in exports {
-                fields.insert(fn_name.clone(), value.clone());
-            }
-            self.environment.borrow_mut().define(
-                name.clone(),
-                Value::Struct {
-                    name: format!("lib:{}", name),
-                    fields,
-                },
-            );
-        }
+        self.environment
+            .borrow_mut()
+            .bind_libraries(&self.lib_modules);
 
         // Evaluate the module
         if let Err(e) = self.eval_file_source(&parsed_source) {
@@ -6361,7 +6557,7 @@ impl Interpreter {
         // Find the handler for the specified method
         let method_name = method.to_lowercase();
         let env = self.environment.borrow();
-        let handler = env.values.get(&method_name).cloned();
+        let handler = env.get(&method_name);
         let options = route_option_exports(ast, &env.values, file_path);
         drop(env);
 
@@ -10716,6 +10912,8 @@ impl Interpreter {
                 }
             })
         };
+
+        self.collect_after_reload = !is_production && num_workers == 1;
 
         // Create server config
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);

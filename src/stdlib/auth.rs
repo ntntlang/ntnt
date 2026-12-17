@@ -35,6 +35,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::{RuntimeCapability, Value};
+use crate::stdlib::postgres::blocking::GenericClient;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -53,6 +54,7 @@ mod oauth;
 mod primitives;
 mod providers;
 mod request_helpers;
+mod return_to;
 mod routes;
 mod sessions;
 mod storage;
@@ -274,6 +276,9 @@ pub struct OAuthState {
     pub device_name: Option<String>,
     pub user_agent_hash: Option<String>,
     pub last_ip_hash: Option<String>,
+    /// Local page to return to after this sign-in, already validated (#545).
+    /// Kept server-side so the identity provider never sees it.
+    pub return_to: Option<String>,
     pub created_at: i64,
 }
 
@@ -313,7 +318,9 @@ pub struct AuthConfig {
     pub auth_preset: Option<String>, // Lifecycle/security preset name, if selected
     pub store_tokens: bool,    // Store access/refresh tokens in session
     pub health_endpoint: bool, // Expose /auth/health diagnostics (dev-only default unless explicitly enabled)
-    pub session_secret: String, // Secret for session signing
+    /// Return each OAuth sign-in to the local page that asked for it (#545).
+    pub return_to_requested_url: bool,
+    pub session_secret: String,      // Secret for session signing
     pub session_store: SessionStore, // Session storage backend
 }
 
@@ -343,6 +350,7 @@ impl Default for AuthConfig {
             auth_preset: None,
             store_tokens: false,
             health_endpoint: false,
+            return_to_requested_url: false,
             session_secret: DEFAULT_SESSION_SECRET_SENTINEL.to_string(),
             session_store: SessionStore::Memory,
         }
@@ -649,8 +657,12 @@ static REDIS_URL: std::sync::LazyLock<Arc<Mutex<Option<String>>>> =
 /// with `std/db/postgres`: an explicit sslmode is honored (prefer/allow are
 /// rejected), and without one only local hosts are reached in plaintext; any
 /// other host gets verify-full. Session rows carry retained OAuth tokens.
-fn auth_postgres_client(url: &str) -> std::result::Result<postgres::Client, String> {
-    crate::stdlib::postgres::runtime_tls::connect_sync(url)
+/// Opening it has the pool's per-address `connect_timeout` budget (10 seconds
+/// by default), name lookup and login included (#410).
+fn auth_postgres_client(
+    url: &str,
+) -> std::result::Result<crate::stdlib::postgres::blocking::Client, String> {
+    crate::stdlib::postgres::blocking::connect(url)
 }
 
 /// Every auth-store Redis/Valkey connection: rediss:// and valkeys:// use TLS
@@ -3288,6 +3300,8 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url",
     // "redis://url", "rediss://url", "valkey://url" or "valkeys://url".
+    // A PostgreSQL store connection gets connect_timeout (10 seconds by default)
+    // per address for name lookup, TLS and login, as std/db/postgres does.
     // PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode
     // honored; without it, verify-full unless every host is local). rediss:// and
     // valkeys:// use TLS verified against the host CA store; redis:// and
@@ -3300,8 +3314,14 @@ pub fn init() -> HashMap<String, Value> {
     // refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure,
     // logout_url/after_logout, protected_paths, route_prefix, login_page, login_page_title,
     // login_page_logo_url, login_page_heading, login_page_copy, cookie_name, cookie_secure,
-    // cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint.
+    // cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint,
+    // return_to_requested_url.
     // When a preset string is used, the overrides map is applied on top of the preset.
+    // Set `return_to_requested_url: true` to return signed-out GET and HEAD
+    // requests to their original local page after OAuth sign-in. The default
+    // is false. Missing or unsafe destinations use `after_login`. Existing
+    // PostgreSQL stores need one start with this option as schema owner to
+    // add the nullable `auth_oauth_states.return_to` column.
     // @param providers Array of provider configs created by oauth() or oauth_discover()
     // @param preset_or_options Optional preset string or options map
     // @param overrides Optional overrides map applied on top of a preset
@@ -3314,6 +3334,7 @@ pub fn init() -> HashMap<String, Value> {
     //   enable_auth([github], map { "session_secret": "my-secret" })
     // @example enable_auth([github], "admin") ~ "Admin preset"
     // @example enable_auth([github], "consumer", map { "session_store": "sqlite:./sessions.db" }) ~ "Preset plus overrides"
+    // @example enable_auth([github], map { "after_login": "/", "return_to_requested_url": true }) ~ "Return to the requested page after sign-in"
     // @example enable_auth([github], map { "session_store": "redis://localhost:6379" }) ~ "Redis sessions"
     // @example enable_auth([github], map { "session_store": "rediss://:secret@cache.example.com:6380/0" }) ~ "Redis sessions over verified TLS"
     module.insert(
@@ -3325,7 +3346,7 @@ pub fn init() -> HashMap<String, Value> {
             requires: Some(RuntimeCapability::HttpConfig),
             func: |args| {
                 let config = parse_enable_auth_args(args)?;
-                initialize_session_store(&config.session_store).map_err(|e| {
+                initialize_session_store(&config).map_err(|e| {
                     eprintln!("[auth] Failed to initialize session store: {}", e);
                     IntentError::runtime_error(format!("Failed to initialize session store: {}", e))
                 })?;
@@ -3367,6 +3388,10 @@ pub fn init() -> HashMap<String, Value> {
     // start and callback, logout, health, `auth_me`) stay public; app handlers
     // there are protected like any other route. Paths match as the router
     // matches them, so `//admin` and `/admin/` are both `/admin`.
+    //
+    // A browser without a session is redirected to the sign-in page. With
+    // `return_to_requested_url`, a GET or HEAD request's page goes along as
+    // `return_to`, so signing in returns there (see `sign_in_url`).
     //
     // Path rules (`require_auth(path)` patterns and `enable_auth()`'s
     // `protected_paths`) are never removed while the server runs: setup that
@@ -4946,6 +4971,65 @@ pub fn init() -> HashMap<String, Value> {
         },
     );
 
+    // @ntnt safe_return_to
+    // @module std/auth
+    // @signature safe_return_to(destination: String?) -> Option<String>
+    // Check a page to send a visitor to after sign-in.
+    //
+    // Accepts a local absolute path with an optional query and fragment,
+    // at most 2048 bytes. Rejects auth routes, empty or dot path segments,
+    // backslashes in the path, invalid escapes, and non-URL text. Returns the
+    // original spelling, never a normalized URL. Custom sign-in and magic-link
+    // handlers can use the same check as the built-in OAuth flow.
+    // @param destination Candidate page, such as a `return_to` form field; None returns None
+    // @returns Some(destination) when it is safe to redirect to, otherwise None
+    // @error TypeError ~ "destination must be a string or None" fix: "Pass a string or an optional string, such as req.query_params.return_to"
+    // @see_also sign_in_url, sign_in_session, magic_link_flow
+    // @since v0.6.9
+    // @tags #auth, #security, #redirect
+    // @example safe_return_to("/reports/42?view=history") => Some("/reports/42?view=history") ~ "A local page and its query"
+    // @example safe_return_to("//evil.example/") => None ~ "Off-site targets are rejected"
+    // @example sign_in_session(redirect(safe_return_to(form["return_to"] ?? "") ?? "/dashboard"), req, map { "subject_id": user["id"] }) ~ "Finish a custom sign-in on the requested page"
+    module.insert(
+        "safe_return_to".to_string(),
+        Value::NativeFunction {
+            name: "safe_return_to".to_string(),
+            arity: 1,
+            max_arity: 1,
+            requires: None,
+            func: return_to::validate_arg,
+        },
+    );
+
+    // @ntnt sign_in_url
+    // @module std/auth
+    // @signature sign_in_url(destination: Request | String?, path?: String) -> String
+    // Build a sign-in URL that carries the page to return to afterwards.
+    //
+    // For a GET or HEAD request, carry the original path and query. On a
+    // custom login page, pass the received `return_to` string instead. The
+    // URL defaults to the auth route prefix. Without `return_to_requested_url`
+    // or a safe destination, returns the sign-in path unchanged.
+    // @param destination The current request, or a destination string or optional string (such as safe_return_to's result); None for no destination
+    // @param path Local route to send the visitor to for signing in (default: the auth route prefix)
+    // @returns The sign-in URL
+    // @error TypeError ~ "path must be a local path" fix: "Pass a path on this site, such as /login"
+    // @see_also safe_return_to, require_auth, enable_auth
+    // @since v0.6.9
+    // @tags #auth, #security, #redirect
+    // @example redirect(sign_in_url(req)) => Response ~ "Custom guard: send a signed-out visitor to the built-in sign-in page"
+    // @example sign_in_url(req.query_params.return_to, "/auth/google") => "/auth/google?return_to=/reports/42%3Fview%3Dhistory" ~ "Custom sign-in page: forward the destination to a provider"
+    module.insert(
+        "sign_in_url".to_string(),
+        Value::NativeFunction {
+            name: "sign_in_url".to_string(),
+            arity: 1,
+            max_arity: 2,
+            requires: None,
+            func: return_to::sign_in_url,
+        },
+    );
+
     // ==========================================================================
     // Convenience Handlers (optional, use primitives for more control)
     // ==========================================================================
@@ -4957,6 +5041,9 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Use with a route like GET /auth/{provider}. Reads the provider name from
     // req.params.provider and generates the OAuth authorization URL with PKCE/nonce.
+    // With `return_to_requested_url`, a safe `return_to` query parameter is
+    // stored with this attempt's state on the server; the provider never
+    // receives it.
     // @param req The HTTP request with route param {provider}
     // @returns Redirect response to OAuth provider
     // @see_also enable_auth, auth_callback
@@ -5006,8 +5093,10 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Use with a route like GET /auth/{provider}/callback. Reads state and code from query params,
     // validates CSRF, exchanges code for tokens, and creates a user session.
+    // With `return_to_requested_url`, it then redirects to the page this
+    // attempt started from, if any, instead of after_login.
     // @param req The HTTP request with query params state and code
-    // @returns Redirect response to after_login URL with session cookie
+    // @returns Redirect response to after_login URL, or the attempt's requested page, with session cookie
     // @see_also enable_auth, auth_start
     // @since v0.3.11
     // @tags #auth, #oauth, #handler
@@ -5612,6 +5701,17 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
         None => base_config.store_tokens,
     };
 
+    let return_to_requested_url = match get_option(&["return_to_requested_url"]) {
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return Err(IntentError::type_error(format!(
+                "[auth] enable_auth() option \"return_to_requested_url\" must be a bool, got {}",
+                other.type_name()
+            )));
+        }
+        None => base_config.return_to_requested_url,
+    };
+
     let refresh_ttl = match get_option(&["refresh_ttl"]) {
         Some(Value::Int(n)) if *n > 0 => *n,
         Some(Value::Int(_)) => {
@@ -5700,6 +5800,7 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
     base_config.max_session_ttl = max_session_ttl;
     base_config.store_tokens = store_tokens;
     base_config.health_endpoint = health_endpoint;
+    base_config.return_to_requested_url = return_to_requested_url;
     base_config.session_secret = session_secret;
     base_config.session_store = session_store;
     Ok(base_config)
@@ -5707,6 +5808,8 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
 
 #[cfg(test)]
 mod tests {
+    mod return_to_flows;
+
     use super::storage::{
         cleanup_expired_oauth_state_records, cleanup_expired_rate_limit_records,
         consume_auth_challenge_record, consume_exchange_token_record,
@@ -6230,12 +6333,17 @@ mod tests {
     }
 
     fn init_test_auth(session_store: SessionStore) {
-        let config = AuthConfig {
+        init_test_auth_with(session_store, |_| {});
+    }
+
+    fn init_test_auth_with(session_store: SessionStore, adjust: impl FnOnce(&mut AuthConfig)) {
+        let mut config = AuthConfig {
             session_secret: "test-secret".to_string(),
             cookie_secure: false,
             session_store,
             ..AuthConfig::default()
         };
+        adjust(&mut config);
         ensure_auth_session_store(&config).unwrap();
         init_auth(config);
     }
@@ -6486,7 +6594,11 @@ mod tests {
 
     fn run_auth_storage_contract_round_trip(store_kind: SessionStore, label: &str) {
         reset_auth_test_state();
-        init_test_auth(store_kind.clone());
+        // PostgreSQL stores and reads OAuth state destinations only for apps
+        // that enable them.
+        init_test_auth_with(store_kind.clone(), |config| {
+            config.return_to_requested_url = true
+        });
 
         let now = chrono::Utc::now().timestamp();
         let session = Session {
@@ -6859,6 +6971,7 @@ mod tests {
             device_name: Some(format!("{} Browser", label)),
             user_agent_hash: Some(format!("ua-{}-oauth", label)),
             last_ip_hash: Some(format!("ip-{}-oauth", label)),
+            return_to: Some(format!("/reports/{label}?view=history&tag=a&tag=b&q=a%20b")),
             created_at: now,
         };
         store_oauth_state_record(&oauth_state)
@@ -6868,6 +6981,20 @@ mod tests {
             .unwrap_or_else(|| panic!("{} oauth state should exist", label));
         assert_eq!(consumed_oauth_state.state, oauth_state.state);
         assert!(consumed_oauth_state.remember_me);
+        assert_eq!(
+            consumed_oauth_state.return_to, oauth_state.return_to,
+            "{label} oauth state keeps its sign-in destination"
+        );
+        assert_eq!(
+            (
+                consumed_oauth_state.nonce.as_deref(),
+                consumed_oauth_state.pkce_verifier.as_deref()
+            ),
+            (
+                oauth_state.nonce.as_deref(),
+                oauth_state.pkce_verifier.as_deref()
+            )
+        );
         assert_eq!(
             consumed_oauth_state.device_name.as_deref(),
             Some(format!("{} Browser", label).as_str())
@@ -6900,6 +7027,7 @@ mod tests {
             device_name: None,
             user_agent_hash: None,
             last_ip_hash: None,
+            return_to: Some(format!("/reports/{label}-expired")),
             created_at: now - OAUTH_STATE_TTL - 100,
         };
         store_oauth_state_record(&expired_oauth_state).unwrap_or_else(|e| {
@@ -7780,6 +7908,7 @@ mod tests {
             device_name: None,
             user_agent_hash: None,
             last_ip_hash: None,
+            return_to: None,
             created_at: now,
         });
         *SQLITE_CONN.lock().unwrap() = None;
@@ -7801,6 +7930,7 @@ mod tests {
             device_name: None,
             user_agent_hash: None,
             last_ip_hash: None,
+            return_to: None,
             created_at: now - 700,
         });
         *SQLITE_CONN.lock().unwrap() = None;
@@ -7864,6 +7994,7 @@ mod tests {
             device_name: None,
             user_agent_hash: None,
             last_ip_hash: None,
+            return_to: None,
             created_at: now - 700,
         });
         store.exchange_tokens.insert(
@@ -9316,7 +9447,10 @@ mod tests {
         reset_auth_test_state();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.db");
-        let store = SessionStore::Sqlite(path.to_str().unwrap().to_owned());
+        let store = AuthConfig {
+            session_store: SessionStore::Sqlite(path.to_str().unwrap().to_owned()),
+            ..AuthConfig::default()
+        };
         let observer = rusqlite::Connection::open(&path).unwrap();
         // The legacy OAuth table needs new columns. An orphaned reset token
         // should fail the final copy with foreign key enforcement still on.
@@ -9366,14 +9500,14 @@ mod tests {
         initialize_session_store(&store).unwrap();
         reset_auth_test_state();
         assert_eq!(version(), upgraded);
-        let remembered: i64 = observer
+        let (remembered, return_to): (i64, Option<String>) = observer
             .query_row(
-                "SELECT remember_me FROM auth_oauth_states WHERE state='existing'",
+                "SELECT remember_me, return_to FROM auth_oauth_states WHERE state='existing'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(remembered, 0);
+        assert_eq!((remembered, return_to), (0, None));
     }
 
     #[test]
@@ -11508,6 +11642,7 @@ mod tests {
             device_name: Some("SQLite Browser".to_string()),
             user_agent_hash: Some("ua-sqlite-oauth".to_string()),
             last_ip_hash: Some("ip-sqlite-oauth".to_string()),
+            return_to: None,
             created_at: now,
         };
         store_oauth_state_record(&oauth_state).expect("sqlite oauth state store should succeed");
@@ -11528,6 +11663,7 @@ mod tests {
             device_name: None,
             user_agent_hash: None,
             last_ip_hash: None,
+            return_to: None,
             created_at: now - 700,
         };
         store_oauth_state_record(&expired_oauth_state)

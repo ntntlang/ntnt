@@ -58,6 +58,15 @@ pub(super) fn redirect_response(url: &str, cookies: Option<&str>) -> Value {
     Value::Map(response)
 }
 
+/// Set one header on a response built by the helpers in this module.
+pub(super) fn set_response_header(response: &mut Value, name: &str, value: &str) {
+    if let Value::Map(response) = response {
+        if let Some(Value::Map(headers)) = response.get_mut("headers") {
+            headers.insert(name.to_string(), Value::String(value.to_string()));
+        }
+    }
+}
+
 /// Helper to create HTML response with no-cache headers.
 /// Used for the OAuth exchange intermediate page — must never be cached
 /// because it contains a single-use exchange token.

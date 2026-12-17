@@ -20,6 +20,240 @@ fn edit(path: &Path, source: &str) {
         .unwrap();
 }
 
+#[test]
+fn implicit_route_data_is_not_copied_into_each_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::create_dir(root.join("routes")).unwrap();
+    std::fs::write(
+        root.join("lib/data.tnt"),
+        r#"
+        let ITEMS = [map { "id": 1 }, map { "id": 2 }]
+        let INDEX = map { "first": [1, 2] }
+        fn count() { len(ITEMS) }
+        let callbacks = [map { "call": count }]
+    "#,
+    )
+    .unwrap();
+    let page = "fn get(req) { data.count() + len(data.ITEMS) }";
+    for file in ["a", "b"] {
+        std::fs::write(root.join(format!("routes/{file}.tnt")), page).unwrap();
+    }
+    let main = root.join("app.tnt");
+    std::fs::write(&main, "routes(\"routes\")").unwrap();
+    let mut i = Interpreter::new();
+    i.set_main_source_file(main.to_str().unwrap());
+    execute(&mut i, &main);
+    i.server_state.hot_reload = true;
+    let route = |i: &Interpreter, name: &str| {
+        let Value::Function { closure, .. } = i.server_state.find_route("GET", name).unwrap().0
+        else {
+            panic!()
+        };
+        Rc::clone(&closure)
+    };
+    let check = |env: &Rc<RefCell<Environment>>| {
+        for v in [
+            env.borrow().get("data").unwrap(),
+            Environment::resolve_owned(env, "data").unwrap().1,
+            env.borrow().all_bindings().remove("data").unwrap(),
+        ] {
+            let Value::Struct { fields, .. } = v else {
+                panic!()
+            };
+            assert!(matches!(&fields["ITEMS"], Value::Array(a) if a.len()==2));
+            assert!(matches!(&fields["INDEX"], Value::Map(m) if m.contains_key("first")));
+            assert!(
+                matches!(&fields["count"], Value::Function {body,..} if !body.statements.is_empty())
+            );
+        }
+        let scope = env.borrow();
+        let Value::Struct { fields, .. } = &scope.values["data"] else {
+            panic!()
+        };
+        assert!(
+            !fields.contains_key("count") && fields.contains_key("callbacks"),
+            "only direct function exports use shared syntax"
+        );
+        assert!(
+            !fields.contains_key("ITEMS") && !fields.contains_key("INDEX"),
+            "page retained private data"
+        );
+    };
+    let a = route(&i, "/a");
+    let b = route(&i, "/b");
+    check(&a);
+    check(&b);
+    let backing = |env: &Rc<RefCell<Environment>>| {
+        Rc::clone(&env.borrow().route_data.as_ref().unwrap()["data"].data)
+    };
+    assert!(Rc::ptr_eq(&backing(&a), &backing(&b)));
+    edit(
+        &root.join("routes/a.tnt"),
+        "fn get(req) { data.ITEMS = [9]; data.count() + len(data.ITEMS) }",
+    );
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    // A fixture reload must not invalidate WebSockets in other tests.
+    i.set_test_mode(0, 0, Default::default());
+    i.refresh_http_routes("GET", "/a", &routes);
+    let changed = route(&i, "/a");
+    check(&changed);
+    assert!(Rc::ptr_eq(&backing(&changed), &backing(&b)));
+    for (path, n) in [("/a", 3), ("/b", 4)] {
+        let f = i.server_state.find_route("GET", path).unwrap().0;
+        assert!(matches!(i.call_function(f,vec![Value::Unit]).unwrap(), Value::Int(x) if x==n));
+    }
+    check(&b);
+    assert!(!changed
+        .borrow()
+        .route_data
+        .as_ref()
+        .unwrap()
+        .contains_key("data"));
+    // A new library revision must not update the backing of a still-live reader.
+    edit(
+        &root.join("lib/data.tnt"),
+        "let ITEMS = [1,2,3]\nfn count() { len(ITEMS) }",
+    );
+    i.refresh_http_routes("GET", "/b", &routes);
+    let new_page = route(&i, "/b");
+    assert!(!Rc::ptr_eq(&backing(&b), &backing(&new_page)));
+    check(&b);
+    let f = i.server_state.find_route("GET", "/b").unwrap().0;
+    assert!(matches!(
+        i.call_function(f, vec![Value::Unit]).unwrap(),
+        Value::Int(6)
+    ));
+}
+
+#[test]
+fn implicit_route_functions_share_code_but_keep_distinct_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::create_dir(root.join("routes")).unwrap();
+    std::fs::write(
+        root.join("lib/math.tnt"),
+        r#"
+        fn make(n) { fn read() { n } return read }
+        let one = make(1)
+        let two = make(2)
+        fn checked<T>(x: T) -> T requires x > 0 ensures result == x { x }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(root.join("lib/other.tnt"), "fn checked(x) { x + 20 }").unwrap();
+    for file in ["a", "b"] {
+        std::fs::write(
+            root.join(format!("routes/{file}.tnt")),
+            r#"
+            import { spawn, await_task } from "std/concurrent"
+            fn get(req) {
+                let f = math.two
+                let pair = math.one() * 10 + unwrap(await_task(spawn(f)))
+                other.checked(math.checked(pair))
+            }
+        "#,
+        )
+        .unwrap();
+    }
+    let mut i = Interpreter::new();
+    i.load_file_based_routes(root.join("routes").to_str().unwrap())
+        .unwrap();
+    let mut scopes = Vec::new();
+    for path in ["/a", "/b"] {
+        let handler = i.server_state.find_route("GET", path).unwrap().0;
+        let Value::Function { ref closure, .. } = handler else {
+            panic!()
+        };
+        scopes.push(Rc::clone(closure));
+        assert!(matches!(
+            i.call_function(handler, vec![Value::Unit]).unwrap(),
+            Value::Int(32)
+        ));
+    }
+    let shared = i.lib_modules["math"].route_data();
+    assert!(shared
+        .functions
+        .iter()
+        .any(|f| f.key == "checked" && !f.body.statements.is_empty()));
+    for scope in &scopes {
+        assert!(Rc::ptr_eq(
+            &scope.borrow().route_data.as_ref().unwrap()["math"].data,
+            shared
+        ));
+        let Value::Struct { fields, .. } = Environment::resolve_owned(scope, "math").unwrap().1
+        else {
+            panic!()
+        };
+        let Value::Function {
+            body,
+            params,
+            type_params,
+            contract: Some(contract),
+            ..
+        } = &fields["checked"]
+        else {
+            panic!()
+        };
+        assert!(!body.statements.is_empty());
+        assert_eq!(
+            (
+                params.len(),
+                type_params.len(),
+                contract.requires.len(),
+                contract.ensures.len()
+            ),
+            (1, 1, 1, 1)
+        );
+        let env = scope.borrow();
+        let Value::Struct { fields, .. } = &env.values["math"] else {
+            panic!()
+        };
+        assert!(
+            !fields.contains_key("checked"),
+            "route retained a private function definition"
+        );
+    }
+}
+
+#[test]
+fn route_data_stays_with_the_resolved_module_and_detaches_on_rebinding() {
+    let mut i = Interpreter::new();
+    let d = tempfile::tempdir().unwrap();
+    for (name, n) in [("first", 1), ("second", 2)] {
+        let root = d.path().join(name);
+        let pages = root.join("routes");
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::create_dir(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/data.tnt"), format!("let n = {n}")).unwrap();
+        std::fs::write(pages.join(format!("{name}.tnt")), "fn get(req) { data.n }").unwrap();
+        i.load_file_based_routes(pages.to_str().unwrap()).unwrap();
+    }
+    for (name, expected) in [("/first", 1), ("/second", 2)] {
+        let f = i.server_state.find_route("GET", name).unwrap().0;
+        assert!(
+            matches!(i.call_function(f.clone(), vec![Value::Unit]).unwrap(), Value::Int(n) if n==expected)
+        );
+        let Value::Function { closure, .. } = f else {
+            panic!()
+        };
+        let mut env = closure.borrow_mut();
+        let local = Value::Struct {
+            name: "local".into(),
+            fields: HashMap::new(),
+        };
+        if expected == 1 {
+            env.define_mutable("data".into(), local);
+        } else {
+            env.undefine("data");
+            env.define("data".into(), local);
+        }
+        assert!(matches!(env.get("data"),Some(Value::Struct{fields,..}) if fields.is_empty()));
+    }
+}
+
 fn assert_mixed(interpreter: &Interpreter, name: &str) {
     let error = interpreter.source_snapshot().unwrap_err().to_string();
     assert!(error.contains("mixed") && error.contains(name), "{error}");
@@ -50,6 +284,147 @@ server 0 { GET /health -> factory() }
         worker.listen_source.unwrap().unwrap()
     };
     assert_ne!(generation("v1"), generation("v2"));
+}
+
+#[test]
+fn route_directory_rediscovery_reclaims_retired_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = dir.path().join("routes");
+    let middleware = dir.path().join("middleware/first.tnt");
+    std::fs::create_dir(dir.path().join("middleware")).unwrap();
+    std::fs::write(&middleware, "fn middleware(req) { req }").unwrap();
+    std::fs::create_dir(&pages).unwrap();
+    std::fs::write(pages.join("a.tnt"), "fn get(req) { 1 }").unwrap();
+    let mut i = Interpreter::new();
+    i.set_test_mode(0, 0, Default::default());
+    i.collect_after_reload = true;
+    i.load_file_based_routes(pages.to_str().unwrap()).unwrap();
+    let page = |i: &Interpreter| match i.server_state.find_route("GET", "/a").unwrap().0 {
+        Value::Function { closure, .. } => Rc::downgrade(&closure),
+        _ => panic!("expected a page"),
+    };
+    let old = page(&i);
+    std::fs::write(pages.join("b.tnt"), "fn get(req) { 2 }").unwrap();
+    for stamp in i.routes_dir_mtimes.values_mut() {
+        *stamp = std::time::UNIX_EPOCH;
+    }
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    i.refresh_http_routes("GET", "/b", &routes);
+    assert!(i.server_state.find_route("GET", "/b").is_some());
+    assert!(old.upgrade().is_none());
+
+    let old = page(&i);
+    edit(&middleware, "fn middleware(req) { return req }");
+    assert!(i.check_and_reload_middleware());
+    assert!(!old.ptr_eq(&page(&i)));
+    assert!(old.upgrade().is_none());
+}
+
+#[test]
+fn full_reload_releases_discarded_pages_but_keeps_escaped_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.tnt");
+    let lib = dir.path().join("lib/data.tnt");
+    let pages = dir.path().join("routes");
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    std::fs::create_dir(&pages).unwrap();
+    std::fs::write(&lib, "fn value() { 1 }").unwrap();
+    for page in ["first.tnt", "second.tnt"] {
+        std::fs::write(pages.join(page), "fn get(req) { data.value() }").unwrap();
+    }
+    std::fs::write(
+        &main,
+        "import { value } from \"./lib/data.tnt\"\nroutes(\"routes\")",
+    )
+    .unwrap();
+    let mut i = Interpreter::new();
+    i.set_main_source_file(main.to_str().unwrap());
+    execute(&mut i, &main);
+    i.server_state.hot_reload = true;
+    i.collect_after_reload = true;
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    let handler = |i: &Interpreter, path| i.server_state.find_route("GET", path).unwrap().0;
+    let capture = |f: &Value| {
+        let Value::Function { closure, .. } = f else {
+            panic!("expected function")
+        };
+        Rc::downgrade(closure)
+    };
+    i.set_test_mode(0, 0, Default::default());
+    let scans = cycles::stats().2;
+    i.refresh_http_routes("GET", "/first", &routes);
+    edit(&pages.join("second.tnt"), "fn get(req) { 9 }");
+    i.refresh_http_routes("GET", "/second", &routes);
+    assert_eq!(
+        cycles::stats().2,
+        scans,
+        "unchanged and partial requests must not force a sweep"
+    );
+    let escaped = handler(&i, "/first");
+    let first = capture(&escaped);
+    let second = capture(&handler(&i, "/second"));
+    let library = capture(&i.lib_modules["data"].exports["value"]);
+    let syntax = Rc::downgrade(i.lib_modules["data"].route_data());
+
+    edit(&lib, "fn value() { 2 }");
+    i.refresh_http_routes("GET", "/first", &routes);
+    assert!(second.upgrade().is_none());
+    assert!(syntax.upgrade().is_some());
+    let current = handler(&i, "/first");
+    assert!(matches!(
+        i.call_function(current, vec![Value::Unit]).unwrap(),
+        Value::Int(2)
+    ));
+    assert!(matches!(
+        i.call_function(escaped, vec![Value::Unit]).unwrap(),
+        Value::Int(1)
+    ));
+
+    edit(&lib, "fn value() { 3 }");
+    i.refresh_http_routes("GET", "/first", &routes);
+    assert!(first.upgrade().is_none() && library.upgrade().is_none());
+    assert!(syntax.upgrade().is_none());
+}
+
+#[test]
+fn full_reload_retains_rollback_callbacks_only_until_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.tnt");
+    std::fs::write(&main, "fn callback(conn, msg, state) { state }").unwrap();
+    let mut i = Interpreter::new();
+    i.set_main_source_file(main.to_str().unwrap());
+    execute(&mut i, &main);
+    i.server_state.hot_reload = true;
+    i.collect_after_reload = true;
+    let original = Rc::downgrade(&i.environment);
+    // Exercise the worker's rollback snapshot without a global endpoint registration.
+    i.ws_endpoints.insert(
+        "echo".into(),
+        WsEndpointFns {
+            on_message: i.environment.borrow().get("callback").unwrap(),
+            on_open: None,
+            on_close: None,
+        },
+    );
+    let scans = cycles::stats().2;
+    edit(&main, "fn broken(");
+    assert!(!i.check_and_reload_main_source());
+    assert_eq!(
+        cycles::stats().2,
+        scans,
+        "parse rejection discarded nothing"
+    );
+    edit(&main, "fn failed() { 2 }\nunwrap(Err(\"incomplete\"))");
+    assert!(!i.check_and_reload_main_source());
+    let failed = Rc::downgrade(&i.environment);
+    assert!(!i.check_and_reload_main_source());
+    assert!(i.main_source_reload_incomplete && failed.upgrade().is_none());
+    assert!(original.upgrade().is_some() && i.ws_endpoints.contains_key("echo"));
+    let last_attempt = Rc::downgrade(&i.environment);
+    edit(&main, "let repaired = 1");
+    assert!(i.check_and_reload_main_source());
+    assert!(!i.main_source_reload_incomplete && i.ws_endpoints.is_empty());
+    assert!(original.upgrade().is_none() && last_attempt.upgrade().is_none());
 }
 
 #[test]
