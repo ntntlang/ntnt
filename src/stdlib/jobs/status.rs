@@ -2,7 +2,8 @@
 //! backlog. Reads only; recovery and every repair stay with the workers.
 use super::*;
 pub use kv::job_leases::status::RecoveryBacklog;
-use kv::job_leases::status::{recovery_backlog, store_now_ns, STATUS_LEASE_LIMIT};
+use kv::job_leases::status::{job_ids, recovery_backlog, store_now_ns, STATUS_LEASE_LIMIT};
+use serde_json::{json, Value as Json};
 
 /// Queued work that is due at the status sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,8 +45,11 @@ pub struct JobStatusSnapshot {
 /// the existing single pass; the lease index is read once, bounded.
 pub fn job_status_snapshot() -> Result<JobStatusSnapshot> {
     let handle = JOB_RUNTIME.get_or_init_kv()?;
-    let now = store_now_ns(&handle)?;
-    snapshot(&handle, now, STATUS_LEASE_LIMIT)
+    sample(&handle)
+}
+
+fn sample(handle: &Value) -> Result<JobStatusSnapshot> {
+    snapshot(handle, store_now_ns(handle)?, STATUS_LEASE_LIMIT)
 }
 
 pub(super) fn snapshot(
@@ -56,49 +60,50 @@ pub(super) fn snapshot(
     // Lease deadlines are whole milliseconds on the same clock.
     let now_ms = i64::try_from(now_ns / 1_000_000).unwrap_or(i64::MAX);
     let recovery = recovery_backlog(handle, now_ms, lease_limit).map_err(|error| error.to_string());
-    let data_keys = kv::kv_list(handle, Some("jobs:data:"))?;
-    let mut counts = JobStatusCounts {
-        total: data_keys.len() as u64,
-        ..JobStatusCounts::default()
-    };
+    let mut counts = JobStatusCounts::default();
     let mut due = DueWork::default();
     let mut earliest: Option<u128> = None;
-    for key in &data_keys {
-        let mut data = match kv::kv_get(handle, key) {
-            Ok(Value::Map(data)) => data,
-            // A missing record was deleted after listing. A present one that
-            // reads as Unit holds a value that does not decode.
-            Ok(Value::Unit) if matches!(kv::conditional::read(handle, key), Ok(None)) => continue,
+    for id in job_ids(handle)? {
+        // Read the pair atomically without a writer lock. A job cleared or
+        // expired since enumeration no longer contributes to the observed total.
+        let pair = kv::job_leases::reconciliation::status_pair(handle, &id)?;
+        let primary = match pair.primary {
+            Ok(None) => continue,
+            Ok(Some(raw)) => raw.value(),
+            Err(()) => Value::Unit,
+        };
+        counts.total += 1;
+        let Value::Map(data) = primary else {
+            counts.unreadable += 1;
+            due.unclassified += 1;
+            continue;
+        };
+        let status = pair.lease.ok().and_then(|lease| {
+            match reconciliation::uncertainty(&id, &data, lease.as_ref()).ok()? {
+                Some(_) => Some("outcome_unknown"),
+                None => match data.get("status") {
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    _ => None,
+                },
+            }
+        });
+        match status {
+            Some("pending") => counts.pending += 1,
+            Some("scheduled") => counts.scheduled += 1,
+            Some("active") => counts.active += 1,
+            Some("claimed") => counts.claimed += 1,
+            Some("outcome_unknown") => counts.outcome_unknown += 1,
+            Some("resolved_non_success") => counts.resolved_non_success += 1,
+            Some("completed") => counts.completed += 1,
+            Some("retrying") => counts.retrying += 1,
+            Some("dead") => counts.dead += 1,
+            Some("cancelled") => counts.cancelled += 1,
+            Some("expired") => counts.expired += 1,
+            Some("failed") => counts.failed += 1,
             _ => {
                 counts.unreadable += 1;
                 due.unclassified += 1;
                 continue;
-            }
-        };
-        // A lease that cannot be read makes the record unreadable, as in the
-        // lease index. Contention is transient and still fails the command.
-        if let Err(error) = leases::inspect(handle, &mut data) {
-            if kv::conditional::is_contention_error(&error) {
-                return Err(error);
-            }
-            counts.unreadable += 1;
-            due.unclassified += 1;
-            continue;
-        }
-        if let Some(Value::String(status)) = data.get("status") {
-            match status.as_str() {
-                "pending" => counts.pending += 1,
-                "scheduled" => counts.scheduled += 1,
-                "active" => counts.active += 1,
-                "claimed" => counts.claimed += 1,
-                "outcome_unknown" => counts.outcome_unknown += 1,
-                "resolved_non_success" => counts.resolved_non_success += 1,
-                "completed" => counts.completed += 1,
-                "retrying" => counts.retrying += 1,
-                "dead" => counts.dead += 1,
-                "cancelled" => counts.cancelled += 1,
-                "expired" => counts.expired += 1,
-                _ => {}
             }
         }
         match eligibility(&data, now_ns) {
@@ -119,6 +124,105 @@ pub(super) fn snapshot(
         due,
         recovery,
     })
+}
+
+/// Same versioned report for the native module and the JSON command.
+/// A failed enumeration or clock read is an error, not an empty report.
+pub fn jobs_status() -> std::result::Result<Json, &'static str> {
+    const UNAVAILABLE: &str = "job status store unavailable";
+    if JOB_RUNTIME
+        .test_queue
+        .lock()
+        .map_err(|_| UNAVAILABLE)?
+        .is_some()
+    {
+        return Err("jobs_status requires a persistent queue, not testing mode");
+    }
+    reconciliation::with_reader(|handle| sample(handle).map_err(|_| UNAVAILABLE)?.report())
+}
+
+pub(super) fn native(args: &[Value]) -> Result<Value> {
+    // Zero arity is also used by variadic natives. Do not silently turn
+    // a requested filter into a report for the whole store in warn mode.
+    if !args.is_empty() {
+        return Ok(Value::err(Value::String(
+            "jobs_status takes no arguments".into(),
+        )));
+    }
+    Ok(match jobs_status() {
+        Ok(report) => Value::ok(crate::stdlib::json::json_to_intent_value(&report)),
+        Err(message) => Value::err(Value::String(message.into())),
+    })
+}
+
+// Quality is per metric: a gap can leave a known lower bound for one
+// category and no evidence at all for a second category.
+fn measure(value: Option<u64>, complete: bool) -> Json {
+    if complete {
+        json!({"value":value,"quality":"exact"})
+    } else if let Some(n) = value {
+        json!({"value":n,"quality":"lower_bound"})
+    } else {
+        json!({"value":null,"quality":"unknown"})
+    }
+}
+fn metric(n: u64, complete: bool) -> Json {
+    measure((complete || n != 0).then_some(n), complete)
+}
+
+impl JobStatusSnapshot {
+    pub(super) fn report(&self) -> std::result::Result<Json, &'static str> {
+        // The native JSON bridge uses signed 64-bit integers. Never round a
+        // nanosecond epoch through a float or present an overflow as zero.
+        let ms = |ns: u128| {
+            i64::try_from(ns / 1_000_000)
+                .map(|n| n as u64)
+                .map_err(|_| "job status time out of range")
+        };
+        let sample = ms(self.sampled_at_ns)?;
+        let c = &self.counts;
+        let count = |n| metric(n, c.unreadable == 0);
+        let due = &self.due;
+        let backlog = self.recovery.as_ref().ok();
+        let recovery = |f: fn(&RecoveryBacklog) -> u64| match backlog {
+            Some(r) => metric(f(r), r.complete()),
+            None => json!({"value":null,"quality":"unavailable"}),
+        };
+        Ok(json!({
+            "schema_version": 1,
+            "scope": "shared_queue",
+            "sampled_at_ms": sample,
+            "complete": due.complete() && c.unreadable == 0 && backlog.is_some_and(RecoveryBacklog::complete),
+            "counts": {
+                "total": c.total,
+                "unreadable": c.unreadable,
+                "pending": count(c.pending),
+                "scheduled": count(c.scheduled),
+                "claimed": count(c.claimed),
+                "active": count(c.active),
+                "outcome_unknown": count(c.outcome_unknown),
+                "completed": count(c.completed),
+                "retrying": count(c.retrying),
+                "failed": count(c.failed),
+                "dead": count(c.dead),
+                "cancelled": count(c.cancelled),
+                "expired": count(c.expired),
+                "resolved_non_success": count(c.resolved_non_success),
+            },
+            "due": {
+                "now": metric(due.due_now, due.complete()),
+                "oldest_wait_ms": measure(due.oldest_wait_ns.map(ms).transpose()?, due.complete()),
+                "unclassified": due.unclassified,
+            },
+            "recovery": {
+                "expired": recovery(|r| r.unstarted + r.executing),
+                "unstarted": recovery(|r| r.unstarted),
+                "executing": recovery(|r| r.executing),
+                "unreadable": backlog.map(|r| r.unreadable),
+                "truncated": backlog.map(|r| r.truncated),
+            },
+        }))
+    }
 }
 
 enum Eligibility {

@@ -7,6 +7,8 @@ use std::process::Command;
 mod bounded_output;
 #[path = "jobs_status_cli/resolution.rs"]
 mod resolution;
+#[path = "jobs_status_cli/summary.rs"]
+mod summary;
 use bounded_output::BoundedOutput;
 
 /// Stored in a job payload; the status output must never contain it.

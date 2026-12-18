@@ -111,6 +111,16 @@ pub(crate) struct Pair {
 /// Read an attempt and its lease together. A worker finishing between
 /// independent reads could otherwise look like an abandoned execution.
 pub(crate) fn pair(handle: &Value, id: &str) -> Result<Pair> {
+    read_pair(handle, id, true)
+}
+
+// Aggregate status needs the same atomic pair but never issues resolution
+// observations. Do not require permission to inspect ownership markers.
+pub(crate) fn status_pair(handle: &Value, id: &str) -> Result<Pair> {
+    read_pair(handle, id, false)
+}
+
+fn read_pair(handle: &Value, id: &str, markers: bool) -> Result<Pair> {
     let primary = data_key(id);
     let lease = lease_key(id);
     let active = format!("jobs:active:{id}");
@@ -127,7 +137,13 @@ pub(crate) fn pair(handle: &Value, id: &str) -> Result<Pair> {
                 )
                 .map_err(conditional::error)?;
             let mut rows = stmt
-                .query(params![primary, lease, active, auth, db.clock.now()])
+                .query(params![
+                    primary,
+                    lease,
+                    markers.then_some(&active),
+                    markers.then_some(&auth),
+                    db.clock.now()
+                ])
                 .map_err(conditional::error)?;
             let mut pair = Pair {
                 primary: Ok(None),
@@ -160,7 +176,7 @@ pub(crate) fn pair(handle: &Value, id: &str) -> Result<Pair> {
             // GET, not MGET: a wrong-type lease is not an absent lease.
             // Reserve an integer for a malformed field. Permission errors
             // must fail the request, never masquerade as missing records.
-            const READ: &str = r#"
+            const READ: &str = r#"#!lua flags=no-writes
                 local fields = {}
                 for i = 1, 4 do
                     local v = redis.pcall('GET', KEYS[i])
@@ -170,20 +186,38 @@ pub(crate) fn pair(handle: &Value, id: &str) -> Result<Pair> {
                     end
                     fields[i] = v
                 end
-                fields[5] = redis.call('EXISTS', KEYS[5], KEYS[6])
+                fields[5] = #KEYS == 6 and redis.call('EXISTS', KEYS[5], KEYS[6]) or 0
                 return fields
             "#;
             let fields: Vec<redis::Value> = conditional::redis_call(handle, |conn| {
-                redis::cmd("EVAL_RO")
-                    .arg(READ)
-                    .arg(6)
-                    .arg(&primary)
-                    .arg(format!("{primary}:__type"))
-                    .arg(&lease)
-                    .arg(format!("{lease}:__type"))
-                    .arg(&active)
-                    .arg(&auth)
-                    .query(conn)
+                let mut read = |verb: &str| {
+                    let mut cmd = redis::cmd(verb);
+                    cmd.arg(READ)
+                        .arg(if markers { 6 } else { 4 })
+                        .arg(&primary)
+                        .arg(format!("{primary}:__type"))
+                        .arg(&lease)
+                        .arg(format!("{lease}:__type"));
+                    if markers {
+                        cmd.arg(&active).arg(&auth);
+                    }
+                    cmd.query(conn)
+                };
+                if markers {
+                    return read("EVAL_RO");
+                }
+                // Status roles may grant EVAL only for the zero-key probe
+                // and backlog and EVAL_RO for job keys. The script itself
+                // forbids writes. Never retry an ambiguous network failure.
+                match read("EVAL") {
+                    Err(e)
+                        if conditional::StorageFailure::from_redis(&e)
+                            == conditional::StorageFailure::Permission =>
+                    {
+                        read("EVAL_RO")
+                    }
+                    result => result,
+                }
             })?;
             let [raw, kind, lock, lock_kind, markers] =
                 fields.try_into().map_err(conditional::error)?;

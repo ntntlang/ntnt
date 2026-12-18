@@ -10408,6 +10408,12 @@ impl Interpreter {
     // Even argument evaluation may perform I/O during source replay.
     fn precheck_callee(&mut self, callee: &Value) -> Result<Option<Value>> {
         match callee {
+            // A caught error in an argument must not silently select the
+            // previous CLI reader. Gate aliases by their resolved native name.
+            Value::NativeFunction { name, .. } if name == "configure_queue" => {
+                crate::stdlib::jobs::begin_cli_configuration();
+                Ok(None)
+            }
             Value::NativeFunction {
                 name,
                 requires: Some(cap),
@@ -10434,6 +10440,11 @@ impl Interpreter {
         requires: Option<RuntimeCapability>,
         nargs: usize,
     ) -> Result<Option<Value>> {
+        // Direct dispatch may skip expression prechecks, and evaluating
+        // arguments can itself select a reader. Invalidate before arity checks.
+        if fn_name == "configure_queue" {
+            crate::stdlib::jobs::begin_cli_configuration();
+        }
         // Most denied setup calls are suppressed; explicit operations below fail loudly.
         if let Some(cap) = requires {
             // Task interpreters do not yet carry the native assertion observer.

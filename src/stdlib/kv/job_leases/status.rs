@@ -29,6 +29,55 @@ impl RecoveryBacklog {
     }
 }
 
+/// Status counts each primary once, including across duplicate SCAN pages.
+/// Do not use the generic KV list: its SQLite path skips row decoding errors
+/// and matches prefixes case-insensitively. A failed walk cannot prove zero.
+pub(crate) fn job_ids(handle: &Value) -> Result<Vec<String>> {
+    match get_backend_type(handle)? {
+        KVBackend::SQLite => {
+            let shared = get_sqlite_kv(handle)?;
+            let db = wait_for_lock(&shared)?;
+            let mut stmt = db
+                .conn
+                .prepare_cached(
+                    "SELECT key FROM _kv WHERE key >= 'jobs:data:' AND key < 'jobs:data;'
+                 AND (expires_at IS NULL OR expires_at > ?)",
+                )
+                .map_err(conditional::error)?;
+            let rows = stmt
+                .query_map([db.clock.now()], |row| row.get::<_, String>(0))
+                .map_err(conditional::error)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let key = row.map_err(conditional::error)?;
+                if !key.ends_with(":__type") {
+                    let id = key
+                        .strip_prefix("jobs:data:")
+                        .ok_or_else(|| conditional::error(()))?;
+                    ids.push(id.to_owned());
+                }
+            }
+            Ok(ids)
+        }
+        KVBackend::Redis => {
+            let mut ids = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page =
+                    reconciliation::page(handle, cursor.as_deref()).map_err(conditional::error)?;
+                ids.extend(page.ids);
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(ids)
+        }
+    }
+}
+
 /// The job store's clock, from the same source recovery uses: Redis or
 /// Valkey server time, or this host's clock for SQLite. Nanoseconds since
 /// the Unix epoch.
@@ -37,11 +86,12 @@ pub(crate) fn store_now_ns(handle: &Value) -> Result<u128> {
         KVBackend::SQLite => {
             #[cfg(test)]
             if let Some(seconds) = fixed_sqlite_seconds(handle)? {
-                return Ok(u128::try_from(seconds).unwrap_or(0) * 1_000_000_000);
+                return Ok(u128::try_from(seconds).map_err(conditional::error)? * 1_000_000_000);
             }
             Ok(SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos()))
+                .map_err(conditional::error)?
+                .as_nanos())
         }
         KVBackend::Redis => {
             let (seconds, micros): (u64, u64) =
@@ -560,6 +610,11 @@ mod tests {
     #[test]
     fn sqlite_store_clock_is_the_recovery_clock() {
         let handle = open_kv("sqlite::memory:").unwrap();
+        set_sqlite_test_time(&handle, -1);
+        assert!(
+            store_now_ns(&handle).is_err(),
+            "invalid clock is not epoch zero"
+        );
         set_sqlite_test_time(&handle, 100);
         assert_eq!(store_now_ns(&handle).unwrap(), 100_000_000_000);
         // A claim at that clock gets a deadline 60 s later, and is due then.

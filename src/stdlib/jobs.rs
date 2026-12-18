@@ -65,13 +65,14 @@ mod leases;
 mod persistence_tests;
 mod reconciliation;
 mod resolution;
+pub(crate) use reconciliation::begin_cli_configuration;
 pub use reconciliation::{job_reconciliation, with_reconciliation_config};
 pub use resolution::{job_resolution, resolve_job};
 mod status;
 #[cfg(test)]
 mod status_tests;
 use history::HistoryRetention;
-pub use status::{job_status_snapshot, DueWork, JobStatusSnapshot, RecoveryBacklog};
+pub use status::{job_status_snapshot, jobs_status, DueWork, JobStatusSnapshot, RecoveryBacklog};
 
 // ============================================================================
 // Job Runtime — global singleton (mirrors ConcurrencyRuntime pattern)
@@ -3781,6 +3782,8 @@ pub struct JobStatusCounts {
     pub claimed: u64,
     pub outcome_unknown: u64,
     pub resolved_non_success: u64,
+    /// Legacy runnable failures, distinct from exhausted (dead) jobs.
+    pub failed: u64,
     pub completed: u64,
     pub retrying: u64,
     pub dead: u64,
@@ -4839,6 +4842,30 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: None,
             func: resolution::lookup,
+        },
+    );
+
+    // @ntnt jobs_status
+    // @module std/jobs
+    // @signature jobs_status() -> Result<Map, String>
+    // Read aggregate status of the shared job store, not worker-process counters.
+    //
+    // Same schema as ntnt jobs status --json. Check complete and each metric's
+    // quality before interpreting a count. An incomplete zero is unknown, not
+    // an empty queue. Walks all job records; this is not an atomic queue snapshot.
+    // @returns Ok(Map) with schema_version, scope, sampled_at_ms, complete, counts, due and recovery
+    // @error Err ~ "Queue unavailable or testing mode" fix: "Check the configured persistent store and read permissions"
+    // @example jobs_status() ~ "Read shared queue status once"
+    // @example unwrap(jobs_status())["due"]["now"] ~ "Inspect the due count and its quality"
+    // @see_also job_reconciliation, job_status, queue_status, worker_status
+    module.insert(
+        "jobs_status".into(),
+        Value::NativeFunction {
+            name: "jobs_status".into(),
+            arity: 0,
+            max_arity: 0,
+            requires: None,
+            func: status::native,
         },
     );
 

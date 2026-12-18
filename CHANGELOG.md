@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Read [shared queue status](docs/AI_AGENT_GUIDE.md#shared-queue-status) through `jobs_status()` or `ntnt jobs status --json`. Each metric distinguishes a complete count from a lower bound, unknown or unavailable.
 - [Resolve an inspected job outcome](docs/AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt) without replay through `std/jobs` or the CLI. Decision receipts expire independently of job history.
 - Inspect unresolved job attempts without returning payloads or replaying work via `job_reconciliation()` in `std/jobs` and `ntnt jobs reconciliation`.
 - Let workers reach eligible jobs behind excluded or paused queues. [Upgrade queue writers together](docs/release-notes/unreleased.md#worker-queue-selection).

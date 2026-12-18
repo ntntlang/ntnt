@@ -3395,6 +3395,7 @@ ntnt worker server.tnt --queues emails,payments # Specific queues
 **CLI — Observability & Management:**
 ```bash
 ntnt jobs status server.tnt                              # Counts, due work, lag, expired claims
+ntnt jobs status queue.tnt --json                        # Shared queue report, schema version 1
 ntnt jobs list server.tnt                                # List all jobs (newest first)
 ntnt jobs list server.tnt --status=dead --limit=20       # Filter by status
 ntnt jobs list server.tnt --queue=emails --format=json   # Filter by queue, JSON output
@@ -3407,6 +3408,79 @@ ntnt jobs cancel server.tnt <JOB_ID> --force             # Fence active work as 
 ntnt jobs clear server.tnt --status=completed            # Bulk delete by status
 ntnt jobs clear server.tnt --status=dead --older-than=7d --yes  # Age filter, skip prompt
 ```
+
+### Shared queue status
+
+Use `jobs_status()` or `ntnt jobs status queue.tnt --json` to check a shared
+store **once**, not once per worker. `workers status --json` measures a running
+process. `queue_status("mail")` checks a named queue's pause state. Neither
+is a substitute for the shared counts.
+
+```ntnt
+import { configure_queue, jobs_status } from "std/jobs"
+import { stringify } from "std/json"
+unwrap(configure_queue(map { "store": "sqlite:./jobs.db" }))
+let report = unwrap(jobs_status())
+let due = report["due"]["now"]
+if due["quality"] == "exact" {
+    print(due["value"])
+} else {
+    print(stringify(due))
+}
+```
+
+The CLI returns one JSON object. A native call returns `Result<Map, String>`.
+Version 1 has `schema_version: 1`, `scope: "shared_queue"`, `sampled_at_ms`
+(Unix milliseconds from the store clock), `complete` and three sections:
+
+- `counts.total` includes the observed job records, including `counts.unreadable`.
+  The remaining fields are metrics named for each job state. `failed` covers
+  legacy runnable failures. `outcome_unknown` includes missing leases and legacy
+  forced cancellations with evidence of possible execution. A resolved non-success
+  counts as `resolved_non_success`, not `dead` or `cancelled`.
+- `due.now` and `due.oldest_wait_ms` measure scheduling eligibility and the
+  longest wait since eligibility, rounded down to milliseconds. They do not
+  promise a ready entry, free worker, unpaused queue or successful execution.
+  `due.unclassified` includes unreadable jobs and unknown eligibility times.
+- `recovery.expired` counts expired claims awaiting recovery, divided into
+  `unstarted` and `executing`. These are not additional jobs. An expired
+  execution awaiting recovery is not yet a recorded unknown outcome.
+  `recovery.unreadable` counts bad lease entries. `recovery.truncated` means
+  more than 256 entries were due. Both are null if the index read failed.
+
+Each metric pairs `value` with `quality`. `exact` means no gaps in that
+measurement. `lower_bound` means at least the stated value. `unknown` means
+there are gaps and no known value. `unavailable` means the recovery read
+failed. The last two have null values. An **exact** null `oldest_wait_ms`
+means nothing is due. In NTNT, test null with `is_none`. `complete: false`
+means at least one measurement is incomplete; do not turn missing values into
+zeros. A failure to sample the clock or walk the store returns `Err` (CLI:
+nonzero exit, no report). Testing mode does not substitute a persistent store.
+
+This walks all retained job records, including internal jobs. Each job and
+lease is read together; the bounded lease-index read is separate. Even a
+complete report is **not** an atomic snapshot across jobs. Fetch it on demand,
+not in a hot request path. Reports exclude payloads, IDs, raw errors and
+receipts. Authorize access to aggregate counts before exposing them remotely.
+
+Use a trusted configuration-only CLI file with no stdout. JSON mode opens
+an existing SQLite queue read-only. Text mode keeps normal initialization.
+Native calls take no arguments and use the application's configured store,
+including ordinary expiry maintenance. A cold read needs an existing default
+store. Failed explicit configuration in the read-only CLI does not select the
+default queue. Redis/Valkey need `TIME`, `SCAN`, script support, job and lease
+reads with type hints and due-index reads. Allow the no-writes script on job
+and lease keys with `EVAL` or `EVAL_RO`, in addition to the normal server probe
+and recovery-index script. Status does not read audit receipts.
+
+**Before upgrading a restricted Redis/Valkey reader**, use its actual role on
+an isolated queue containing a known job. Check the job's count with both
+`ntnt jobs status queue.tnt` and `ntnt jobs status queue.tnt --json` and verify
+recovery quality. An empty queue never exercises the pair script. A role with
+only direct `GET` on job and lease keys can lose **text status too**. Allow
+key-scoped `EVAL_RO` for those keys and their type hints rather than granting
+broader write access. Retest before switching monitoring to the new binary.
+No recovery, retry, resolution or repair runs during inspection.
 
 ### Read-only reconciliation
 
@@ -3644,9 +3718,9 @@ reading up to 64 due lease-index entries per pass, not scanning job history:
 - A lost claim acknowledgement leaves discoverable unstarted work for recovery.
   Ordinary failure retries still apply while a valid worker owns execution.
 
-`job_status`, `list_jobs`, and CLI `jobs inspect/list/status` expose these states.
-Inspection performs one bounded refresh if ownership changes; a sustained race
-returns an explicit retry error rather than silently omitting uncertain jobs.
+`job_status`, `list_jobs` and CLI `jobs inspect/list` perform one bounded
+refresh if ownership changes; a sustained race returns an explicit retry
+error. [Shared status](#shared-queue-status) reads each pair together.
 `ntnt jobs status` also shows **due work**: queued jobs due now and the oldest
 wait since eligibility (scheduled or retry time, not creation), plus expired
 claims awaiting recovery, split into unstarted claims and executions that will
