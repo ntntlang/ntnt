@@ -976,7 +976,7 @@ impl Default for Environment {
 /// Each mode (Normal, Worker, Job, HotReload, UnitTest) exposes a subset of these
 /// capabilities. Built-in functions that carry a `requires` field will silently
 /// return `Unit` when the active mode lacks the required capability, except
-/// `TcpServer`, whose denied calls raise a capability error.
+/// `TcpServer` and queue operator actions, which raise a capability error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeCapability {
     /// Native TCP lifecycle; Normal only, denied calls throw instead of returning Unit.
@@ -992,10 +992,9 @@ pub enum RuntimeCapability {
     Scheduling,
     /// Job worker runners: work_async, work_jobs, scale_workers
     JobWorkers,
-    /// Job configuration and management: configure_queue, job_status,
-    /// cancel_job, retry_job, list_jobs, delete_jobs
+    /// Job configuration and inspection
     JobConfig,
-    /// Job enqueueing: enqueue, enqueue_in, enqueue_at, enqueue_batch
+    /// Job enqueueing, batches and explicit queue mutations
     JobEnqueue,
     /// Server action helpers: libs()
     ServerAction,
@@ -10420,8 +10419,7 @@ impl Interpreter {
         requires: Option<RuntimeCapability>,
         nargs: usize,
     ) -> Result<Option<Value>> {
-        // Capability gate: if the function declares a required capability,
-        // silently skip it (return Unit) when the active mode lacks that capability.
+        // Most denied setup calls are suppressed; explicit operations below fail loudly.
         if let Some(cap) = requires {
             // Task interpreters do not yet carry the native assertion observer.
             // Reject at the capability boundary so aliases/caught errors cannot
@@ -10442,6 +10440,19 @@ impl Interpreter {
                 if self.native_test_entry.is_some() {
                     return Err(self.reject_native_action(format!(
                         "Unsupported native test capability: {fn_name} requires {cap:?}"
+                    )));
+                }
+                // Unlike enqueue suppression, silently ignoring an operator
+                // action could be mistaken for success. Use the resolved native
+                // name (including aliases) before evaluating its arguments.
+                if cap == RuntimeCapability::JobEnqueue
+                    && matches!(
+                        fn_name,
+                        "cancel_job" | "retry_job" | "delete_jobs" | "pause_queue" | "resume_queue"
+                    )
+                {
+                    return Err(IntentError::runtime_error(format!(
+                        "{fn_name} is unavailable during queue bootstrap; use a configuration-only entry point"
                     )));
                 }
                 if cap == RuntimeCapability::TcpServer {
@@ -17245,6 +17256,23 @@ c")
     }
 
     #[test]
+    fn hot_reload_rejects_queue_mutation_before_arguments() {
+        let error = eval_in_mode(
+            r#"import { pause_queue } from "std/jobs"
+let stop = pause_queue
+stop(unwrap(Err("argument ran")))"#,
+            ExecutionMode::HotReload,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("pause_queue is unavailable during queue bootstrap"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn test_job_mode_skips_listen() {
         // listen() in Job mode should be a no-op (returns Unit), not bind a port
         let result = eval_in_mode("listen(9999)", ExecutionMode::Job).unwrap();
@@ -17726,8 +17754,9 @@ while !exists({}) {{ sleep_ms(10) }}
 import {{ spawn, await_task, parallel, schedule, after, cancel_schedule }} from "std/concurrent"
 import {{ json }} from "std/http/server"
 import {{ write_file }} from "std/fs"
-import {{ enqueue, configure_queue }} from "std/jobs"
-// In-memory queue: request-time enqueues must not touch ./jobs.db.
+import {{ enqueue, configure_queue, pause_queue, resume_queue }} from "std/jobs"
+// Isolate operator calls as well as the in-memory test capture.
+unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
 configure_queue(map {{ "mode": "testing" }})
 job WorkerProbe on worker_probe {{
     perform(n: Int) {{
@@ -17744,6 +17773,8 @@ get("/bootstrap", fn(req) {{
     json([boot_spawn, boot_parallel, boot_schedule, boot_after, boot_enqueue])
 }})
 get("/enqueue", fn(req) {{
+    unwrap(pause_queue("worker_probe"))
+    unwrap(resume_queue("worker_probe"))
     let id = unwrap(enqueue("WorkerProbe", map {{ "n": 1 }}))
     json(len(str(id)) > 0)
 }})

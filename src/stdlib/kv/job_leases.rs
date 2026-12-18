@@ -789,9 +789,19 @@ impl<'a> Store<'a> {
     }
     fn remove_lease(&mut self, id: &str, lease: &Lease) -> R<()> {
         self.remove_due(&due_key(id, lease))?;
-        if self.redis.is_some() {
-            self.writes.cmd("DEL").arg(auth_key(id)).ignore();
+        // The transaction already read this lease. A skipped SQLite delete
+        // must not leave a renewable owner after a successful revocation.
+        if let Some(conn) = self.sql {
+            if conn
+                .execute("DELETE FROM _kv WHERE key=?", [lease_key(id)])
+                .map_err(err)?
+                != 1
+            {
+                return Err(err(()));
+            }
+            return Ok(());
         }
+        self.writes.cmd("DEL").arg(auth_key(id)).ignore();
         self.delete(&lease_key(id))
     }
     fn due(&mut self, now: i64, limit: usize) -> R<Vec<(String, String)>> {
@@ -1021,6 +1031,46 @@ fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) 
     }
 }
 
+/// Remove only the terminal snapshot selected by the history filter. A retry,
+/// later death, lease or expiry between selection and commit wins over clear.
+pub(crate) fn delete_history(handle: &Value, id: &str, expected: &Snapshot) -> Result<bool> {
+    let key = data_key(id);
+    match get_backend_type(handle)? {
+        KVBackend::SQLite => {
+            let shared = get_sqlite_kv(handle)?;
+            let db = shared.lock().map_err(conditional::error)?;
+            db.conn
+                .execute(
+                    "DELETE FROM _kv WHERE key=?1 AND value=?2 AND type=?3
+                 AND (expires_at IS NULL OR expires_at>?4)
+                 AND NOT EXISTS (SELECT 1 FROM _kv WHERE key=?5)",
+                    params![
+                        key,
+                        expected.raw,
+                        expected.kind,
+                        db.clock.now(),
+                        lease_key(id)
+                    ],
+                )
+                .map(|changed| changed == 1)
+                .map_err(conditional::error)
+        }
+        KVBackend::Redis => conditional::redis_call(handle, |conn| {
+            let mut store = Store::redis(conn);
+            store.prefetch(&job_keys(id, None), false)?;
+            if store.read(&key)?.as_ref() != Some(expected)
+                || store.raw(&lease_key(id))?.is_some()
+                || store.raw(&auth_key(id))?.is_some()
+            {
+                return Ok(false);
+            }
+            store.delete(&key)?;
+            store.commit()?;
+            Ok(true)
+        }),
+    }
+}
+
 pub(crate) fn get(handle: &Value, id: &str) -> Result<Option<Lease>> {
     transaction(handle, |store| store.lease(id))
 }
@@ -1229,48 +1279,55 @@ fn transition(
     let Some(id) = key.strip_prefix("jobs:data:") else {
         return Ok(!require_lease);
     };
-    let expected_data = expected.map(Snapshot::value);
-    let expected_token = match &expected_data {
-        Some(Value::Map(m)) => text(m, "claim_token"),
+    let old = match expected.map(Snapshot::value) {
+        Some(Value::Map(m)) => Some(m),
         _ => None,
     };
-    let lease = store.lease(id)?;
-    if require_lease
-        && lease
-            .as_ref()
-            .is_none_or(|l| Some(l.token.as_str()) != expected_token)
-    {
+    let status = old.as_ref().and_then(|m| text(m, "status"));
+    let Some(mut lease) = store.lease(id)? else {
+        // Inspection projects both as unknown when the lease is missing.
+        return Ok(!require_lease && !matches!(status, Some("claimed" | "active")));
+    };
+    let Some(old) = &old else { return Ok(false) };
+    let expected_token = text(old, "claim_token");
+    if Some(lease.token.as_str()) != expected_token {
         return Ok(false);
     }
-    if let Some(mut lease) = lease {
-        if require_lease
-            && (lease.deadline_ms <= store.now()? || !store.authorized(id, &lease.token)?)
+    let Value::Map(data) = next.value() else {
+        return Ok(false);
+    };
+    let next_status = text(&data, "status");
+    if require_lease {
+        if lease.deadline_ms <= store.now()? || !store.authorized(id, &lease.token)? {
+            return Ok(false);
+        }
+    } else {
+        // An operator can revoke an expired lease, but only an unstarted
+        // claim may become a known cancellation. Never settle an execution.
+        if text(old, "worker_id") != Some(lease.owner.as_str())
+            || !matches!(
+                (status, lease.phase.as_str(), next_status),
+                (Some("claimed"), "claimed", Some("cancelled"))
+                    | (Some("active"), "executing", Some("outcome_unknown"))
+            )
         {
             return Ok(false);
         }
-        // Operator writes may cancel an expired lease, but never alter a lease
-        // belonging to a different primary snapshot/token.
-        if Some(lease.token.as_str()) != expected_token {
-            return Ok(false);
-        }
-        let Value::Map(data) = next.value() else {
-            return Ok(false);
-        };
-        match text(&data, "status") {
-            Some("active") => {
-                if text(&data, "claim_token") != expected_token {
-                    return Ok(false);
-                }
-                lease.phase = "executing".into();
-                store.save_lease(id, &lease)?;
+    }
+    match next_status {
+        Some("active") => {
+            if text(&data, "claim_token") != expected_token {
+                return Ok(false);
             }
-            Some("claimed") => {
-                if lease.phase != "claimed" || text(&data, "claim_token") != expected_token {
-                    return Ok(false);
-                }
-            }
-            _ => store.remove_lease(id, &lease)?,
+            lease.phase = "executing".into();
+            store.save_lease(id, &lease)?;
         }
+        Some("claimed") => {
+            if lease.phase != "claimed" || text(&data, "claim_token") != expected_token {
+                return Ok(false);
+            }
+        }
+        _ => store.remove_lease(id, &lease)?,
     }
     Ok(true)
 }

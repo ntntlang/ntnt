@@ -259,6 +259,7 @@ impl JobDefinition {
                         | "completed_at"
                         | "expired_at"
                         | "cancelled_at"
+                        | "force_stopped_at"
                         | "dead_at"
                         | "retry_manually"
                         | "error"
@@ -2876,24 +2877,12 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
             continue;
         }
 
-        // Check if job was force-cancelled while we were executing —
-        // re-read status from KV and discard our result if cancelled.
-        if let Ok(Value::Map(fresh_data)) = kv::kv_get(&kv_handle, &data_key) {
-            if let Some(Value::String(current_status)) = fresh_data.get("status") {
-                if current_status == "cancelled" {
-                    emit_job_event(
-                        "job.cancelled",
-                        &[
-                            ("job_id", Value::String(job_id.clone())),
-                            ("type", Value::String(job_type.clone())),
-                            (
-                                "reason",
-                                Value::String("force-cancelled during execution".to_string()),
-                            ),
-                        ],
-                    );
-                    continue;
-                }
+        // Do not start failure handlers once a force-stop is visible. The
+        // guarded write still fences a stop that races this observation.
+        if let Ok(Value::Map(fresh)) = kv::kv_get(&kv_handle, &data_key) {
+            if matches!(fresh.get("status"), Some(Value::String(s)) if matches!(s.as_str(), "cancelled" | "outcome_unknown"))
+            {
+                continue;
             }
         }
 
@@ -3628,7 +3617,8 @@ pub enum RetryResult {
 
 /// Result of a cancel_job operation
 pub enum CancelResult {
-    /// Job was cancelled. Bool indicates if it was an active (force) cancel.
+    /// Request applied. A forced active stop (`was_active`) fences the worker
+    /// but records `outcome_unknown`, not a terminal cancellation.
     Cancelled { was_active: bool },
     /// Job status doesn't allow cancellation.
     NotCancellable(String),
@@ -3645,6 +3635,19 @@ pub struct ListJobsOpts {
 pub struct DeleteJobsOpts {
     pub status: String,
     pub older_than_secs: Option<u64>,
+}
+
+impl DeleteJobsOpts {
+    /// Validate before prompting as well as at the point of deletion.
+    pub fn validate(&self) -> Result<()> {
+        // Pre-0.4.6 `failed` jobs can still be ready for a worker.
+        match self.status.as_str() {
+            "completed" | "cancelled" | "dead" | "expired" => Ok(()),
+            _ => Err(IntentError::runtime_error(
+                "Can only clear terminal history: completed, cancelled, dead or expired",
+            )),
+        }
+    }
 }
 
 /// Job status counts for the status summary
@@ -3666,28 +3669,40 @@ pub struct JobStatusCounts {
     pub total: u64,
 }
 
+// Keep the original snapshot for the commit guard. Read-only inspection
+// can refresh to a different attempt, which an operator must not act on.
+fn operator_job(
+    handle: &Value,
+    job_id: &str,
+) -> Result<(kv::conditional::Snapshot, HashMap<String, Value>)> {
+    let key = format!("jobs:data:{job_id}");
+    let expected = kv::conditional::read(handle, &key)?
+        .ok_or_else(|| IntentError::runtime_error(format!("Job '{job_id}' not found")))?;
+    let Value::Map(mut data) = expected.value() else {
+        return Err(IntentError::runtime_error(format!(
+            "Corrupt job data for '{job_id}'"
+        )));
+    };
+    if matches!(data.get("status"), Some(Value::String(s)) if matches!(s.as_str(), "claimed" | "active"))
+    {
+        match kv::job_leases::get(handle, job_id)? {
+            Some(lease) => {
+                data.insert("lease_expires_at_ms".into(), Value::Int(lease.deadline_ms));
+            }
+            None => {
+                data.insert("status".into(), Value::String("outcome_unknown".into()));
+            }
+        }
+    }
+    Ok((expected, data))
+}
+
 /// Retry a failed/retrying/dead job by ID. Resets attempts, clears errors, re-enqueues.
 pub fn retry_job_by_id(job_id: &str) -> Result<RetryResult> {
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
     let data_key = format!("jobs:data:{}", job_id);
 
-    let expected = kv::conditional::read(&kv_handle, &data_key)?;
-    let mut job_data = match expected.as_ref().map(|s| s.value()).unwrap_or(Value::Unit) {
-        Value::Map(m) => m,
-        Value::Unit => {
-            return Err(IntentError::runtime_error(format!(
-                "Job '{}' not found",
-                job_id
-            )));
-        }
-        _ => {
-            return Err(IntentError::runtime_error(format!(
-                "Corrupt job data for '{}'",
-                job_id
-            )));
-        }
-    };
-
+    let (expected, mut job_data) = operator_job(&kv_handle, job_id)?;
     let status = match job_data.get("status") {
         Some(Value::String(s)) => s.clone(),
         _ => "unknown".to_string(),
@@ -3728,7 +3743,7 @@ pub fn retry_job_by_id(job_id: &str) -> Result<RetryResult> {
     job_data.remove("failed_at");
     job_data.remove("dead_at");
 
-    let write = history::Prepared::new(&kv_handle, &data_key, expected, job_data)?;
+    let write = history::Prepared::new(&kv_handle, &data_key, Some(expected), job_data)?;
     if !write.apply(&kv_handle)? {
         return Err(IntentError::runtime_error(
             "job changed concurrently; inspect before retrying",
@@ -3738,65 +3753,47 @@ pub fn retry_job_by_id(job_id: &str) -> Result<RetryResult> {
     Ok(RetryResult::Requeued(queue))
 }
 
-/// Cancel a job by ID. Returns NotCancellable if status doesn't allow it.
+/// Cancel unstarted work, or fence an active execution with `force`.
+/// A force-stop preserves uncertainty, including its reservation and batch debt.
+/// Missing leases cannot be treated as evidence that execution never started.
 pub fn cancel_job_by_id(job_id: &str, force: bool) -> Result<CancelResult> {
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
     let data_key = format!("jobs:data:{}", job_id);
 
-    let expected = kv::conditional::read(&kv_handle, &data_key)?;
-    let mut job_data = match expected.as_ref().map(|s| s.value()).unwrap_or(Value::Unit) {
-        Value::Map(m) => m,
-        Value::Unit => {
-            return Err(IntentError::runtime_error(format!(
-                "Job '{}' not found",
-                job_id
-            )));
-        }
-        _ => {
-            return Err(IntentError::runtime_error(format!(
-                "Corrupt job data for '{}'",
-                job_id
-            )));
-        }
-    };
-
+    let (expected, mut job_data) = operator_job(&kv_handle, job_id)?;
     let status = match job_data.get("status") {
         Some(Value::String(s)) => s.clone(),
         _ => "unknown".to_string(),
     };
 
-    // Without force: only non-active, non-terminal jobs
-    if !force
-        && status != "pending"
-        && status != "claimed"
-        && status != "scheduled"
-        && status != "retrying"
-        && status != "failed"
-    {
-        return Ok(CancelResult::NotCancellable(status));
-    }
-
-    // With force: reject terminal states
-    if force
-        && (status == "completed"
-            || status == "dead"
-            || status == "cancelled"
-            || status == "expired")
-    {
-        return Ok(CancelResult::NotCancellable(status));
-    }
-
     let was_active = status == "active";
-
-    job_data.insert("status".to_string(), Value::String("cancelled".to_string()));
-    job_data.insert("cancelled_at".to_string(), Value::String(timestamp_key()));
-    let write = history::Prepared::new(&kv_handle, &data_key, expected, job_data.clone())?;
+    match status.as_str() {
+        "pending" | "claimed" | "scheduled" | "retrying" | "failed" => {
+            job_data.insert("status".into(), Value::String("cancelled".into()));
+            job_data.insert("cancelled_at".into(), Value::String(timestamp_key()));
+        }
+        "active" if force => {
+            for field in ["status", "execution_phase"] {
+                job_data.insert(field.into(), Value::String("outcome_unknown".into()));
+            }
+            job_data.insert(
+                "recovery_reason".into(),
+                Value::String("operator_force_stop".into()),
+            );
+            job_data.insert("force_stopped_at".into(), Value::String(timestamp_key()));
+        }
+        _ => return Ok(CancelResult::NotCancellable(status)),
+    }
+    let write = history::Prepared::new(&kv_handle, &data_key, Some(expected), job_data.clone())?;
     if !write.apply(&kv_handle)? {
         return Err(IntentError::runtime_error(
             "job changed concurrently; inspect before cancelling",
         ));
     }
 
+    if was_active {
+        return Ok(CancelResult::Cancelled { was_active });
+    }
     if let Err(e) = update_batch_on_terminal(&kv_handle, &job_data, job_id, "cancelled") {
         eprintln!(
             "[ntnt] warning: batch counter update failed for cancelled job '{}': {}",
@@ -3852,55 +3849,52 @@ pub fn list_jobs_filtered(opts: ListJobsOpts) -> Result<Vec<HashMap<String, Valu
     Ok(results)
 }
 
-/// Bulk delete jobs by status. Returns count of deleted jobs.
+/// Remove matching terminal history, one guarded record at a time. A store
+/// error can leave earlier deletions committed. Never follow stored pointers
+/// or shorten the independent lifetime of a uniqueness reservation.
 pub fn delete_jobs_filtered(opts: DeleteJobsOpts) -> Result<i64> {
-    if matches!(opts.status.as_str(), "active" | "claimed") {
-        return Err(IntentError::runtime_error(
-            "Cannot delete active or claimed jobs — workers own them. Cancel them explicitly first."
-                .to_string(),
-        ));
-    }
-
-    let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-    let data_keys = kv::kv_list(&kv_handle, Some("jobs:data:"))?;
-
-    let now_nanos = SystemTime::now()
+    opts.validate()?;
+    let handle = JOB_RUNTIME.get_or_init_kv()?;
+    let keys = kv::kv_list(&handle, Some("jobs:data:"))?;
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+        .map_err(|_| IntentError::runtime_error("cannot determine job age"))?
         .as_nanos();
-
-    let mut deleted = 0i64;
-    for key in &data_keys {
-        if let Ok(Value::Map(data)) = kv::kv_get(&kv_handle, key) {
-            match data.get("status") {
-                Some(Value::String(s)) if s == &opts.status => {}
-                _ => continue,
+    let mut deleted = 0;
+    for key in keys {
+        let Some(id) = key.strip_prefix("jobs:data:").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(snapshot) = kv::conditional::read(&handle, &key)? else {
+            continue;
+        };
+        let Value::Map(data) = snapshot.value() else {
+            continue;
+        };
+        if !matches!(data.get("status"), Some(Value::String(s)) if s == &opts.status)
+            || !matches!(data.get("id"), Some(Value::String(s)) if s == id)
+        {
+            continue;
+        }
+        if let Some(seconds) = opts.older_than_secs {
+            let Some(Value::String(created)) = data.get("created_at") else {
+                continue;
+            };
+            let Some(age) = created
+                .parse::<u128>()
+                .ok()
+                .and_then(|ts| now.checked_sub(ts))
+            else {
+                continue;
+            };
+            if age < u128::from(seconds) * 1_000_000_000 {
+                continue;
             }
-
-            if let Some(threshold_secs) = opts.older_than_secs {
-                let created_nanos: u128 = match data.get("created_at") {
-                    Some(Value::String(s)) => s.parse().unwrap_or(0),
-                    _ => 0,
-                };
-                let age_secs = (now_nanos.saturating_sub(created_nanos)) / 1_000_000_000;
-                if age_secs < threshold_secs as u128 {
-                    continue;
-                }
-            }
-
-            // Clean up associated keys
-            if let Some(Value::String(pk)) = data.get("pending_key") {
-                let _ = kv::kv_del(&kv_handle, pk);
-            }
-            if let Some(Value::String(id)) = data.get("id") {
-                let _ = kv::kv_del(&kv_handle, &format!("jobs:active:{}", id));
-            }
-            // Deleting history must not shorten the independent uniqueness TTL.
-            let _ = kv::kv_del(&kv_handle, key);
+        }
+        if kv::job_leases::delete_history(&handle, id, &snapshot)? {
             deleted += 1;
         }
     }
-
     Ok(deleted)
 }
 
@@ -4447,7 +4441,10 @@ pub fn init() -> HashMap<String, Value> {
     // become outcome_unknown with no TTL or automatic replay. A job's
     // concurrency slot lasts as long as its lease, so a crashed worker's slot
     // frees when that lease expires. Upgrade workers together; old active
-    // jobs without leases are shown as outcome_unknown.
+    // or claimed jobs without leases are shown as outcome_unknown.
+    // Keep queue changes out of top-level setup: worker, job CLI and hot reload
+    // replay reject pause_queue, resume_queue, cancel_job, retry_job and delete_jobs.
+    // Use a configuration-only file for inspection, not a script with side effects.
     // A Redis/Valkey store uses the std/kv open() URL rules: redis:// and
     // valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against
     // the host CA store (chain and host name), with no plaintext fallback.
@@ -4735,17 +4732,16 @@ pub fn init() -> HashMap<String, Value> {
     // @signature cancel_job(job_id: String, opts?: Map) -> Result<Bool, String>
     // Cancel a job by its ID.
     //
-    // By default, pending, claimed, scheduled, retrying, or failed jobs can be cancelled.
-    // Pass `map { "force": true }` to cancel active or outcome_unknown work.
-    // This removes its lease and fences subsequent state writes; cooperative
-    // execution stops when lease loss is observed. An external request already
-    // in flight cannot be undone. Reconcile uncertain effects before manual replay.
-    // Returns true if the job was cancelled, false if it was not in a cancellable state.
+    // Cancel pending, scheduled, retrying, legacy failed or still-owned claimed work.
+    // For active work, force removes the matching lease and records outcome_unknown.
+    // It cannot undo an external effect. The job keeps its uniqueness window, has no
+    // history TTL and does not settle its batch. A missing lease on claimed or active
+    // work also means outcome_unknown; even force cannot cancel an unknown outcome.
     // @param job_id The job ID returned by enqueue()
-    // @param opts Optional map. Pass `map { "force": true }` to force-cancel active jobs.
-    // @returns Result containing true if cancelled, false if not cancellable
+    // @param opts Optional map. Pass `map { "force": true }` to fence active work.
+    // @returns Ok(true) if cancelled or fenced, Ok(false) if neither is allowed
     // @example cancel_job("abc-123") ~ "Cancel a pending job"
-    // @example cancel_job("abc-123", map { "force": true }) ~ "Force-cancel a stuck active job"
+    // @example cancel_job("abc-123", map { "force": true }) ~ "Fence an active job for reconciliation"
     // @see_also retry_job, job_status
     module.insert(
         "cancel_job".to_string(),
@@ -4753,7 +4749,7 @@ pub fn init() -> HashMap<String, Value> {
             name: "cancel_job".to_string(),
             arity: 1,
             max_arity: 2,
-            requires: None,
+            requires: Some(RuntimeCapability::JobEnqueue),
             func: |args| {
                 if args.is_empty() || args.len() > 2 {
                     return Err(IntentError::type_error(
@@ -5142,7 +5138,7 @@ pub fn init() -> HashMap<String, Value> {
             name: "pause_queue".to_string(),
             arity: 1,
             max_arity: 1,
-            requires: None,
+            requires: Some(RuntimeCapability::JobEnqueue),
             func: |args| {
                 if args.len() != 1 {
                     return Err(IntentError::type_error(
@@ -5173,7 +5169,7 @@ pub fn init() -> HashMap<String, Value> {
             name: "resume_queue".to_string(),
             arity: 1,
             max_arity: 1,
-            requires: None,
+            requires: Some(RuntimeCapability::JobEnqueue),
             func: |args| {
                 if args.len() != 1 {
                     return Err(IntentError::type_error(
@@ -5553,6 +5549,7 @@ pub fn init() -> HashMap<String, Value> {
     // Resets the job's status to pending and clears its attempts and errors.
     // A retry already in backoff keeps its scheduled time. Returns Ok(true)
     // on success, Ok(false) unless the status is retrying, failed or dead.
+    // This never replays an outcome_unknown job.
     // @param job_id The ID of the job to retry
     // @returns Ok(true) if the job was re-queued, Ok(false) if the status is not retryable
     // @example retry_job("abc123") ~ "Re-queue a failed job"
@@ -5563,7 +5560,7 @@ pub fn init() -> HashMap<String, Value> {
             name: "retry_job".to_string(),
             arity: 1,
             max_arity: 1,
-            requires: None,
+            requires: Some(RuntimeCapability::JobEnqueue),
             func: |args| {
                 if args.len() != 1 {
                     return Err(IntentError::type_error(
@@ -5647,13 +5644,13 @@ pub fn init() -> HashMap<String, Value> {
     // @module std/jobs
     // @module_description Background job queue with persistent storage
     // @signature delete_jobs(opts: Map) -> Result<Int, String>
-    // Bulk delete jobs by status.
-    // Deleting history does not shorten independent uniqueness windows.
-    //
-    // Requires a "status" key in the options map to prevent accidental
-    // deletion of all jobs. Returns the number of jobs deleted.
-    // @param opts Map with required "status" key and optional "older_than_secs" (Int)
-    // @returns Ok(Int) — count of deleted jobs
+    // Clear only completed, cancelled, dead or expired job history. Legacy failed
+    // jobs can still run. Age is measured from creation; records without a valid
+    // creation time are skipped when filtering by age. Each removal checks that
+    // the record is unchanged and unleased. A storage error can leave earlier
+    // deletions committed. Uniqueness windows are independent of history.
+    // @param opts Map with required "status" and optional nonnegative Int "older_than_secs"
+    // @returns Ok(Int) with the actual deletion count, or Err for an invalid filter
     // @example delete_jobs(map { "status": "completed" }) ~ "Delete all completed jobs"
     // @example delete_jobs(map { "status": "dead", "older_than_secs": 604800 }) ~ "Delete dead jobs older than 7 days"
     // @see_also list_jobs, clear_jobs
@@ -5663,7 +5660,7 @@ pub fn init() -> HashMap<String, Value> {
             name: "delete_jobs".to_string(),
             arity: 1,
             max_arity: 1,
-            requires: None,
+            requires: Some(RuntimeCapability::JobEnqueue),
             func: |args| {
                 if args.len() != 1 {
                     return Err(IntentError::type_error(
@@ -5679,22 +5676,28 @@ pub fn init() -> HashMap<String, Value> {
                         ))
                     }
                 };
-                let status = match opts.get("status") {
-                    Some(Value::String(s)) => s.clone(),
-                    _ => {
-                        return Err(IntentError::runtime_error(
-                            "delete_jobs() requires a 'status' key in the options map".to_string(),
-                        ))
-                    }
+                let Some(Value::String(status)) = opts.get("status") else {
+                    return Ok(Value::err(Value::String(
+                        "delete_jobs() requires a string status".into(),
+                    )));
                 };
                 let older_than_secs = match opts.get("older_than_secs") {
-                    Some(Value::Int(n)) => Some(*n as u64),
-                    _ => None,
+                    None => None,
+                    Some(Value::Int(n)) if *n >= 0 => Some(*n as u64),
+                    _ => {
+                        return Ok(Value::err(Value::String(
+                            "older_than_secs must be a nonnegative integer".into(),
+                        )))
+                    }
                 };
-                let deleted = delete_jobs_filtered(DeleteJobsOpts {
-                    status,
+                let filter = DeleteJobsOpts {
+                    status: status.clone(),
                     older_than_secs,
-                })?;
+                };
+                if let Err(error) = filter.validate() {
+                    return Ok(Value::err(Value::String(error.to_string())));
+                }
+                let deleted = delete_jobs_filtered(filter)?;
                 Ok(Value::ok(Value::Int(deleted)))
             },
         },

@@ -1,4 +1,4 @@
-//! `ntnt jobs status` through the real binary on a persistent SQLite store.
+//! Job inspection and operator commands through the real binary on persistent SQLite.
 //! Due work, lag and expired claims are reported without changing any job.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,6 +132,255 @@ fn assert_days_and_hours(line: &str, prefix: &str) {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     assert!(number(days, 'd') && number(hours, 'h'), "{line}");
+}
+
+#[test]
+fn queue_mutations_fail_during_cli_and_worker_bootstrap() {
+    let store = store();
+    status(&store.app);
+    put(&store.db, "jobs:paused:held", "1", "string");
+    for (id, state) in [
+        ("waiting", "pending"),
+        ("dead", "dead"),
+        ("done", "completed"),
+    ] {
+        job(&store.db, id, serde_json::json!({ "status": state }));
+    }
+    let source = std::fs::read_to_string(&store.app).unwrap();
+    for (name, call) in [
+        ("pause_queue", r#"pause_queue("mail")"#),
+        (
+            "resume_queue",
+            r#"let resume = resume_queue
+unwrap(resume("held"))"#,
+        ),
+        ("cancel_job", r#"unwrap(cancel_job("waiting"))"#),
+        (
+            "retry_job",
+            r#"let retry = retry_job
+retry("dead")"#,
+        ),
+        (
+            "delete_jobs",
+            r#"delete_jobs(map { "status": "completed" })"#,
+        ),
+        (
+            "pause_queue",
+            r#"let pause = pause_queue
+pause(unwrap(Err("argument ran")))"#,
+        ),
+    ] {
+        // Stop even a broken worker before it can enter its polling loop.
+        let script =
+            format!("{source}\nimport {{ {name} }} from \"std/jobs\"\n{call}\nassert(false)\n");
+        std::fs::write(&store.app, script).unwrap();
+        for args in [&["jobs", "status"][..], &["worker"][..]] {
+            let before = rows(&store.db);
+            let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+                .current_dir(store.app.parent().unwrap())
+                .env_remove("NTNT_STRICT")
+                .env("NTNT_TYPE_MODE", "warn")
+                .env_remove("NTNT_CONTROL_SOCKET")
+                .env_remove("NTNT_WORKER_GROUP")
+                .args(args)
+                .arg(&store.app)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(rows(&store.db), before, "{args:?} replayed {name}: {error}");
+            assert!(
+                !output.status.success()
+                    && error.contains(&format!("{name} is unavailable during queue bootstrap")),
+                "{args:?}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_matching_claim_can_be_cancelled_or_fenced() {
+    let store = store();
+    status(&store.app);
+    let action = |verb: &str, id: &str, force: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ntnt"));
+        cmd.current_dir(store.app.parent().unwrap())
+            .args(["jobs", verb])
+            .arg(&store.app)
+            .arg(id);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.output().unwrap()
+    };
+    for state in ["active", "claimed", "outcome_unknown", "unexpected"] {
+        job(&store.db, state, owned("orphan", state));
+        let before = rows(&store.db);
+        for (verb, force) in [("retry", false), ("cancel", false), ("cancel", true)] {
+            let out = action(verb, state, force);
+            assert!(!out.status.success(), "{verb} {state} force={force}");
+            assert_eq!(rows(&store.db), before);
+        }
+    }
+    job(&store.db, "unstarted", owned("claim", "claimed"));
+    lease(&store.db, "unstarted", "claim", "claimed", 1);
+    assert!(action("cancel", "unstarted", false).status.success());
+    let mut running = owned("auth", "active");
+    running["dedup_key"] = "jobs:unique:run".into();
+    running["batch_id"] = "batch".into();
+    job(&store.db, "run", running);
+    lease(&store.db, "run", "auth", "executing", 1);
+    put(&store.db, "jobs:unique:run", "v1:run", "string");
+    put(&store.db, "jobs:batch:batch:counter:total", "1", "int");
+    put(&store.db, "jobs:batch:batch:counter:pending", "1", "int");
+    let db = rusqlite::Connection::open(&store.db).unwrap();
+    let before = rows(&store.db);
+    db.execute_batch("CREATE TRIGGER skip BEFORE DELETE ON _kv WHEN OLD.key='jobs:lease:run' BEGIN SELECT RAISE(IGNORE); END").unwrap();
+    assert!(!action("cancel", "run", true).status.success());
+    assert_eq!(
+        rows(&store.db),
+        before,
+        "a failed revocation must roll back"
+    );
+    db.execute_batch("DROP TRIGGER skip").unwrap();
+    let out = action("cancel", "run", true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("outcome_unknown"));
+    let after = rows(&store.db);
+    let record = |key: &str| after.iter().find(|row| row.0 == key).unwrap();
+    let state = |key: &str| serde_json::from_str::<serde_json::Value>(&record(key).1).unwrap();
+    assert_eq!(state("jobs:data:unstarted")["status"], "cancelled");
+    let stopped = state("jobs:data:run");
+    assert_eq!(stopped["status"], "outcome_unknown");
+    assert_eq!(stopped["claim_token"], "auth");
+    assert!(stopped["force_stopped_at"].is_string());
+    assert_eq!(stopped["recovery_reason"], "operator_force_stop");
+    assert_eq!(record("jobs:data:run").3, None);
+    assert_eq!(record("jobs:unique:run").1, "v1:run");
+    assert_eq!(record("jobs:batch:batch:counter:pending").1, "1");
+    assert!(!after.iter().any(|row| row.0 == "jobs:batch:batch:done:run"));
+    assert!(!after.iter().any(|row| row.0.starts_with("jobs:lease")));
+    assert!(!action("cancel", "run", true).status.success());
+    assert!(!action("retry", "run", false).status.success());
+    assert_eq!(rows(&store.db), after);
+    let inspected = action("inspect", "run", false);
+    assert!(inspected.status.success());
+    assert!(String::from_utf8_lossy(&inspected.stdout).contains("operator_force_stop"));
+}
+
+#[test]
+fn invalid_delete_filters_never_expand_the_scope() {
+    let store = store();
+    status(&store.app);
+    job(
+        &store.db,
+        "done",
+        serde_json::json!({"status": "completed"}),
+    );
+    let before = rows(&store.db);
+    let source = std::fs::read_to_string(&store.app).unwrap();
+    let checks = r#"
+import { delete_jobs } from "std/jobs"
+assert(is_err(delete_jobs(map { "status": "completed", "older_than_secs": "7d" })))
+assert(is_err(delete_jobs(map { "status": "completed", "older_than_secs": -1 })))
+assert(is_err(delete_jobs(map { "status": "failed" })))
+assert(unwrap(delete_jobs(map { "status": "dead" })) == 0)
+"#;
+    std::fs::write(&store.app, source + checks).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(store.app.parent().unwrap())
+        .arg("run")
+        .arg(&store.app)
+        .output()
+        .unwrap();
+    assert_eq!(rows(&store.db), before);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn clear_accepts_only_terminal_history_and_counts_actual_removals() {
+    let store = store();
+    status(&store.app);
+    let clear = |state: &str, opts: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(store.app.parent().unwrap())
+            .args(["jobs", "clear"])
+            .arg(&store.app)
+            .args(["--status", state])
+            .args(opts)
+            .output()
+            .unwrap()
+    };
+    for state in [
+        "pending",
+        "claimed",
+        "active",
+        "scheduled",
+        "retrying",
+        "failed",
+        "outcome_unknown",
+        "other",
+    ] {
+        job(&store.db, state, serde_json::json!({"status": state}));
+        let before = rows(&store.db);
+        for opts in [&["--yes"][..], &[][..]] {
+            let out = clear(state, opts);
+            assert!(!out.status.success(), "{state} {opts:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("terminal history"));
+            assert_eq!(rows(&store.db), before);
+        }
+    }
+    let ready = "jobs:pending:50:00000000000000000001:pending";
+    put(&store.db, ready, "pending", "string");
+    // Never follow a legacy pointer into another job's readiness.
+    job(
+        &store.db,
+        "done",
+        serde_json::json!({"status":"completed", "pending_key":ready}),
+    );
+    job(
+        &store.db,
+        "unreadable-age",
+        serde_json::json!({"status":"completed", "created_at":"bad"}),
+    );
+    job(
+        &store.db,
+        "skipped",
+        serde_json::json!({"status":"completed"}),
+    );
+    job(
+        &store.db,
+        "owned",
+        serde_json::json!({"status":"completed"}),
+    );
+    lease(&store.db, "owned", "claim", "executing", 1);
+    rusqlite::Connection::open(&store.db).unwrap().execute_batch(
+        "CREATE TRIGGER skip BEFORE DELETE ON _kv WHEN OLD.key='jobs:data:skipped' BEGIN SELECT RAISE(IGNORE); END"
+    ).unwrap();
+    let mut expected = rows(&store.db);
+    assert!(!clear(
+        "completed",
+        &["--yes", "--older-than=18446744073709551615d"]
+    )
+    .status
+    .success());
+    assert_eq!(rows(&store.db), expected);
+    let out = clear("completed", &["--yes", "--older-than=7d"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Cleared 1 completed"));
+    expected.retain(|row| row.0 != "jobs:data:done");
+    assert_eq!(rows(&store.db), expected);
 }
 
 #[test]

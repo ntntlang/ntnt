@@ -352,28 +352,34 @@ mod tests {
         assert_eq!(take(handle, clock, 110_000, &newcomer, 1), Slot::Acquired);
         assert_eq!(recorded(handle), holding(&[&newcomer]));
 
-        // Force-cancelling a running job ends its lease, and with it the slot.
+        // Fencing an execution frees its slot without declaring it cancelled.
         let current = conditional::read(handle, &data_key(&newcomer.id))
             .unwrap()
             .unwrap();
         let Value::Map(mut cancelled) = current.value() else {
             panic!("missing job record")
         };
-        set_text(&mut cancelled, "status", "cancelled");
-        let next = Snapshot::prepare(handle, &Value::Map(cancelled)).unwrap();
-        assert!(clock
-            .at(handle, 110_000, || conditional::write(
-                handle,
-                &data_key(&newcomer.id),
-                Some(&current),
-                &next,
-                None,
-                &newcomer.id,
-                &[],
-                None,
-                false,
-            ))
-            .unwrap());
+        let mut revoke = |state| {
+            set_text(&mut cancelled, "status", state);
+            let next = Snapshot::prepare(handle, &Value::Map(cancelled.clone())).unwrap();
+            clock
+                .at(handle, 110_000, || {
+                    conditional::write(
+                        handle,
+                        &data_key(&newcomer.id),
+                        Some(&current),
+                        &next,
+                        None,
+                        &newcomer.id,
+                        &[],
+                        None,
+                        false,
+                    )
+                })
+                .unwrap()
+        };
+        assert!(!revoke("cancelled"), "execution cannot be settled by force");
+        assert!(revoke("outcome_unknown"));
         let last = executing(handle, clock, 110_000, 600_000);
         assert_eq!(take(handle, clock, 110_000, &last, 1), Slot::Acquired);
         assert_eq!(recorded(handle), holding(&[&last]));

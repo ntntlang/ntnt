@@ -3401,25 +3401,37 @@ ntnt jobs list server.tnt --queue=emails --format=json   # Filter by queue, JSON
 ntnt jobs inspect server.tnt <JOB_ID>                    # Full job details
 ntnt jobs retry server.tnt <JOB_ID>                      # Re-queue a dead/retrying job
 ntnt jobs cancel server.tnt <JOB_ID>                     # Cancel pending/scheduled job
-ntnt jobs cancel server.tnt <JOB_ID> --force             # Force-cancel active job
+ntnt jobs cancel server.tnt <JOB_ID> --force             # Fence active work as outcome_unknown
 ntnt jobs clear server.tnt --status=completed            # Bulk delete by status
 ntnt jobs clear server.tnt --status=dead --older-than=7d --yes  # Age filter, skip prompt
 ```
 
 ### Job Status & Control
 
+Use a trusted, configuration-only entry point for `ntnt jobs`. Loading the file
+still executes application code. During CLI, worker and hot-reload setup,
+`cancel_job`, `retry_job`, `delete_jobs`, `pause_queue` and `resume_queue` raise a
+bootstrap error, even through an alias. Move these calls into an explicit script,
+request handler or job body. This guard does not sandbox other I/O.
+
 ```ntnt
 import { job_status, cancel_job, retry_job, list_jobs, delete_jobs } from "std/jobs"
 
 let status = unwrap(job_status(id))   // Map with status, attempts, timestamps
 cancel_job(id)                         // Cancel a pending/scheduled/retrying job
-cancel_job(id, map { "force": true })  // Force-cancel an active (running) job
+cancel_job(id, map { "force": true })  // Fence active work; its outcome stays unknown
 retry_job(id)                          // Re-queue a dead or retrying job
 list_jobs()                            // List all jobs (up to 100)
 list_jobs(map { "status": "dead", "queue": "emails", "limit": 10 })
 delete_jobs(map { "status": "completed" })              // Bulk delete
 delete_jobs(map { "status": "dead", "older_than_secs": 604800 })  // 7 days
 ```
+
+`delete_jobs` and `ntnt jobs clear` remove only **completed, cancelled, dead or
+expired** history. Legacy `failed` jobs may still run. The age filter uses creation
+time and skips records of unknown age. Each deletion checks the exact record and
+absence of a lease; a concurrent retry wins over stale cleanup. Counts include
+only actual deletions. An error can leave earlier deletions committed.
 
 ### Job History Expiration
 
@@ -3509,11 +3521,13 @@ claims awaiting recovery, split into unstarted claims and executions that will
 need reconciliation. It reads up to 256 due lease-index entries in one
 consistent read at one sample of the store clock, and recovers nothing.
 Incomplete reads print `at least N` or `unknown`.
-`retry_job` rejects unknown outcomes. Reconcile downstream effects before any
-manual replay; explicit force-cancellation can archive the job, but cannot undo
-an effect. A general reconciliation/replay API and idempotency policy are not
-part of this first slice. Batch-finalization crash windows are not redesigned;
-recovery does not replay batch callbacks.
+`cancel_job` returns `Ok(true)` for a cancellation before execution or a successful
+force-stop of an active attempt. A force-stop revokes the lease and records
+`outcome_unknown` with reason `operator_force_stop`. It cannot undo an effect,
+release uniqueness early or settle the batch. `claimed` or `active` jobs without
+a lease are also treated as unknown. Neither retry nor cancellation (even with
+force) can resolve them. Check external effects before considering any replay.
+There is no general reconciliation API yet. Recovery does not replay callbacks.
 
 **Concurrency slots** belong to execution leases. An attempt takes a slot of
 its job type after it is authorized to execute, and lease renewal keeps the
@@ -3524,14 +3538,14 @@ becomes `outcome_unknown` and is never replayed. A refused attempt is requeued
 without extending any lease, and an attempt that lost its lease cannot free a
 slot another attempt now holds. The limit counts jobs with a live lease: a body
 that ignores cancellation and keeps running after its lease is lost no longer
-counts, and force-cancelling a running job frees its slot at once. If the store
+counts, and revoking an execution lease frees its slot at once. If the store
 cannot read or update a type's slot record, no job of that type runs; each
 requeued attempt emits a `job.concurrency_error` event with the job, type and
 error.
 
 **Upgrade:** stop/drain old workers before starting upgraded workers. Existing
 ready jobs are eligible (queued legacy `failed` jobs normalize to pending when
-deferred); old `active` records without a lease are shown read-only
+deferred); `active` and `claimed` records without a lease are shown read-only
 as `outcome_unknown` and are never automatically replayed. There is no history
 backfill. Inspection does not start workers or perform recovery. Workers older
 than lease-owned concurrency slots count slots in `jobs:concurrency:<type>`,
@@ -3729,7 +3743,8 @@ Scheduled → Active → Completed
 - `completed` — finished successfully
 - `retrying` — execution failed, waiting for retry backoff (will auto-retry)
 - `dead` — all retries exhausted (final failure state)
-- `cancelled` — manually cancelled via `cancel_job()` or `ntnt jobs cancel`
+- `cancelled` — cancelled before the next execution was authorized
+- `outcome_unknown` — execution may have had effects; no automatic retry or history expiry
 
 Backoff strategies:
 - `"exponential"` (default): 5s base, doubles each retry, capped at 1 hour

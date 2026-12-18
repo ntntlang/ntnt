@@ -192,6 +192,8 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
     let final_status = if interrupted {
         assert!(matches!(kv::kv_get(&handle,&pending).unwrap(),Value::String(s) if s==id));
         "pending"
+    } else if competing_cancel && target == "completed" {
+        "outcome_unknown"
     } else if competing_cancel {
         "cancelled"
     } else if target == "active" {

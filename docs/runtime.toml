@@ -581,12 +581,12 @@ examples = ["ntnt workers status --dir /srv/app --worker-group emails", "ntnt wo
 # --- Jobs ---
 [cli.jobs]
 command = "ntnt jobs <SUBCOMMAND> <FILE> [OPTIONS]"
-description = "Manage and inspect the job queue. All subcommands take the .tnt file that has the queue configuration as the first argument."
+description = "Manage and inspect the job queue. Use a trusted configuration-only .tnt file. Queue operator calls are rejected during bootstrap, but other top-level code still runs."
 
 # --- Jobs Status ---
 [cli.jobs_status]
 command = "ntnt jobs status <FILE>"
-description = "Show job queue status with counts by status (pending, scheduled, active, completed, retrying, dead, cancelled), then due work: queued jobs that are due now, how long the oldest has waited since it became eligible (its scheduled or retry time, not its creation), and expired claims that recovery has not processed yet. Every time-dependent number uses one sample of the job store's clock (Redis/Valkey server time, or the local clock for SQLite). A count that could not be read completely is shown as `at least N` or `unknown`. Reads only: it never recovers or changes a job, and never prints payloads."
+description = "Show job queue status with counts by status (including claimed and outcome_unknown), then due work: queued jobs that are due now, how long the oldest has waited since it became eligible (its scheduled or retry time, not its creation), and expired claims that recovery has not processed yet. Every time-dependent number uses one sample of the job store's clock (Redis/Valkey server time, or the local clock for SQLite). A count that could not be read completely is shown as `at least N` or `unknown`. The status report does not perform recovery or print payloads. The configuration file is evaluated, so keep unrelated side effects out of it."
 example = "ntnt jobs status server.tnt"
 
 # --- Jobs List ---
@@ -620,9 +620,9 @@ example = "ntnt jobs retry server.tnt abc12345"
 # --- Jobs Cancel ---
 [cli.jobs_cancel]
 command = "ntnt jobs cancel <FILE> <JOB_ID>"
-description = "Cancel a job. By default, only pending, scheduled, retrying, or failed jobs can be cancelled. Use --force to cancel an active (running) job — the worker will discard the result when it finishes."
+description = "Cancel pending, scheduled, retrying, legacy failed or still-owned claimed work. Use --force to fence active execution as outcome_unknown. Neither cancellation nor retry can resolve an unknown outcome."
 options = [
-    { name = "--force", short = "", type = "flag", description = "Force-cancel an active (running) job. The worker may still be executing, but the result will be discarded." }
+    { name = "--force", short = "", type = "flag", description = "Revoke the matching lease without settling the job. This cannot undo external effects." }
 ]
 examples = [
     "ntnt jobs cancel server.tnt abc12345",
@@ -632,9 +632,9 @@ examples = [
 # --- Jobs Clear ---
 [cli.jobs_clear]
 command = "ntnt jobs clear <FILE> --status=<STATUS>"
-description = "Bulk delete jobs by status. Requires --status to prevent accidental wipe-all. Cannot clear active jobs (workers hold references). Use --older-than to only clear jobs older than a given duration."
+description = "Clear completed, cancelled, dead or expired history only. Each deletion requires an unchanged record without a lease. Age is measured from creation. A store failure can leave a partial clear."
 options = [
-    { name = "--status", short = "", type = "STRING", description = "Status of jobs to clear (required)" },
+    { name = "--status", short = "", type = "STRING", description = "One of completed, cancelled, dead, expired (required)" },
     { name = "--older-than", short = "", type = "DURATION", description = "Only clear jobs older than this duration (e.g., 7d, 24h, 30m)" },
     { name = "--yes", short = "", type = "flag", description = "Skip confirmation prompt" }
 ]

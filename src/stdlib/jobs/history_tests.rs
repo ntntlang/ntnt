@@ -23,6 +23,28 @@ fn data(id: &str, status: &str) -> HashMap<String, Value> {
     ])
 }
 
+#[test]
+fn queue_mutation_is_allowed_in_a_job_body_after_bootstrap() {
+    with_store("sqlite::memory:", |handle| {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app.tnt");
+        std::fs::write(
+            &app,
+            r#"import { pause_queue } from "std/jobs"
+job Operator on default { perform() { unwrap(pause_queue("mail")) } }"#,
+        )
+        .unwrap();
+        JOB_RUNTIME.set_source_file(app.to_str().unwrap().into());
+        let mut worker = create_job_interpreter();
+        let def = JOB_RUNTIME.get_job("Operator").unwrap().unwrap();
+        execute_in_worker(&mut worker, &def, &HashMap::new()).unwrap();
+        assert!(matches!(
+            kv::kv_get(handle, "jobs:paused:mail").unwrap(),
+            Value::String(_)
+        ));
+    });
+}
+
 fn assert_ttl(handle: &Value, key: &str, expected: Option<i64>) {
     let actual = kv::kv_ttl(handle, key).unwrap();
     match expected {
@@ -50,9 +72,9 @@ fn conditional_contract(handle: &Value) {
     assert!(create.apply(handle).unwrap());
     assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::Unit));
     let before = read(handle, key).unwrap();
-    job.insert("status".into(), Value::String("active".into()));
-    let active = Prepared::new(handle, key, before, job.clone()).unwrap();
-    assert!(active.apply(handle).unwrap());
+    job.insert("status".into(), Value::String("retrying".into()));
+    let retrying = Prepared::new(handle, key, before, job.clone()).unwrap();
+    assert!(retrying.apply(handle).unwrap());
     let before = read(handle, key).unwrap();
     job.insert("status".into(), Value::String("completed".into()));
     let stale = Prepared::new(handle, key, before.clone(), job.clone()).unwrap();
@@ -108,7 +130,60 @@ fn manual_retry_does_not_index_a_delayed_job_ahead_of_due_work() {
     });
 }
 
+// Force both orders at the snapshot boundary without racing a wall clock.
+fn clear_retry_contract(handle: &Value) {
+    let id = "clear-race";
+    let key = "jobs:data:clear-race";
+    let dead = || history::save(handle, key, data(id, "dead")).unwrap();
+    let snapshot = || kv::conditional::read(handle, key).unwrap().unwrap();
+    let clear = || {
+        delete_jobs_filtered(DeleteJobsOpts {
+            status: "dead".into(),
+            older_than_secs: None,
+        })
+        .unwrap()
+    };
+    dead();
+    let stale = snapshot();
+    let mut next = data(id, "pending");
+    let pending = "jobs:pending:50:00000000000000000000:clear-race";
+    next.insert("pending_key".into(), Value::String(pending.into()));
+    let retry = history::Prepared::new(handle, key, Some(stale), next).unwrap();
+    assert_eq!(clear(), 1);
+    assert!(!retry.apply(handle).unwrap());
+    assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::Unit));
+    assert_eq!(clear(), 0);
+
+    dead();
+    let old = snapshot();
+    assert!(matches!(
+        retry_job_by_id(id).unwrap(),
+        RetryResult::Requeued(_)
+    ));
+    let live = snapshot();
+    assert!(!kv::job_leases::delete_history(handle, id, &old).unwrap());
+    assert_eq!(snapshot(), live);
+    let Value::Map(job) = live.value() else {
+        panic!()
+    };
+    let Some(Value::String(ready)) = job.get("pending_key") else {
+        panic!()
+    };
+    assert!(matches!(kv::kv_get(handle, ready).unwrap(), Value::String(s) if s == id));
+
+    let mut newer = job;
+    newer.insert("status".into(), Value::String("dead".into()));
+    let death = history::Prepared::new(handle, key, Some(live), newer).unwrap();
+    assert!(death.apply(handle).unwrap());
+    assert!(
+        !kv::job_leases::delete_history(handle, id, &old).unwrap(),
+        "a new death is not the old history"
+    );
+    assert_eq!(clear(), 1);
+}
+
 fn expiry_contract(handle: &Value, failed_ttl: i64, expire_history: impl FnOnce()) {
+    clear_retry_contract(handle);
     conditional_contract(handle);
     for (state, ttl) in [
         ("completed", Some(30 * 86400)),
@@ -137,8 +212,26 @@ fn expiry_contract(handle: &Value, failed_ttl: i64, expire_history: impl FnOnce(
     assert_ttl(handle, "jobs:data:dead", None);
     cancel_job_by_id("pending", false).unwrap();
     assert_ttl(handle, "jobs:data:pending", Some(30 * 86400));
-    cancel_job_by_id("active", true).unwrap();
-    assert_ttl(handle, "jobs:data:active", Some(30 * 86400));
+    for state in ["active", "claimed", "outcome_unknown"] {
+        let key = format!("jobs:data:{state}");
+        history::save(handle, &key, data(state, state)).unwrap();
+        let before = kv::conditional::read(handle, &key).unwrap();
+        for force in [false, true] {
+            assert!(
+                matches!(
+                    cancel_job_by_id(state, force).unwrap(),
+                    CancelResult::NotCancellable(_)
+                ),
+                "{state} force={force}"
+            );
+        }
+        assert!(matches!(
+            retry_job_by_id(state).unwrap(),
+            RetryResult::NotRetryable(_)
+        ));
+        assert_eq!(kv::conditional::read(handle, &key).unwrap(), before);
+        assert_ttl(handle, &key, None);
+    }
 
     JOB_RUNTIME.history_retention.write().unwrap().failed_secs = Some(failed_ttl);
     history::save(handle, "jobs:data:renewed", data("renewed", "dead")).unwrap();

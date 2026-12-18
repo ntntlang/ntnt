@@ -8993,8 +8993,8 @@ import { configure_queue, enqueue, job_status } from "std/jobs"
 | [`batch_status`](#batch_status) | Get the current status and counters for a batch. |
 | [`cancel_job`](#cancel_job) | Cancel a job by its ID. |
 | [`clear_jobs`](#clear_jobs) | Clear all jobs from the test queue without executing them. |
-| [`configure_queue`](#configure_queue) | Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired records expire after 90 days. Optional retention map: enabled (boolean), completed_days and failed_days (integers 1..365000). Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active jobs without leases are shown as outcome_unknown. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback. |
-| [`delete_jobs`](#delete_jobs) | Bulk delete jobs by status. Deleting history does not shorten independent uniqueness windows. |
+| [`configure_queue`](#configure_queue) | Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired records expire after 90 days. Optional retention map: enabled (boolean), completed_days and failed_days (integers 1..365000). Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active or claimed jobs without leases are shown as outcome_unknown. Keep queue changes out of top-level setup: worker, job CLI and hot reload replay reject pause_queue, resume_queue, cancel_job, retry_job and delete_jobs. Use a configuration-only file for inspection, not a script with side effects. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback. |
+| [`delete_jobs`](#delete_jobs) | Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history. |
 | [`drain_jobs`](#drain_jobs) | Execute all enqueued test jobs synchronously and return the count. |
 | [`enqueue`](#enqueue) | Enqueue a background job for processing, or buffer a job into an open batch. |
 | [`enqueue_at`](#enqueue_at) | Enqueue a job to run at a specific future time. |
@@ -9156,20 +9156,20 @@ cancel_job(job_id: String, opts?: Map) -> Result<Bool, String>
 
 Cancel a job by its ID.
 
-By default, pending, claimed, scheduled, retrying, or failed jobs can be cancelled. Pass `map { "force": true }` to cancel active or outcome_unknown work. This removes its lease and fences subsequent state writes; cooperative execution stops when lease loss is observed. An external request already in flight cannot be undone. Reconcile uncertain effects before manual replay. Returns true if the job was cancelled, false if it was not in a cancellable state.
+Cancel pending, scheduled, retrying, legacy failed or still-owned claimed work. For active work, force removes the matching lease and records outcome_unknown. It cannot undo an external effect. The job keeps its uniqueness window, has no history TTL and does not settle its batch. A missing lease on claimed or active work also means outcome_unknown; even force cannot cancel an unknown outcome.
 
 **Parameters:**
 
 - `job_id` — The job ID returned by enqueue()
-- `opts` — Optional map. Pass `map { "force": true }` to force-cancel active jobs.
+- `opts` — Optional map. Pass `map { "force": true }` to fence active work.
 
-**Returns:** Result containing true if cancelled, false if not cancellable
+**Returns:** Ok(true) if cancelled or fenced, Ok(false) if neither is allowed
 
 **Examples:**
 
 ```ntnt
 cancel_job("abc-123")  // Cancel a pending job
-cancel_job("abc-123", map { "force": true })  // Force-cancel a stuck active job
+cancel_job("abc-123", map { "force": true })  // Fence an active job for reconciliation
 ```
 
 **See also:** `retry_job`, `job_status`
@@ -9204,7 +9204,7 @@ clear_jobs()  // Clear all enqueued test jobs
 configure_queue(opts: Map) -> Result<Unit, String>
 ```
 
-Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired records expire after 90 days. Optional retention map: enabled (boolean), completed_days and failed_days (integers 1..365000). Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active jobs without leases are shown as outcome_unknown. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback.
+Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired records expire after 90 days. Optional retention map: enabled (boolean), completed_days and failed_days (integers 1..365000). Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active or claimed jobs without leases are shown as outcome_unknown. Keep queue changes out of top-level setup: worker, job CLI and hot reload replay reject pause_queue, resume_queue, cancel_job, retry_job and delete_jobs. Use a configuration-only file for inspection, not a script with side effects. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback.
 
 **Parameters:**
 
@@ -9228,15 +9228,13 @@ configure_queue(map { "store": "rediss://cache.example.com:6380" })  // Use Redi
 delete_jobs(opts: Map) -> Result<Int, String>
 ```
 
-Bulk delete jobs by status. Deleting history does not shorten independent uniqueness windows.
-
-Requires a "status" key in the options map to prevent accidental deletion of all jobs. Returns the number of jobs deleted.
+Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history.
 
 **Parameters:**
 
-- `opts` — Map with required "status" key and optional "older_than_secs" (Int)
+- `opts` — Map with required "status" and optional nonnegative Int "older_than_secs"
 
-**Returns:** Ok(Int) — count of deleted jobs
+**Returns:** Ok(Int) with the actual deletion count, or Err for an invalid filter
 
 **Examples:**
 
@@ -9529,7 +9527,7 @@ retry_job(job_id: String) -> Result<Bool, String>
 
 Re-queue a failed or dead job for another attempt.
 
-Resets the job's status to pending and clears its attempts and errors. A retry already in backoff keeps its scheduled time. Returns Ok(true) on success, Ok(false) unless the status is retrying, failed or dead.
+Resets the job's status to pending and clears its attempts and errors. A retry already in backoff keeps its scheduled time. Returns Ok(true) on success, Ok(false) unless the status is retrying, failed or dead. This never replays an outcome_unknown job.
 
 **Parameters:**
 
