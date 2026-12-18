@@ -95,6 +95,13 @@ impl Prepared {
             _ => String::new(),
         };
         let owner = field("id");
+        // Legacy options could replace the stored owner without changing
+        // the primary key. Never use such a record to release another job.
+        if owner.is_empty() || key.strip_prefix("jobs:data:") != Some(&owner) {
+            return Err(IntentError::runtime_error(
+                "inconsistent stored job identity",
+            ));
+        }
         let status = field("status");
         let mut pending = if matches!(status.as_str(), "pending" | "scheduled" | "retrying") {
             Some(field("pending_key"))
@@ -179,9 +186,7 @@ impl Prepared {
         let pending = self
             .pending
             .as_deref()
-            .filter(|_| {
-                self.owner == id && self.key == format!("jobs:data:{id}") && self.expected.is_none()
-            })
+            .filter(|_| self.owner == id && self.expected.is_none())
             .ok_or_else(|| {
                 IntentError::runtime_error("inconsistent job identity or missing ready key")
             })?;

@@ -3360,7 +3360,10 @@ ready or leased job are ambiguous; NTNT leaves the window intact and reports
 uncertainty. Before downgrading, stop writers and wait for tagged reservations
 to expire, even if job history is already gone. Do not strip or delete them.
 Job options cannot shadow queue fields such as `id`, `status`, `payload`,
-`pending_key`, `batch_id`, or internal names beginning with `_`.
+`pending_key`, `batch_id`, or internal names beginning with `_`. Use positive
+integer seconds for `unique` or omit it. For ordinary unique jobs, pass JSON
+data (finite numbers, strings, booleans, null, maps and arrays). Unwrap `Some`
+and `Result` explicitly; otherwise different values could hash as the same null.
 
 ### Running Workers
 

@@ -9280,7 +9280,7 @@ enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
 
 Enqueue a background job for processing, or buffer a job into an open batch.
 
-Two-arg form: enqueue(job_name, args) — commits the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. On unconfirmed admission inspect the reported ID before retrying. Three-arg form: enqueue(batch_handle, job_name, args) — buffers the job in memory until seal() is called. Does not write to KV; returns Ok(Unit) instead of a job ID (the job has no KV identity until sealed).
+Two-arg form: enqueue(job_name, args) — commits the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. Three-arg form: enqueue(batch_handle, job_name, args) — buffers the job in memory until seal() is called. Does not write to KV; returns Ok(Unit) instead of a job ID (the job has no KV identity until sealed).
 
 **Parameters:**
 

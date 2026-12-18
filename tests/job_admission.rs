@@ -272,3 +272,82 @@ fn legacy_reservation_requires_an_independent_ready_job() {
     assert_eq!(success(submit()), id);
     assert_eq!(count(&db, "pending"), 0);
 }
+
+#[test]
+fn explicit_unique_window_must_be_positive_integer_seconds() {
+    let tmp = tempfile::tempdir().unwrap();
+    for literal in ["0", "-1", r#""60""#] {
+        let src = format!(
+            r#"job Invalid on default (unique: {literal}) {{ perform() {{ 1 }} }}
+unwrap(enqueue("Invalid",map {{}}))"#
+        );
+        assert!(rejected(run(tmp.path(), "jobs.db", &src)).contains("unique"));
+    }
+}
+
+#[test]
+fn distinct_values_must_not_collapse_into_a_null_dedup_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = r#"unwrap(enqueue("Member",map { "n": [Some(1)] }))"#;
+    let error = rejected(run(tmp.path(), "jobs.db", bad));
+    assert!(error.contains("payload"), "{error}");
+}
+
+#[test]
+fn cancelling_a_malformed_legacy_record_cannot_release_another_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let id = success(run(dir, "jobs.db", SUBMIT));
+    let db = rusqlite::Connection::open(dir.join("jobs.db")).unwrap();
+    // Prior versions allowed options to overwrite the ID inside the record.
+    db.execute(
+        "INSERT INTO _kv(key,type,value) SELECT 'jobs:data:legacy',type,value FROM _kv WHERE key=?",
+        [format!("jobs:data:{id}")],
+    )
+    .unwrap();
+    let error = rejected(run(
+        dir,
+        "jobs.db",
+        r#"import { cancel_job } from "std/jobs"
+unwrap(cancel_job("legacy"))"#,
+    ));
+    assert!(error.contains("identity"), "{error}");
+    assert_eq!(count(&db, "pending"), 1);
+    assert_eq!(success(run(dir, "jobs.db", SUBMIT)), id);
+}
+
+#[test]
+fn skipped_sqlite_cancellation_rolls_back_the_entire_transition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let id = success(run(dir, "jobs.db", SUBMIT));
+    let db = rusqlite::Connection::open(dir.join("jobs.db")).unwrap();
+    for (event, prefix) in [
+        ("UPDATE", "data"),
+        ("DELETE", "unique"),
+        ("DELETE", "pending"),
+    ] {
+        db.execute_batch(&format!("CREATE TRIGGER skip BEFORE {event} ON _kv WHEN OLD.key GLOB 'jobs:{prefix}:*' BEGIN SELECT RAISE(IGNORE); END")).unwrap();
+        let error = rejected(run(
+            dir,
+            "jobs.db",
+            &format!(
+                r#"import {{ cancel_job }} from "std/jobs"
+unwrap(cancel_job("{id}"))"#
+            ),
+        ));
+        assert!(error.contains("storage"), "{error}");
+        db.execute_batch("DROP TRIGGER skip").unwrap();
+        for k in ["pending", "data", "unique"] {
+            assert_eq!(count(&db, k), 1);
+        }
+        let status: String = db
+            .query_row(
+                "SELECT json_extract(value,'$.status') FROM _kv WHERE key GLOB 'jobs:data:*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+    }
+}

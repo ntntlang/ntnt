@@ -226,6 +226,14 @@ impl JobDefinition {
     fn validate_options(&self) -> Result<()> {
         // Options are flattened into the durable record. They must never be
         // able to change the identity, scheduling or ownership of that record.
+        if let Some(window) = self.options.get("unique") {
+            if !matches!(window, JobOptionValue::Int(n) if *n > 0) {
+                return Err(IntentError::type_error(format!(
+                    "Job '{}': unique requires positive integer seconds",
+                    self.name
+                )));
+            }
+        }
         for key in self.options.keys() {
             if key.starts_with('_')
                 || matches!(
@@ -1598,6 +1606,23 @@ fn reject_secret_job_payload(payload: &Value) -> Result<()> {
     crate::stdlib::json::reject_runtime_authority(payload)
 }
 
+// KV encodes unsupported values as null. Hashing that fallback could
+// identify two different submissions as the same job.
+fn valid_unique_payload(value: &Value) -> bool {
+    match value {
+        Value::Unit | Value::Bool(_) | Value::String(_) | Value::Int(_) => true,
+        Value::Float(f) => f.is_finite(),
+        Value::Map(m) => m.values().all(valid_unique_payload),
+        Value::Array(a) => a.iter().all(valid_unique_payload),
+        Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } => enum_name == "Option" && variant == "None" && values.is_empty(),
+        _ => false,
+    }
+}
+
 /// Convert an `EnqueueResult` to the `Value::ok(Value::String(job_id))` format
 /// expected by ntnt stdlib callers.
 fn enqueue_result_to_value(result: EnqueueResult) -> Value {
@@ -1697,6 +1722,11 @@ fn enqueue_internal_with_def(
         _ => None,
     };
     let dedup_key = if unique_secs.is_some() {
+        if batch_id.is_none() && !valid_unique_payload(&payload) {
+            return Err(IntentError::type_error(
+                "unique job payload must contain only JSON data; unwrap options and results first",
+            ));
+        }
         let pjson = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(&payload))
             .map_err(|e| {
                 IntentError::runtime_error(format!(
@@ -4517,7 +4547,8 @@ pub fn init() -> HashMap<String, Value> {
     // Two-arg form: enqueue(job_name, args) — commits the job, ready entry and
     // optional uniqueness reservation together. A duplicate returns the original
     // ID without extending its window, even after completed history expires.
-    // On unconfirmed admission inspect the reported ID before retrying.
+    // Use positive integer seconds for unique and JSON data for its payload.
+    // On unconfirmed admission inspect the job and its effects before retrying.
     // Three-arg form: enqueue(batch_handle, job_name, args) — buffers
     // the job in memory until seal() is called. Does not write to KV; returns Ok(Unit)
     // instead of a job ID (the job has no KV identity until sealed).
