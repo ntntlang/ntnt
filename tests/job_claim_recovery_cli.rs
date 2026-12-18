@@ -507,10 +507,13 @@ fn redis_worker_crash_does_not_replay_recorded_effect() {
 #[ignore = "requires dedicated NTNT_CLAIMS_TEST_REDIS"]
 fn redis_reconciliation_walk_reports_gaps_without_repair() {
     let url = std::env::var("NTNT_CLAIMS_TEST_REDIS").unwrap();
+    let timeout = bounded_output::DEADLINE;
     let mut conn = redis::Client::open(url.as_str())
         .unwrap()
-        .get_connection()
+        .get_connection_with_timeout(timeout)
         .unwrap();
+    conn.set_read_timeout(Some(timeout)).unwrap();
+    conn.set_write_timeout(Some(timeout)).unwrap();
     redis::cmd("FLUSHDB").query::<()>(&mut conn).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("inspect.tnt");

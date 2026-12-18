@@ -805,3 +805,100 @@ fn reconciliation_isolates_bad_sqlite_fields_and_filters_before_lease_errors() {
         1
     );
 }
+
+#[test]
+fn reconciliation_does_not_create_a_missing_sqlite_queue() {
+    let store = store();
+    let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(store.app.parent().unwrap())
+        .args(["jobs", "reconciliation"])
+        .arg(&store.app)
+        .bounded_output();
+    assert!(
+        !store.db.exists(),
+        "inspection created the configured queue"
+    );
+    assert!(!out.status.success() && out.stdout.is_empty());
+
+    let direct = store.app.with_file_name("direct.tnt");
+    std::fs::write(
+        &direct,
+        "import { job_reconciliation } from \"std/jobs\"\nassert(is_err(job_reconciliation()))\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(store.app.parent().unwrap())
+        .arg("run")
+        .arg(&direct)
+        .bounded_output();
+    assert!(
+        !store.db.exists(),
+        "native inspection created the default queue"
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn reconciliation_opens_existing_sqlite_without_schema_setup() {
+    let store = store();
+    let conn = rusqlite::Connection::open(&store.db).unwrap();
+    conn.execute_batch("CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL, expires_at INTEGER);
+    INSERT INTO _kv(key,value,type,expires_at) VALUES('jobs:data:expired','{}','map',1)").unwrap();
+    job(
+        &store.db,
+        "kept",
+        serde_json::json!({"status":"outcome_unknown"}),
+    );
+    let version = || {
+        conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = (version(), rows(&store.db));
+    let page = reconciliation(&store.app, &[]);
+    assert_eq!(page["items"][0]["id"], "kept");
+    assert_eq!(page["unreadable"], 0);
+    assert_eq!(before, (version(), rows(&store.db)));
+}
+
+#[test]
+fn reconciliation_never_substitutes_the_default_store_for_test_capture() {
+    let store = store();
+    status(&store.app);
+    job(
+        &store.db,
+        "private-real-job",
+        serde_json::json!({"status":"outcome_unknown"}),
+    );
+    let script = store.app.with_file_name("testing.tnt");
+    let config = r#"import { configure_queue, job_reconciliation } from "std/jobs"
+unwrap(configure_queue(map {"mode":"testing"}))
+"#;
+    std::fs::write(&script, config).unwrap();
+    let cli = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(store.app.parent().unwrap())
+        .args(["jobs", "reconciliation"])
+        .arg(&script)
+        .bounded_output();
+    assert!(
+        !cli.status.success() && cli.stdout.is_empty(),
+        "CLI inspected a different queue"
+    );
+    std::fs::write(
+        &script,
+        format!("{config}assert(is_err(job_reconciliation()))\n"),
+    )
+    .unwrap();
+    let native = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(store.app.parent().unwrap())
+        .arg("run")
+        .arg(&script)
+        .bounded_output();
+    assert!(
+        native.status.success(),
+        "native API inspected a different queue"
+    );
+}

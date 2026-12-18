@@ -3414,6 +3414,12 @@ Use `job_reconciliation` when an operator or agent needs to investigate an
 interrupted execution without receiving its payload. Both interfaces return
 schema version 1. Use a trusted `queue.tnt` that **only** configures the queue
 and writes nothing to stdout: loading it still evaluates top-level code.
+The CLI opens an **existing** SQLite queue read-only, without schema setup or
+expiry maintenance. An unconfigured native call also needs an existing default
+store. Within a running application the function reads the configured handle;
+normal `configure_queue` initialization and background cleanup of already
+expired records still apply. Testing mode has no durable attempts and returns
+an error rather than inspecting a different queue.
 
 ```ntnt
 import { configure_queue, job_reconciliation } from "std/jobs"
@@ -3450,8 +3456,9 @@ print(stringify(page))
   external effect. `age_ms` is null when that time is absent or ahead of the
   sample. Force-stop uses the operator's clock. Timestamps are Unix milliseconds.
 - `next_action: verify_external_effects` means check the downstream system.
-  Neither `can_resolve` nor `can_replay` is true. No job, lease, reservation or
-  batch is changed. No payload, raw error or ownership token is returned.
+  Neither `can_resolve` nor `can_replay` is true. Inspection performs no job,
+  lease, reservation or batch transitions. No payload, raw error or ownership
+  token is returned.
 
 No network endpoint is installed. Applications exposing this view must
 check caller access to queue metadata separately from any permission to

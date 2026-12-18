@@ -9428,7 +9428,7 @@ job_reconciliation(opts?: Map) -> Result<Map, String>
 
 Inspect one page of unresolved jobs or a single unresolved attempt.
 
-Read only. Each item has a reason, observed attempt metadata and next_action. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
+Read only. Uses the configured queue or an existing default store, not test capture. Each item has a reason, observed attempt metadata and next_action. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
 
 **Parameters:**
 

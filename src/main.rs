@@ -559,7 +559,8 @@ enum JobsCommands {
     },
     /// Inspect unresolved attempts as JSON without recovering or replaying work
     ///
-    /// Use a trusted configuration-only file that prints nothing. Continue with
+    /// Use a trusted configuration-only file that prints nothing. SQLite requires
+    /// an existing store and opens it read-only. Continue with
     /// --cursor until next_cursor is null. A nonzero unreadable count means the
     /// result is incomplete, even if items is empty.
     Reconciliation {
@@ -2209,7 +2210,7 @@ fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
             job_id,
             queue,
             cursor,
-        } => {
+        } => ntnt::stdlib::jobs::with_reconciliation_config(|| {
             jobs_load_kv(&file)?;
             let page = ntnt::stdlib::jobs::job_reconciliation(
                 job_id.as_deref(),
@@ -2219,7 +2220,7 @@ fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?;
             println!("{page}");
             Ok(())
-        }
+        }),
         JobsCommands::List {
             file,
             status,

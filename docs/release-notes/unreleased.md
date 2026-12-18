@@ -2,7 +2,7 @@
 
 ## Reconciliation inspection
 
-`job_reconciliation()` in `std/jobs` and `ntnt jobs reconciliation queue.tnt` return the same versioned, read-only view. Use an optional `job_id` (`--job-id`) to inspect a specific unknown attempt. For discovery, follow `next_cursor` until null, including across empty pages, and check `unreadable`. Use a trusted configuration-only file with no stdout. Redis/Valkey inspection needs `EVAL_RO` and discovery needs `SCAN`. See [inspection and permissions](../AI_AGENT_GUIDE.md#read-only-reconciliation). This does not resolve or retry jobs, add a remote endpoint or change retention.
+`job_reconciliation()` in `std/jobs` and `ntnt jobs reconciliation queue.tnt` return the same versioned, read-only view. Use an optional `job_id` (`--job-id`) to inspect a specific unknown attempt. For discovery, follow `next_cursor` until null, including across empty pages, and check `unreadable`. Use a trusted configuration-only file with no stdout. The CLI opens existing SQLite queues read-only. Native callers retain their application’s normal configured-store initialization and expiry maintenance. Redis/Valkey inspection needs `EVAL_RO` and discovery needs `SCAN`. See [inspection and permissions](../AI_AGENT_GUIDE.md#read-only-reconciliation). This does not resolve or retry jobs, add a remote endpoint or change retention.
 
 ## Live job worker statistics
 

@@ -8,6 +8,37 @@ type QueryResult<T> = std::result::Result<T, &'static str>;
 const UNAVAILABLE: &str = "reconciliation store unavailable";
 const UNREADABLE: &str = "unreadable reconciliation record";
 
+// The CLI evaluates configure_queue before inspecting. Give that synchronous
+// replay a private reader instead of publishing it as the worker's store.
+tokio::task_local! {
+    static CLI_READER: RefCell<Option<kv::OwnedKvHandle>>;
+}
+
+/// Scope configuration replay and inspection together. The previous runtime
+/// configuration is not replaced, including when loading the file fails.
+#[doc(hidden)]
+pub fn with_reconciliation_config<T>(run: impl FnOnce() -> T) -> T {
+    CLI_READER.sync_scope(RefCell::new(None), run)
+}
+
+pub(super) fn in_cli() -> bool {
+    CLI_READER.try_with(|_| ()).is_ok()
+}
+
+pub(super) fn cli_reader(configure: Option<&str>) -> Option<Result<Value>> {
+    CLI_READER
+        .try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let (None, Some(reader)) = (configure, slot.as_ref()) {
+                return Ok(reader.value().clone());
+            }
+            let reader = kv::open_job_reader(configure.unwrap_or(DEFAULT_STORE))?;
+            kv::job_leases::require_supported_server(reader.value())?;
+            Ok(slot.insert(reader).value().clone())
+        })
+        .ok()
+}
+
 pub(super) fn native(args: &[Value]) -> Result<Value> {
     let result = match args {
         [] => job_reconciliation(None, None, None),
@@ -43,7 +74,33 @@ pub fn job_reconciliation(
     if job_id.is_some_and(|s| s.is_empty() || s.ends_with(":__type")) || queue == Some("") {
         return Err("invalid reconciliation job_id or queue");
     }
-    let handle = JOB_RUNTIME.get_or_init_kv().map_err(|_| UNAVAILABLE)?;
+    if JOB_RUNTIME
+        .test_queue
+        .lock()
+        .map_err(|_| UNAVAILABLE)?
+        .is_some()
+    {
+        return Err("reconciliation is unavailable in testing mode");
+    }
+    // Application code may already have an open store (including an
+    // in-memory queue). Do not initialize a writable default on a cold read.
+    let cold;
+    let handle = if let Some(reader) = cli_reader(None) {
+        reader.map_err(|_| UNAVAILABLE)?
+    } else {
+        let configured = JOB_RUNTIME
+            .kv_handle_info
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .clone();
+        match configured {
+            Some(h) => h.to_value(),
+            None => {
+                cold = kv::open_job_reader(DEFAULT_STORE).map_err(|_| UNAVAILABLE)?;
+                cold.value().clone()
+            }
+        }
+    };
     let sampled_at_ms = i64::try_from(store_now_ns(&handle).map_err(|_| UNAVAILABLE)? / 1_000_000)
         .map_err(|_| UNAVAILABLE)?;
     let page = match job_id {
