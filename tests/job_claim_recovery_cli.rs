@@ -10,7 +10,7 @@ mod bounded_output;
 mod process_gate;
 use bounded_output::BoundedOutput;
 
-fn inspect_loss(file: &Path, id: &str) {
+fn inspect_loss(file: &Path, id: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
         .current_dir(file.parent().unwrap())
         .env("CLAIM_FIXTURE_MODE", "work")
@@ -28,6 +28,46 @@ fn inspect_loss(file: &Path, id: &str) {
     assert!(row["attempt_id"].is_string() && row["unknown_since_ms"].is_number());
     assert_eq!(row["can_replay"], false);
     assert!(row.get("payload").is_none() && row.get("claim_token").is_none());
+    row["observation_id"].as_str().unwrap().to_owned()
+}
+
+// The provider fixture is a file outside the queue. Verify its contents,
+// then confirm the same decision in two independent operator processes.
+fn confirm_effect(file: &Path, effect: &Path, id: &str, observation: &str) {
+    let run = |cmd: &str, extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(file.parent().unwrap())
+            .env("CLAIM_FIXTURE_MODE", "work")
+            .env("CLAIM_FIXTURE_GROUP", "operator")
+            .args(["jobs", cmd])
+            .arg(file)
+            .arg(id)
+            .args(extra)
+            .bounded_output();
+        assert!(
+            out.status.success(),
+            "{cmd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(std::fs::read_to_string(effect).unwrap(), "effect\n");
+    let args = [
+        "--observation-id",
+        observation,
+        "--outcome",
+        "success",
+        "--actor",
+        "fixture",
+        "--reason",
+        "one durable append",
+    ];
+    let receipt = run("resolve", &args);
+    assert_eq!(receipt["outcome"], "success");
+    assert_eq!(receipt["observation_id"], observation);
+    assert_eq!(run("resolve", &args), receipt);
+    assert_eq!(run("resolution", &[]), receipt);
+    assert_eq!(std::fs::read_to_string(effect).unwrap(), "effect\n");
 }
 
 struct Worker(Child);
@@ -183,7 +223,7 @@ fn killed_execution_becomes_unknown_without_replaying_effect() {
         record(&conn, &id)["status"] == "outcome_unknown"
     });
     kill(&mut second);
-    inspect_loss(&file, &id);
+    let observed = inspect_loss(&file, &id);
     assert_eq!(std::fs::read_to_string(&effect).unwrap(), "effect\n");
     let ttl: Option<i64> = conn
         .query_row(
@@ -212,6 +252,8 @@ fn killed_execution_becomes_unknown_without_replaying_effect() {
     );
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(rows.as_array().unwrap().iter().any(|r| r["id"] == id));
+    confirm_effect(&file, &effect, &id, &observed);
+    assert_eq!(record(&conn, &id)["status"], "completed");
 }
 
 /// One `Limited` slot. `first` records its effect, then holds the slot until
@@ -494,13 +536,22 @@ fn redis_worker_crash_does_not_replay_recorded_effect() {
         status() == "outcome_unknown"
     });
     kill(&mut second);
-    inspect_loss(&file, &id);
-    assert_eq!(std::fs::read_to_string(effect).unwrap(), "effect\n");
+    let observed = inspect_loss(&file, &id);
+    assert_eq!(std::fs::read_to_string(&effect).unwrap(), "effect\n");
     let ttl: i64 = redis::cmd("PTTL")
         .arg(format!("jobs:data:{id}"))
         .query(&mut conn)
         .unwrap();
     assert_eq!(ttl, -1);
+    confirm_effect(&file, &effect, &id, &observed);
+    let raw: String = redis::cmd("GET")
+        .arg(format!("jobs:data:{id}"))
+        .query(&mut conn)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["v"]["status"],
+        "completed"
+    );
 }
 
 #[test]
@@ -534,6 +585,10 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             .ignore();
     }
     writes
+        .set("jobs:active:j2", "canary")
+        .ignore()
+        .set("jobs:lease_auth:j3", "canary")
+        .ignore()
         .cmd("RPUSH")
         .arg("jobs:lease:j1")
         .arg("canary")
@@ -566,7 +621,11 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             gaps += page["unreadable"].as_i64().unwrap();
             for row in page["items"].as_array().unwrap() {
                 assert_eq!(row["source"], "projected");
-                seen.insert(row["id"].as_str().unwrap().to_owned());
+                let id = row["id"].as_str().unwrap();
+                let eligible = !matches!(id, "j2" | "j3");
+                assert_eq!(row["can_resolve"], eligible);
+                assert_eq!(row["observation_id"].is_string(), eligible);
+                seen.insert(id.to_owned());
             }
             cursor = page["next_cursor"].as_str().map(str::to_owned);
             if cursor.is_none() {
@@ -582,7 +641,7 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             assert_eq!(gaps, 0, "wrong-type lease in excluded queue");
         }
     }
-    assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 141);
+    assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 143);
     assert_eq!(
         redis::cmd("LLEN")
             .arg("jobs:lease:j1")

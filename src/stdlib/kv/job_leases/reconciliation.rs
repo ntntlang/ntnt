@@ -105,6 +105,7 @@ type Record = std::result::Result<Option<Snapshot>, ()>;
 pub(crate) struct Pair {
     pub primary: Record,
     pub lease: Record,
+    pub ownership_marker: bool,
 }
 
 /// Read an attempt and its lease together. A worker finishing between
@@ -112,6 +113,8 @@ pub(crate) struct Pair {
 pub(crate) fn pair(handle: &Value, id: &str) -> Result<Pair> {
     let primary = data_key(id);
     let lease = lease_key(id);
+    let active = format!("jobs:active:{id}");
+    let auth = auth_key(id);
     match get_backend_type(handle)? {
         KVBackend::SQLite => {
             let shared = get_sqlite_kv(handle)?;
@@ -119,19 +122,24 @@ pub(crate) fn pair(handle: &Value, id: &str) -> Result<Pair> {
             let mut stmt = db
                 .conn
                 .prepare_cached(
-                    "SELECT key, value, type FROM _kv WHERE key IN (?1, ?2)
-                 AND (expires_at IS NULL OR expires_at > ?3)",
+                    "SELECT key, value, type FROM _kv WHERE key IN (?1, ?2, ?3, ?4)
+                 AND (expires_at IS NULL OR expires_at > ?5)",
                 )
                 .map_err(conditional::error)?;
             let mut rows = stmt
-                .query(params![primary, lease, db.clock.now()])
+                .query(params![primary, lease, active, auth, db.clock.now()])
                 .map_err(conditional::error)?;
             let mut pair = Pair {
                 primary: Ok(None),
                 lease: Ok(None),
+                ownership_marker: false,
             };
             while let Some(row) = rows.next().map_err(conditional::error)? {
                 let key: String = row.get(0).map_err(conditional::error)?;
+                if key == active || key == auth {
+                    pair.ownership_marker = true;
+                    continue;
+                }
                 let record = match (row.get::<_, String>(1), row.get::<_, String>(2)) {
                     (Ok(raw), Ok(kind)) => Ok(Some(Snapshot {
                         raw,
@@ -154,31 +162,56 @@ pub(crate) fn pair(handle: &Value, id: &str) -> Result<Pair> {
             // must fail the request, never masquerade as missing records.
             const READ: &str = r#"
                 local fields = {}
-                for i, key in ipairs(KEYS) do
-                    local v = redis.pcall('GET', key)
+                for i = 1, 4 do
+                    local v = redis.pcall('GET', KEYS[i])
                     if type(v) == 'table' and v.err then
                         if not string.match(v.err, '^WRONGTYPE') then return v end
                         v = 0
                     end
                     fields[i] = v
                 end
+                fields[5] = redis.call('EXISTS', KEYS[5], KEYS[6])
                 return fields
             "#;
             let fields: Vec<redis::Value> = conditional::redis_call(handle, |conn| {
                 redis::cmd("EVAL_RO")
                     .arg(READ)
-                    .arg(4)
+                    .arg(6)
                     .arg(&primary)
                     .arg(format!("{primary}:__type"))
                     .arg(&lease)
                     .arg(format!("{lease}:__type"))
+                    .arg(&active)
+                    .arg(&auth)
                     .query(conn)
             })?;
-            let [raw, kind, lock, lock_kind] = fields.try_into().map_err(conditional::error)?;
+            let [raw, kind, lock, lock_kind, markers] =
+                fields.try_into().map_err(conditional::error)?;
             Ok(Pair {
                 primary: redis_record(raw, kind),
                 lease: redis_record(lock, lock_kind),
+                ownership_marker: redis::from_redis_value::<i64>(&markers)
+                    .map_err(conditional::error)?
+                    != 0,
             })
+        }
+    }
+}
+
+// The pending key comes from the decoded primary. Check only that key,
+// only for otherwise eligible attempts. Commit still rechecks every guard.
+pub(crate) fn pending(handle: &Value, key: &str) -> Result<bool> {
+    if !is_pending_key(key) {
+        return Ok(false);
+    }
+    match get_backend_type(handle)? {
+        KVBackend::SQLite => {
+            let shared = get_sqlite_kv(handle)?;
+            let db = wait_for_lock(&shared)?;
+            db.has(key)
+        }
+        KVBackend::Redis => {
+            conditional::redis_call(handle, |conn| redis::cmd("EXISTS").arg(key).query(conn))
         }
     }
 }

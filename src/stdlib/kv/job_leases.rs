@@ -31,6 +31,7 @@ const MAX_RECOVERY: usize = 256;
 static REDIS_TRANSACTION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) mod reconciliation;
+pub(crate) mod resolution;
 pub(crate) mod status;
 
 pub(super) fn is_pending_key(key: &str) -> bool {
@@ -610,6 +611,45 @@ struct Store<'a> {
     /// validates its guards (expiry, a changed snapshot) at commit time.
     fence: bool,
 }
+// A Redis conflict replans the guarded writes, never the input identities. A lost
+// commit reply must not turn a later absence into permission to republish.
+fn guarded_write<T>(
+    handle: &Value,
+    mut plan: impl FnMut(&mut Store<'_>) -> R<T>,
+    uncertain: &mut bool,
+) -> Result<T> {
+    match get_backend_type(handle)? {
+        KVBackend::SQLite => {
+            let db = get_sqlite_kv(handle)?;
+            let mut db = db.lock().map_err(conditional::error)?;
+            let clock = db.clock;
+            let tx = db
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(conditional::error)?;
+            let result = plan(&mut Store::sql(&tx, clock)).map_err(conditional::error)?;
+            tx.commit().map_err(conditional::error)?;
+            Ok(result)
+        }
+        KVBackend::Redis => conditional::redis_call(handle, |conn| {
+            let mut store = Store::redis(conn);
+            let result = plan(&mut store)?;
+            let publishes = !store.writes.is_empty();
+            if let Err(e) = store.commit() {
+                // A duplicate only fences its read. A lost fence response
+                // cannot have published the unused candidate ID.
+                *uncertain = publishes
+                    && matches!(
+                        e.kind(),
+                        redis::ErrorKind::IoError | redis::ErrorKind::ParseError
+                    );
+                return Err(e);
+            }
+            Ok(result)
+        }),
+    }
+}
+
 impl<'a> Store<'a> {
     fn new(sql: Option<&'a Connection>, redis: Option<&'a mut redis::Connection>) -> Self {
         Self {
@@ -693,6 +733,9 @@ impl<'a> Store<'a> {
             }
             self.now_ms.ok_or_else(|| err(()))
         } else {
+            if let Some(now) = self.now_ms {
+                return Ok(now);
+            }
             #[cfg(test)]
             if let Some(seconds) = self.expiry_clock.fixed {
                 return Ok(seconds * 1000);
@@ -1135,6 +1178,34 @@ pub(crate) fn delete_history(handle: &Value, id: &str, expected: &Snapshot) -> R
             Ok(true)
         }),
     }
+}
+
+/// Authorize the start of a failure handler, not its eventual result. A
+/// stop after this check can still race external effects, just as for perform.
+pub(crate) fn authorize_failure_handler(
+    handle: &Value,
+    id: &str,
+    token: &str,
+    active: &Snapshot,
+) -> Result<bool> {
+    transaction(handle, |store| {
+        store.prefetch(&job_keys(id, None), true)?;
+        let Some(lease) = store.lease(id)? else {
+            return Ok(false);
+        };
+        if lease.phase != "executing"
+            || lease.token != token
+            || store.read(&data_key(id))?.as_ref() != Some(active)
+            || lease.deadline_ms <= store.now()?
+            || !store.authorized(id, token)?
+        {
+            return Ok(false);
+        }
+        // Even without a write, check the Redis authorization key and the
+        // primary together at commit, not in separate preflight reads.
+        store.fence = true;
+        Ok(true)
+    })
 }
 
 pub(crate) fn get(handle: &Value, id: &str) -> Result<Option<Lease>> {
@@ -1658,6 +1729,7 @@ mod tests {
 
     mod batch_commits;
     mod dispatch_tests;
+    mod resolution_tests;
 
     tokio::task_local! {
         // Only the transaction's sampled time. Redis enforces PXAT and checks

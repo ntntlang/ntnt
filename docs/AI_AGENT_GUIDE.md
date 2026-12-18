@@ -3456,21 +3456,89 @@ print(stringify(page))
   external effect. `age_ms` is null when that time is absent or ahead of the
   sample. Force-stop uses the operator's clock. Timestamps are Unix milliseconds.
 - `next_action: verify_external_effects` means check the downstream system.
-  Neither `can_resolve` nor `can_replay` is true. Inspection performs no job,
-  lease, reservation or batch transitions. No payload, raw error or ownership
-  token is returned.
+  `can_replay` is always false. When `can_resolve` is true, `observation_id`
+  identifies the exact stored job snapshot, even without an attempt token.
+  Inspection withholds that ID and reports `can_resolve: false` for legacy
+  split-counter batches or a live active, authorization or recorded pending
+  marker. A `true` value proves neither the effect nor that a later write will
+  succeed. Inspection changes no job, lease, reservation
+  or batch. It returns no payload, raw error or ownership token.
 
 No network endpoint is installed. Applications exposing this view must
 check caller access to queue metadata separately from any permission to
 modify jobs. A filter is not tenant isolation. Redis/Valkey need `TIME`,
-`EVAL_RO` and `GET` for job, lease and type-hint keys, plus `SCAN` for discovery,
+`EVAL_RO` and `GET` for job, lease and type-hint keys, `EXISTS` for
+`jobs:active:*`, `jobs:lease_auth:*` and `jobs:pending:*`, plus `SCAN` for discovery,
 in addition to normal queue setup permissions.
+
+### Resolving an uncertain attempt
+
+First verify that the original operation has stopped and establish its outcome
+in the downstream system. A timeout, lease loss or missing reply proves neither
+success nor failure. If the result is still uncertain, **leave it unresolved**.
+Use the original `observation_id`, not `attempt_id` or an attempt count. Never
+apply an old decision to a fresh observation without checking the evidence again.
+
+```sh
+ntnt jobs reconciliation queue.tnt --job-id "$id"
+# After checking the effect associated with that observation:
+ntnt jobs resolve queue.tnt "$id" --observation-id "$observed" \
+  --outcome success --actor ops:7 --reason 'Delivery confirmed' --evidence-ref case-8
+ntnt jobs resolution queue.tnt "$id"
+```
+
+```ntnt
+import { resolve_job, job_resolution } from "std/jobs"
+// id and observed come from the inspected row, not a new lookup on submit.
+let receipt = unwrap(resolve_job(id, map {
+    "observation_id": observed, "outcome": "success", "actor": "ops:7",
+    "reason": "Delivery confirmed", "evidence_ref": "case-8"
+}))
+let saved = unwrap(job_resolution(id))
+assert(saved["decision_id"] == receipt["decision_id"])
+```
+
+- `success` records `completed`, counts one success and preserves the original
+  uniqueness deadline. `non_success` records `resolved_non_success`, counts a
+  separate terminal outcome and releases only the matching reservation. It is
+  not a dead job or a cancellation. Neither outcome enables retry or runs
+  the job, its failure handler or an application callback. A returning worker
+  needs a fresh ownership check before starting `on_failure`. If it cannot
+  confirm ownership, it skips the handler. A stop cannot undo a handler
+  already authorized.
+- The job, receipt, reservation change, tracked batch counts and any internal
+  completion records commit together. A changed job, lease, live authorization,
+  legacy active marker or live entry at the recorded pending key blocks the
+  decision. Unreferenced old positions cannot authorize execution: workers
+  recheck the primary status before claiming.
+  Old split-counter batch members are inspection-only: NTNT cannot establish
+  whether they already counted. Drain old writers before upgrading.
+- The caller supplies a nonblank single-line `actor` (up to 128 UTF-8 bytes),
+  `reason` (1024) and optional `evidence_ref` (512). Pass a reference, not
+  the underlying evidence. Use no secrets: arguments may appear in process
+  listings and receipts include these fields. Authorize decision and receipt
+  access separately from inspection. An actor label is not authentication.
+- Both commands return one JSON receipt on success; native calls return
+  `Result<Map, String>`. The version 1 receipt includes the decision fields,
+  `job_id`, `decision_id`, `resolved_at_ms`, `prior_status` and nullable
+  `attempt_id`. After an uncertain reply, read the receipt or submit the
+  **identical** decision. While retained, a repeat returns the same receipt
+  without refreshing its expiry. Conflicting decisions fail. A missing receipt
+  proves nothing about external effects and never authorizes replay.
+- Receipts expire after **90 days** by default. Set `retention.resolution_days`
+  independently, even when ordinary history retention is disabled. Clearing or
+  expiring job history leaves the receipt alone. Keep longer audit records
+  in the application. Redis/Valkey operators need access to `jobs:resolution:*`
+  and type hints, the job, lease, authorization, active and pending keys, and
+  applicable uniqueness, batch and notification keys using the normal guarded
+  write commands. Receipt lookup alone needs read access to the receipt and
+  type hint in addition to normal setup permissions.
 
 ### Job Status & Control
 
 Use a trusted, configuration-only entry point for `ntnt jobs`. Loading the file
 still executes application code. During CLI, worker and hot-reload setup,
-`cancel_job`, `retry_job`, `delete_jobs`, `pause_queue` and `resume_queue` raise a
+`cancel_job`, `retry_job`, `resolve_job`, `delete_jobs`, `pause_queue` and `resume_queue` raise a
 bootstrap error, even through an alias. Move these calls into an explicit script,
 request handler or job body. This guard does not sandbox other I/O. Normal
 `ntnt run` setup still runs once before a worker pool is requested. `work_async`
@@ -3490,8 +3558,8 @@ delete_jobs(map { "status": "completed" })              // Bulk delete
 delete_jobs(map { "status": "dead", "older_than_secs": 604800 })  // 7 days
 ```
 
-`delete_jobs` and `ntnt jobs clear` remove only **completed, cancelled, dead or
-expired** history. Legacy `failed` jobs may still run. Old `cancelled` records
+`delete_jobs` and `ntnt jobs clear` remove only **completed, cancelled, dead,
+expired or resolved_non_success** history. Legacy `failed` jobs may still run. Old `cancelled` records
 with an executing or unknown phase are skipped. The age filter uses creation
 time and skips records of unknown age. Each deletion checks the exact record and
 absence of a lease; a concurrent retry wins over stale cleanup. Counts include
@@ -3500,7 +3568,7 @@ only actual deletions. An error can leave earlier deletions committed.
 ### Job History Expiration
 
 Job records already live in KV. Terminal-state writes now include a TTL:
-**30 days** for completed/cancelled and **90 days** for dead/failed/expired.
+**30 days** for completed/cancelled and **90 days** for dead/failed/expired/resolved_non_success.
 Live jobs have no history TTL; retrying a job clears its TTL in the same write
 that makes it live again. Expiration removes the history key only, not separate
 uniqueness reservations or batch coordination. Existing inspection APIs remain.
@@ -3508,9 +3576,9 @@ uniqueness reservations or batch coordination. Existing inspection APIs remain.
 ```ntnt
 configure_queue(map {
     "store": "sqlite:./jobs.db",
-    "retention": map { "completed_days": 30, "failed_days": 90 }
+    "retention": map { "completed_days": 30, "failed_days": 90, "resolution_days": 90 }
 })
-// Optional: retention: map { "enabled": false } disables TTL on future writes.
+// Optional: retention: map { "enabled": false } disables future job-history TTLs only.
 ```
 
 Settings are process-local; use the same configuration in every writer.
@@ -3591,7 +3659,7 @@ force-stop of an active attempt. A force-stop revokes the lease and records
 release uniqueness early or settle the batch. `claimed` or `active` jobs without
 a lease are also treated as unknown. Neither retry nor cancellation (even with
 force) can resolve them. Check external effects before considering any replay.
-There is no general reconciliation API yet. Recovery does not replay callbacks.
+Use [explicit resolution](#resolving-an-uncertain-attempt) only after verification. Recovery does not replay callbacks.
 
 **Concurrency slots** belong to execution leases. An attempt takes a slot of
 its job type after it is authorized to execute, and lease renewal keeps the
@@ -3609,7 +3677,7 @@ error.
 
 **Upgrade:** stop/drain old workers before starting upgraded workers. Existing
 ready jobs are eligible (queued legacy `failed` jobs normalize to pending when
-deferred); `active` and `claimed` records without a lease are shown read-only
+deferred); `active` and `claimed` records without a lease are shown
 as `outcome_unknown` and are never automatically replayed. There is no history
 backfill. Never give older queue writers access to unresolved attempts, even
 if their uniqueness windows have expired. Inspection does not start workers or
@@ -3734,7 +3802,7 @@ Testing mode captures each buffered call, even for identical unique inputs. Repe
 **Batch status:**
 
 ```ntnt
-let s = unwrap(batch_status(b))  // Includes status, pending, succeeded, dead, cancelled, expired, total
+let s = unwrap(batch_status(b))  // Includes status, pending, succeeded, dead, cancelled, expired, resolved_non_success, total
 ```
 
 **Batch retention:** New summaries stay until every admitted member settles, including any unknown outcome that needs reconciliation. Completed summaries expire after 24 hours. An expired job counts toward completion, not success. A manual retry of a dead member runs outside its old batch.
@@ -3810,6 +3878,7 @@ Scheduled → Active → Completed
 - `dead` — all retries exhausted (final failure state)
 - `cancelled` — cancelled before authorization; older runtimes also used this for forced stops
 - `outcome_unknown` — execution may have had effects; no automatic retry or history expiry
+- `resolved_non_success` — confirmed non-success; settled, not retryable
 
 Backoff strategies:
 - `"exponential"` (default): 5s base, doubles each retry, capped at 1 hour

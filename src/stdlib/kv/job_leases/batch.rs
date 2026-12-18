@@ -50,45 +50,6 @@ impl Member {
     }
 }
 
-// A Redis conflict replans only the batch, never the job identities. A lost
-// commit reply must not turn a later absence into permission to republish.
-fn publish<T>(
-    handle: &Value,
-    mut plan: impl FnMut(&mut Store<'_>) -> R<T>,
-    uncertain: &mut bool,
-) -> Result<T> {
-    match get_backend_type(handle)? {
-        KVBackend::SQLite => {
-            let db = get_sqlite_kv(handle)?;
-            let mut db = db.lock().map_err(conditional::error)?;
-            let clock = db.clock;
-            let tx = db
-                .conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(conditional::error)?;
-            let result = plan(&mut Store::sql(&tx, clock)).map_err(conditional::error)?;
-            tx.commit().map_err(conditional::error)?;
-            Ok(result)
-        }
-        KVBackend::Redis => conditional::redis_call(handle, |conn| {
-            let mut store = Store::redis(conn);
-            let result = plan(&mut store)?;
-            let publishes = !store.writes.is_empty();
-            if let Err(e) = store.commit() {
-                // A duplicate only fences its read. A lost fence response
-                // cannot have published the unused candidate ID.
-                *uncertain = publishes
-                    && matches!(
-                        e.kind(),
-                        redis::ErrorKind::IoError | redis::ErrorKind::ParseError
-                    );
-                return Err(e);
-            }
-            Ok(result)
-        }),
-    }
-}
-
 pub(crate) fn seal(
     handle: &Value,
     id: &str,
@@ -98,7 +59,7 @@ pub(crate) fn seal(
 ) -> Result<()> {
     let key = format!("jobs:batch:{id}");
     let keys: Vec<_> = members.iter().flat_map(Member::keys).collect();
-    let result = publish(
+    let result = guarded_write(
         handle,
         |store| {
             if store.read(&key)?.is_some() {
@@ -157,7 +118,7 @@ fn change(meta: &mut Map, field: &str, delta: i64) -> R<i64> {
 pub(crate) fn add(handle: &Value, id: &str, member: &Member) -> Result<Option<String>> {
     let mut uncertain = false;
     let key = format!("jobs:batch:{id}");
-    let result = publish(
+    let result = guarded_write(
         handle,
         |store| {
             let mut meta = load(store, id)?;
@@ -250,7 +211,7 @@ pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map) -> R<()> {
     }
     let outcome = match text(next, "status") {
         Some("completed") => "succeeded",
-        Some(s @ ("dead" | "expired" | "cancelled")) => s,
+        Some(s @ ("dead" | "expired" | "cancelled" | "resolved_non_success")) => s,
         _ => return Ok(()),
     };
     let id = text(old, "batch_id").ok_or_else(|| err(()))?;
@@ -259,6 +220,10 @@ pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map) -> R<()> {
     if text(&meta, "status") != Some("sealed") || text(next, "batch_id") != Some(id) {
         return Err(err(()));
     }
+    // Earlier v1 summaries predate explicit resolution. They cannot
+    // have recorded any non-success decisions yet.
+    meta.entry("resolved_non_success".into())
+        .or_insert(Value::Int(0));
     let left = change(&mut meta, "pending", -1)?;
     let n = change(&mut meta, outcome, 1)?;
     let close = left == 0;

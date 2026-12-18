@@ -159,21 +159,16 @@ pub struct SQLiteKV {
     clock: ExpiryClock,
 }
 
-// A fixture's foreground reads, conditional writes and background sweeper must
-// all observe the same expiry time. Normal stores always use the system clock.
+// Live stores use wall time. A transaction can pin its local copy to one
+// expiry sample without changing the shared clock or background sweeper.
 #[derive(Clone, Copy, Default)]
 struct ExpiryClock {
-    #[cfg(test)]
     fixed: Option<i64>,
 }
 
 impl ExpiryClock {
     fn now(self) -> i64 {
-        #[cfg(test)]
-        if let Some(now) = self.fixed {
-            return now;
-        }
-        now_unix()
+        self.fixed.unwrap_or_else(now_unix)
     }
 }
 

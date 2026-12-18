@@ -354,6 +354,7 @@ fn history_configuration_is_validated_and_reuses_store() {
                 Value::Map(HashMap::from([
                     ("completed_days".into(), Value::Int(7)),
                     ("failed_days".into(), Value::Int(14)),
+                    ("resolution_days".into(), Value::Int(21)),
                 ])),
             ),
         ]);
@@ -368,7 +369,15 @@ fn history_configuration_is_validated_and_reuses_store() {
                 .unwrap()
                 .store_id
         );
-        for (state, days) in [("completed", 7), ("dead", 14)] {
+        assert_eq!(
+            JOB_RUNTIME
+                .history_retention
+                .read()
+                .unwrap()
+                .resolution_secs,
+            21 * 86400
+        );
+        for (state, days) in [("completed", 7), ("dead", 14), ("resolved_non_success", 14)] {
             history::save(handle, state, data(state, state)).unwrap();
             assert_ttl(handle, state, Some(days * 86400));
         }
@@ -376,6 +385,11 @@ fn history_configuration_is_validated_and_reuses_store() {
             Value::Unit,
             Value::Map(HashMap::from([("max_records".into(), Value::Int(1))])),
             Value::Map(HashMap::from([("completed_days".into(), Value::Int(0))])),
+            Value::Map(HashMap::from([("resolution_days".into(), Value::Int(0))])),
+            Value::Map(HashMap::from([(
+                "resolution_days".into(),
+                Value::Int(365001),
+            )])),
             Value::Map(HashMap::from([("enabled".into(), Value::Int(1))])),
         ] {
             opts.insert("retention".into(), invalid);

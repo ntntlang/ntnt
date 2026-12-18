@@ -8979,7 +8979,7 @@ ws_send(conn, [0, 1, 255])  // => Ok(())  // Send a binary message
 Background job queue with persistent storage
 
 ```ntnt
-import { configure_queue, enqueue, job_reconciliation } from "std/jobs"
+import { configure_queue, enqueue, resolve_job } from "std/jobs"
 ```
 
 ### Functions
@@ -8993,8 +8993,8 @@ import { configure_queue, enqueue, job_reconciliation } from "std/jobs"
 | [`batch_status`](#batch_status) | Get the current status and counters for a batch. |
 | [`cancel_job`](#cancel_job) | Cancel a job by its ID. |
 | [`clear_jobs`](#clear_jobs) | Clear all jobs from the test queue without executing them. |
-| [`configure_queue`](#configure_queue) | Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired records expire after 90 days. Optional retention map: enabled (boolean), completed_days and failed_days (integers 1..365000). Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active or claimed jobs without leases are shown as outcome_unknown. Keep queue changes out of top-level setup: worker, job CLI and hot reload replay reject pause_queue, resume_queue, cancel_job, retry_job and delete_jobs. Use a configuration-only file for inspection, not a script with side effects. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback. |
-| [`delete_jobs`](#delete_jobs) | Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Legacy cancellations carrying evidence of execution are skipped. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history. |
+| [`configure_queue`](#configure_queue) | Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired/resolved_non_success after 90 days. Optional retention map: enabled (boolean), completed_days, failed_days and resolution_days. Resolution receipts expire independently after 90 days by default even when ordinary retention is disabled. Day counts must be integers 1..365000. Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active or claimed jobs without leases are shown as outcome_unknown. Keep queue changes out of top-level setup: worker, job CLI and hot reload replay reject pause_queue, resume_queue, cancel_job, retry_job, resolve_job and delete_jobs. Use a configuration-only file for inspection, not a script with side effects. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback. |
+| [`delete_jobs`](#delete_jobs) | Clear only completed, cancelled, dead, expired or resolved_non_success job history. Legacy failed jobs can still run. Legacy cancellations carrying evidence of execution are skipped. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history. |
 | [`drain_jobs`](#drain_jobs) | Execute all enqueued test jobs synchronously and return the count. |
 | [`enqueue`](#enqueue) | Enqueue a background job for processing, or buffer a job into an open batch. |
 | [`enqueue_at`](#enqueue_at) | Enqueue a job to run at a specific future time. |
@@ -9002,10 +9002,12 @@ import { configure_queue, enqueue, job_reconciliation } from "std/jobs"
 | [`enqueue_in`](#enqueue_in) | Enqueue a job to run after a delay in seconds. |
 | [`enqueue_into`](#enqueue_into) | Dynamically add a job to a sealed batch. |
 | [`job_reconciliation`](#job_reconciliation) | Inspect one page of unresolved jobs or a single unresolved attempt. |
+| [`job_resolution`](#job_resolution) | Read the retained decision for one resolved job, independently of job history. |
 | [`job_status`](#job_status) | Get the current status and data for a job by its ID. |
 | [`list_jobs`](#list_jobs) | List jobs with optional status and queue filters. |
 | [`pause_queue`](#pause_queue) | Pause a queue before new executions. Already authorized jobs can finish. Due jobs can still age-expire while paused, without running their bodies. |
 | [`queue_status`](#queue_status) | Get the current status of a queue, including whether it is paused. |
+| [`resolve_job`](#resolve_job) | Record a verified outcome for one unchanged uncertain attempt. Never replay it. |
 | [`resume_queue`](#resume_queue) | Resume a queue — its jobs are eligible at the next matching poll. |
 | [`retry_job`](#retry_job) | Re-queue a failed or dead job for another attempt. |
 | [`scale_workers`](#scale_workers) | Scale the number of worker threads for a named band up or down. |
@@ -9130,7 +9132,7 @@ batch_status(batch_id_or_handle: Any) -> Result<Map, String>
 
 Get the current status and counters for a batch.
 
-Accepts either a batch ID string or a batch handle map (with _batch_id field). After seal, new batches return one committed summary. Expired members count toward completion, not success. Unknown execution stays pending. Unsettled summaries do not expire; completed summaries expire after 24 hours.
+Accepts either a batch ID string or a batch handle map (with _batch_id field). After seal, new batches return one committed summary. Expired members count toward completion, not success. Unknown execution stays pending until resolved. A confirmed non-success increments resolved_non_success, not dead or cancelled. Unsettled summaries do not expire; completed summaries expire after 24 hours.
 
 **Parameters:**
 
@@ -9205,7 +9207,7 @@ clear_jobs()  // Clear all enqueued test jobs
 configure_queue(opts: Map) -> Result<Unit, String>
 ```
 
-Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired records expire after 90 days. Optional retention map: enabled (boolean), completed_days and failed_days (integers 1..365000). Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active or claimed jobs without leases are shown as outcome_unknown. Keep queue changes out of top-level setup: worker, job CLI and hot reload replay reject pause_queue, resume_queue, cancel_job, retry_job and delete_jobs. Use a configuration-only file for inspection, not a script with side effects. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback.
+Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired/resolved_non_success after 90 days. Optional retention map: enabled (boolean), completed_days, failed_days and resolution_days. Resolution receipts expire independently after 90 days by default even when ordinary retention is disabled. Day counts must be integers 1..365000. Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active or claimed jobs without leases are shown as outcome_unknown. Keep queue changes out of top-level setup: worker, job CLI and hot reload replay reject pause_queue, resume_queue, cancel_job, retry_job, resolve_job and delete_jobs. Use a configuration-only file for inspection, not a script with side effects. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback.
 
 **Parameters:**
 
@@ -9229,7 +9231,7 @@ configure_queue(map { "store": "rediss://cache.example.com:6380" })  // Use Redi
 delete_jobs(opts: Map) -> Result<Int, String>
 ```
 
-Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Legacy cancellations carrying evidence of execution are skipped. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history.
+Clear only completed, cancelled, dead, expired or resolved_non_success job history. Legacy failed jobs can still run. Legacy cancellations carrying evidence of execution are skipped. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history.
 
 **Parameters:**
 
@@ -9428,7 +9430,7 @@ job_reconciliation(opts?: Map) -> Result<Map, String>
 
 Inspect one page of unresolved jobs or a single unresolved attempt.
 
-Read only. Uses the configured queue or an existing default store, not test capture. Each item has a reason, observed attempt metadata and next_action. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
+Read only. Uses the configured queue or an existing default store, not test capture. Inspect reason and next_action. For supported cases, pass observation_id (not attempt_id) to resolve_job only after independently verifying external effects. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
 
 **Parameters:**
 
@@ -9447,7 +9449,38 @@ job_reconciliation(map { "queue": "mail" })  // Inspect unresolved mail jobs
 
 - **Err**: Invalid options, unavailable storage or an unmatched/unreadable ID — *Fix: Check the query and store; do not infer an outcome from an error*
 
-**See also:** `job_status`, `list_jobs`
+**See also:** `resolve_job`, `job_resolution`, `job_status`, `list_jobs`
+
+---
+
+#### `job_resolution`
+
+```ntnt
+job_resolution(job_id: String) -> Result<Map, String>
+```
+
+Read the retained decision for one resolved job, independently of job history.
+
+Restrict access to the actor, reason and evidence reference. An absent receipt is not evidence of an unresolved job or permission to replay it.
+
+**Parameters:**
+
+- `job_id` — The original job ID
+
+**Returns:** Ok(Map) with decision_id, resolved_at_ms and the recorded decision
+
+**Examples:**
+
+```ntnt
+job_resolution(id)  // Check the retained receipt
+job_resolution("abc-123")  // Look up a prior decision by job ID
+```
+
+**Errors:**
+
+- **Err**: Missing, expired or unreadable receipt — *Fix: Inspect the job and external system; never infer success*
+
+**See also:** `resolve_job`, `job_reconciliation`
 
 ---
 
@@ -9459,7 +9492,7 @@ job_status(job_id: String) -> Result<Map, String>
 
 Get the current status and data for a job by its ID.
 
-Returns the full job data map including status, type, queue, payload, attempts, and timestamps. Claimed/active records include worker_id, claim_token, execution_phase and lease_expires_at_ms. Expired executing leases become outcome_unknown, never automatically retried or expired as history. Legacy active records without leases are shown as outcome_unknown. Returns an error if the job ID is not found.
+Returns the full job data map including status, type, queue, payload, attempts, and timestamps. Claimed/active records include worker_id, claim_token, execution_phase and lease_expires_at_ms. Expired executing leases become outcome_unknown, never automatically retried or expired as history. Legacy active records without leases are shown as outcome_unknown. A resolved attempt has resolved_at_ms and status completed or resolved_non_success. Its audit receipt is separate (job_resolution). Returns an error if the job ID is not found.
 
 **Parameters:**
 
@@ -9532,6 +9565,38 @@ Get the current status of a queue, including whether it is paused.
 ```ntnt
 queue_status("emails")  // Check if emails queue is paused
 ```
+
+---
+
+#### `resolve_job`
+
+```ntnt
+resolve_job(job_id: String, decision: Map) -> Result<Map, String>
+```
+
+Record a verified outcome for one unchanged uncertain attempt. Never replay it.
+
+Use the exact observation_id from job_reconciliation. Require independent confirmation of success or non_success. A timeout alone proves neither. An identical decision returns the original retained receipt, even after clearing job history. A conflicting decision fails. The caller supplies actor; authenticate and authorize it separately. Never include secrets.
+
+**Parameters:**
+
+- `job_id` — ID of the unresolved job
+- `decision` — String fields observation_id, outcome, actor, reason and optional evidence_ref
+
+**Returns:** Ok(Map) with the retained decision and receipt metadata
+
+**Examples:**
+
+```ntnt
+resolve_job(id, decision)  // Confirm the inspected outcome without retrying
+resolve_job(id, map { "observation_id": observed, "outcome": "success", "actor": actor, "reason": "Delivery verified" })  // Record verified success
+```
+
+**Errors:**
+
+- **Err**: Invalid, stale, conflicting or unconfirmed decision — *Fix: Read job_resolution before repeating the identical request*
+
+**See also:** `job_reconciliation`, `job_resolution`
 
 ---
 

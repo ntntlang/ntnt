@@ -1,7 +1,7 @@
 use super::*;
 use batch::Member;
 
-fn member(h: &Value, bid: &str) -> Member {
+pub(super) fn member(h: &Value, bid: &str) -> Member {
     let id = uuid::Uuid::new_v4().to_string();
     let pending = format!("jobs:pending:05:00000000000000000000:{id}");
     let mut job = HashMap::new();
@@ -22,7 +22,7 @@ fn member(h: &Value, bid: &str) -> Member {
         unique: None,
     }
 }
-fn summary(h: &Value, id: &str, n: i64) -> Snapshot {
+pub(super) fn summary(h: &Value, id: &str, n: i64) -> Snapshot {
     let mut meta = HashMap::new();
     set_text(&mut meta, "id", id);
     set_text(&mut meta, "status", "sealed");
@@ -52,7 +52,7 @@ fn seal(h: &Value, n: i64) -> String {
     batch::seal(h, &id, &summary(h, &id, n), &jobs, &mut false).unwrap();
     id
 }
-fn check(h: &Value, id: &str, pending: i64, succeeded: i64) {
+pub(super) fn check(h: &Value, id: &str, pending: i64, succeeded: i64) {
     let Value::Map(m) = kv_get(h, &format!("jobs:batch:{id}")).unwrap() else {
         panic!()
     };
@@ -78,7 +78,7 @@ fn check(h: &Value, id: &str, pending: i64, succeeded: i64) {
         assert!(matches!(payload["pending"], Value::Int(0)));
     }
 }
-fn active(h: &Value) -> Claim {
+pub(super) fn active(h: &Value) -> Claim {
     let mut c = retry_test_contention(HANG_GUARD, || {
         claim(
             h,

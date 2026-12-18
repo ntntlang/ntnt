@@ -82,6 +82,10 @@ pub fn job_reconciliation(
     {
         return Err("reconciliation is unavailable in testing mode");
     }
+    with_reader(|handle| inspect(handle, job_id, queue, cursor))
+}
+
+pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> QueryResult<T> {
     // Application code may already have an open store (including an
     // in-memory queue). Do not initialize a writable default on a cold read.
     let cold;
@@ -101,14 +105,23 @@ pub fn job_reconciliation(
             }
         }
     };
-    let sampled_at_ms = i64::try_from(store_now_ns(&handle).map_err(|_| UNAVAILABLE)? / 1_000_000)
+    read(&handle)
+}
+
+fn inspect(
+    handle: &Value,
+    job_id: Option<&str>,
+    queue: Option<&str>,
+    cursor: Option<&str>,
+) -> QueryResult<Json> {
+    let sampled_at_ms = i64::try_from(store_now_ns(handle).map_err(|_| UNAVAILABLE)? / 1_000_000)
         .map_err(|_| UNAVAILABLE)?;
     let page = match job_id {
         Some(id) => store::Page {
             ids: vec![id.to_owned()],
             next: None,
         },
-        None => store::page(&handle, cursor).map_err(|e| match e {
+        None => store::page(handle, cursor).map_err(|e| match e {
             store::ReadError::InvalidCursor => "invalid reconciliation cursor",
             _ => UNAVAILABLE,
         })?,
@@ -116,8 +129,9 @@ pub fn job_reconciliation(
     let mut items = Vec::new();
     let mut unreadable = 0;
     for id in page.ids {
-        let pair = store::pair(&handle, &id).map_err(|_| UNAVAILABLE)?;
-        match project(&id, pair, queue, sampled_at_ms) {
+        let pair = store::pair(handle, &id).map_err(|_| UNAVAILABLE)?;
+        match project(handle, &id, pair, queue, sampled_at_ms) {
+            Err(UNAVAILABLE) => return Err(UNAVAILABLE),
             Ok(Some(row)) => items.push(row),
             Ok(None) if job_id.is_some() => return Err("no matching unresolved job"),
             Ok(None) => (),
@@ -140,6 +154,7 @@ fn millis(ns: Option<&str>) -> Option<i64> {
 }
 
 fn project(
+    handle: &Value,
     id: &str,
     pair: store::Pair,
     queue: Option<&str>,
@@ -221,16 +236,31 @@ fn project(
             Some(Value::String(s)) if s == "claimed" => return Ok(None),
             _ => return Err(UNREADABLE),
         },
-        "pending" | "scheduled" | "retrying" | "failed" | "completed" | "expired" | "dead"
+        "pending"
+        | "scheduled"
+        | "retrying"
+        | "failed"
+        | "completed"
+        | "expired"
+        | "dead"
+        | "resolved_non_success"
             if lease.is_none() =>
         {
             return Ok(None)
         }
         _ => return Err(UNREADABLE),
     };
-    // A correlation label, not the worker's ownership token. Legacy jobs
-    // without an attempt identity deliberately get null, not a fabricated ID.
-    let attempt_id = token.map(|t| hex::encode(Sha256::digest(t.as_bytes())));
+    // Correlation and the precondition for a write are separate. Legacy
+    // attempts can lack a token but still have an exact stored snapshot.
+    let attempt_id = kv::job_leases::resolution::attempt_id(&data);
+    let mut observation = kv::job_leases::resolution::observation(id, &primary, &data);
+    if pair.ownership_marker {
+        observation = None;
+    } else if let (Some(_), Some(key)) = (&observation, text("pending_key")) {
+        if store::pending(handle, key).map_err(|_| UNAVAILABLE)? {
+            observation = None;
+        }
+    }
     Ok(Some(json!({
         "id": id,
         "type": text("type"),
@@ -249,7 +279,8 @@ fn project(
         "unknown_since_ms": since,
         "age_ms": since.filter(|t| *t <= sample).map(|t| sample - t),
         "next_action": "verify_external_effects",
-        "can_resolve": false,
+        "observation_id": observation,
+        "can_resolve": observation.is_some(),
         "can_replay": false,
     })))
 }

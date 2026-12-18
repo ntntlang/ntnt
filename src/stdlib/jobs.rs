@@ -64,7 +64,9 @@ mod leases;
 #[cfg(test)]
 mod persistence_tests;
 mod reconciliation;
+mod resolution;
 pub use reconciliation::{job_reconciliation, with_reconciliation_config};
+pub use resolution::{job_resolution, resolve_job};
 mod status;
 #[cfg(test)]
 mod status_tests;
@@ -264,6 +266,7 @@ impl JobDefinition {
                         | "completed_at"
                         | "expired_at"
                         | "cancelled_at"
+                        | "resolved_at_ms"
                         | "force_stopped_at"
                         | "dead_at"
                         | "retry_manually"
@@ -538,8 +541,11 @@ impl JobRuntime {
             IntentError::runtime_error(format!("Job KV handle lock poisoned: {}", e))
         })?;
 
-        // Fast path: already initialized
-        if let Some(ref h) = *info {
+        self.init_locked(&mut info)
+    }
+
+    fn init_locked(&self, info: &mut Option<KvHandleInfo>) -> Result<Value> {
+        if let Some(h) = info.as_ref() {
             return Ok(h.to_value());
         }
 
@@ -2018,9 +2024,9 @@ fn reenqueue_job(
     }
 }
 
-/// Retry momentary store contention for a slot operation. `wait` pauses
+/// Retry momentary store contention for a worker operation. `wait` pauses
 /// before the next attempt and returns true to give up instead.
-fn retry_slot_contention<T>(
+fn retry_worker_contention<T>(
     mut wait: impl FnMut() -> bool,
     mut operation: impl FnMut() -> Result<T>,
 ) -> Result<T> {
@@ -2032,7 +2038,7 @@ fn retry_slot_contention<T>(
     }
 }
 
-const SLOT_CONTENTION_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+const WORKER_CONTENTION_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// The concurrency slot an executing attempt holds. Its lease keeps it: a
 /// crashed attempt's slot frees once that lease is lost. Dropping the guard
@@ -2051,13 +2057,13 @@ impl ConcurrencyGuard {
     fn release(&mut self) {
         if let Some((job_type, id, token)) = self.slot.take() {
             let mut waits = 0;
-            let _ = retry_slot_contention(
+            let _ = retry_worker_contention(
                 || {
                     waits += 1;
                     if waits > 40 {
                         return true;
                     }
-                    std::thread::sleep(SLOT_CONTENTION_RETRY);
+                    std::thread::sleep(WORKER_CONTENTION_RETRY);
                     false
                 },
                 || kv::job_leases::release_slot(&self.kv_handle, &job_type, &id, &token),
@@ -2669,8 +2675,8 @@ fn run_worker(
             let max = (*max_slots).max(1);
             let limit = usize::try_from(max).unwrap_or(usize::MAX);
             // The attempt's lease token ends this wait if the lease is lost.
-            let acquired = retry_slot_contention(
-                || sleep_cancellable(SLOT_CONTENTION_RETRY),
+            let acquired = retry_worker_contention(
+                || sleep_cancellable(WORKER_CONTENTION_RETRY),
                 || {
                     kv::job_leases::acquire_slot(
                         &kv_handle,
@@ -2915,14 +2921,39 @@ fn run_worker(
             continue;
         }
 
-        // Do not start failure handlers once a force-stop is visible. The
-        // guarded write still fences a stop that races this observation.
-        if let Ok(Value::Map(fresh)) = kv::kv_get(&kv_handle, &data_key) {
-            if matches!(fresh.get("status"), Some(Value::String(s)) if matches!(s.as_str(), "cancelled" | "outcome_unknown"))
-            {
+        // A force-stop may already be resolved or cleared. An unreadable
+        // record must not authorize another external effect, but the worker
+        // can still try persisting its result under the usual commit guards.
+        let run_handler = if exec_result.is_err() && def.on_failure.is_some() {
+            let Some(active) = expected.as_ref() else {
                 continue;
+            };
+            match retry_worker_contention(
+                || sleep_cancellable(WORKER_CONTENTION_RETRY),
+                || {
+                    kv::job_leases::authorize_failure_handler(
+                        &kv_handle,
+                        &job_id,
+                        &claim_token,
+                        active,
+                    )
+                },
+            ) {
+                Ok(true) => true,
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!("[ntnt] job '{job_id}': skipping on_failure; cannot confirm ownership: {error}");
+                    false
+                }
             }
-        }
+        } else {
+            if let Ok(fresh) = kv::conditional::read(&kv_handle, &data_key) {
+                if fresh != expected {
+                    continue;
+                }
+            }
+            false
+        };
 
         // Record elapsed time for band stats
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -2990,8 +3021,9 @@ fn run_worker(
                 if _lease_scope.cancel.is_cancelled() {
                     continue;
                 }
-                // Call on_failure handler (fire-and-forget)
-                execute_on_failure_in_worker(&mut interp, &def, &err_msg, new_attempts);
+                if run_handler {
+                    execute_on_failure_in_worker(&mut interp, &def, &err_msg, new_attempts);
+                }
                 if _lease_scope.cancel.is_cancelled() {
                     continue;
                 }
@@ -3732,9 +3764,9 @@ impl DeleteJobsOpts {
     pub fn validate(&self) -> Result<()> {
         // Pre-0.4.6 `failed` jobs can still be ready for a worker.
         match self.status.as_str() {
-            "completed" | "cancelled" | "dead" | "expired" => Ok(()),
+            "completed" | "cancelled" | "dead" | "expired" | "resolved_non_success" => Ok(()),
             _ => Err(IntentError::runtime_error(
-                "Can only clear terminal history: completed, cancelled, dead or expired",
+                "Can only clear terminal history: completed, cancelled, dead, expired or resolved_non_success",
             )),
         }
     }
@@ -3748,6 +3780,7 @@ pub struct JobStatusCounts {
     pub active: u64,
     pub claimed: u64,
     pub outcome_unknown: u64,
+    pub resolved_non_success: u64,
     pub completed: u64,
     pub retrying: u64,
     pub dead: u64,
@@ -4498,9 +4531,11 @@ pub fn init() -> HashMap<String, Value> {
     // @signature configure_queue(opts: Map) -> Result<Unit, String>
     // Configure job storage and terminal-history TTLs for this process.
     // Default store: "sqlite:./jobs.db". Completed/cancelled records expire
-    // 30 days after finishing; dead/failed/expired records expire after 90 days.
-    // Optional retention map: enabled (boolean), completed_days and failed_days
-    // (integers 1..365000). Omitting retention uses defaults. Use the same
+    // 30 days after finishing; dead/failed/expired/resolved_non_success after 90 days.
+    // Optional retention map: enabled (boolean), completed_days, failed_days
+    // and resolution_days. Resolution receipts expire independently after
+    // 90 days by default even when ordinary retention is disabled. Day counts
+    // must be integers 1..365000. Omitting retention uses defaults. Use the same
     // configuration in every writer. Settings affect subsequent state writes,
     // not existing TTLs or legacy history without TTL. Live jobs have no TTL.
     // Redis expires keys natively; SQLite physically sweeps expired KV rows in
@@ -4514,7 +4549,7 @@ pub fn init() -> HashMap<String, Value> {
     // frees when that lease expires. Upgrade workers together; old active
     // or claimed jobs without leases are shown as outcome_unknown.
     // Keep queue changes out of top-level setup: worker, job CLI and hot reload
-    // replay reject pause_queue, resume_queue, cancel_job, retry_job and delete_jobs.
+    // replay reject pause_queue, resume_queue, cancel_job, retry_job, resolve_job and delete_jobs.
     // Use a configuration-only file for inspection, not a script with side effects.
     // A Redis/Valkey store uses the std/kv open() URL rules: redis:// and
     // valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against
@@ -4755,13 +4790,66 @@ pub fn init() -> HashMap<String, Value> {
         },
     );
 
+    // @ntnt resolve_job
+    // @module std/jobs
+    // @signature resolve_job(job_id: String, decision: Map) -> Result<Map, String>
+    // Record a verified outcome for one unchanged uncertain attempt. Never replay it.
+    //
+    // Use the exact observation_id from job_reconciliation. Require independent
+    // confirmation of success or non_success. A timeout alone proves neither.
+    // An identical decision returns the original retained receipt, even after
+    // clearing job history. A conflicting decision fails. The caller supplies
+    // actor; authenticate and authorize it separately. Never include secrets.
+    // @param job_id ID of the unresolved job
+    // @param decision String fields observation_id, outcome, actor, reason and optional evidence_ref
+    // @returns Ok(Map) with the retained decision and receipt metadata
+    // @error Err ~ "Invalid, stale, conflicting or unconfirmed decision" fix: "Read job_resolution before repeating the identical request"
+    // @example resolve_job(id, decision) ~ "Confirm the inspected outcome without retrying"
+    // @example resolve_job(id, map { "observation_id": observed, "outcome": "success", "actor": actor, "reason": "Delivery verified" }) ~ "Record verified success"
+    // @see_also job_reconciliation, job_resolution
+    module.insert(
+        "resolve_job".into(),
+        Value::NativeFunction {
+            name: "resolve_job".into(),
+            arity: 2,
+            max_arity: 2,
+            requires: Some(RuntimeCapability::JobEnqueue),
+            func: resolution::decide,
+        },
+    );
+
+    // @ntnt job_resolution
+    // @module std/jobs
+    // @signature job_resolution(job_id: String) -> Result<Map, String>
+    // Read the retained decision for one resolved job, independently of job history.
+    //
+    // Restrict access to the actor, reason and evidence reference. An absent
+    // receipt is not evidence of an unresolved job or permission to replay it.
+    // @param job_id The original job ID
+    // @returns Ok(Map) with decision_id, resolved_at_ms and the recorded decision
+    // @error Err ~ "Missing, expired or unreadable receipt" fix: "Inspect the job and external system; never infer success"
+    // @example job_resolution(id) ~ "Check the retained receipt"
+    // @example job_resolution("abc-123") ~ "Look up a prior decision by job ID"
+    // @see_also resolve_job, job_reconciliation
+    module.insert(
+        "job_resolution".into(),
+        Value::NativeFunction {
+            name: "job_resolution".into(),
+            arity: 1,
+            max_arity: 1,
+            requires: None,
+            func: resolution::lookup,
+        },
+    );
+
     // @ntnt job_reconciliation
     // @module std/jobs
     // @signature job_reconciliation(opts?: Map) -> Result<Map, String>
     // Inspect one page of unresolved jobs or a single unresolved attempt.
     //
     // Read only. Uses the configured queue or an existing default store, not test capture.
-    // Each item has a reason, observed attempt metadata and next_action.
+    // Inspect reason and next_action. For supported cases, pass observation_id (not
+    // attempt_id) to resolve_job only after independently verifying external effects.
     // No payload, raw error or claim token. Follow next_cursor until null even on
     // empty pages. Nonzero unreadable means the result is incomplete. No replay.
     // @param opts Optional string fields: job_id or cursor, and an exact queue filter
@@ -4769,7 +4857,7 @@ pub fn init() -> HashMap<String, Value> {
     // @error Err ~ "Invalid options, unavailable storage or an unmatched/unreadable ID" fix: "Check the query and store; do not infer an outcome from an error"
     // @example job_reconciliation() ~ "Start a reconciliation scan"
     // @example job_reconciliation(map { "queue": "mail" }) ~ "Inspect unresolved mail jobs"
-    // @see_also job_status, list_jobs
+    // @see_also resolve_job, job_resolution, job_status, list_jobs
     module.insert(
         "job_reconciliation".to_string(),
         Value::NativeFunction {
@@ -4791,6 +4879,8 @@ pub fn init() -> HashMap<String, Value> {
     // claim_token, execution_phase and lease_expires_at_ms. Expired executing
     // leases become outcome_unknown, never automatically retried or expired as
     // history. Legacy active records without leases are shown as outcome_unknown.
+    // A resolved attempt has resolved_at_ms and status completed or
+    // resolved_non_success. Its audit receipt is separate (job_resolution).
     // Returns an error if the job ID is not found.
     // @param job_id The job ID returned by enqueue()
     // @returns Result containing the job data map or an error
@@ -5760,7 +5850,7 @@ pub fn init() -> HashMap<String, Value> {
     // @module std/jobs
     // @module_description Background job queue with persistent storage
     // @signature delete_jobs(opts: Map) -> Result<Int, String>
-    // Clear only completed, cancelled, dead or expired job history. Legacy failed
+    // Clear only completed, cancelled, dead, expired or resolved_non_success job history. Legacy failed
     // jobs can still run. Legacy cancellations carrying evidence of execution
     // are skipped. Age is measured from creation; records without a valid
     // creation time are skipped when filtering by age. Each removal checks that
@@ -6156,7 +6246,9 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Accepts either a batch ID string or a batch handle map (with _batch_id field).
     // After seal, new batches return one committed summary. Expired members
-    // count toward completion, not success. Unknown execution stays pending.
+    // count toward completion, not success. Unknown execution stays pending
+    // until resolved. A confirmed non-success increments resolved_non_success,
+    // not dead or cancelled.
     // Unsettled summaries do not expire; completed summaries expire after 24 hours.
     // @param batch_id_or_handle Batch ID string or batch handle map
     // @returns Result containing the batch metadata map or an error

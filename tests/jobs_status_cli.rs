@@ -5,6 +5,8 @@ use std::process::Command;
 
 #[path = "support/bounded_output.rs"]
 mod bounded_output;
+#[path = "jobs_status_cli/resolution.rs"]
+mod resolution;
 use bounded_output::BoundedOutput;
 
 /// Stored in a job payload; the status output must never contain it.
@@ -153,6 +155,11 @@ fn queue_mutations_fail_during_cli_and_worker_bootstrap() {
     let source = std::fs::read_to_string(&store.app).unwrap();
     for (name, call) in [
         ("pause_queue", r#"pause_queue("mail")"#),
+        (
+            "resolve_job",
+            r#"let decide = resolve_job
+decide("waiting", unwrap(Err("argument ran")))"#,
+        ),
         (
             "cancel_job",
             r#"import "std/jobs" as q
@@ -645,7 +652,10 @@ fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
         assert_eq!(row["status"], "outcome_unknown");
         assert_eq!(row["next_action"], "verify_external_effects");
         assert_eq!(row["can_replay"], false);
-        assert_eq!(row["can_resolve"], false);
+        // A split-counter legacy batch has no reliable membership proof.
+        let supported = row["id"] != "stopped";
+        assert_eq!(row["can_resolve"], supported);
+        assert_eq!(row["observation_id"].is_string(), supported);
     }
     let single = reconciliation(&store.app, &["--job-id", "stopped"]);
     assert_eq!(single["items"].as_array().unwrap().len(), 1);
