@@ -1444,22 +1444,23 @@ fn calculate_backoff(strategy: &str, attempt: i64, base_secs: i64) -> i64 {
 /// directly) a bare interpreter is returned — job perform bodies run with no
 /// application context, which is sufficient for simple test jobs.
 ///
-/// Panics if a source file path is set but the file cannot be read, parsed, or evaluated.
-fn create_job_interpreter() -> crate::interpreter::Interpreter {
+/// Return replay errors to the pool starter, not just to a detached task.
+fn create_job_interpreter() -> Result<crate::interpreter::Interpreter> {
     let Some(source_path) = JOB_RUNTIME.get_source_file() else {
         // No source file set — return a bare interpreter (sufficient for tests).
         // In production this means work_async() was called before any job declarations,
         // so there's nothing useful for the worker to execute anyway.
         eprintln!("[ntnt] warning: worker started without source file — jobs will run without app context");
-        return crate::interpreter::Interpreter::new();
+        return Ok(crate::interpreter::Interpreter::new());
     };
 
-    let source = crate::source::SourceFile::read(&source_path)
-        .unwrap_or_else(|e| panic!("failed to read '{}' for worker: {}", source_path, e));
-
-    let ast = source
-        .parse()
-        .unwrap_or_else(|e| panic!("failed to parse '{}' for worker: {}", source_path, e));
+    let failed = |error: &dyn std::fmt::Display| {
+        IntentError::runtime_error(format!(
+            "job worker initialization failed for '{source_path}': {error}"
+        ))
+    };
+    let source = crate::source::SourceFile::read(&source_path).map_err(|e| failed(&e))?;
+    let ast = source.parse().map_err(|e| failed(&e))?;
 
     let mut interp = crate::interpreter::Interpreter::new();
     // Bootstrap in Worker mode (not Job) so that work_async()/work_jobs()/scale_workers()
@@ -1467,13 +1468,9 @@ fn create_job_interpreter() -> crate::interpreter::Interpreter {
     interp.set_execution_mode(crate::interpreter::ExecutionMode::Worker);
     interp.set_current_file(&source_path);
     interp.set_main_source_file(&source_path);
-    interp
-        .eval_source(&ast)
-        .unwrap_or_else(|e| panic!("failed to evaluate '{}' for worker: {}", source_path, e));
-    // Switch to Job mode for actual job execution semantics.
+    interp.eval_source(&ast).map_err(|e| failed(&e))?;
     interp.set_execution_mode(crate::interpreter::ExecutionMode::Job);
-
-    interp
+    Ok(interp)
 }
 
 /// Execute a job's perform block using a pre-initialised interpreter.
@@ -2186,7 +2183,17 @@ fn retry_worker_resource<T>(
     None
 }
 
+#[cfg(test)]
 fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<String>>) {
+    run_worker(kv_info, band, queues, create_job_interpreter().unwrap());
+}
+
+fn run_worker(
+    kv_info: KvHandleInfo,
+    band: BandConfig,
+    queues: Option<Vec<String>>,
+    mut interp: crate::interpreter::Interpreter,
+) {
     // Redis/Valkey workers own one bounded-lifetime connection per slot. The
     // control-plane handle remains shared, but no worker data-plane traffic is
     // serialized through it.
@@ -2221,9 +2228,6 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
     let poll_duration = std::time::Duration::from_millis(band.poll_interval_ms);
     let band_stats = JOB_RUNTIME.get_or_create_band_stats(&band.name);
 
-    // Build a fully-initialised interpreter once per worker thread so that
-    // job perform blocks have access to all imports and user-defined functions.
-    let mut interp = create_job_interpreter();
     let policy = *JOB_RUNTIME
         .lease_policy
         .read()
@@ -3453,6 +3457,10 @@ fn parse_bands_and_queues(args: &[Value]) -> Result<(Vec<BandConfig>, Option<Vec
     ))
 }
 
+// Each initialized interpreter stays on its own thread. The pool receives
+// only the gate that lets it begin claiming after publication.
+type StartupReport = std::result::Result<std::sync::mpsc::Sender<()>, String>;
+
 /// Spawn a single worker task registered with the ConcurrencyRuntime.
 ///
 /// Returns `(TaskHandle, cancel_arc)` — the `Arc<AtomicBool>` is the cooperative
@@ -3463,6 +3471,7 @@ fn spawn_worker_task(
     band: BandConfig,
     queues: Option<Vec<String>>,
     activation: Option<std::sync::mpsc::Receiver<()>>,
+    startup: Option<std::sync::mpsc::Sender<StartupReport>>,
 ) -> Result<(Value, Arc<CancelToken>)> {
     // Extract serializable KvHandleInfo — Value is not Send due to Rc internals.
     let kv_info = extract_kv_handle_info(&kv_handle)?;
@@ -3486,16 +3495,33 @@ fn spawn_worker_task(
                 *cell.borrow_mut() = Some(cancelled);
             });
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Startup owns the sender until the whole pool is published. On any
-                // startup error it drops the sender, so even a late-scheduled worker
-                // exits without bootstrapping app code or claiming a single job.
+                // A partial spawn must not evaluate application code.
                 if let Some(activation) = activation {
                     if activation.recv().is_err() {
                         return Ok(Value::Unit);
                     }
                 }
                 RUNTIME.mark_task_started(task_id);
-                worker_loop(kv_info, band, queues);
+                let interp = match create_job_interpreter() {
+                    Ok(interp) => interp,
+                    Err(error) => {
+                        if let Some(tx) = startup {
+                            let _ = tx.send(Err(error.to_string()));
+                        } else {
+                            eprintln!("[ntnt] {error}");
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Some(tx) = startup {
+                    let (start, published) = std::sync::mpsc::channel();
+                    let reported = tx.send(Ok(start));
+                    drop(tx);
+                    if reported.is_err() || published.recv().is_err() {
+                        return Ok(Value::Unit);
+                    }
+                }
+                run_worker(kv_info, band, queues, interp);
                 Ok(Value::Unit)
             }));
             finalize_task(task_id, result, &arcs.inner, &arcs.completed_notify);
@@ -3515,6 +3541,59 @@ fn start_worker_pool(
     queues: Option<Vec<String>>,
     control: crate::control_socket::Startup,
 ) -> Result<(Vec<Value>, Vec<Arc<CancelToken>>)> {
+    let (report, reports) = std::sync::mpsc::channel();
+    let mut handles = Vec::new();
+    let mut all_cancel_arcs = Vec::new();
+    let mut staged_ids = HashMap::new();
+    let mut staged_arcs = HashMap::new();
+    let mut activations = Vec::new();
+    for band in &bands {
+        let mut ids = Vec::new();
+        let mut arcs = Vec::new();
+        for _ in 0..band.concurrency {
+            let (activate, activation) = std::sync::mpsc::channel();
+            let (handle, cancel_arc) = spawn_worker_task(
+                kv_handle.clone(),
+                band.clone(),
+                queues.clone(),
+                Some(activation),
+                Some(report.clone()),
+            )?;
+            if let Value::TaskHandle(id) = &handle {
+                ids.push(*id);
+            }
+            handles.push(handle);
+            all_cancel_arcs.push(Arc::clone(&cancel_arc));
+            arcs.push(cancel_arc);
+            activations.push(activate);
+        }
+        staged_ids.insert(band.name.clone(), ids);
+        staged_arcs.insert(band.name.clone(), arcs);
+    }
+    drop(report);
+    // Replay can call worker_status(), so hold no pool locks while waiting.
+    // As with HTTP startup, use one deadline for all setup acknowledgements.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for activate in activations {
+        let _ = activate.send(());
+    }
+    let mut starts = Vec::with_capacity(handles.len());
+    for _ in &handles {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let report = reports
+            .recv_timeout(remaining)
+            .unwrap_or_else(|error| Err(format!("job worker initialization failed: {error}")));
+        match report {
+            Ok(start) => starts.push(start),
+            Err(error) => {
+                for arc in &all_cancel_arcs {
+                    arc.cancel();
+                }
+                return Err(IntentError::runtime_error(error));
+            }
+        }
+    }
+
     // Same lock order as scaling. Do not allow a scaler to read an old band or
     // queue filter and subsequently apply it to the newly published task maps.
     let mut task_ids = JOB_RUNTIME
@@ -3534,33 +3613,6 @@ fn start_worker_pool(
         .lock()
         .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
-    let mut handles = Vec::new();
-    let mut all_cancel_arcs = Vec::new();
-    let mut staged_ids = HashMap::new();
-    let mut staged_arcs = HashMap::new();
-    let mut activations = Vec::new();
-    for band in &bands {
-        let mut ids = Vec::new();
-        let mut arcs = Vec::new();
-        for _ in 0..band.concurrency {
-            let (activate, activation) = std::sync::mpsc::channel();
-            let (handle, cancel_arc) = spawn_worker_task(
-                kv_handle.clone(),
-                band.clone(),
-                queues.clone(),
-                Some(activation),
-            )?;
-            if let Value::TaskHandle(id) = &handle {
-                ids.push(*id);
-            }
-            handles.push(handle);
-            all_cancel_arcs.push(Arc::clone(&cancel_arc));
-            arcs.push(cancel_arc);
-            activations.push(activate);
-        }
-        staged_ids.insert(band.name.clone(), ids);
-        staged_arcs.insert(band.name.clone(), arcs);
-    }
     *task_ids = staged_ids;
     *cancel_arcs = staged_arcs;
     *active_bands = bands;
@@ -3573,8 +3625,8 @@ fn start_worker_pool(
     // Replacing a listener joins its thread, which may be serving status/scale;
     // never hold pool locks while committing (or dropping) the listener guard.
     control.commit();
-    for activate in activations {
-        let _ = activate.send(());
+    for start in starts {
+        let _ = start.send(());
     }
     Ok((handles, all_cancel_arcs))
 }
@@ -3865,7 +3917,12 @@ pub fn delete_jobs_filtered(opts: DeleteJobsOpts) -> Result<i64> {
         let Some(id) = key.strip_prefix("jobs:data:").filter(|s| !s.is_empty()) else {
             continue;
         };
-        let Some(snapshot) = kv::conditional::read(&handle, &key)? else {
+        let failure = |e: IntentError| {
+            IntentError::runtime_error(format!(
+                "clearing {key} after {deleted} confirmed deletions: {e}"
+            ))
+        };
+        let Some(snapshot) = kv::conditional::read(&handle, &key).map_err(failure)? else {
             continue;
         };
         let Value::Map(data) = snapshot.value() else {
@@ -3873,6 +3930,15 @@ pub fn delete_jobs_filtered(opts: DeleteJobsOpts) -> Result<i64> {
         };
         if !matches!(data.get("status"), Some(Value::String(s)) if s == &opts.status)
             || !matches!(data.get("id"), Some(Value::String(s)) if s == id)
+        {
+            continue;
+        }
+        // Older force-cancel writes retained the prior execution phase but
+        // changed the status to cancelled, even after a recorded effect.
+        if opts.status == "cancelled"
+            && data
+                .get("execution_phase")
+                .is_some_and(|phase| !matches!(phase, Value::String(s) if s == "claimed"))
         {
             continue;
         }
@@ -3891,7 +3957,7 @@ pub fn delete_jobs_filtered(opts: DeleteJobsOpts) -> Result<i64> {
                 continue;
             }
         }
-        if kv::job_leases::delete_history(&handle, id, &snapshot)? {
+        if kv::job_leases::delete_history(&handle, id, &snapshot).map_err(failure)? {
             deleted += 1;
         }
     }
@@ -4160,7 +4226,9 @@ pub(crate) fn scale_workers_impl(
     band_name: &str,
     target_count: usize,
 ) -> crate::error::Result<Value> {
-    scale_workers_with_spawn(band_name, target_count, spawn_worker_task)
+    scale_workers_with_spawn(band_name, target_count, |kv, band, queues, gate| {
+        spawn_worker_task(kv, band, queues, gate, None)
+    })
 }
 
 fn prune_finished_workers(
@@ -4739,7 +4807,7 @@ pub fn init() -> HashMap<String, Value> {
     // work also means outcome_unknown; even force cannot cancel an unknown outcome.
     // @param job_id The job ID returned by enqueue()
     // @param opts Optional map. Pass `map { "force": true }` to fence active work.
-    // @returns Ok(true) if cancelled or fenced, Ok(false) if neither is allowed
+    // @returns Ok(true) if cancelled or fenced, Ok(false) otherwise. Check job_status after force: true does not mean terminal cancellation.
     // @example cancel_job("abc-123") ~ "Cancel a pending job"
     // @example cancel_job("abc-123", map { "force": true }) ~ "Fence an active job for reconciliation"
     // @see_also retry_job, job_status
@@ -4944,7 +5012,8 @@ pub fn init() -> HashMap<String, Value> {
     //   - "queues": array of queue names to process (default: all queues)
     // Control options: "control_socket" and "worker_group" override NTNT_CONTROL_SOCKET
     // and NTNT_WORKER_GROUP. Paths resolve from the source project; see docs/worker-control.md.
-    // Ownership failures raise an error before workers start.
+    // The initial pool must finish source replay within 10 seconds before any
+    // worker can claim a job. Ownership or replay failures raise a startup error.
     // @returns Array of TaskHandles (one per worker)
     // @see_also work_jobs, cancel_task
     // @example work_async() ~ "Start a single background worker"
@@ -4978,6 +5047,8 @@ pub fn init() -> HashMap<String, Value> {
     // cooperative cancellation. Typically called at the end of a worker script.
     // If configure_queue() hasn't been called, auto-initializes with the
     // default SQLite store.
+    // The initial pool must finish source replay within 10 seconds. A replay
+    // failure raises a startup error rather than waiting with no workers.
     // @param opts Optional configuration map:
     //   - "poll_interval": poll interval in milliseconds (default 1000)
     //   - "queues": array of queue names to process (default: all queues)
@@ -5645,7 +5716,8 @@ pub fn init() -> HashMap<String, Value> {
     // @module_description Background job queue with persistent storage
     // @signature delete_jobs(opts: Map) -> Result<Int, String>
     // Clear only completed, cancelled, dead or expired job history. Legacy failed
-    // jobs can still run. Age is measured from creation; records without a valid
+    // jobs can still run. Legacy cancellations carrying evidence of execution
+    // are skipped. Age is measured from creation; records without a valid
     // creation time are skipped when filtering by age. Each removal checks that
     // the record is unchanged and unleased. A storage error can leave earlier
     // deletions committed. Uniqueness windows are independent of history.

@@ -8994,7 +8994,7 @@ import { configure_queue, enqueue, job_status } from "std/jobs"
 | [`cancel_job`](#cancel_job) | Cancel a job by its ID. |
 | [`clear_jobs`](#clear_jobs) | Clear all jobs from the test queue without executing them. |
 | [`configure_queue`](#configure_queue) | Configure job storage and terminal-history TTLs for this process. Default store: "sqlite:./jobs.db". Completed/cancelled records expire 30 days after finishing; dead/failed/expired records expire after 90 days. Optional retention map: enabled (boolean), completed_days and failed_days (integers 1..365000). Omitting retention uses defaults. Use the same configuration in every writer. Settings affect subsequent state writes, not existing TTLs or legacy history without TTL. Live jobs have no TTL. Redis expires keys natively; SQLite physically sweeps expired KV rows in bounded batches while the store is open. No count/byte eviction limits. Durable execution leases default to 300 seconds, renewed every 30 seconds. Advanced lease_seconds accepts integers 10..86400; renewal uses one-third of the duration capped at 30 seconds. Configure before starting workers. Expired unstarted claims recover automatically; authorized executions become outcome_unknown with no TTL or automatic replay. A job's concurrency slot lasts as long as its lease, so a crashed worker's slot frees when that lease expires. Upgrade workers together; old active or claimed jobs without leases are shown as outcome_unknown. Keep queue changes out of top-level setup: worker, job CLI and hot reload replay reject pause_queue, resume_queue, cancel_job, retry_job and delete_jobs. Use a configuration-only file for inspection, not a script with side effects. A Redis/Valkey store uses the std/kv open() URL rules: redis:// and valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against the host CA store (chain and host name), with no plaintext fallback. |
-| [`delete_jobs`](#delete_jobs) | Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history. |
+| [`delete_jobs`](#delete_jobs) | Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Legacy cancellations carrying evidence of execution are skipped. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history. |
 | [`drain_jobs`](#drain_jobs) | Execute all enqueued test jobs synchronously and return the count. |
 | [`enqueue`](#enqueue) | Enqueue a background job for processing, or buffer a job into an open batch. |
 | [`enqueue_at`](#enqueue_at) | Enqueue a job to run at a specific future time. |
@@ -9163,7 +9163,7 @@ Cancel pending, scheduled, retrying, legacy failed or still-owned claimed work. 
 - `job_id` — The job ID returned by enqueue()
 - `opts` — Optional map. Pass `map { "force": true }` to fence active work.
 
-**Returns:** Ok(true) if cancelled or fenced, Ok(false) if neither is allowed
+**Returns:** Ok(true) if cancelled or fenced, Ok(false) otherwise. Check job_status after force: true does not mean terminal cancellation.
 
 **Examples:**
 
@@ -9228,7 +9228,7 @@ configure_queue(map { "store": "rediss://cache.example.com:6380" })  // Use Redi
 delete_jobs(opts: Map) -> Result<Int, String>
 ```
 
-Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history.
+Clear only completed, cancelled, dead or expired job history. Legacy failed jobs can still run. Legacy cancellations carrying evidence of execution are skipped. Age is measured from creation; records without a valid creation time are skipped when filtering by age. Each removal checks that the record is unchanged and unleased. A storage error can leave earlier deletions committed. Uniqueness windows are independent of history.
 
 **Parameters:**
 
@@ -9613,7 +9613,7 @@ work_async(opts?: Map) -> Array<TaskHandle>
 
 Start one or more background worker threads that process jobs from the queue.
 
-Always returns an Array of TaskHandles (even for a single worker) that can be used with cancel_task() to stop the workers. Workers run until cancelled. If configure_queue() hasn't been called, auto-initializes with the default SQLite store.   - "poll_interval": poll interval in milliseconds (default 1000)   - "concurrency": number of parallel worker threads (default 1)   - "queues": array of queue names to process (default: all queues) Control options: "control_socket" and "worker_group" override NTNT_CONTROL_SOCKET and NTNT_WORKER_GROUP. Paths resolve from the source project; see docs/worker-control.md. Ownership failures raise an error before workers start.
+Always returns an Array of TaskHandles (even for a single worker) that can be used with cancel_task() to stop the workers. Workers run until cancelled. If configure_queue() hasn't been called, auto-initializes with the default SQLite store.   - "poll_interval": poll interval in milliseconds (default 1000)   - "concurrency": number of parallel worker threads (default 1)   - "queues": array of queue names to process (default: all queues) Control options: "control_socket" and "worker_group" override NTNT_CONTROL_SOCKET and NTNT_WORKER_GROUP. Paths resolve from the source project; see docs/worker-control.md. The initial pool must finish source replay within 10 seconds before any worker can claim a job. Ownership or replay failures raise a startup error.
 
 **Parameters:**
 
@@ -9641,7 +9641,7 @@ work_jobs(opts?: Map) -> Unit
 
 Run a blocking worker loop that processes jobs from the queue.
 
-Runs on the current thread until interrupted (Ctrl-C) or cancelled via cooperative cancellation. Typically called at the end of a worker script. If configure_queue() hasn't been called, auto-initializes with the default SQLite store.   - "poll_interval": poll interval in milliseconds (default 1000)   - "queues": array of queue names to process (default: all queues)   - "control_socket": Unix endpoint path (env: NTNT_CONTROL_SOCKET)   - "worker_group": stable group name (env: NTNT_WORKER_GROUP; default "default")
+Runs on the current thread until interrupted (Ctrl-C) or cancelled via cooperative cancellation. Typically called at the end of a worker script. If configure_queue() hasn't been called, auto-initializes with the default SQLite store. The initial pool must finish source replay within 10 seconds. A replay failure raises a startup error rather than waiting with no workers.   - "poll_interval": poll interval in milliseconds (default 1000)   - "queues": array of queue names to process (default: all queues)   - "control_socket": Unix endpoint path (env: NTNT_CONTROL_SOCKET)   - "worker_group": stable group name (env: NTNT_WORKER_GROUP; default "default")
 
 **Parameters:**
 

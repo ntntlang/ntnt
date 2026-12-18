@@ -6178,32 +6178,25 @@ impl Interpreter {
                 self.libs_directories.push(canonical_dir.clone());
             }
 
-            if let Ok(files) = Self::collect_tnt_files(&lib_dir) {
-                for path in files {
-                    let canonical_path = Self::canonicalize_path(&path);
-                    let source_key = canonical_path.to_string_lossy().to_string();
-                    let module_name =
-                        Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
+            for path in Self::collect_tnt_files(&lib_dir)? {
+                let canonical_path = Self::canonicalize_path(&path);
+                let source_key = canonical_path.to_string_lossy().to_string();
+                let module_name = Self::lib_module_name_from_root(&canonical_path, &canonical_dir);
 
-                    let exports = if let Some(module) =
-                        self.loaded_modules.get(&source_key).cloned()
-                    {
-                        module
-                    } else if let Ok(module_exports) = self.load_module_exports(&canonical_path) {
-                        let module = CachedModule::new(module_exports);
-                        self.loaded_modules
-                            .insert(source_key.clone(), Rc::clone(&module));
-                        module
-                    } else {
-                        continue;
-                    };
+                let exports = if let Some(module) = self.loaded_modules.get(&source_key).cloned() {
+                    module
+                } else {
+                    let module = CachedModule::new(self.load_module_exports(&canonical_path)?);
+                    self.loaded_modules
+                        .insert(source_key.clone(), Rc::clone(&module));
+                    module
+                };
 
-                    lib_modules.insert(module_name, exports);
-                    // Track file mtime for hot-reload
-                    if let Ok(metadata) = std::fs::metadata(&canonical_path) {
-                        if let Ok(mtime) = metadata.modified() {
-                            self.lib_module_files.insert(source_key, mtime);
-                        }
+                lib_modules.insert(module_name, exports);
+                // Track file mtime for hot-reload
+                if let Ok(metadata) = std::fs::metadata(&canonical_path) {
+                    if let Ok(mtime) = metadata.modified() {
+                        self.lib_module_files.insert(source_key, mtime);
                     }
                 }
             }
@@ -6219,42 +6212,47 @@ impl Interpreter {
             .unwrap_or_else(|| std::path::PathBuf::from("middleware"));
 
         if middleware_dir.exists() && middleware_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&middleware_dir) {
-                let mut middleware_files: Vec<_> = entries
-                    .flatten()
-                    .filter(|e| {
-                        e.path()
-                            .extension()
-                            .map(|ext| ext == "tnt")
-                            .unwrap_or(false)
-                    })
-                    .collect();
+            let entries = fs::read_dir(&middleware_dir)
+                .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+                .map_err(|e| {
+                    IntentError::runtime_error(format!(
+                        "Failed to read middleware directory '{}': {e}",
+                        middleware_dir.display()
+                    ))
+                })?;
+            let mut middleware_files: Vec<_> = entries
+                .into_iter()
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .map(|ext| ext == "tnt")
+                        .unwrap_or(false)
+                })
+                .collect();
 
-                // Sort alphabetically for predictable order (01_logger.tnt, 02_auth.tnt, etc.)
-                middleware_files.sort_by_key(|e| e.path());
+            // Sort alphabetically for predictable order (01_logger.tnt, 02_auth.tnt, etc.)
+            middleware_files.sort_by_key(|e| e.path());
 
-                for entry in middleware_files {
-                    let path = entry.path();
-                    if let Ok(exports) = self.load_module_exports(&path) {
-                        // Look for a handler function (middleware or handler)
-                        if let Some(handler) =
-                            exports.get("middleware").or_else(|| exports.get("handler"))
-                        {
-                            self.server_state.add_middleware(handler.clone());
-                            // Track file mtime for hot-reload
-                            if let Ok(metadata) = std::fs::metadata(&path) {
-                                if let Ok(mtime) = metadata.modified() {
-                                    self.middleware_files
-                                        .insert(path.to_string_lossy().to_string(), mtime);
-                                }
-                            }
-                            let name = path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "unknown".to_string());
-                            println!("  Loaded middleware: {}", name);
+            for entry in middleware_files {
+                let path = entry.path();
+                // A failed setup must not silently publish a partial middleware chain.
+                let exports = self.load_module_exports(&path)?;
+                // Look for a handler function (middleware or handler)
+                if let Some(handler) = exports.get("middleware").or_else(|| exports.get("handler"))
+                {
+                    self.server_state.add_middleware(handler.clone());
+                    // Track file mtime for hot-reload
+                    if let Ok(metadata) = std::fs::metadata(&path) {
+                        if let Ok(mtime) = metadata.modified() {
+                            self.middleware_files
+                                .insert(path.to_string_lossy().to_string(), mtime);
                         }
                     }
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    println!("  Loaded middleware: {}", name);
                 }
             }
         }
@@ -8229,28 +8227,8 @@ impl Interpreter {
                 }
 
                 let callee = self.eval_expression(function)?;
-                // A call skipped for a missing capability is a no-op: gate on
-                // the resolved callee before evaluating arguments, so e.g. a
-                // route's handler expression does not run in a job or test.
-                if let Value::NativeFunction {
-                    name,
-                    requires: Some(cap),
-                    ..
-                }
-                | Value::ContextFunction {
-                    name,
-                    requires: Some(cap),
-                    ..
-                } = &callee
-                {
-                    if !self.has_runtime_capability(*cap) {
-                        let (name, cap) = (name.clone(), *cap);
-                        if let Some(skipped) =
-                            self.check_native_call(&name, 0, usize::MAX, Some(cap), 0)?
-                        {
-                            return Ok(skipped);
-                        }
-                    }
+                if let Some(skipped) = self.precheck_callee(&callee)? {
+                    return Ok(skipped);
                 }
                 let args: Result<Vec<Value>> = arguments
                     .iter()
@@ -8832,25 +8810,19 @@ impl Interpreter {
                 arguments,
             } => {
                 let obj = self.eval_expression(object)?;
-                let args: Result<Vec<Value>> = arguments
-                    .iter()
-                    .map(|arg| self.eval_expression(arg))
-                    .collect();
-                let mut args = args?;
-
-                // Keep track of struct name for invariant checking
-                let struct_name = if let Value::Struct { name, .. } = &obj {
-                    Some(name.clone())
-                } else {
-                    None
-                };
-
                 // Check if this is a module call (struct with function field)
                 if let Value::Struct { name, fields } = &obj {
                     if name.starts_with("module:") || name.starts_with("lib:") {
                         // This is a module - look up method in its fields
                         if let Some(func) = fields.get(method) {
-                            return self.call_function(func.clone(), args);
+                            if let Some(skipped) = self.precheck_callee(func)? {
+                                return Ok(skipped);
+                            }
+                            let args: Result<Vec<_>> = arguments
+                                .iter()
+                                .map(|arg| self.eval_expression(arg))
+                                .collect();
+                            return self.call_function(func.clone(), args?);
                         } else {
                             let module_name = name
                                 .strip_prefix("module:")
@@ -8866,6 +8838,29 @@ impl Interpreter {
                         }
                     }
                 }
+
+                // Extension syntax (including aliases) supplies the receiver as
+                // the first argument. Gate the rest during replay as well.
+                if !self.has_runtime_capability(RuntimeCapability::JobEnqueue) {
+                    let method_fn = self.environment.borrow().get(method);
+                    if let Some(func) = method_fn {
+                        if let Some(skipped) = self.precheck_callee(&func)? {
+                            return Ok(skipped);
+                        }
+                    }
+                }
+                let args: Result<Vec<Value>> = arguments
+                    .iter()
+                    .map(|arg| self.eval_expression(arg))
+                    .collect();
+                let mut args = args?;
+
+                // Keep track of struct name for invariant checking
+                let struct_name = if let Value::Struct { name, .. } = &obj {
+                    Some(name.clone())
+                } else {
+                    None
+                };
 
                 args.insert(0, obj);
 
@@ -10409,6 +10404,26 @@ impl Interpreter {
         Ok(())
     }
 
+    // Gate the resolved native function, not its spelling at the call site.
+    // Even argument evaluation may perform I/O during source replay.
+    fn precheck_callee(&mut self, callee: &Value) -> Result<Option<Value>> {
+        match callee {
+            Value::NativeFunction {
+                name,
+                requires: Some(cap),
+                ..
+            }
+            | Value::ContextFunction {
+                name,
+                requires: Some(cap),
+                ..
+            } if !self.has_runtime_capability(*cap) => {
+                self.check_native_call(name, 0, usize::MAX, Some(*cap), 0)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Capability and arity gate shared by native and context functions.
     /// `Ok(Some(Unit))` means the call is silently skipped for this mode.
     fn check_native_call(
@@ -11267,6 +11282,10 @@ impl Interpreter {
         if self.main_source_reload_incomplete {
             return;
         }
+        // A partial refresh evaluates the same top-level code as full setup.
+        // Restore the serving mode before dispatching the waiting request.
+        let serving_mode = self.execution_mode;
+        self.execution_mode = ExecutionMode::HotReload;
         let libs_changed = self.check_and_reload_lib_modules();
         reloaded |= self.check_and_reload_routes_dir();
         self.check_and_reload_jobs_dir();
@@ -11296,6 +11315,7 @@ impl Interpreter {
                 }
             }
         }
+        self.execution_mode = serving_mode;
         if reloaded {
             routes.replace_from(&self.server_state);
         }

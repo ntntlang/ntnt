@@ -35,7 +35,7 @@ job Operator on default { perform() { unwrap(pause_queue("mail")) } }"#,
         )
         .unwrap();
         JOB_RUNTIME.set_source_file(app.to_str().unwrap().into());
-        let mut worker = create_job_interpreter();
+        let mut worker = create_job_interpreter().unwrap();
         let def = JOB_RUNTIME.get_job("Operator").unwrap().unwrap();
         execute_in_worker(&mut worker, &def, &HashMap::new()).unwrap();
         assert!(matches!(

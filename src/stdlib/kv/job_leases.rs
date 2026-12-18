@@ -1038,22 +1038,22 @@ pub(crate) fn delete_history(handle: &Value, id: &str, expected: &Snapshot) -> R
     match get_backend_type(handle)? {
         KVBackend::SQLite => {
             let shared = get_sqlite_kv(handle)?;
-            let db = shared.lock().map_err(conditional::error)?;
-            db.conn
+            let mut db = shared.lock().map_err(conditional::error)?;
+            let clock = db.clock;
+            let tx = db
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(conditional::error)?;
+            let changed = tx
                 .execute(
                     "DELETE FROM _kv WHERE key=?1 AND value=?2 AND type=?3
                  AND (expires_at IS NULL OR expires_at>?4)
                  AND NOT EXISTS (SELECT 1 FROM _kv WHERE key=?5)",
-                    params![
-                        key,
-                        expected.raw,
-                        expected.kind,
-                        db.clock.now(),
-                        lease_key(id)
-                    ],
+                    params![key, expected.raw, expected.kind, clock.now(), lease_key(id)],
                 )
-                .map(|changed| changed == 1)
-                .map_err(conditional::error)
+                .map_err(conditional::error)?;
+            tx.commit().map_err(conditional::error)?;
+            Ok(changed == 1)
         }
         KVBackend::Redis => conditional::redis_call(handle, |conn| {
             let mut store = Store::redis(conn);
@@ -1347,7 +1347,7 @@ pub(super) fn sql_transition(
         next,
         require_lease,
     )
-    .map_err(conditional::error)
+    .map_err(|e| IntentError::runtime_error(format!("{key}: {}", conditional::error(e))))
 }
 /// Redis side of `conditional::write`: one read round trip, then one commit
 /// script that re-checks every value read and applies all writes or none.
@@ -2297,7 +2297,7 @@ mod tests {
                     if let ExecFault::Compete(submit) =
                         std::mem::replace(&mut fault, ExecFault::Pass)
                     {
-                        submit(); // Both reads saw an empty slot. The other producer wins.
+                        submit(); // Run the competing writer after prefetch, before commit.
                     }
                 }
                 upstream.write_all(&request).unwrap();
@@ -3264,6 +3264,65 @@ mod tests {
             ])),
         )?;
         gated_io(|| admit(handle, id, &ready, &next, Some((key, 315360000))))
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_retry_between_clear_selection_and_commit_wins() {
+        use crate::stdlib::jobs;
+        let _guard = jobs::tests::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (url, handle) = redis_fixture();
+        jobs::JOB_RUNTIME.reset();
+        let Value::NativeFunction { func, .. } = jobs::init()["configure_queue"] else {
+            panic!()
+        };
+        func(&[Value::Map(HashMap::from([(
+            "store".into(),
+            Value::String(url.clone()),
+        )]))])
+        .unwrap();
+        let id = "clear-retry";
+        let key = data_key(id);
+        let dead = Value::Map(HashMap::from([
+            ("id".into(), Value::String(id.into())),
+            ("status".into(), Value::String("dead".into())),
+        ]));
+        kv_set(&handle, &key, &dead, None).unwrap();
+        let old = conditional::read(&handle, &key).unwrap().unwrap();
+        let (proxy, thread) = exec_proxy(
+            &url,
+            ExecFault::Compete(Box::new(|| {
+                assert!(matches!(
+                    jobs::retry_job_by_id("clear-retry").unwrap(),
+                    jobs::RetryResult::Requeued(_)
+                ));
+            })),
+        );
+        let current = gated_io(|| {
+            assert!(!delete_history(&proxy, id, &old).unwrap());
+            // Compete asserts the first script was rejected. Confirm the
+            // winning primary and its readiness together in the next script.
+            transaction(&proxy, |store| {
+                store.fence = true;
+                let Value::Map(live) = store.read(&key)?.unwrap().value() else {
+                    panic!()
+                };
+                assert_eq!(text(&live, "status"), Some("pending"));
+                let ready = text(&live, "pending_key").unwrap();
+                assert!(matches!(store.read(ready)?.unwrap().value(), Value::String(s) if s == id));
+                Ok(ready.to_owned())
+            })
+            .unwrap()
+        });
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        let score: Option<f64> = conditional::redis_call(&handle, |conn| {
+            redis::cmd("ZSCORE").arg(READY).arg(&current).query(conn)
+        })
+        .unwrap();
+        assert_eq!(score, Some(0.0));
+        jobs::JOB_RUNTIME.reset();
     }
 
     #[test]

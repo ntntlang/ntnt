@@ -3412,7 +3412,10 @@ Use a trusted, configuration-only entry point for `ntnt jobs`. Loading the file
 still executes application code. During CLI, worker and hot-reload setup,
 `cancel_job`, `retry_job`, `delete_jobs`, `pause_queue` and `resume_queue` raise a
 bootstrap error, even through an alias. Move these calls into an explicit script,
-request handler or job body. This guard does not sandbox other I/O.
+request handler or job body. This guard does not sandbox other I/O. Normal
+`ntnt run` setup still runs once before a worker pool is requested. `work_async`
+and `work_jobs` require every initial worker to finish source replay within a
+shared 10-second window; no worker can claim work before they all succeed.
 
 ```ntnt
 import { job_status, cancel_job, retry_job, list_jobs, delete_jobs } from "std/jobs"
@@ -3428,7 +3431,8 @@ delete_jobs(map { "status": "dead", "older_than_secs": 604800 })  // 7 days
 ```
 
 `delete_jobs` and `ntnt jobs clear` remove only **completed, cancelled, dead or
-expired** history. Legacy `failed` jobs may still run. The age filter uses creation
+expired** history. Legacy `failed` jobs may still run. Old `cancelled` records
+with an executing or unknown phase are skipped. The age filter uses creation
 time and skips records of unknown age. Each deletion checks the exact record and
 absence of a lease; a concurrent retry wins over stale cleanup. Counts include
 only actual deletions. An error can leave earlier deletions committed.
@@ -3547,8 +3551,10 @@ error.
 ready jobs are eligible (queued legacy `failed` jobs normalize to pending when
 deferred); `active` and `claimed` records without a lease are shown read-only
 as `outcome_unknown` and are never automatically replayed. There is no history
-backfill. Inspection does not start workers or perform recovery. Workers older
-than lease-owned concurrency slots count slots in `jobs:concurrency:<type>`,
+backfill. Never give older queue writers access to unresolved attempts, even
+if their uniqueness windows have expired. Inspection does not start workers or
+perform recovery. Workers older than lease-owned concurrency slots count slots
+in `jobs:concurrency:<type>`,
 which upgraded workers ignore, so a mixed fleet enforces each limit per version.
 
 **Durability:** use file-backed SQLite (not `:memory:`) or Redis/Valkey with
@@ -3743,7 +3749,7 @@ Scheduled → Active → Completed
 - `completed` — finished successfully
 - `retrying` — execution failed, waiting for retry backoff (will auto-retry)
 - `dead` — all retries exhausted (final failure state)
-- `cancelled` — cancelled before the next execution was authorized
+- `cancelled` — cancelled before authorization; older runtimes also used this for forced stops
 - `outcome_unknown` — execution may have had effects; no automatic retry or history expiry
 
 Backoff strategies:

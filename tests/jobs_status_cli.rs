@@ -3,6 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+use bounded_output::BoundedOutput;
+
 /// Stored in a job payload; the status output must never contain it.
 const CANARY: &str = "payload-canary-7f3a";
 
@@ -150,11 +154,21 @@ fn queue_mutations_fail_during_cli_and_worker_bootstrap() {
     for (name, call) in [
         ("pause_queue", r#"pause_queue("mail")"#),
         (
+            "cancel_job",
+            r#"import "std/jobs" as q
+q.cancel_job(unwrap(q.job_status("missing"))["id"])"#,
+        ),
+        (
             "resume_queue",
             r#"let resume = resume_queue
 unwrap(resume("held"))"#,
         ),
         ("cancel_job", r#"unwrap(cancel_job("waiting"))"#),
+        (
+            "cancel_job",
+            r#"let stop = cancel_job
+"waiting".stop(unwrap(Err("argument ran")))"#,
+        ),
         (
             "retry_job",
             r#"let retry = retry_job
@@ -198,6 +212,37 @@ pause(unwrap(Err("argument ran")))"#,
 }
 
 #[test]
+fn embedded_pool_reports_replay_failure_instead_of_starting_dead_workers() {
+    let store = store();
+    let source = std::fs::read_to_string(&store.app).unwrap();
+    for entry in ["work_async", "work_jobs"] {
+        let script = format!(
+            r#"{source}
+import {{ pause_queue, {entry} }} from "std/jobs"
+unwrap(pause_queue("once"))
+{entry}(map {{ "concurrency": 2 }})
+print("started")"#
+        );
+        std::fs::write(&store.app, script).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(store.app.parent().unwrap())
+            .env_remove("NTNT_CONTROL_SOCKET")
+            .env_remove("NTNT_WORKER_GROUP")
+            .arg("run")
+            .arg(&store.app)
+            .bounded_output();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && error.contains("pause_queue is unavailable during queue bootstrap"),
+            "{entry}: {error}"
+        );
+        assert!(!error.contains("panicked"), "{error}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("started"));
+    }
+}
+
+#[test]
 fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     let store = store();
     status(&store.app);
@@ -235,7 +280,9 @@ fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     let db = rusqlite::Connection::open(&store.db).unwrap();
     let before = rows(&store.db);
     db.execute_batch("CREATE TRIGGER skip BEFORE DELETE ON _kv WHEN OLD.key='jobs:lease:run' BEGIN SELECT RAISE(IGNORE); END").unwrap();
-    assert!(!action("cancel", "run", true).status.success());
+    let rejected = action("cancel", "run", true);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("jobs:data:run"));
     assert_eq!(
         rows(&store.db),
         before,
@@ -337,6 +384,26 @@ fn clear_accepts_only_terminal_history_and_counts_actual_removals() {
             assert_eq!(rows(&store.db), before);
         }
     }
+    for phase in ["executing", "outcome_unknown"] {
+        job(
+            &store.db,
+            &format!("legacy-{phase}"),
+            serde_json::json!({"status":"cancelled", "execution_phase":phase}),
+        );
+    }
+    job(
+        &store.db,
+        "known",
+        serde_json::json!({"status":"cancelled", "execution_phase":"claimed"}),
+    );
+    let mut retained = rows(&store.db);
+    retained.retain(|row| row.0 != "jobs:data:known");
+    assert!(clear("cancelled", &["--yes"]).status.success());
+    assert_eq!(
+        rows(&store.db),
+        retained,
+        "legacy force-cancel evidence was lost"
+    );
     let ready = "jobs:pending:50:00000000000000000001:pending";
     put(&store.db, ready, "pending", "string");
     // Never follow a legacy pointer into another job's readiness.
@@ -380,6 +447,13 @@ fn clear_accepts_only_terminal_history_and_counts_actual_removals() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("Cleared 1 completed"));
     expected.retain(|row| row.0 != "jobs:data:done");
+    assert_eq!(rows(&store.db), expected);
+    rusqlite::Connection::open(&store.db).unwrap().execute_batch(
+        "DROP TRIGGER skip; CREATE TRIGGER abort BEFORE DELETE ON _kv WHEN OLD.key='jobs:data:skipped' BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+    ).unwrap();
+    let error = clear("completed", &["--yes", "--older-than=7d"]);
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("jobs:data:skipped"));
     assert_eq!(rows(&store.db), expected);
 }
 

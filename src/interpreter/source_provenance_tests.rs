@@ -449,6 +449,82 @@ fn main_reload_keeps_working_but_cannot_erase_old_source_provenance() {
 }
 
 #[test]
+fn automatic_module_setup_propagates_worker_replay_errors() {
+    for subdir in ["middleware", "lib"] {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("routes");
+        std::fs::create_dir(&pages).unwrap();
+        std::fs::write(pages.join("index.tnt"), "fn get(req) { 1 }").unwrap();
+        let modules = dir.path().join(subdir);
+        std::fs::create_dir(&modules).unwrap();
+        std::fs::write(
+            modules.join("example.tnt"),
+            r#"import { pause_queue } from "std/jobs"
+unwrap(pause_queue("setup"))
+fn middleware(req) { req }"#,
+        )
+        .unwrap();
+        let mut i = Interpreter::new();
+        i.set_execution_mode(ExecutionMode::Worker);
+        let err = i
+            .load_file_based_routes(pages.to_str().unwrap())
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("pause_queue is unavailable during queue bootstrap"),
+            "{subdir}: {err}"
+        );
+        assert_eq!(i.server_state.route_count(), 0);
+    }
+}
+
+#[test]
+fn partial_reload_rejects_queue_mutations_but_restores_handler_access() {
+    let _jobs = crate::stdlib::jobs::tests::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let runtime = &crate::stdlib::jobs::JOB_RUNTIME;
+    runtime.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.tnt");
+    let module = dir.path().join("lib/helper.tnt");
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    std::fs::write(&module, "fn observed() { 1 }").unwrap();
+    std::fs::write(
+        &main,
+        r#"import { configure_queue, pause_queue } from "std/jobs"
+unwrap(configure_queue(map { "store":"sqlite::memory:" }))
+libs("lib")
+get("/pause", fn(req) { unwrap(pause_queue("handler")) })"#,
+    )
+    .unwrap();
+    let mut i = Interpreter::new();
+    i.set_main_source_file(main.to_str().unwrap());
+    execute(&mut i, &main);
+    i.server_state.hot_reload = true;
+    i.set_test_mode(0, 0, Default::default());
+    edit(
+        &module,
+        r#"import { pause_queue } from "std/jobs"
+unwrap(pause_queue("setup"))
+fn observed() { 2 }"#,
+    );
+    let routes = crate::stdlib::http_server_async::AsyncServerState::new();
+    i.refresh_http_routes("GET", "/pause", &routes);
+    let handle = runtime.get_or_init_kv().unwrap();
+    let paused = |name| crate::stdlib::kv::kv_get(&handle, name).unwrap();
+    assert!(matches!(paused("jobs:paused:setup"), Value::Unit));
+    assert!(matches!(
+        i.call_function_by_name("observed", vec![]).unwrap(),
+        Value::Int(1)
+    ));
+    let handler = i.server_state.find_route("GET", "/pause").unwrap().0;
+    i.call_function(handler, vec![Value::Unit]).unwrap();
+    assert!(matches!(paused("jobs:paused:handler"), Value::String(_)));
+    runtime.reset();
+}
+
+#[test]
 fn partial_library_reload_records_changed_input_without_resetting_the_ledger() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("lib")).unwrap();
