@@ -3675,7 +3675,7 @@ job ImportUser on imports {
 **Batch status:**
 
 ```ntnt
-let s = batch_status(b)  // Includes status, pending, succeeded, dead, cancelled, expired, total
+let s = unwrap(batch_status(b))  // Includes status, pending, succeeded, dead, cancelled, expired, total
 ```
 
 **Batch expiry:** Sealed batches expire after 30 days. Completed batches expire after 24 hours.

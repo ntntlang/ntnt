@@ -26,7 +26,9 @@ Use a configuration-only entry point with `ntnt jobs`. Worker setup, job CLI set
 
 Workers no longer claim and return jobs just because they belong to an excluded or paused queue. Priority applies among eligible jobs in the worker's band. Pausing prevents new execution authorizations, not the completion of already authorized work. Due jobs can still expire while paused. Use `queue.paused` and `queue.resumed` for changes in queue state; workers no longer emit `job.queue_paused` on repeated polls.
 
-A worker that expires a tracked member now reports that outcome to the existing batch coordinator. `batch_status` and batch detail report `expired` separately from `cancelled` or `dead`; expiry counts toward completion, not success. This does not repair earlier batch totals or make the member write and batch update crash-atomic.
+A worker that expires a tracked member now reports that outcome to the existing batch coordinator. `batch_status` and batch detail report `expired` separately from `cancelled` or `dead`; expiry counts toward completion, not success. When counter keys expire before the batch metadata, the next update seeds missing counters from the last saved values. It does not overwrite live counters or reconstruct unsaved updates.
+
+**Batch limitation:** membership, outcome counts, closure and notification are still separate writes. A concurrent add or a second finisher can race completion, leaving incorrect totals or an incomplete notification. A stop after closure can lose the internal completion record. Do not rely on a completion event as proof that every member settled.
 
 Upgrade all queue writers together, including CLI tools. Back up the store first and allow extra time and space for a secondary index of waiting jobs. SQLite populates it on the first queue-specific selection, committing up to 128 entries at a time so other workers can renew their leases. Redis and Valkey populate it during ready-index initialization; allow the existing job ACLs on `jobs:dispatch:v1` as well as reads of `jobs:paused:*`. Normal operation maintains the index alongside the original pending keys. No application migration is needed.
 

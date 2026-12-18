@@ -744,6 +744,31 @@ const BATCH_COUNTERS: &[&str] = &[
     "total",
 ];
 
+// Metadata can outlive the individual counter TTLs. Use the last saved
+// value only on absence: concurrent writers may have newer live counts.
+fn seed_batch_counters(
+    handle: &Value,
+    prefix: &str,
+    saved: &HashMap<String, Value>,
+    counters: &[&str],
+) -> Result<()> {
+    for &name in counters {
+        let key = format!("{prefix}:{name}");
+        let seed = match saved.get(name) {
+            Some(Value::Int(n)) if *n >= 0 => *n,
+            None if !matches!(name, "pending" | "total") => 0,
+            _ => {
+                return Err(IntentError::runtime_error(format!(
+                    "Invalid saved batch count: {key}"
+                )))
+            }
+        };
+        kv::kv_set_nx(handle, &key, &Value::Int(seed), Some(30 * 24 * 3600))
+            .map_err(|e| IntentError::runtime_error(format!("Cannot seed {key}: {e}")))?;
+    }
+    Ok(())
+}
+
 fn merge_batch_counters(handle: &Value, batch_id: &str, meta: &mut HashMap<String, Value>) {
     for &counter in BATCH_COUNTERS {
         let key = format!("jobs:batch:{batch_id}:counter:{counter}");
@@ -891,15 +916,14 @@ fn try_fire_batch_callback(
     false
 }
 
-/// Dynamically add a job to a sealed batch. Writes directly to KV and
-/// atomically increments pending + total counters.
+/// Dynamically add a job to a sealed batch. The counter increments and
+/// member publication are separate writes.
 ///
 /// Returns `Ok(job_id)` on success, or an error if the batch doesn't exist,
 /// is complete, or is closed.
 fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Result<String> {
     reject_secret_job_payload(&payload)?;
 
-    // Step 1: Validate job type is registered (before any KV access).
     let job_def = JOB_RUNTIME.get_job(job_name)?.ok_or_else(|| {
         IntentError::runtime_error(format!(
             "Unknown job type '{}' — define it with a job block before enqueueing",
@@ -910,8 +934,7 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
     let meta_key = format!("jobs:batch:{}", batch_id);
 
-    // Step 2: Read metadata and validate status.
-    let meta_total = match kv::kv_get(&kv_handle, &meta_key)? {
+    let saved = match kv::kv_get(&kv_handle, &meta_key)? {
         Value::Map(m) => {
             let status = match m.get("status") {
                 Some(Value::String(s)) => s.clone(),
@@ -934,11 +957,7 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
                     batch_id, status
                 )));
             }
-            // Extract metadata total for legacy counter seeding below.
-            match m.get("total") {
-                Some(Value::Int(n)) => *n,
-                _ => 0,
-            }
+            m
         }
         _ => {
             return Err(IntentError::runtime_error(format!(
@@ -948,7 +967,7 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
         }
     };
 
-    // Step 3: Pre-check dedup BEFORE any counter mutation.
+    // Check deduplication before any counter mutation.
     // If this job type has a `unique` option and the dedup key already exists,
     // return the existing job ID immediately — no counters touched, no rollback
     // needed, no risk of absorbing a concurrent completion decrement.
@@ -991,23 +1010,9 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
 
     let counter_prefix = format!("jobs:batch:{}:counter", batch_id);
 
-    // Step 4: Seed counter:total for legacy Phase 2 batches.
-    // Phase 2 batches don't have counter:total — kv_incr on a missing key
-    // initializes to 1, not metadata.total+1. Seed with kv_set_nx so the
-    // first increment produces the correct value. No-op if already set.
-    let _ = kv::kv_set_nx(
-        &kv_handle,
-        &format!("{}:total", counter_prefix),
-        &Value::Int(meta_total),
-        Some(30 * 24 * 3600),
-    );
-
-    // Step 5: Increment counters BEFORE checking closed flag.
-    // This ordering prevents the TOCTOU race: if we checked closed first, then
-    // incremented, the last job could complete between those two steps — setting
-    // closed=true and firing callbacks while our increment hadn't happened yet.
-    // By incrementing first, a concurrent completion sees pending=N+1 (not N-1→0)
-    // and defers callback firing to our job's eventual completion.
+    // Restore both counters before incrementing: incr on a missing key
+    // starts at zero. The closed check and publication remain separate.
+    seed_batch_counters(&kv_handle, &counter_prefix, &saved, &["pending", "total"])?;
     kv::kv_incr(&kv_handle, &format!("{}:pending", counter_prefix), 1).map_err(|e| {
         IntentError::runtime_error(format!(
             "batch '{}' pending counter increment failed: {}",
@@ -1023,7 +1028,7 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
         ))
     })?;
 
-    // Step 6: Check closed flag AFTER incrementing counters.
+    // A closed flag rejects the add, but this read cannot fence a later close.
     // If closed, roll back and return error. The batch completed between our
     // metadata read and counter increment — our increment is stale.
     let closed_key = format!("jobs:batch:{}:closed", batch_id);
@@ -1045,7 +1050,6 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
         }
     }
 
-    // Step 7: Write job to KV.
     let result = enqueue_internal_with_def(
         &job_def,
         job_name,
@@ -1114,7 +1118,28 @@ fn update_batch_on_terminal(
         )));
     }
 
-    // 30-day TTL for done-set and fired-flag keys (matches batch retention).
+    let meta_key = format!("jobs:batch:{batch_id}");
+    let saved = match kv::kv_get(kv_handle, &meta_key)? {
+        Value::Map(meta) => meta,
+        Value::Unit => return Ok(()), // Retention ended; don't resurrect the batch.
+        _ => {
+            return Err(IntentError::runtime_error(format!(
+                "Invalid batch metadata: {meta_key}"
+            )))
+        }
+    };
+    // Seed before recording this job as counted: a failed read or seed
+    // must not consume its only chance to contribute.
+    let counter_prefix = format!("{meta_key}:counter");
+    seed_batch_counters(kv_handle, &counter_prefix, &saved, BATCH_COUNTERS)?;
+    let total_jobs = match kv::kv_get(kv_handle, &format!("{counter_prefix}:total"))? {
+        Value::Int(n) => n,
+        _ => {
+            return Err(IntentError::runtime_error(format!(
+                "Invalid batch total: {counter_prefix}:total"
+            )))
+        }
+    };
     let batch_ttl = Some(30 * 24 * 3600);
 
     // Claim the done-set slot atomically.  If the slot already exists, another
@@ -1130,58 +1155,6 @@ fn update_batch_on_terminal(
     if !claimed {
         return Ok(());
     }
-
-    // --- Atomic counter updates via kv_incr ---
-    // Each counter lives in its own KV key so concurrent workers can't race
-    // on a shared metadata map. kv_incr is atomic per-call. Errors propagate
-    // rather than silently becoming 0 (which would falsely trigger on_complete).
-    let counter_prefix = format!("jobs:batch:{}:counter", batch_id);
-
-    // Read total from atomic counter key (not metadata) — dynamic adds
-    // increment counter:total, making the metadata total stale.
-    let meta_key = format!("jobs:batch:{}", batch_id);
-    let total_jobs = match kv::kv_get(kv_handle, &format!("{}:total", counter_prefix)) {
-        Ok(Value::Int(n)) => n,
-        _ => {
-            // Counter key missing — fall back to metadata total for
-            // backwards compatibility with batches sealed before Phase 3.
-            match kv::kv_get(kv_handle, &meta_key) {
-                Ok(Value::Map(ref m)) => match m.get("total") {
-                    Some(Value::Int(n)) => *n,
-                    _ => 0,
-                },
-                _ => {
-                    let _ = kv::kv_del(kv_handle, &done_key);
-                    eprintln!(
-                        "[ntnt] warning: batch metadata not found for batch '{}' (job '{}'), released done-set",
-                        batch_id, job_id
-                    );
-                    return Ok(());
-                }
-            }
-        }
-    };
-
-    // Ensure counter keys exist (handles race where worker runs before seal()
-    // finishes initializing counters). kv_set_nx is a no-op if already set.
-    // Note: counter:total must be initialized to total_jobs (from metadata),
-    // not 0 — legacy Phase 1-2 batches don't have counter:total, and
-    // initializing to 0 would break on_success (succeeded can never == 0 for
-    // a non-empty batch) and make batch_status() report total: 0.
-    for suffix in &["pending", "succeeded", "dead", "cancelled", "expired"] {
-        let _ = kv::kv_set_nx(
-            kv_handle,
-            &format!("{}:{}", counter_prefix, suffix),
-            &Value::Int(0),
-            batch_ttl,
-        );
-    }
-    let _ = kv::kv_set_nx(
-        kv_handle,
-        &format!("{}:total", counter_prefix),
-        &Value::Int(total_jobs),
-        batch_ttl,
-    );
 
     let pending_raw =
         kv::kv_incr(kv_handle, &format!("{}:pending", counter_prefix), -1).map_err(|e| {
@@ -1344,10 +1317,8 @@ fn update_batch_on_terminal(
             meta.insert("fired_success".to_string(), Value::Bool(true));
         }
 
-        // Non-closing workers must preserve the existing TTL — writing with None
-        // strips any TTL set by the closing worker (race: Worker A slow to write
-        // metadata after Worker B already set 24h TTL). Use batch_ttl (30d) for
-        // non-closing writes so they never remove a shorter TTL.
+        // Non-closing writes renew metadata but not the counter TTLs.
+        // A later update may therefore need to seed expired counters.
         let meta_write_ttl = if did_close {
             Some(24 * 3600i64)
         } else {
@@ -10391,6 +10362,90 @@ job Limited on default (retry: 0, concurrency: 1) {{
         kv::kv_set(kv, &format!("{}:succeeded", cp), &Value::Int(0), None).unwrap();
         kv::kv_set(kv, &format!("{}:dead", cp), &Value::Int(0), None).unwrap();
         kv::kv_set(kv, &format!("{}:cancelled", cp), &Value::Int(0), None).unwrap();
+    }
+
+    #[test]
+    fn batch_recovers_expired_counters_without_overwriting_live_counts() {
+        with_temp_kv("batch-recovery", |kv| {
+            let id = "survivor";
+            let key = "jobs:batch:survivor";
+            let counter = |name: &str| format!("{key}:counter:{name}");
+            kv::set_sqlite_test_time(kv, 100);
+            // A non-closing update refreshes metadata, not the counter TTLs.
+            let mut meta = build_batch_meta(id, id, "0", "sealed", 6, 3);
+            for name in ["expired", "cancelled", "dead"] {
+                meta.insert(name.into(), Value::Int(1));
+            }
+            for &name in BATCH_COUNTERS {
+                kv::kv_set(kv, &counter(name), &meta[name], Some(10)).unwrap();
+            }
+            kv::kv_set(kv, key, &Value::Map(meta), Some(10)).unwrap();
+            kv::set_sqlite_test_time(kv, 101);
+            let settle = |job: &str, outcome: &str| {
+                update_batch_on_terminal(kv, &batch_job_data(job, id), job, outcome).unwrap();
+            };
+            settle("first", "succeeded");
+            kv::set_sqlite_test_time(kv, 110);
+            assert!(matches!(
+                kv::kv_get(kv, &counter("pending")).unwrap(),
+                Value::Unit
+            ));
+            // A newer add can have advanced the live total and pending count.
+            kv::kv_set(kv, &counter("total"), &Value::Int(7), Some(100)).unwrap();
+            kv::kv_set(kv, &counter("pending"), &Value::Int(3), Some(100)).unwrap();
+            settle("second", "expired");
+            settle("second", "expired");
+            let Value::Map(saved) = kv::kv_get(kv, key).unwrap() else {
+                panic!()
+            };
+            for (name, expected) in [
+                ("expired", 2),
+                ("succeeded", 1),
+                ("dead", 1),
+                ("cancelled", 1),
+                ("pending", 2),
+                ("total", 7),
+            ] {
+                let live = kv::kv_get(kv, &counter(name)).unwrap();
+                assert!(
+                    matches!(live, Value::Int(v) if v == expected),
+                    "{name}: {live:?}"
+                );
+                assert!(
+                    matches!(saved[name], Value::Int(v) if v == expected),
+                    "saved {name}"
+                );
+            }
+            assert_eq!(kv::kv_ttl(kv, &counter("total")).unwrap(), Some(100));
+            assert_eq!(
+                kv::kv_ttl(kv, &counter("expired")).unwrap(),
+                Some(30 * 86400)
+            );
+        });
+    }
+
+    #[test]
+    fn batch_recovers_pending_before_add_or_terminal_decrement() {
+        with_temp_kv("batch-pending", |kv| {
+            JOB_RUNTIME
+                .register_job(test_job_def("ProcessRow", "imports"))
+                .unwrap();
+            let id = "recover-pending";
+            let meta = build_batch_meta(id, id, "0", "sealed", 2, 2);
+            kv::kv_set(kv, "jobs:batch:recover-pending", &Value::Map(meta), None).unwrap();
+            enqueue_to_sealed_batch(id, "ProcessRow", Value::Map(HashMap::new())).unwrap();
+            let status = get_batch_detail(id).unwrap();
+            assert!(matches!(status["pending"], Value::Int(3)));
+            assert!(matches!(status["total"], Value::Int(3)));
+            update_batch_on_terminal(kv, &batch_job_data("first", id), "first", "succeeded")
+                .unwrap();
+            kv::kv_del(kv, "jobs:batch:recover-pending:counter:pending").unwrap();
+            update_batch_on_terminal(kv, &batch_job_data("second", id), "second", "cancelled")
+                .unwrap();
+            let status = get_batch_detail(id).unwrap();
+            assert!(matches!(status["pending"], Value::Int(1)));
+            assert!(matches!(status["closed"], Value::Bool(false)));
+        });
     }
 
     #[test]
