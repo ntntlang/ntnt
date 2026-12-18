@@ -3638,10 +3638,7 @@ before resubmitting. Testing mode captures each item without deduplication.
 
 ### Job Batches
 
-Tracked batches buffer jobs in memory until `seal`. Their counters and member
-publication are separate operations. The `on_complete`, `on_success` and
-`on_death` options do **not** invoke application code, even when internal
-callback jobs appear as completed.
+`batch` buffers up to 256 JSON inputs in memory. `seal` publishes the batch and its distinct members together. Both the buffered JSON and the encoded seal must fit in 1 MiB. Split large imports before buffering. `on_complete`, `on_success` and `on_death` do **not** invoke application code, even when internal callback jobs appear as completed.
 
 ```ntnt
 import { batch, enqueue, seal, batch_status, batch_id, enqueue_into } from "std/jobs"
@@ -3670,15 +3667,15 @@ job ImportUser on imports {
 }
 ```
 
-`enqueue_into()` is not an atomic commit of the member and batch counters. Inspect both if an add fails.
+For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together; their split counters do not have this guarantee.
 
 **Batch status:**
 
 ```ntnt
-let s = batch_status(b)  // Returns map with status, pending, succeeded, dead, cancelled, total
+let s = unwrap(batch_status(b))  // Includes status, pending, succeeded, dead, cancelled, expired, total
 ```
 
-**Batch expiry:** Sealed batches expire after 30 days. Completed batches expire after 24 hours.
+**Batch retention:** New summaries stay until every admitted member settles, including any unknown outcome that needs reconciliation. Completed summaries expire after 24 hours. An expired job counts toward completion, not success. A manual retry of a dead member runs outside its old batch.
 
 ### Queue Pause and Resume
 

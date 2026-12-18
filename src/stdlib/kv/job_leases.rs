@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 mod admission;
+pub(crate) mod batch;
 pub(crate) use admission::admit;
 
 mod slots;
@@ -1286,7 +1287,16 @@ fn transition(
     let status = old.as_ref().and_then(|m| text(m, "status"));
     let Some(mut lease) = store.lease(id)? else {
         // Inspection projects both as unknown when the lease is missing.
-        return Ok(!require_lease && !matches!(status, Some("claimed" | "active")));
+        if require_lease || matches!(status, Some("claimed" | "active")) {
+            return Ok(false);
+        }
+        if let Some(old) = old.as_ref().filter(|m| batch::current(m)) {
+            let Value::Map(data) = next.value() else {
+                return Ok(false);
+            };
+            batch::settle(store, old, &data)?;
+        }
+        return Ok(true);
     };
     let Some(old) = &old else { return Ok(false) };
     let expected_token = text(old, "claim_token");
@@ -1327,7 +1337,10 @@ fn transition(
                 return Ok(false);
             }
         }
-        _ => store.remove_lease(id, &lease)?,
+        _ => {
+            batch::settle(store, old, &data)?;
+            store.remove_lease(id, &lease)?;
+        }
     }
     Ok(true)
 }
@@ -1427,6 +1440,8 @@ mod tests {
     use crate::system_fixture::HANG_GUARD;
     use conditional::timing::{controlled, gated_io};
     use std::sync::Barrier;
+
+    mod batch_commits;
 
     tokio::task_local! {
         // Only the transaction's sampled time. Redis enforces PXAT and checks

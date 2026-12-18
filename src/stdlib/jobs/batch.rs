@@ -1,0 +1,220 @@
+//! Turn the open buffer into immutable admission candidates before doing I/O.
+use super::*;
+use kv::job_leases::batch::{self as store, Member};
+
+pub(super) fn view(meta: &mut HashMap<String, Value>) -> bool {
+    if !store::current(meta) {
+        return false;
+    }
+    meta.retain(|k, _| !k.starts_with('_'));
+    true
+}
+
+fn prepare(
+    h: &Value,
+    batch: &str,
+    def: &JobDefinition,
+    payload: Value,
+    when: &str,
+) -> Result<Member> {
+    let (priority, key, ttl) = job_options(def, &def.name, &payload, Some(batch))?;
+    if ttl.is_some_and(|n| n > i64::MAX / 2000) {
+        return Err(IntentError::runtime_error("invalid job uniqueness TTL"));
+    }
+    if !matches!(payload, Value::Map(_)) || !valid_unique_payload(&payload) {
+        return Err(IntentError::type_error(
+            "tracked batch payload must be a JSON map",
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let (mut data, pending) = ready_record(
+        def,
+        &def.name,
+        &id,
+        payload,
+        priority,
+        when,
+        None,
+        Some(batch),
+        key.as_deref(),
+    );
+    data.insert(store::VERSION.into(), Value::Bool(true));
+    let write = history::Prepared::new(h, &format!("jobs:data:{id}"), None, data)?;
+    Ok(Member {
+        id,
+        pending,
+        primary: write.next,
+        unique: key.zip(ttl),
+    })
+}
+
+fn announced(member: &Member) {
+    if let Value::Map(data) = member.primary.value() {
+        emit_job_event(
+            "job.enqueued",
+            &[
+                ("job_id", Value::String(member.id.clone())),
+                ("type", data["type"].clone()),
+                ("queue", data["queue"].clone()),
+            ],
+        );
+    }
+}
+
+pub(super) fn add(h: &Value, id: &str, def: &JobDefinition, payload: Value) -> Result<String> {
+    if JOB_RUNTIME
+        .test_queue
+        .lock()
+        .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?
+        .is_some()
+    {
+        return Err(IntentError::runtime_error(
+            "cannot add to a durable batch in job capture mode",
+        ));
+    }
+    let member = prepare(h, id, def, payload, &timestamp_key())?;
+    if member.bytes() > store::MAX_BYTES {
+        return Err(too_large());
+    }
+    if let Some(existing) = store::add(h, id, &member)? {
+        return Ok(existing);
+    }
+    announced(&member);
+    Ok(member.id)
+}
+
+pub(super) fn too_large() -> IntentError {
+    IntentError::runtime_error(format!(
+        "tracked batch exceeds {} buffered items or {} encoded bytes; split before sealing",
+        store::MAX_MEMBERS,
+        store::MAX_BYTES
+    ))
+}
+
+pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
+    let h = JOB_RUNTIME.get_or_init_kv()?;
+    let id = state.id.as_str();
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut members = Vec::new();
+    let mut seen = HashSet::new();
+    let mut bytes = 0usize;
+    for (i, item) in state.buffered.iter().enumerate() {
+        let def = JOB_RUNTIME.get_job(&item.job_type)?.ok_or_else(|| {
+            IntentError::runtime_error(format!("Unknown job type '{}'", item.job_type))
+        })?;
+        let payload = serde_json::from_str(&item.payload_json)
+            .map(|v| kv::json_to_value_public(&v))
+            .map_err(|_| IntentError::runtime_error(format!("Invalid buffered job {i}")))?;
+        let member = prepare(&h, id, &def, payload, &format!("{:020}", start + i as u128))?;
+        if let Some((key, _)) = &member.unique {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+        }
+        bytes = bytes.saturating_add(member.bytes());
+        if bytes > store::MAX_BYTES {
+            return Err(too_large());
+        }
+        members.push(member);
+    }
+    let total = members.len() as i64;
+    let empty = members.is_empty();
+    let mut summary = build_batch_meta(
+        id,
+        &state.name,
+        &state.created_at,
+        if empty { "complete" } else { "sealed" },
+        total,
+        total,
+    );
+    summary.insert(store::VERSION.into(), Value::Bool(true));
+    summary.insert("expired".into(), Value::Int(0));
+    summary.insert("closed".into(), Value::Bool(empty));
+    let sealed = Value::String(timestamp_key());
+    summary.insert("sealed_at".into(), sealed.clone());
+    if empty {
+        summary.insert("completed_at".into(), sealed);
+        summary.insert("fired_complete".into(), Value::Bool(true));
+        summary.insert("fired_success".into(), Value::Bool(true));
+    }
+    let summary = kv::conditional::Snapshot::prepare(&h, &Value::Map(summary))?;
+    if bytes.saturating_add(summary.encoded_len()) > store::MAX_BYTES {
+        return Err(too_large());
+    }
+    // Capture mode must not admit work to a real queue.
+    if let Some(q) = JOB_RUNTIME
+        .test_queue
+        .lock()
+        .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?
+        .as_mut()
+    {
+        for item in members {
+            let Value::Map(mut data) = item.primary.value() else {
+                unreachable!()
+            };
+            let Some(Value::String(job_type)) = data.remove("type") else {
+                unreachable!()
+            };
+            let Some(Value::String(queue)) = data.remove("queue") else {
+                unreachable!()
+            };
+            q.push(EnqueuedJob {
+                id: item.id,
+                job_type,
+                queue,
+                payload_json: kv::value_to_json_public(&data["payload"]).to_string(),
+            });
+        }
+        return Ok(());
+    }
+    store::seal(&h, id, &summary, &members, uncertain)?;
+    for item in &members {
+        announced(item);
+    }
+    let batch = Value::String(id.to_string());
+    emit_job_event(
+        "batch.sealed",
+        &[("batch_id", batch.clone()), ("total", Value::Int(total))],
+    );
+    if empty {
+        emit_job_event("batch.complete", &[("batch_id", batch.clone())]);
+        emit_job_event("batch.succeeded", &[("batch_id", batch)]);
+    }
+    Ok(())
+}
+
+// Events are best-effort observations. Only the transaction writes the
+// durable callback records, including when a commit acknowledgement is lost.
+pub(super) fn report(h: &Value, id: &str, job: &str) -> Result<()> {
+    let Value::Map(m) = kv::kv_get(h, &format!("jobs:batch:{id}"))? else {
+        return Ok(());
+    };
+    let owns = |key: &str| matches!(m.get(key),Some(Value::String(s)) if s==job);
+    let last = owns("_last_member");
+    for (due, event, kind) in [
+        (owns("_death_member"), "batch.death", "on_death"),
+        (last, "batch.complete", "on_complete"),
+        (
+            last && matches!(m.get("fired_success"), Some(Value::Bool(true))),
+            "batch.succeeded",
+            "on_success",
+        ),
+    ] {
+        if due {
+            let batch = Value::String(id.to_owned());
+            emit_job_event(event, &[("batch_id", batch.clone())]);
+            emit_job_event(
+                "batch.callback.fired",
+                &[
+                    ("batch_id", batch),
+                    ("callback_type", Value::String(kind.into())),
+                    ("job_id", Value::String(format!("cb-{id}-{kind}"))),
+                ],
+            );
+        }
+    }
+    Ok(())
+}

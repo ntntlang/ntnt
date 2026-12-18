@@ -10,6 +10,9 @@ pub(crate) struct Snapshot {
     pub(super) redis: bool,
 }
 impl Snapshot {
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.raw.len()
+    }
     pub fn value(&self) -> Value {
         if self.redis {
             deserialize_value_envelope(&self.raw, self.kind.as_deref())

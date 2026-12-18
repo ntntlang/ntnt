@@ -48,6 +48,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+mod batch;
 #[cfg(test)]
 mod claim_tests;
 mod history;
@@ -641,8 +642,6 @@ struct BufferedJob {
     job_type: String,
     /// Payload serialized as JSON — avoids Value's Rc/Send issues (mirrors EnqueuedJob).
     payload_json: String,
-    /// Set to true once written to KV during seal. Prevents duplicates on retry.
-    flushed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,7 +657,7 @@ struct BatchState {
     id: String,
     name: String,
     /// Names of callbacks that were provided ("on_success", "on_complete", "on_death").
-    /// Actual closures not stored — Phase 2 wires execution via serialized references.
+    /// Registration is accepted for compatibility. No closures are persisted.
     #[allow(dead_code)]
     callback_names: Vec<String>,
     buffered: Vec<BufferedJob>,
@@ -873,8 +872,8 @@ fn try_fire_batch_callback(
     false
 }
 
-/// Dynamically add a job to a sealed batch. Writes directly to KV and
-/// atomically increments pending + total counters.
+/// New batches commit membership with the job. Never mix this protocol
+/// with the split counters of a batch that predates this writer.
 ///
 /// Returns `Ok(job_id)` on success, or an error if the batch doesn't exist,
 /// is complete, or is closed.
@@ -892,8 +891,11 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
     let meta_key = format!("jobs:batch:{}", batch_id);
 
-    // Step 2: Read metadata and validate status.
+    // Existing unversioned batches keep their legacy protocol until drained.
     let meta_total = match kv::kv_get(&kv_handle, &meta_key)? {
+        Value::Map(m) if kv::job_leases::batch::current(&m) => {
+            return batch::add(&kv_handle, batch_id, &job_def, payload)
+        }
         Value::Map(m) => {
             let status = match m.get("status") {
                 Some(Value::String(s)) => s.clone(),
@@ -985,11 +987,7 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
     );
 
     // Step 5: Increment counters BEFORE checking closed flag.
-    // This ordering prevents the TOCTOU race: if we checked closed first, then
-    // incremented, the last job could complete between those two steps — setting
-    // closed=true and firing callbacks while our increment hadn't happened yet.
-    // By incrementing first, a concurrent completion sees pending=N+1 (not N-1→0)
-    // and defers callback firing to our job's eventual completion.
+    // This legacy compensation cannot fence concurrent closure.
     kv::kv_incr(&kv_handle, &format!("{}:pending", counter_prefix), 1).map_err(|e| {
         IntentError::runtime_error(format!(
             "batch '{}' pending counter increment failed: {}",
@@ -1083,6 +1081,9 @@ fn update_batch_on_terminal(
         _ => return Ok(()),
     };
 
+    if kv::job_leases::batch::current(job_data) {
+        return batch::report(kv_handle, &batch_id, job_id);
+    }
     // Reject unknown terminal types early — a bug in the caller shouldn't
     // silently corrupt batch counters by decrementing pending without
     // incrementing any terminal counter.
@@ -1667,16 +1668,13 @@ fn enqueue_internal(
     )
 }
 
-fn enqueue_internal_with_def(
+fn job_options(
     job_def: &JobDefinition,
     job_name: &str,
-    payload: Value,
-    pending_ts: &str,
-    scheduled_at: Option<&str>,
+    payload: &Value,
     batch_id: Option<&str>,
-    override_job_id: Option<&str>,
-) -> Result<EnqueueResult> {
-    reject_secret_job_payload(&payload)?;
+) -> Result<(u8, Option<String>, Option<i64>)> {
+    reject_secret_job_payload(payload)?;
     job_def.validate_options()?;
 
     // Resolve numeric priority from job options
@@ -1720,12 +1718,12 @@ fn enqueue_internal_with_def(
         _ => None,
     };
     let dedup_key = if unique_secs.is_some() {
-        if batch_id.is_none() && !valid_unique_payload(&payload) {
+        if batch_id.is_none() && !valid_unique_payload(payload) {
             return Err(IntentError::type_error(
                 "unique job payload must contain only JSON data; unwrap options and results first",
             ));
         }
-        let pjson = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(&payload))
+        let pjson = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(payload))
             .map_err(|e| {
                 IntentError::runtime_error(format!(
                     "Failed to serialize payload for dedup hash: {}",
@@ -1747,6 +1745,98 @@ fn enqueue_internal_with_def(
     } else {
         None
     };
+    Ok((priority, dedup_key, unique_secs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ready_record(
+    job_def: &JobDefinition,
+    job_name: &str,
+    job_id: &str,
+    payload: Value,
+    priority: u8,
+    pending_ts: &str,
+    scheduled_at: Option<&str>,
+    batch_id: Option<&str>,
+    dedup_key: Option<&str>,
+) -> (HashMap<String, Value>, String) {
+    // Build job data map
+    let mut job_data = HashMap::new();
+    job_data.insert("id".to_string(), Value::String(job_id.into()));
+    job_data.insert("type".to_string(), Value::String(job_name.to_string()));
+    job_data.insert("queue".to_string(), Value::String(job_def.queue.clone()));
+    job_data.insert("payload".to_string(), payload);
+    job_data.insert("status".to_string(), Value::String("pending".to_string()));
+    job_data.insert("attempts".to_string(), Value::Int(0));
+    job_data.insert("created_at".to_string(), Value::String(timestamp_key()));
+    if let Some(bid) = batch_id {
+        job_data.insert("batch_id".to_string(), Value::String(bid.to_string()));
+    }
+
+    // Copy job options (retry, timeout, etc.)
+    for (k, v) in &job_def.options {
+        job_data.insert(k.clone(), v.to_value());
+    }
+
+    // Add priority and band name to job data
+    job_data.insert("priority".to_string(), Value::Int(priority as i64));
+    // Derive band name from active band config (if workers are running),
+    // falling back to default band ranges when no workers are active yet.
+    let band_name = {
+        let active = JOB_RUNTIME
+            .active_bands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.is_empty() {
+            // No workers started yet — use default band ranges
+            let defaults = default_bands();
+            defaults
+                .iter()
+                .find(|b| priority >= b.min_priority && priority <= b.max_priority)
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| "unknown".to_string())
+        } else {
+            active
+                .iter()
+                .find(|b| priority >= b.min_priority && priority <= b.max_priority)
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| "unknown".to_string())
+        }
+    };
+    job_data.insert("band".to_string(), Value::String(band_name));
+
+    // Store scheduled_at if provided, and set status to "scheduled" (not "pending")
+    // so the CLI can distinguish between ready-to-run and future-dated jobs.
+    // The worker claims by scanning jobs:pending:* keys — the status field is for display only.
+    if let Some(sat) = scheduled_at {
+        job_data.insert("scheduled_at".to_string(), Value::String(sat.to_string()));
+        job_data.insert("status".to_string(), Value::String("scheduled".to_string()));
+    }
+
+    if let Some(dk) = dedup_key {
+        job_data.insert("dedup_key".to_string(), Value::String(dk.into()));
+    }
+
+    // Build pending key with priority prefix for band-aware worker claim
+    // Format: jobs:pending:<priority_2digit>:<timestamp>:<id>
+    let pending_key = format!("jobs:pending:{:02}:{}:{}", priority, pending_ts, job_id);
+    job_data.insert(
+        "pending_key".to_string(),
+        Value::String(pending_key.clone()),
+    );
+    (job_data, pending_key)
+}
+
+fn enqueue_internal_with_def(
+    job_def: &JobDefinition,
+    job_name: &str,
+    payload: Value,
+    pending_ts: &str,
+    scheduled_at: Option<&str>,
+    batch_id: Option<&str>,
+    override_job_id: Option<&str>,
+) -> Result<EnqueueResult> {
+    let (priority, dedup_key, unique_secs) = job_options(job_def, job_name, &payload, batch_id)?;
 
     let in_test_mode = JOB_RUNTIME
         .test_queue
@@ -1761,7 +1851,7 @@ fn enqueue_internal_with_def(
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // Tracked batches still reserve separately: their counter rollback and
+    // Only unversioned batches reserve separately: their counter rollback and
     // dynamic precheck use bare IDs in a batch-specific key space.
     if let (Some(_), Some(dk), false) = (batch_id, &dedup_key, in_test_mode) {
         let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
@@ -1856,69 +1946,16 @@ fn enqueue_internal_with_def(
     // Get KV handle (lazy init)
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
 
-    // Build job data map
-    let mut job_data = HashMap::new();
-    job_data.insert("id".to_string(), Value::String(job_id.clone()));
-    job_data.insert("type".to_string(), Value::String(job_name.to_string()));
-    job_data.insert("queue".to_string(), Value::String(job_def.queue.clone()));
-    job_data.insert("payload".to_string(), payload);
-    job_data.insert("status".to_string(), Value::String("pending".to_string()));
-    job_data.insert("attempts".to_string(), Value::Int(0));
-    job_data.insert("created_at".to_string(), Value::String(timestamp_key()));
-    if let Some(bid) = batch_id {
-        job_data.insert("batch_id".to_string(), Value::String(bid.to_string()));
-    }
-
-    // Copy job options (retry, timeout, etc.)
-    for (k, v) in &job_def.options {
-        job_data.insert(k.clone(), v.to_value());
-    }
-
-    // Add priority and band name to job data
-    job_data.insert("priority".to_string(), Value::Int(priority as i64));
-    // Derive band name from active band config (if workers are running),
-    // falling back to default band ranges when no workers are active yet.
-    let band_name = {
-        let active = JOB_RUNTIME
-            .active_bands
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if active.is_empty() {
-            // No workers started yet — use default band ranges
-            let defaults = default_bands();
-            defaults
-                .iter()
-                .find(|b| priority >= b.min_priority && priority <= b.max_priority)
-                .map(|b| b.name.clone())
-                .unwrap_or_else(|| "unknown".to_string())
-        } else {
-            active
-                .iter()
-                .find(|b| priority >= b.min_priority && priority <= b.max_priority)
-                .map(|b| b.name.clone())
-                .unwrap_or_else(|| "unknown".to_string())
-        }
-    };
-    job_data.insert("band".to_string(), Value::String(band_name));
-
-    // Store scheduled_at if provided, and set status to "scheduled" (not "pending")
-    // so the CLI can distinguish between ready-to-run and future-dated jobs.
-    // The worker claims by scanning jobs:pending:* keys — the status field is for display only.
-    if let Some(sat) = scheduled_at {
-        job_data.insert("scheduled_at".to_string(), Value::String(sat.to_string()));
-        job_data.insert("status".to_string(), Value::String("scheduled".to_string()));
-    }
-
-    if let Some(ref dk) = dedup_key {
-        job_data.insert("dedup_key".to_string(), Value::String(dk.clone()));
-    }
-
-    // Build pending key with priority prefix for band-aware worker claim
-    // Format: jobs:pending:<priority_2digit>:<timestamp>:<id>
-    let pending_key = format!("jobs:pending:{:02}:{}:{}", priority, pending_ts, job_id);
-    job_data.insert(
-        "pending_key".to_string(),
-        Value::String(pending_key.clone()),
+    let (job_data, _) = ready_record(
+        job_def,
+        job_name,
+        &job_id,
+        payload,
+        priority,
+        pending_ts,
+        scheduled_at,
+        batch_id,
+        dedup_key.as_deref(),
     );
 
     let data_key = format!("jobs:data:{job_id}");
@@ -2463,6 +2500,13 @@ fn run_worker(
                                         &job_data,
                                     ) {
                                         continue;
+                                    }
+                                    if kv::job_leases::batch::current(&job_data) {
+                                        if let Err(e) = update_batch_on_terminal(
+                                            &kv_handle, &job_data, &job_id, "expired",
+                                        ) {
+                                            eprintln!("[ntnt] batch event unavailable: {e}");
+                                        }
                                     }
                                     emit_job_event(
                                         "job.expired",
@@ -3794,6 +3838,13 @@ pub fn retry_job_by_id(job_id: &str) -> Result<RetryResult> {
     job_data.remove("error");
     job_data.remove("failed_at");
     job_data.remove("dead_at");
+    // A dead member is already settled. A manual retry is not a second
+    // vote on that batch, even after its closed summary expires.
+    if status == "dead" && kv::job_leases::batch::current(&job_data) {
+        job_data.remove(kv::job_leases::batch::VERSION);
+        job_data.remove("batch_id");
+        job_data.remove("dedup_key");
+    }
 
     let write = history::Prepared::new(&kv_handle, &data_key, Some(expected), job_data)?;
     if !write.apply(&kv_handle)? {
@@ -4003,7 +4054,11 @@ pub fn list_batches(opts: ListBatchesOpts) -> Result<Vec<HashMap<String, Value>>
                     _ => continue,
                 }
             }
-            // Merge authoritative counter values from atomic keys.
+            if batch::view(&mut m) {
+                results.push(m);
+                continue;
+            }
+            // Legacy batches use separate counter keys.
             let batch_id = match m.get("id") {
                 Some(Value::String(s)) => s.clone(),
                 _ => continue,
@@ -4048,7 +4103,10 @@ pub fn get_batch_detail(batch_id: &str) -> Result<HashMap<String, Value>> {
         }
     };
 
-    // Merge authoritative counter values.
+    if batch::view(&mut m) {
+        return Ok(m);
+    }
+    // Legacy batches use separate counter keys.
     let cp = format!("jobs:batch:{}:counter", batch_id);
     for counter in &["pending", "succeeded", "dead", "cancelled", "total"] {
         if let Ok(Value::Int(n)) = kv::kv_get(&kv_handle, &format!("{}:{}", cp, counter)) {
@@ -4615,9 +4673,9 @@ pub fn init() -> HashMap<String, Value> {
     // Use positive integer seconds for unique and JSON data for its payload.
     // On unconfirmed admission inspect the job and its effects before retrying.
     // Testing mode captures each call with a fresh ID and no uniqueness reservation.
-    // Three-arg form: enqueue(batch_handle, job_name, args) — buffers
-    // the job in memory until seal() is called. Does not write to KV; returns Ok(Unit)
-    // instead of a job ID (the job has no KV identity until sealed).
+    // Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total)
+    // in memory, returning Ok(Unit), not a job ID. Seal also checks the
+    // size of the encoded records before publishing anything.
     // @param job_name The registered job name (e.g., "SendEmail") — 2-arg form
     // @param args A map of arguments to pass to the job's perform block
     // @param batch_handle The batch handle returned by batch() — 3-arg form (first positional)
@@ -4689,6 +4747,11 @@ pub fn init() -> HashMap<String, Value> {
                             }
                         };
                         reject_secret_job_payload(&payload)?;
+                        // Validate before JSON conversion can turn two different
+                        // buffered inputs into the same null-valued payload.
+                        if !valid_unique_payload(&payload) {
+                            return Err(IntentError::type_error("tracked batch payload must contain only JSON data"));
+                        }
                         let payload_json = serde_json::to_string(
                             &kv::value_to_json_public(&payload),
                         )
@@ -4716,11 +4779,12 @@ pub fn init() -> HashMap<String, Value> {
                                 )))
                             }
                             Some(batch) => {
-                                batch.buffered.push(BufferedJob {
-                                    job_type: job_name,
-                                    payload_json,
-                                    flushed: false,
-                                });
+                                let used = batch.buffered.iter().map(|j| j.payload_json.len()).sum::<usize>();
+                                if batch.buffered.len() >= kv::job_leases::batch::MAX_MEMBERS
+                                    || used.saturating_add(payload_json.len()) > kv::job_leases::batch::MAX_BYTES {
+                                    return Err(batch::too_large());
+                                }
+                                batch.buffered.push(BufferedJob { job_type: job_name, payload_json });
                                 // Return Unit — the job has no KV identity until seal()
                                 Ok(Value::ok(Value::Unit))
                             }
@@ -5620,7 +5684,8 @@ pub fn init() -> HashMap<String, Value> {
     // Resets the job's status to pending and clears its attempts and errors.
     // A retry already in backoff keeps its scheduled time. Returns Ok(true)
     // on success, Ok(false) unless the status is retrying, failed or dead.
-    // This never replays an outcome_unknown job.
+    // This never replays an outcome_unknown job. Retrying a dead member of
+    // a new tracked batch detaches it; the original outcome does not change.
     // @param job_id The ID of the job to retry
     // @returns Ok(true) if the job was re-queued, Ok(false) if the status is not retryable
     // @example retry_job("abc123") ~ "Re-queue a failed job"
@@ -5982,18 +6047,17 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt seal
     // @module std/jobs
     // @signature seal(batch_handle: Map) -> Result<Unit, String>
-    // Seal a batch, flushing all buffered jobs to KV in order.
+    // Publish a tracked batch and its distinct members together.
     //
-    // After seal(), no more jobs can be buffered. Workers can immediately begin
-    // claiming the flushed jobs. Idempotent — sealing an already-sealed batch
-    // is a no-op. Empty batches (0 jobs) are immediately marked complete.
-    // Note: seal writes metadata then individual jobs sequentially (not transactionally).
-    // On failure, already-flushed jobs are tracked and skipped on retry.
+    // Persistent stores accept up to 256 buffered inputs and 1 MiB of encoded
+    // member records, ready keys, uniqueness keys and summary. Repeated unique
+    // inputs count once. No members become visible before commit. An empty
+    // batch completes immediately. Testing mode only captures jobs in memory.
     // @param batch_handle The batch handle returned by batch()
     // @returns Result<Unit, String>
     // @gotcha The callback options on batch() do not invoke application code.
     // @gotcha Idempotency is sequential only. Calling seal() after a batch is already sealed returns Ok (no-op). However, concurrent seal() calls while the first seal is still in progress return an error. Do not call seal() from multiple threads simultaneously.
-    // @gotcha Sealing is not atomic. Inspect the stored members before retrying after a lost reply; an unconfirmed member may already be queued.
+    // @gotcha An unconfirmed seal is never resubmitted. Inspect the batch by ID. After a definite rejection the original buffer can be sealed again.
     // @example seal(b) ~ "Seal a batch after buffering all jobs"
     // @see_also batch, batch_status
     module.insert(
@@ -6027,7 +6091,7 @@ pub fn init() -> HashMap<String, Value> {
 
                 // Step 1: Under lock — mark batch as "sealing" to block concurrent enqueues.
                 // The batch stays in the map with Sealing status so other threads see it.
-                let mut batch_state = {
+                let batch_state = {
                     let mut batches = BATCH_RUNTIME
                         .batches
                         .lock()
@@ -6088,193 +6152,17 @@ pub fn init() -> HashMap<String, Value> {
                         }
                     }
                 };
-                // Lock is dropped here — KV work proceeds without holding global lock.
-                // Batch remains in map with Sealing status, blocking concurrent enqueues.
-
-                // Step 2: All KV work outside the lock.
-                // On failure, clean up KV and reset batch to Open for retry.
-                let kv_result: Result<()> = (|| {
-                    let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-                    let batch_ttl_30d: Option<i64> = Some(30 * 24 * 3600);
-                    let meta_key = format!("jobs:batch:{}", batch_id);
-                    let total = batch_state.buffered.len() as i64;
-
-                    if total == 0 {
-                        // Empty batch → immediately complete — use 24h TTL (completes at seal time)
-                        let completion_ttl: Option<i64> = Some(24 * 3600);
-                        let mut meta = build_batch_meta(
-                            &batch_id, &batch_state.name, &batch_state.created_at,
-                            "complete", 0, 0,
-                        );
-                        meta.insert("fired_success".to_string(), Value::Bool(true));
-                        meta.insert("fired_complete".to_string(), Value::Bool(true));
-                        let now = timestamp_key();
-                        meta.insert("sealed_at".to_string(), Value::String(now.clone()));
-                        meta.insert("completed_at".to_string(), Value::String(now));
-                        kv::kv_set(&kv_handle, &meta_key, &Value::Map(meta), completion_ttl)?;
-                        // Initialize atomic counter keys at 0 for consistency.
-                        let cp = format!("jobs:batch:{}:counter", batch_id);
-                        kv::kv_set(&kv_handle, &format!("{}:pending", cp), &Value::Int(0), completion_ttl)?;
-                        kv::kv_set(&kv_handle, &format!("{}:succeeded", cp), &Value::Int(0), completion_ttl)?;
-                        kv::kv_set(&kv_handle, &format!("{}:dead", cp), &Value::Int(0), completion_ttl)?;
-                        kv::kv_set(&kv_handle, &format!("{}:cancelled", cp), &Value::Int(0), completion_ttl)?;
-                        kv::kv_set(&kv_handle, &format!("{}:total", cp), &Value::Int(0), completion_ttl)?;
-                        emit_job_event(
-                            "batch.sealed",
-                            &[
-                                ("batch_id", Value::String(batch_id.clone())),
-                                ("total", Value::Int(0)),
-                            ],
-                        );
-                        emit_job_event(
-                            "batch.complete",
-                            &[("batch_id", Value::String(batch_id.clone()))],
-                        );
-                        emit_job_event(
-                            "batch.succeeded",
-                            &[("batch_id", Value::String(batch_id.clone()))],
-                        );
-                        return Ok(());
-                    }
-
-                    // Pre-parse ALL payloads before any KV writes.
-                    // Fail immediately on parse error rather than substituting empty maps.
-                    let base_nanos = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos();
-                    let mut prepared: Vec<(usize, String, Value, String)> =
-                        Vec::with_capacity(batch_state.buffered.len());
-                    for i in 0..batch_state.buffered.len() {
-                        if batch_state.buffered[i].flushed {
-                            continue;
-                        }
-                        let job = &batch_state.buffered[i];
-                        let ts = format!("{:020}", base_nanos + i as u128);
-                        let payload = serde_json::from_str::<serde_json::Value>(&job.payload_json)
-                            .map(|j| kv::json_to_value_public(&j))
-                            .map_err(|e| {
-                                IntentError::runtime_error(format!(
-                                    "Failed to parse buffered payload for job '{}': {}",
-                                    job.job_type, e
-                                ))
-                            })?;
-                        prepared.push((i, job.job_type.clone(), payload, ts));
-                    }
-
-                    // Initialize atomic counter keys BEFORE writing "sealing" metadata.
-                    // A concurrent enqueue_into() observes "sealing" and immediately
-                    // kv_incr's counter keys — they must already exist so the increment
-                    // adds to N rather than creating a new key at value 1 (which seal
-                    // would then overwrite back to N, losing the dynamic add).
-                    let cp = format!("jobs:batch:{}:counter", batch_id);
-                    kv::kv_set(&kv_handle, &format!("{}:pending", cp), &Value::Int(total), batch_ttl_30d)?;
-                    kv::kv_set(&kv_handle, &format!("{}:succeeded", cp), &Value::Int(0), batch_ttl_30d)?;
-                    kv::kv_set(&kv_handle, &format!("{}:dead", cp), &Value::Int(0), batch_ttl_30d)?;
-                    kv::kv_set(&kv_handle, &format!("{}:cancelled", cp), &Value::Int(0), batch_ttl_30d)?;
-                    kv::kv_set(&kv_handle, &format!("{}:total", cp), &Value::Int(total), batch_ttl_30d)?;
-
-                    // Write "sealing" metadata AFTER counter keys are ready.
-                    // batch_status() can find the batch even if a crash occurs mid-flush
-                    // (prevents orphaned jobs with batch_id but no batch metadata).
-                    // Any enqueue_into() that reads "sealing" is guaranteed to find
-                    // initialized counters above.
-                    let meta = build_batch_meta(
-                        &batch_id, &batch_state.name, &batch_state.created_at,
-                        "sealing", total, total,
-                    );
-                    kv::kv_set(&kv_handle, &meta_key, &Value::Map(meta), batch_ttl_30d)?;
-
-                    // Flush jobs to KV.
-                    // Mark each flushed so retries skip already-written jobs.
-                    for (idx, job_type, payload, ts) in &prepared {
-                        enqueue_internal(job_type, payload.clone(), ts, None, Some(&batch_id), None)?;
-                        batch_state.buffered[*idx].flushed = true;
-                    }
-
-                    // Update metadata to "sealed" after all jobs are durable.
-                    let sealed_at = timestamp_key();
-                    let mut meta = build_batch_meta(
-                        &batch_id, &batch_state.name, &batch_state.created_at,
-                        "sealed", total, total,
-                    );
-                    meta.insert("sealed_at".to_string(), Value::String(sealed_at));
-                    kv::kv_set(&kv_handle, &meta_key, &Value::Map(meta), batch_ttl_30d)?;
-
-                    emit_job_event(
-                        "batch.sealed",
-                        &[
-                            ("batch_id", Value::String(batch_id.clone())),
-                            ("total", Value::Int(total)),
-                        ],
-                    );
-
-                    Ok(())
-                })();
-
-                match kv_result {
-                    Ok(_) => {
-                        // Success — remove the batch from the map (no longer needed in memory).
-                        // Use poison recovery so a poisoned mutex doesn't leave the batch
-                        // permanently stuck in Sealing state after a successful seal.
-                        let mut batches = BATCH_RUNTIME
-                            .batches
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        batches.remove(&batch_id);
-                        Ok(Value::ok(Value::Unit))
-                    }
-                    Err(e) => {
-                        // KV writes failed — clean up both KV and in-memory state for retry.
-                        // Use the same kv_handle from the closure scope to avoid re-init failures.
-                        let meta_key = format!("jobs:batch:{}", batch_id);
-
-                        // 1. Revert KV metadata: delete the "sealing" record so
-                        //    batch_status() doesn't report a phantom seal, and
-                        //    a process restart doesn't leave an unrecoverable state.
-                        //    If cleanup fails, return that error — don't leave KV and
-                        //    memory in divergent states.
-                        match JOB_RUNTIME.get_or_init_kv() {
-                            Ok(kv) => {
-                                if let Err(cleanup_err) = kv::kv_del(&kv, &meta_key) {
-                                    // KV cleanup failed — don't reset in-memory state either,
-                                    // so KV ("sealing") and memory (Sealing) stay consistent.
-                                    return Err(IntentError::runtime_error(format!(
-                                        "Seal failed ({}), and KV cleanup also failed ({}). \
-                                         Batch '{}' is stuck in 'sealing' state.",
-                                        e, cleanup_err, batch_id
-                                    )));
-                                }
-                            }
-                            Err(kv_err) => {
-                                // Can't acquire KV handle — don't reset in-memory state,
-                                // keep both sides in Sealing to avoid divergence.
-                                return Err(IntentError::runtime_error(format!(
-                                    "Seal failed ({}), and KV handle unavailable for cleanup ({}). \
-                                     Batch '{}' is stuck in 'sealing' state.",
-                                    e, kv_err, batch_id
-                                )));
-                            }
-                        }
-
-                        // 2. KV metadata cleaned up successfully — now safe to reset
-                        //    in-memory batch to Open for retry. Copy flushed flags from
-                        //    local state so retries skip already-written jobs.
-                        let mut batches = BATCH_RUNTIME
-                            .batches
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(batch) = batches.get_mut(&batch_id) {
-                            batch.status = BatchStatus::Open;
-                            for (i, local_job) in batch_state.buffered.iter().enumerate() {
-                                if i < batch.buffered.len() && local_job.flushed {
-                                    batch.buffered[i].flushed = true;
-                                }
-                            }
-                        }
-                        Err(e)
-                    }
+                // Never reopen an ambiguous send: an immediate worker can
+                // consume all the original readiness before the reply arrives.
+                let mut uncertain = false;
+                let result = batch::seal(&batch_state, &mut uncertain);
+                let mut batches = BATCH_RUNTIME.batches.lock().unwrap_or_else(|e| e.into_inner());
+                if result.is_ok() || uncertain {
+                    batches.remove(&batch_id);
+                } else if let Some(batch) = batches.get_mut(&batch_id) {
+                    batch.status = BatchStatus::Open;
                 }
+                result.map(|_|Value::ok(Value::Unit))
             },
         },
     );
@@ -6285,7 +6173,9 @@ pub fn init() -> HashMap<String, Value> {
     // Get the current status and counters for a batch.
     //
     // Accepts either a batch ID string or a batch handle map (with _batch_id field).
-    // Returns the full batch metadata map from KV. Only available after seal().
+    // After seal, new batches return one committed summary. Expired members
+    // count toward completion, not success. Unknown execution stays pending.
+    // Unsettled summaries do not expire; completed summaries expire after 24 hours.
     // @param batch_id_or_handle Batch ID string or batch handle map
     // @returns Result containing the batch metadata map or an error
     // @example batch_status(b) ~ "Get status of a sealed batch via handle"
@@ -6329,7 +6219,10 @@ pub fn init() -> HashMap<String, Value> {
                         batch_id
                     ))),
                     Value::Map(mut m) => {
-                        // Merge authoritative counter values from atomic keys.
+                        if batch::view(&mut m) {
+                            return Ok(Value::ok(Value::Map(m)));
+                        }
+                        // Legacy batches use separate counter keys.
                         let cp = format!("jobs:batch:{}:counter", batch_id);
                         for counter in &["pending", "succeeded", "dead", "cancelled", "total"] {
                             if let Ok(Value::Int(n)) =
@@ -6380,9 +6273,10 @@ pub fn init() -> HashMap<String, Value> {
     // @signature enqueue_into(batch_id_or_handle: String | Map, job_type: String, args: Map) -> Result<String, String>
     // Dynamically add a job to a sealed batch.
     //
-    // Updates the pending and total counters separately from publishing the
-    // job. Use this from within a batch job's perform
-    // block to add more work to the same batch.
+    // For new batches, adds one JSON map (1 MiB encoded member limit) with
+    // the pending and total counts, or rejects it if closure won. A duplicate
+    // in a live uniqueness window does not increase either count. Inspect an
+    // unconfirmed add by its candidate ID before deciding whether to retry.
     // @param batch_id_or_handle Batch ID string or batch handle map (from batch_id() or batch())
     // @param job_type The registered job type name
     // @param args The job payload map
@@ -6438,9 +6332,8 @@ pub fn init() -> HashMap<String, Value> {
         },
     );
 
-    // Register the internal _BatchCallback job type so the worker can execute
-    // callback jobs enqueued by update_batch_on_terminal.  The perform body is
-    // empty for Phase 2 — Phase 3 will replace it with actual closure dispatch.
+    // Drain both old and new internal notification records. This empty
+    // body deliberately never runs application callback code.
     // Registration is idempotent (first call wins), so it is safe to call init()
     // multiple times in tests or when importing std/jobs more than once.
     let _ = JOB_RUNTIME.register_job(JobDefinition {
@@ -6459,6 +6352,8 @@ pub fn init() -> HashMap<String, Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    mod batch_boundary;
 
     /// Serialize tests that use the global JOB_RUNTIME.
     /// Parallel tests that call reset() or configure_queue() will race.
@@ -10542,85 +10437,26 @@ job Limited on default (retry: 0, concurrency: 1) {{
     }
 
     #[test]
-    fn test_batch_seal_flushed_flag_retry_path() {
-        // Tests the partial seal retry scenario: if some jobs were flushed
-        // before a failure, re-sealing skips already-flushed jobs.
-        with_temp_kv("ntnt_batch_flushed_retry_test.db", |kv| {
-            JOB_RUNTIME
-                .register_job(test_job_def("ProcessRow", "imports"))
-                .unwrap();
-            let module = init();
-            let batch_fn = get_fn(&module, "batch");
-            let enqueue_fn = get_fn(&module, "enqueue");
-            let seal_fn = get_fn(&module, "seal");
-
-            let handle = batch_fn(&[Value::String("flushed-retry".to_string())]).unwrap();
-            let bid = batch_id_from_handle(&handle);
-
-            // Enqueue 3 jobs
-            for i in 0..3 {
-                let mut payload = HashMap::new();
-                payload.insert("row_id".to_string(), Value::String(format!("r{}", i)));
-                enqueue_fn(&[
-                    handle.clone(),
-                    Value::String("ProcessRow".to_string()),
-                    Value::Map(payload),
-                ])
-                .unwrap();
-            }
-
-            // Simulate partial flush: manually mark the first job as flushed
-            // then seal. The seal should only flush the remaining 2 jobs.
-            {
-                let mut batches = BATCH_RUNTIME.batches.lock().unwrap();
-                if let Some(batch) = batches.get_mut(&bid) {
-                    // Simulate: first job was already flushed in a prior attempt
-                    batch.buffered[0].flushed = true;
-                }
-            }
-
-            // Manually write the "first" job to KV to simulate partial flush
-            let first_job_payload = HashMap::new();
-            enqueue_internal(
-                "ProcessRow",
-                Value::Map(first_job_payload),
-                "00000000000000000000",
-                None,
-                Some(&bid),
-                None,
-            )
-            .unwrap();
-
-            // Now seal — should skip the already-flushed first job
-            let seal_result = seal_fn(std::slice::from_ref(&handle)).unwrap();
-            assert!(
-                matches!(seal_result, Value::EnumValue { ref variant, .. } if variant == "Ok"),
-                "seal() must return Ok even with pre-flushed jobs"
-            );
-
-            // Total jobs in KV should be 3 (1 pre-flushed + 2 flushed during seal)
-            let data_keys = kv::kv_list(kv, Some("jobs:data:")).unwrap_or_default();
-            assert_eq!(
-                data_keys.len(),
-                3,
-                "3 jobs:data: entries expected (1 pre-flushed + 2 from seal)"
-            );
-
-            // Batch metadata should show total=3, status=sealed
-            let meta = kv::kv_get(kv, &format!("jobs:batch:{}", bid)).unwrap();
-            match meta {
-                Value::Map(ref m) => {
-                    assert!(
-                        matches!(m.get("status"), Some(Value::String(s)) if s == "sealed"),
-                        "status must be sealed"
-                    );
-                    assert!(
-                        matches!(m.get("total"), Some(Value::Int(3))),
-                        "total must be 3"
-                    );
-                }
-                _ => panic!("expected batch metadata map"),
-            }
+    fn test_batch_seal_failure_rolls_back_all_and_retries() {
+        with_clean_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("seal.db");
+            *JOB_RUNTIME.kv_url.lock().unwrap() = file.to_str().unwrap().into();
+            let kv = runtime_kv();
+            let b = batch_boundary::buffered(&[1, 2]);
+            let bid = batch_id_from_handle(&b);
+            let conn = rusqlite::Connection::open(file).unwrap();
+            conn.execute_batch("CREATE TRIGGER reject_second BEFORE INSERT ON _kv
+                WHEN NEW.key GLOB 'jobs:data:*' AND EXISTS (SELECT 1 FROM _kv WHERE key GLOB 'jobs:data:*')
+                BEGIN SELECT RAISE(ABORT, 'second member rejected'); END;").unwrap();
+            let seal = |b: &Value| get_fn(&init(), "seal")(std::slice::from_ref(b));
+            assert!(seal(&b).is_err());
+            assert!(kv::kv_list(&kv, Some("jobs:")).unwrap().is_empty());
+            conn.execute_batch("DROP TRIGGER reject_second").unwrap();
+            seal(&b).unwrap();
+            seal(&b).unwrap();
+            assert_eq!(batch_job_ids(&kv, &bid).len(), 2);
+            batch_boundary::check_counts(&bid, 2, 2);
         });
     }
 
@@ -10714,9 +10550,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
             }
             seal_fn(std::slice::from_ref(&handle)).unwrap();
 
-            // Verify counter keys were initialized by seal().
-            let cp = format!("jobs:batch:{}:counter:pending", bid);
-            let pending = kv::kv_get(kv, &cp).unwrap();
+            let pending = get_batch_detail(&bid).unwrap()["pending"].clone();
             assert!(
                 matches!(pending, Value::Int(2)),
                 "seal() must initialize pending counter to 2"
@@ -10736,7 +10570,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                     Value::Map(m) => m,
                     _ => panic!("expected map for job {}", jid),
                 };
-                update_batch_on_terminal(kv, &jd, jid, "succeeded").unwrap();
+                batch_boundary::finish(kv, &jd, jid);
             }
 
             // Batch should now be complete with correct counters.
@@ -10932,8 +10766,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 },
                 _ => panic!("not a map"),
             };
-            let cp = format!("jobs:batch:{}:counter", bid);
-            let total = kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap();
+            let total = get_batch_detail(&bid).unwrap()["total"].clone();
             assert!(
                 matches!(total, Value::Int(5)),
                 "counter:total must be 5 after sealing 5 jobs, got {:?}",
@@ -11025,10 +10858,9 @@ job Limited on default (retry: 0, concurrency: 1) {{
                     _ => panic!("expected map"),
                 };
 
-            update_batch_on_terminal(&runtime_kv(), &job_data, &job_id, "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &job_data, &job_id);
 
-            let closed_key = format!("jobs:batch:{}:closed", bid);
-            let closed = kv::kv_get(&runtime_kv(), &closed_key).unwrap();
+            let closed = get_batch_detail(&bid).unwrap()["closed"].clone();
             assert!(
                 matches!(closed, Value::Bool(true)),
                 "closed flag must be set after batch completion"
@@ -11037,7 +10869,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
     }
 
     #[test]
-    fn test_seal_sets_30d_ttl_on_metadata() {
+    fn unsettled_summary_outlives_legacy_ttl() {
         with_temp_kv("ntnt_seal_ttl_meta_test.db", |_kv| {
             JOB_RUNTIME
                 .register_job(test_job_def("ProcessRow", "imports"))
@@ -11066,61 +10898,42 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 _ => panic!("not a map"),
             };
             let meta_key = format!("jobs:batch:{}", bid);
-            let ttl = kv::kv_ttl(&runtime_kv(), &meta_key).unwrap();
-            let thirty_days = 30 * 24 * 3600;
-            match ttl {
-                Some(t) => assert!(
-                    t > thirty_days - 60 && t <= thirty_days,
-                    "metadata TTL should be ~30 days, got {} seconds",
-                    t
-                ),
-                None => panic!("metadata key should have a TTL after seal"),
-            }
+            assert!(kv::kv_ttl(&runtime_kv(), &meta_key).unwrap().is_none());
+            kv::set_sqlite_test_time(&runtime_kv(), 4_000_000_000);
+            batch_boundary::check_counts(&bid, 1, 1);
         });
     }
 
     #[test]
-    fn test_seal_sets_30d_ttl_on_counters() {
-        with_temp_kv("ntnt_seal_ttl_counters_test.db", |_kv| {
-            JOB_RUNTIME
-                .register_job(test_job_def("ProcessRow", "imports"))
-                .unwrap();
-            let module = init();
-            let batch_fn = get_fn(&module, "batch");
-            let enqueue_fn = get_fn(&module, "enqueue");
-            let seal_fn = get_fn(&module, "seal");
-
-            let handle = batch_fn(&[Value::String("ttl-counters-test".to_string())]).unwrap();
-            let mut payload = HashMap::new();
-            payload.insert("x".to_string(), Value::Int(1));
-            enqueue_fn(&[
-                handle.clone(),
-                Value::String("ProcessRow".to_string()),
-                Value::Map(payload),
-            ])
+    fn current_batch_reads_do_not_overlay_split_counters() {
+        with_temp_kv("batch-view", |h| {
+            let b = batch_boundary::buffered(&[1]);
+            let id = batch_id_from_handle(&b);
+            get_fn(&init(), "seal")(std::slice::from_ref(&b)).unwrap();
+            assert!(kv::kv_list(h, Some(&format!("jobs:batch:{id}:counter:")))
+                .unwrap()
+                .is_empty());
+            kv::kv_set(
+                h,
+                &format!("jobs:batch:{id}:counter:pending"),
+                &Value::Int(9),
+                None,
+            )
             .unwrap();
-            seal_fn(std::slice::from_ref(&handle)).unwrap();
-
-            let bid = match &handle {
-                Value::Map(m) => match m.get("_batch_id") {
-                    Some(Value::String(s)) => s.clone(),
-                    _ => panic!("no _batch_id"),
-                },
-                _ => panic!("not a map"),
+            let Value::EnumValue { values, .. } = get_fn(&init(), "batch_status")(&[b]).unwrap()
+            else {
+                panic!()
             };
-            let cp = format!("jobs:batch:{}:counter", bid);
-            let thirty_days = 30 * 24 * 3600;
-            for suffix in &["pending", "succeeded", "dead", "cancelled", "total"] {
-                let ttl = kv::kv_ttl(&runtime_kv(), &format!("{}:{}", cp, suffix)).unwrap();
-                match ttl {
-                    Some(t) => assert!(
-                        t > thirty_days - 60 && t <= thirty_days,
-                        "counter:{} TTL should be ~30 days, got {}s",
-                        suffix,
-                        t
-                    ),
-                    None => panic!("counter:{} should have TTL after seal", suffix),
-                }
+            let Value::Map(native) = &values[0] else {
+                panic!()
+            };
+            let list = list_batches(ListBatchesOpts {
+                status: None,
+                limit: 1,
+            })
+            .unwrap();
+            for m in [native, &list[0], &get_batch_detail(&id).unwrap()] {
+                assert!(matches!(m["pending"], Value::Int(1)));
             }
         });
     }
@@ -11162,7 +10975,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                     Value::Map(m) => m,
                     _ => panic!("expected map"),
                 };
-            update_batch_on_terminal(&runtime_kv(), &job_data, &job_id, "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &job_data, &job_id);
 
             let meta_key = format!("jobs:batch:{}", bid);
             let twenty_four_hours = 24 * 3600;
@@ -11176,24 +10989,15 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 None => panic!("metadata should have TTL after completion"),
             }
 
-            let cp = format!("jobs:batch:{}:counter", bid);
-            for suffix in &["pending", "succeeded", "dead", "cancelled", "total"] {
-                let ttl = kv::kv_ttl(&runtime_kv(), &format!("{}:{}", cp, suffix)).unwrap();
-                match ttl {
-                    Some(t) => assert!(
-                        t > twenty_four_hours - 60 && t <= twenty_four_hours,
-                        "counter:{} TTL should be ~24h after completion, got {}s",
-                        suffix,
-                        t
-                    ),
-                    None => panic!("counter:{} should have TTL after completion", suffix),
-                }
-            }
+            assert!(matches!(
+                get_batch_detail(&bid).unwrap()["closed"],
+                Value::Bool(true)
+            ));
         });
     }
 
     #[test]
-    fn test_closed_flag_has_ttl() {
+    fn closure_expires_with_the_summary() {
         with_temp_kv("ntnt_closed_flag_ttl_test.db", |kv| {
             JOB_RUNTIME
                 .register_job(test_job_def("ProcessRow", "imports"))
@@ -11229,19 +11033,16 @@ job Limited on default (retry: 0, concurrency: 1) {{
                     Value::Map(m) => m,
                     _ => panic!("expected map"),
                 };
-            update_batch_on_terminal(&runtime_kv(), &job_data, &job_id, "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &job_data, &job_id);
 
-            let closed_key = format!("jobs:batch:{}:closed", bid);
-            let twenty_four_hours = 24 * 3600;
-            let ttl = kv::kv_ttl(&runtime_kv(), &closed_key).unwrap();
-            match ttl {
-                Some(t) => assert!(
-                    t > twenty_four_hours - 60 && t <= twenty_four_hours,
-                    "closed flag TTL should be ~24h, got {}s",
-                    t
-                ),
-                None => panic!("closed flag should have TTL"),
-            }
+            // Closure belongs to the same record and expires with it.
+            let key = format!("jobs:batch:{bid}");
+            assert!(matches!(
+                get_batch_detail(&bid).unwrap()["closed"],
+                Value::Bool(true)
+            ));
+            kv::kv_expire(kv, &key, -1).unwrap();
+            assert!(get_batch_detail(&bid).is_err());
         });
     }
 
@@ -11316,14 +11117,14 @@ job Limited on default (retry: 0, concurrency: 1) {{
                     Value::Map(m) => m,
                     _ => panic!("expected map"),
                 };
-            update_batch_on_terminal(&runtime_kv(), &job_data_1, &job_ids[0], "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &job_data_1, &job_ids[0]);
 
             let job_data_2 =
                 match kv::kv_get(&runtime_kv(), &format!("jobs:data:{}", job_ids[1])).unwrap() {
                     Value::Map(m) => m,
                     _ => panic!("expected map"),
                 };
-            update_batch_on_terminal(&runtime_kv(), &job_data_2, &job_ids[1], "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &job_data_2, &job_ids[1]);
 
             let cb_keys = kv::kv_list(&runtime_kv(), Some(&format!("jobs:data:cb-{}", bid)))
                 .unwrap_or_default();
@@ -11439,13 +11240,12 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 },
                 _ => panic!("not a map"),
             };
-            let cp = format!("jobs:batch:{}:counter", bid);
             assert!(matches!(
-                kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap(),
+                get_batch_detail(&bid).unwrap()["total"].clone(),
                 Value::Int(1)
             ));
             assert!(matches!(
-                kv::kv_get(&runtime_kv(), &format!("{}:pending", cp)).unwrap(),
+                get_batch_detail(&bid).unwrap()["pending"].clone(),
                 Value::Int(1)
             ));
 
@@ -11464,14 +11264,14 @@ job Limited on default (retry: 0, concurrency: 1) {{
 
             assert!(
                 matches!(
-                    kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap(),
+                    get_batch_detail(&bid).unwrap()["total"].clone(),
                     Value::Int(2)
                 ),
                 "total should be 2"
             );
             assert!(
                 matches!(
-                    kv::kv_get(&runtime_kv(), &format!("{}:pending", cp)).unwrap(),
+                    get_batch_detail(&bid).unwrap()["pending"].clone(),
                     Value::Int(2)
                 ),
                 "pending should be 2"
@@ -11575,7 +11375,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                     Value::Map(m) => m,
                     _ => panic!("expected map"),
                 };
-            update_batch_on_terminal(&runtime_kv(), &job_data, &job_id, "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &job_data, &job_id);
 
             let result = enqueue_into_fn(&[
                 Value::String(bid),
@@ -11593,35 +11393,22 @@ job Limited on default (retry: 0, concurrency: 1) {{
     }
 
     #[test]
-    fn test_enqueue_into_rejects_closed_batch() {
+    fn test_enqueue_into_rejects_legacy_closed_flag() {
         with_temp_kv("ntnt_enqueue_into_closed_test.db", |_kv| {
             JOB_RUNTIME
                 .register_job(test_job_def("ProcessRow", "imports"))
                 .unwrap();
             let module = init();
-            let batch_fn = get_fn(&module, "batch");
-            let enqueue_fn = get_fn(&module, "enqueue");
-            let seal_fn = get_fn(&module, "seal");
             let enqueue_into_fn = get_fn(&module, "enqueue_into");
-
-            let handle = batch_fn(&[Value::String("closed-reject-test".to_string())]).unwrap();
-            let mut p = HashMap::new();
-            p.insert("x".to_string(), Value::Int(1));
-            enqueue_fn(&[
-                handle.clone(),
-                Value::String("ProcessRow".to_string()),
-                Value::Map(p),
-            ])
+            let bid = "old-batch".to_string();
+            let legacy = build_batch_meta(&bid, "closed", "0", "sealed", 1, 1);
+            kv::kv_set(
+                &runtime_kv(),
+                &format!("jobs:batch:{bid}"),
+                &Value::Map(legacy),
+                None,
+            )
             .unwrap();
-            seal_fn(std::slice::from_ref(&handle)).unwrap();
-
-            let bid = match &handle {
-                Value::Map(m) => match m.get("_batch_id") {
-                    Some(Value::String(s)) => s.clone(),
-                    _ => panic!("no _batch_id"),
-                },
-                _ => panic!("not a map"),
-            };
 
             let closed_key = format!("jobs:batch:{}:closed", bid);
             kv::kv_set(&runtime_kv(), &closed_key, &Value::Bool(true), None).unwrap();
@@ -11642,7 +11429,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
     }
 
     #[test]
-    fn test_enqueue_into_allowed_during_sealing() {
+    fn test_legacy_batch_can_drain_during_sealing() {
         with_temp_kv("ntnt_enqueue_into_sealing_test.db", |_kv| {
             JOB_RUNTIME
                 .register_job(test_job_def("ProcessRow", "imports"))
@@ -11733,7 +11520,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
     }
 
     #[test]
-    fn test_enqueue_into_dedup_rolls_back_counters() {
+    fn test_enqueue_into_dedup_does_not_increment_counts() {
         with_temp_kv("ntnt_enqueue_into_dedup_test.db", |_kv| {
             let mut opts = HashMap::new();
             opts.insert("unique".to_string(), JobOptionValue::Int(3600));
@@ -11767,15 +11554,14 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 },
                 _ => panic!("not a map"),
             };
-            let cp = format!("jobs:batch:{}:counter", bid);
 
             // Initial: total=1, pending=1
             assert!(matches!(
-                kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap(),
+                get_batch_detail(&bid).unwrap()["total"].clone(),
                 Value::Int(1)
             ));
             assert!(matches!(
-                kv::kv_get(&runtime_kv(), &format!("{}:pending", cp)).unwrap(),
+                get_batch_detail(&bid).unwrap()["pending"].clone(),
                 Value::Int(1)
             ));
 
@@ -11789,11 +11575,11 @@ job Limited on default (retry: 0, concurrency: 1) {{
             ])
             .unwrap();
             assert!(matches!(
-                kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap(),
+                get_batch_detail(&bid).unwrap()["total"].clone(),
                 Value::Int(2)
             ));
             assert!(matches!(
-                kv::kv_get(&runtime_kv(), &format!("{}:pending", cp)).unwrap(),
+                get_batch_detail(&bid).unwrap()["pending"].clone(),
                 Value::Int(2)
             ));
 
@@ -11804,8 +11590,8 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 Value::Map(unique_payload),
             ])
             .unwrap();
-            let total_after = kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap();
-            let pending_after = kv::kv_get(&runtime_kv(), &format!("{}:pending", cp)).unwrap();
+            let total_after = get_batch_detail(&bid).unwrap()["total"].clone();
+            let pending_after = get_batch_detail(&bid).unwrap()["pending"].clone();
             assert!(
                 matches!(total_after, Value::Int(2)),
                 "total should still be 2 after dedup, got {:?}",
@@ -11868,12 +11654,11 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 Value::Map(m) => m,
                 _ => panic!("expected map"),
             };
-            update_batch_on_terminal(&runtime_kv(), &jd1, &job_ids[0], "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &jd1, &job_ids[0]);
 
-            let cp = format!("jobs:batch:{}:counter", bid);
             assert!(
                 matches!(
-                    kv::kv_get(&runtime_kv(), &format!("{}:pending", cp)).unwrap(),
+                    get_batch_detail(&bid).unwrap()["pending"].clone(),
                     Value::Int(1)
                 ),
                 "pending should be 1 after first completion"
@@ -11884,7 +11669,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 Value::Map(m) => m,
                 _ => panic!("expected map"),
             };
-            update_batch_on_terminal(&runtime_kv(), &jd2, &job_ids[1], "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &jd2, &job_ids[1]);
 
             let meta = match kv::kv_get(&runtime_kv(), &format!("jobs:batch:{}", bid)).unwrap() {
                 Value::Map(m) => m,
@@ -11903,7 +11688,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 "fired_success should be true"
             );
 
-            let total = kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap();
+            let total = get_batch_detail(&bid).unwrap()["total"].clone();
             assert!(
                 matches!(total, Value::Int(2)),
                 "counter:total should be 2, got {:?}",
@@ -11913,7 +11698,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
     }
 
     #[test]
-    fn test_on_success_uses_counter_total() {
+    fn test_on_success_uses_admitted_total() {
         with_temp_kv("ntnt_on_success_counter_total_test.db", |kv| {
             JOB_RUNTIME
                 .register_job(test_job_def("ProcessRow", "imports"))
@@ -11950,7 +11735,6 @@ job Limited on default (retry: 0, concurrency: 1) {{
             ])
             .unwrap();
 
-            // counter:total = 2, metadata total = 1 (stale)
             let job_ids = batch_job_ids(kv, &bid);
 
             for jid in &job_ids {
@@ -11958,7 +11742,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                     Value::Map(m) => m,
                     _ => panic!("expected map"),
                 };
-                update_batch_on_terminal(&runtime_kv(), &jd, jid, "succeeded").unwrap();
+                batch_boundary::finish(&runtime_kv(), &jd, jid);
             }
 
             let meta = match kv::kv_get(&runtime_kv(), &format!("jobs:batch:{}", bid)).unwrap() {
@@ -11967,7 +11751,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
             };
             assert!(
                 matches!(meta.get("fired_success"), Some(Value::Bool(true))),
-                "on_success should fire — succeeded(2) == counter:total(2), not metadata total(1)"
+                "on_success should fire — both admitted members succeeded"
             );
         });
     }
@@ -12002,7 +11786,6 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 },
                 _ => panic!("not a map"),
             };
-            let cp = format!("jobs:batch:{}:counter", bid);
 
             for i in 0..3 {
                 let mut pp = HashMap::new();
@@ -12015,7 +11798,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 .unwrap();
             }
 
-            let total = kv::kv_get(&runtime_kv(), &format!("{}:total", cp)).unwrap();
+            let total = get_batch_detail(&bid).unwrap()["total"].clone();
             assert!(
                 matches!(total, Value::Int(4)),
                 "counter:total should be 4 (1 sealed + 3 dynamic), got {:?}",
@@ -12064,7 +11847,7 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 Value::Map(m) => m,
                 _ => panic!("expected map"),
             };
-            update_batch_on_terminal(&runtime_kv(), &jd_a, &job_id_a, "succeeded").unwrap();
+            batch_boundary::finish(&runtime_kv(), &jd_a, &job_id_a);
 
             // Batch A is now complete. Simulate callback creating batch B.
             let handle_b = batch_fn(&[Value::String("child-batch".to_string())]).unwrap();

@@ -6,11 +6,19 @@ On Unix, `ntnt workers status --json` reports each worker process separately. Ch
 
 ## Job admission
 
-`enqueue`, `enqueue_in`, `enqueue_at` and each `enqueue_batch` item now publish the job, its ready entry and any uniqueness reservation together. A failed insert no longer leaves a reservation that makes the next submission appear successful. A duplicate returns the prior ID without extending its window. A lost response is not retried as a fresh submission. If admission is unconfirmed, inspect the job and effects before retrying. Bulk calls validate arguments first but can commit a prefix on storage failure; tracked batches (`seal` and `enqueue_into`) retain their existing behavior.
+`enqueue`, `enqueue_in`, `enqueue_at` and each `enqueue_batch` item now publish the job, its ready entry and any uniqueness reservation together. A failed insert no longer leaves a reservation that makes the next submission appear successful. A duplicate returns the prior ID without extending its window. A lost response is not retried as a fresh submission. If admission is unconfirmed, inspect the job and effects before retrying. Bulk calls validate arguments first but can commit a prefix on storage failure. Tracked batches use the separate rules below.
 
 **Upgrade producers, workers and queue tools together.** New uniqueness reservations store a tagged owner (`v1:<id>`). A legacy reservation without matching ready or leased work yields an unconfirmed result until expiry. Before a downgrade, stop new writes and wait for all live tagged `jobs:unique:*` values to expire; history cleanup does not remove them. Older binaries can return the tag as part of a job ID and miss the matching release. Don't delete reservations to force rollback. Use NTNT as the sole writer of the queue keys; custom triggers that change queue rows bypass the protocol.
 
 Move job options that collide with internal fields such as `id`, `status`, `payload`, `batch_id` and names beginning with `_` into the job payload. Those option names now fail at registration. Omit `unique` to disable deduplication, or specify positive integer seconds. Ordinary unique jobs reject payload values that would silently become null, such as `Some(...)`; unwrap them before enqueueing.
+
+## Tracked batches
+
+`enqueue(b, ...)` buffers JSON maps in memory. On persistent stores, `seal(b)` commits the summary, jobs, ready entries and uniqueness reservations together. Repeated unique submissions in the buffer admit one member. `enqueue_into` adds a member and updates the same summary, or rejects the add if closure won. A rejected seal publishes nothing. An **unconfirmed** seal or add might have committed: inspect the batch ID or candidate job ID and downstream effects. Do not submit a replacement blindly.
+
+- Limit a new seal to 256 buffered inputs and 1 MiB of buffered JSON. The encoded summary, distinct member records, pending keys and uniqueness keys must also fit in 1 MiB. A dynamic add has the same encoded member budget. Split larger imports before buffering. The limits do not apply to ordinary `enqueue` or `enqueue_batch`. Testing mode captures jobs, not durable admission.
+- Unsettled summaries no longer expire after 30 days. This includes unknown execution. Completed summaries expire after 24 hours. Age expiry counts as finished under `expired`, never as success. Retrying a dead member detaches it from its old batch. An automatic retry stays in the batch. Internal notification jobs are records, not application callback execution or a guarantee of external delivery.
+- Drain unversioned batches first and upgrade all queue writers together, including CLI tools. Older batches retain their old split-counter behavior; the runtime does not infer or repair their membership. Older versions cannot settle new batches. Do not downgrade with live new-format batches or outstanding tagged reservations. Keep a pre-upgrade backup and account separately for effects after the backup.
 
 ## Queue operations
 
