@@ -6,6 +6,8 @@ pub(super) fn view(meta: &mut HashMap<String, Value>) -> bool {
     if !store::current(meta) {
         return false;
     }
+    meta.entry("resolved_non_success".into())
+        .or_insert(Value::Int(0));
     meta.retain(|k, _| !k.starts_with('_'));
     true
 }
@@ -190,6 +192,7 @@ pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
     );
     summary.insert(store::VERSION.into(), Value::Bool(true));
     summary.insert("expired".into(), Value::Int(0));
+    summary.insert("resolved_non_success".into(), Value::Int(0));
     summary.insert("closed".into(), Value::Bool(empty));
     let sealed = Value::String(timestamp_key());
     summary.insert("sealed_at".into(), sealed.clone());

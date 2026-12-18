@@ -92,6 +92,7 @@ pub(super) fn snapshot(
                 "active" => counts.active += 1,
                 "claimed" => counts.claimed += 1,
                 "outcome_unknown" => counts.outcome_unknown += 1,
+                "resolved_non_success" => counts.resolved_non_success += 1,
                 "completed" => counts.completed += 1,
                 "retrying" => counts.retrying += 1,
                 "dead" => counts.dead += 1,

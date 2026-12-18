@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [Resolve an inspected job outcome](docs/AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt) without replay through `std/jobs` or the CLI. Decision receipts expire independently of job history.
 - Inspect unresolved job attempts without returning payloads or replaying work via `job_reconciliation()` in `std/jobs` and `ntnt jobs reconciliation`.
 - Let workers reach eligible jobs behind excluded or paused queues. [Upgrade queue writers together](docs/release-notes/unreleased.md#worker-queue-selection).
 - Commit new tracked batches, dynamic adds and member outcomes against one summary. Check [batch size, retention and upgrade requirements](docs/release-notes/unreleased.md#tracked-batches) before switching writers.

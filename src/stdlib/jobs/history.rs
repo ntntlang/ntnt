@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct HistoryRetention {
     pub completed_secs: Option<i64>,
     pub failed_secs: Option<i64>,
+    pub resolution_secs: i64,
 }
 
 impl Default for HistoryRetention {
@@ -13,6 +14,7 @@ impl Default for HistoryRetention {
         Self {
             completed_secs: Some(30 * 86400),
             failed_secs: Some(90 * 86400),
+            resolution_secs: 90 * 86400,
         }
     }
 }
@@ -30,6 +32,9 @@ impl HistoryRetention {
         for (key, value) in opts {
             match (key.as_str(), value) {
                 ("enabled", Value::Bool(b)) => enabled = *b,
+                ("resolution_days", Value::Int(n)) if (1..=365000).contains(n) => {
+                    policy.resolution_secs = n * 86400;
+                }
                 ("completed_days" | "failed_days", Value::Int(n)) if (1..=365000).contains(n) => {
                     let ttl = Some(n * 86400);
                     if key == "completed_days" {
@@ -39,7 +44,7 @@ impl HistoryRetention {
                     }
                 }
                 _ => return Err(IntentError::runtime_error(
-                    "retention accepts only enabled (boolean), completed_days and failed_days (integers 1..365000)"
+                    "retention accepts only enabled (boolean), completed_days, failed_days and resolution_days (integers 1..365000)"
                 )),
             }
         }
@@ -54,7 +59,7 @@ impl HistoryRetention {
         match data.get("status") {
             Some(Value::String(s)) => match s.as_str() {
                 "completed" | "cancelled" => self.completed_secs,
-                "dead" | "failed" | "expired" => self.failed_secs,
+                "dead" | "failed" | "expired" | "resolved_non_success" => self.failed_secs,
                 _ => None,
             },
             _ => None,

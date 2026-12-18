@@ -369,6 +369,7 @@ enum Commands {
     /// Examples:
     ///   ntnt jobs status server.tnt
     ///   ntnt jobs reconciliation server.tnt
+    ///   ntnt jobs resolution server.tnt <JOB_ID>
     ///   ntnt jobs list server.tnt --status=failed
     ///   ntnt jobs inspect server.tnt <JOB_ID>
     ///   ntnt jobs retry server.tnt <JOB_ID>
@@ -576,6 +577,37 @@ enum JobsCommands {
         #[arg(long)]
         cursor: Option<String>,
     },
+    /// Confirm the verified outcome of one inspected attempt. Never retry it.
+    ///
+    /// Use a trusted configuration-only file. The actor is an audit label,
+    /// not authentication. Do not put secrets in arguments or receipts.
+    Resolve {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[arg(value_name = "JOB_ID")]
+        job_id: String,
+        /// Exact observation_id from jobs reconciliation, not attempt_id
+        #[arg(long)]
+        observation_id: String,
+        #[arg(long,value_parser=["success", "non_success"])]
+        outcome: String,
+        /// Identity of the authorized decision maker
+        #[arg(long)]
+        actor: String,
+        /// Basis for the decision, not a copy of the underlying evidence
+        #[arg(long)]
+        reason: String,
+        /// Optional opaque evidence reference
+        #[arg(long)]
+        evidence_ref: Option<String>,
+    },
+    /// Read a retained resolution receipt as JSON, even after job cleanup
+    Resolution {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[arg(value_name = "JOB_ID")]
+        job_id: String,
+    },
     /// List individual jobs with optional filters
     ///
     /// Examples:
@@ -587,7 +619,7 @@ enum JobsCommands {
         #[arg(value_name = "FILE")]
         file: PathBuf,
 
-        /// Filter by status (pending/active/completed/failed/dead/cancelled)
+        /// Filter by exact status, e.g. outcome_unknown or resolved_non_success
         #[arg(long)]
         status: Option<String>,
 
@@ -702,7 +734,7 @@ enum JobsCommands {
         #[arg(long)]
         format: Option<String>,
     },
-    /// Clear completed, cancelled, dead or expired job history
+    /// Clear completed, cancelled, dead, expired or resolved_non_success history
     ///
     /// Requires --status to prevent accidental wipe-all. Use --older-than
     /// to filter by age since creation (e.g., 7d, 24h, 30m).
@@ -2137,6 +2169,9 @@ fn run_jobs_status_command(path: &PathBuf) -> anyhow::Result<()> {
     println!("  Dead:       {}", counts.dead);
     println!("  Cancelled:  {}", counts.cancelled);
     println!("  Expired:    {}", counts.expired);
+    if counts.resolved_non_success > 0 {
+        println!("  Resolved non-success: {}", counts.resolved_non_success);
+    }
     println!("  ────────────────");
     println!("  Total:      {}", counts.total);
     if counts.unreadable > 0 {
@@ -2205,6 +2240,32 @@ fn jobs_load_kv(path: &PathBuf) -> anyhow::Result<ntnt::interpreter::Value> {
 fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
     match cmd {
         JobsCommands::Status { file } => run_jobs_status_command(&file),
+        JobsCommands::Resolve {
+            file,
+            job_id,
+            observation_id,
+            outcome,
+            actor,
+            reason,
+            evidence_ref,
+        } => {
+            jobs_load_kv(&file)?;
+            let decision = serde_json::json!({"observation_id":observation_id,"outcome":outcome,
+                "actor":actor,"reason":reason,"evidence_ref":evidence_ref});
+            let receipt =
+                ntnt::stdlib::jobs::resolve_job(&job_id, decision).map_err(anyhow::Error::msg)?;
+            println!("{receipt}");
+            Ok(())
+        }
+        JobsCommands::Resolution { file, job_id } => {
+            ntnt::stdlib::jobs::with_reconciliation_config(|| {
+                jobs_load_kv(&file)?;
+                let receipt =
+                    ntnt::stdlib::jobs::job_resolution(&job_id).map_err(anyhow::Error::msg)?;
+                println!("{receipt}");
+                Ok(())
+            })
+        }
         JobsCommands::Reconciliation {
             file,
             job_id,
@@ -2438,7 +2499,13 @@ fn run_jobs_inspect_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> 
     if status == "outcome_unknown" {
         print_job_field(
             "Action",
-            "Reconcile external effects before any manual replay; automatic retry is disabled.",
+            "Verify external effects; use jobs reconciliation before jobs resolve. Automatic retry is disabled.",
+        );
+    }
+    if let Some(Value::Int(ms)) = job_data.get("resolved_at_ms") {
+        print_job_field(
+            "Resolved",
+            &format_ns_timestamp(&format!("{}", i128::from(*ms) * 1_000_000)),
         );
     }
     if let Some(v) = job_data.get("retry") {
@@ -2673,7 +2740,11 @@ fn run_jobs_batches_command(
             let succeeded = jobs_int_field(batch, "succeeded");
             let dead = jobs_int_field(batch, "dead");
             let cancelled = jobs_int_field(batch, "cancelled");
-            let done = succeeded + dead + cancelled + jobs_int_field(batch, "expired");
+            let done = succeeded
+                + dead
+                + cancelled
+                + jobs_int_field(batch, "expired")
+                + jobs_int_field(batch, "resolved_non_success");
             let total = jobs_int_field(batch, "total");
             let created_at = format_ns_timestamp(&jobs_str_field(batch, "created_at"));
             println!(
@@ -2763,6 +2834,13 @@ fn run_jobs_batch_command(
                 "0".to_string()
             }
         );
+        if batch.contains_key("resolved_non_success") {
+            println!(
+                "  {}  {}",
+                "Resolved non-success:".bold(),
+                jobs_int_field(&batch, "resolved_non_success")
+            );
+        }
         if batch.contains_key("expired") {
             println!(
                 "  {}  {}",

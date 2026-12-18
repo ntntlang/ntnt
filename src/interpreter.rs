@@ -10463,7 +10463,12 @@ impl Interpreter {
                 if cap == RuntimeCapability::JobEnqueue
                     && matches!(
                         fn_name,
-                        "cancel_job" | "retry_job" | "delete_jobs" | "pause_queue" | "resume_queue"
+                        "cancel_job"
+                            | "retry_job"
+                            | "resolve_job"
+                            | "delete_jobs"
+                            | "pause_queue"
+                            | "resume_queue"
                     )
                 {
                     return Err(IntentError::runtime_error(format!(
