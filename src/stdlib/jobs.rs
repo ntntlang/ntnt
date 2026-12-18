@@ -3167,6 +3167,10 @@ fn parse_work_opts(args: &[Value]) -> Result<(u64, usize, Option<Vec<String>>)> 
                             }
                         }
                     }
+                    // Repeated names must not crowd other jobs out of the
+                    // same-priority contention window.
+                    names.sort_unstable();
+                    names.dedup();
                     queues = Some(names);
                 }
                 _ => {

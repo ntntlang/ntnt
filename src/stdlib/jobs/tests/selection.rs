@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn repeated_queue_names_do_not_weight_contention() {
+    let opts = Value::Map(HashMap::from([(
+        "queues".into(),
+        Value::array(vec![Value::String("mail".into()); 32]),
+    )]));
+    let (_, _, queues) = parse_work_opts(&[opts]).unwrap();
+    assert_eq!(queues.unwrap(), vec!["mail".to_string()]);
+}
+
+#[test]
 fn paused_expiry_reports_batch_outcome_behind_a_live_head() {
     with_clean_runtime(|| {
         let module = init();

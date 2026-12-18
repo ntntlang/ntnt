@@ -98,86 +98,97 @@ fn ready_index_initialized(conn: &mut redis::Connection) -> R<bool> {
 }
 
 pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
-    if ready_index_initialized(conn)? {
-        return Ok(());
-    }
+    migrate_ready(|build| build.step(conn))
+}
 
+enum Progress {
+    Wait,
+    More,
+    Done,
+}
+
+struct ReadyBuild {
+    token: String,
+    lock_ms: u64,
+    deadline: std::time::Instant,
+    cursor: Option<u64>,
+    keys: Vec<String>,
+    sizes: Vec<usize>,
+    start: usize,
+}
+
+// Workers sometimes share the control-plane connection. Borrow it for
+// only one bounded chunk; never hold its mutex across an election wait.
+fn migrate_ready<E>(
+    mut step: impl FnMut(&mut ReadyBuild) -> std::result::Result<Progress, E>,
+) -> std::result::Result<(), E> {
     let ttl = READY_MIGRATION_TTL;
     #[cfg(test)]
     let ttl = conditional::timing::external_limit(ttl);
-    let lock_ms = ttl.as_millis() as u64;
-    let deadline = wait_now() + Duration::from_secs(30);
-    let token = uuid::Uuid::new_v4().to_string();
-    'acquire: loop {
-        if wait_now() >= deadline {
-            return Err(redis::RedisError::from((
-                redis::ErrorKind::ResponseError,
-                "READY_INDEX_BUSY migration did not finish within 30 seconds",
-            )));
+    let mut build = ReadyBuild {
+        token: uuid::Uuid::new_v4().to_string(),
+        lock_ms: ttl.as_millis() as u64,
+        deadline: wait_now() + Duration::from_secs(30),
+        cursor: None,
+        keys: vec![],
+        sizes: vec![],
+        start: 0,
+    };
+    loop {
+        match step(&mut build)? {
+            Progress::Done => return Ok(()),
+            Progress::Wait => wait(Duration::from_millis(25)),
+            Progress::More => (),
         }
-        let acquired: Option<String> = redis::cmd("SET")
-            .arg(READY_MIGRATION_LOCK)
-            .arg(&token)
-            .arg("NX")
-            .arg("PX")
-            .arg(lock_ms)
-            .query(conn)?;
-        if acquired.is_some() {
-            break;
-        }
+    }
+}
 
-        // Multiple worker processes can start together. Observe the elected
-        // migrator, and re-elect immediately if its lock disappears.
-        loop {
+impl ReadyBuild {
+    fn step(&mut self, conn: &mut redis::Connection) -> R<Progress> {
+        if self.cursor.is_none() {
             if ready_index_initialized(conn)? {
-                return Ok(());
+                return Ok(Progress::Done);
             }
-            if !redis::cmd("EXISTS")
-                .arg(READY_MIGRATION_LOCK)
-                .query::<bool>(conn)?
-            {
-                continue 'acquire;
-            }
-            if wait_now() >= deadline {
+            if wait_now() >= self.deadline {
                 return Err(redis::RedisError::from((
                     redis::ErrorKind::ResponseError,
                     "READY_INDEX_BUSY migration did not finish within 30 seconds",
                 )));
             }
-            wait(Duration::from_millis(25));
+            let acquired: Option<String> = redis::cmd("SET")
+                .arg(READY_MIGRATION_LOCK)
+                .arg(&self.token)
+                .arg("NX")
+                .arg("PX")
+                .arg(self.lock_ms)
+                .query(conn)?;
+            if acquired.is_none() {
+                return Ok(Progress::Wait);
+            }
+            self.cursor = Some(0);
         }
+        let result = self.advance(conn);
+        if matches!(result, Ok(Progress::Done)) || result.as_ref().is_err_and(|e| !e.is_io_error())
+        {
+            // Cleanup is best effort; an abandoned election expires by TTL.
+            let _ = redis::Script::new(
+                r#"
+                if redis.call('GET', KEYS[1]) == ARGV[1] then
+                    return redis.call('DEL', KEYS[1])
+                end
+                return 0
+            "#,
+            )
+            .key(READY_MIGRATION_LOCK)
+            .arg(&self.token)
+            .invoke::<i32>(conn);
+        }
+        result
     }
 
-    let result = (|| {
-        let kind: String = redis::cmd("TYPE").arg(READY).query(conn)?;
-        if kind != "none" && kind != "zset" {
-            return Err(redis::RedisError::from((
-                redis::ErrorKind::TypeError,
-                "job ready index has the wrong Redis type",
-            )));
-        }
-        let add_live = redis::Script::new(
-            r#"
-                local kind = redis.call('TYPE', KEYS[1])
-                if type(kind) == 'table' then kind = kind['ok'] end
-                if kind ~= 'none' and kind ~= 'zset' then
-                    return redis.error_reply('WRONGTYPE job ready index must be a sorted set')
-                end
-                local sizes = {}
-                for i = 1, #ARGV do
-                    local id = redis.call('GET', ARGV[i])
-                    sizes[i] = 0
-                    if id then
-                        redis.call('ZADD', KEYS[1], 0, ARGV[i])
-                        -- Existing ACLs need not grant STRLEN. If unavailable,
-                        -- size the chunk conservatively at a single record.
-                        local size = redis.pcall('STRLEN', 'jobs:data:' .. id)
-                        sizes[i] = type(size) == 'number' and size or 1048577
-                    end
-                end
-                return sizes
-            "#,
-        );
+    fn advance(&mut self, conn: &mut redis::Connection) -> R<Progress> {
+        let token = self.token.as_str();
+        let lock_ms = self.lock_ms;
         let renew_lock = |conn: &mut redis::Connection| -> R<()> {
             // The election avoids duplicate scans. It is not a guard on
             // a job: every backfill commit compares its own pending/primary
@@ -192,7 +203,7 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
             "#,
             )
             .key(READY_MIGRATION_LOCK)
-            .arg(&token)
+            .arg(token)
             .arg(lock_ms)
             .invoke(conn)?;
             if renewed == 0 {
@@ -203,30 +214,65 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
             }
             Ok(())
         };
-        let mut cursor = 0u64;
-        loop {
+        if self.start == self.keys.len() {
             renew_lock(conn)?;
             let (next, mut batch): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
+                .arg(self.cursor.ok_or_else(|| err(()))?)
                 .arg("MATCH")
                 .arg("jobs:pending:*")
                 .arg("COUNT")
                 .arg(256)
                 .query(conn)?;
             batch.retain(|key| is_pending_key(key));
-            if !batch.is_empty() {
+            self.cursor = Some(next);
+            self.keys = batch;
+            self.start = 0;
+            if !self.keys.is_empty() {
+                let add_live = redis::Script::new(
+                    r#"
+                local kind = redis.call('TYPE', KEYS[1])
+                if type(kind) == 'table' then kind = kind['ok'] end
+                if kind ~= 'none' and kind ~= 'zset' then
+                    return redis.error_reply('WRONGTYPE job ready index must be a sorted set')
+                end
+                local sizes = {}
+                for i = 1, #ARGV do
+                    local id = redis.pcall('GET', ARGV[i])
+                    if type(id) == 'table' and id.err then
+                        if not string.match(id.err, '^WRONGTYPE') then return id end
+                        -- Isolate this pointer in the guarded reader below.
+                        id = false
+                    end
+                    sizes[i] = 0
+                    if id then
+                        redis.call('ZADD', KEYS[1], 0, ARGV[i])
+                        -- Existing ACLs need not grant STRLEN. If unavailable,
+                        -- size the chunk conservatively at a single record.
+                        local size = redis.pcall('STRLEN', 'jobs:data:' .. id)
+                        sizes[i] = type(size) == 'number' and size or 1048577
+                    end
+                end
+                return sizes
+            "#,
+                );
                 let mut invocation = add_live.prepare_invoke();
                 invocation.key(READY);
-                for key in &batch {
+                for key in &self.keys {
                     invocation.arg(key);
                 }
-                let sizes: Vec<usize> = invocation.invoke(conn)?;
-                dispatch::redis_page(conn, &batch, &sizes, renew_lock)?;
+                self.sizes = invocation.invoke(conn)?;
             }
-            cursor = next;
-            if cursor == 0 {
-                break;
-            }
+        }
+        if self.start < self.keys.len() {
+            self.start += dispatch::redis_chunk(
+                conn,
+                &self.keys[self.start..],
+                &self.sizes[self.start..],
+                renew_lock,
+            )?;
+        }
+        if self.start < self.keys.len() || self.cursor != Some(0) {
+            return Ok(Progress::More);
         }
         renew_lock(conn)?;
         let published: i32 = redis::Script::new(
@@ -240,7 +286,7 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
         .key(READY_MIGRATION_LOCK)
         .key(READY)
         .key(READY_INITIALIZED)
-        .arg(&token)
+        .arg(token)
         .arg(READY_SENTINEL)
         .invoke(conn)?;
         if published == 0 {
@@ -249,15 +295,8 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
                 "READY_INDEX_BUSY migration lock was lost",
             )));
         }
-        Ok(())
-    })();
-    let _ = redis::Script::new(
-        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
-    )
-    .key(READY_MIGRATION_LOCK)
-    .arg(token)
-    .invoke::<i32>(conn);
-    result
+        Ok(Progress::Done)
+    }
 }
 
 /// Live ready jobs a contended claim chooses between. Uncontended claims take
@@ -1134,15 +1173,21 @@ pub(crate) fn claim_for_queues(
             conditional::redis_call(handle, ready_index_initialized)?
         };
         if !initialized {
-            conditional::redis_call(handle, ensure_ready_index)?;
+            migrate_ready(|build| conditional::redis_call_raw(handle, |conn| build.step(conn)))
+                .map_err(conditional::StorageFailure::intent)?;
         }
     }
-    let mut scoped = queues.is_some();
+    // A stale position is repaired in its own guarded commit. Keep looking
+    // without sleeping, but yield after a bounded cleanup pass.
+    let mut repairs = 0;
+    let mut scoped = queues.is_some() && floor != ceiling;
     loop {
         let mut attempts = 0usize;
         let mut retry_scoped = false;
+        let mut repaired = false;
         let mut select = |store: &mut Store<'_>| -> R<Option<Claim>> {
             retry_scoped = false;
+            repaired = false;
             if scoped && !redis && !dispatch::sqlite_page(store)? {
                 retry_scoped = true;
                 return Ok(None);
@@ -1173,7 +1218,12 @@ pub(crate) fn claim_for_queues(
                 };
                 (key, None)
             };
-            // One round trip for everything the claim reads, plus server time.
+            // Workers pass whole priority bands; exact/internal bounds must
+            // not widen if selection falls back to queue order.
+            if pending_key.as_str() < floor || pending_key.as_str() > ceiling {
+                return Ok(None);
+            }
+            // Read the selected pair and sample server time.
             // Pending keys end in the job ID; if a legacy key does not, the
             // reads below simply fetch the right keys separately.
             let guess = pending_key.rsplit(':').next().unwrap_or_default();
@@ -1187,6 +1237,7 @@ pub(crate) fn claim_for_queues(
                 if let Some(member) = &member {
                     dispatch::prune(store, member)?;
                 }
+                repaired = true;
                 return Ok(None);
             };
             let Value::String(id) = ready.value() else {
@@ -1197,6 +1248,7 @@ pub(crate) fn claim_for_queues(
                     dispatch::prune(store, member)?;
                 }
                 store.delete(&pending_key)?;
+                repaired = true;
                 return Ok(None);
             };
             let Value::Map(mut data) = primary.value() else {
@@ -1215,6 +1267,7 @@ pub(crate) fn claim_for_queues(
                     }
                     dispatch::track(store, &pending_key, &data, false)?;
                     store.delete(&pending_key)?;
+                    repaired = true;
                     return Ok(None);
                 }
             }
@@ -1228,12 +1281,14 @@ pub(crate) fn claim_for_queues(
                 }
                 dispatch::track(store, &pending_key, &data, false)?;
                 store.delete(&pending_key)?;
+                repaired = true;
                 return Ok(None);
             }
             if let Some(member) = &member {
                 if !dispatch::matches(member, &pending_key, &data) {
                     dispatch::prune(store, member)?;
                     dispatch::track(store, &pending_key, &data, true)?;
+                    repaired = true;
                     return Ok(None);
                 }
             }
@@ -1244,7 +1299,7 @@ pub(crate) fn claim_for_queues(
             // A paused queue may still expire due work. Other legacy
             // early keys keep the worker's existing schedule repair path.
             if dispatch::paused(store, queue)? && !dispatch::expired(&data, &cutoff) {
-                retry_scoped = !scoped;
+                retry_scoped = !scoped && floor != ceiling;
                 return Ok(None);
             }
             if store.lease(&id)?.is_some() {
@@ -1281,8 +1336,7 @@ pub(crate) fn claim_for_queues(
                 sent,
             }))
         };
-        // Queue lookups can involve several independent seeks. Don't serialize
-        // lease keepers behind those Redis round trips. Commit still checks the
+        // Don't serialize lease keepers behind queue selection. Commit checks the
         // selected pair, lease and durable pause keys in the guarded script.
         let picked = if scoped && redis {
             conditional::redis_call(handle, |conn| {
@@ -1294,6 +1348,10 @@ pub(crate) fn claim_for_queues(
         } else {
             transaction(handle, select)?
         };
+        if repaired && repairs < MAX_STALE_BATCHES_PER_CLAIM {
+            repairs += 1;
+            continue;
+        }
         if !retry_scoped {
             return Ok(picked);
         }
@@ -2750,7 +2808,7 @@ mod tests {
         assert!(transaction(handle, |store| store.now()).unwrap() > 0);
     }
 
-    fn hold_migration<T>(url: &str, run: impl FnOnce() -> T) -> T {
+    fn hold_migration<T>(url: &str, shared: Option<Value>, run: impl FnOnce() -> T) -> T {
         let other = open_kv(url).unwrap();
         conditional::redis_call(&other, |conn| {
             redis::cmd("DEL").arg(READY_INITIALIZED).query::<()>(conn)?;
@@ -2772,6 +2830,13 @@ mod tests {
                 assert_eq!(delay, Duration::from_millis(25));
                 assert_eq!(elapsed, delay, "failed to re-elect after lock expiry");
                 bystander(&other);
+                if let Some(handle) = &shared {
+                    let shared = get_redis_kv(handle).unwrap();
+                    assert!(
+                        shared.try_lock().is_ok(),
+                        "migration wait monopolized the shared worker handle"
+                    );
+                }
                 conditional::redis_call(&other, |conn| {
                     assert!(!ready_index_initialized(conn)?);
                     let owner: String = redis::cmd("GET").arg(READY_MIGRATION_LOCK).query(conn)?;
@@ -2795,7 +2860,7 @@ mod tests {
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_ready_migration_waits_and_reelects() {
         let (url, handle) = redis_fixture();
-        hold_migration(&url, || {
+        hold_migration(&url, None, || {
             conditional::redis_call(&handle, ensure_ready_index)
         })
         .unwrap();
@@ -2806,7 +2871,7 @@ mod tests {
     fn redis_migration_wait_does_not_hold_transaction_gate() {
         let (url, handle) = redis_fixture();
         let (id, _) = fixture(&handle, "pending");
-        let claim = hold_migration(&url, || take(&handle));
+        let claim = hold_migration(&url, Some(handle.clone()), || take(&handle));
         assert_eq!(claim.id, id);
         assert!(conditional::redis_call(&handle, ready_index_initialized).unwrap());
     }

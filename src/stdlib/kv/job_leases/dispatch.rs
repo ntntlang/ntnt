@@ -148,52 +148,55 @@ pub(super) fn untrack(store: &mut Store<'_>, key: &str, old: Option<&Snapshot>) 
     Ok(())
 }
 
-pub(super) fn redis_page(
+pub(super) fn redis_chunk(
     conn: &mut redis::Connection,
     keys: &[String],
     sizes: &[usize],
     mut renew: impl FnMut(&mut redis::Connection) -> R<()>,
-) -> R<()> {
-    // Primaries travel both ways as commit guards. Use their observed
-    // lengths to target 1 MiB, processing an oversized job by itself.
-    if keys.len() != sizes.len() {
+) -> R<usize> {
+    // Primaries travel both ways as commit guards. Process oversized jobs
+    // alone, and give the connection back after every chunk.
+    if keys.len() != sizes.len() || keys.is_empty() {
         return Err(err(()));
     }
-    let mut start = 0;
-    while start < keys.len() {
-        let mut end = start + 1;
-        let mut bytes = sizes[start];
-        while end < keys.len()
-            && end - start < CLAIM_WINDOW
-            && bytes.saturating_add(sizes[end]) <= 1024 * 1024
-        {
-            bytes += sizes[end];
-            end += 1;
-        }
-        // A cancellation can win after SCAN. Retry the affected chunk,
-        // not the entire database, without weakening any commit guards.
-        let mut conflicts = 0;
-        loop {
-            renew(conn)?;
-            let mut store = Store::redis(conn);
-            backfill(&mut store, &keys[start..end])?;
-            renew(store.redis.as_deref_mut().ok_or_else(|| err(()))?)?;
-            match store.commit() {
-                Ok(()) => break,
-                Err(e)
-                    if conditional::StorageFailure::from_redis(&e)
-                        == conditional::StorageFailure::Conflict
-                        && conflicts < 31 =>
-                {
-                    conditional::record_redis_transaction_conflict();
-                    conflicts += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        start = end;
+    let mut end = 1;
+    let mut bytes = sizes[0];
+    while end < keys.len() && end < CLAIM_WINDOW && bytes.saturating_add(sizes[end]) <= 1024 * 1024
+    {
+        bytes += sizes[end];
+        end += 1;
     }
-    Ok(())
+    let mut conflicts = 0;
+    loop {
+        renew(conn)?;
+        let mut store = Store::redis(conn);
+        if let Err(e) = backfill(&mut store, &keys[..end]) {
+            // Only isolate wrong-type legacy inputs. A denied read, broken
+            // connection or bad shared index must never mark the scan complete.
+            if e.code() != Some("WRONGTYPE") {
+                return Err(e);
+            }
+            if end > 1 {
+                end = 1;
+                continue;
+            }
+            eprintln!("[ntnt] ready index: skipped one wrong-type pending/primary pair; inspect the queue store");
+            return Ok(1);
+        }
+        renew(store.redis.as_deref_mut().ok_or_else(|| err(()))?)?;
+        match store.commit() {
+            Ok(()) => return Ok(end),
+            Err(e)
+                if conditional::StorageFailure::from_redis(&e)
+                    == conditional::StorageFailure::Conflict
+                    && conflicts < 31 =>
+            {
+                conditional::record_redis_transaction_conflict();
+                conflicts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 // Backfill only canonical readiness, never retained history. Redis guards the

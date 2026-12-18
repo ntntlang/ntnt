@@ -206,7 +206,7 @@ fn obsolete_legacy_position_does_not_overtake_another_job() {
     put(&h, "intervening", "mail", 5, 1, false, false);
     let current = put(&h, "retry", "mail", 5, 2, false, false);
     let take = || pick(&h, Some(&["mail".into()]));
-    let first = take().or_else(take).unwrap();
+    let first = take().expect("a repaired stale head must not force an idle poll");
     assert_eq!(first.id, "intervening");
     assert!(matches!(kv_get(&h, old).unwrap(), Value::Unit));
     assert_eq!(
@@ -277,10 +277,16 @@ fn redis_migration_renews_in_chunks_and_keeps_progress_on_conflict() {
     let (_, b) = fixture(&h, "pending");
     let mut renewals = 0;
     conditional::redis_call(&h, |conn| {
-        dispatch::redis_page(conn, &[a.clone(), b.clone()], &[800_000, 800_000], |_| {
-            renewals += 1;
-            Ok(())
-        })
+        let keys = [a.clone(), b.clone()];
+        let sizes = [800_000, 800_000];
+        for start in 0..2 {
+            let count = dispatch::redis_chunk(conn, &keys[start..], &sizes[start..], |_| {
+                renewals += 1;
+                Ok(())
+            })?;
+            assert_eq!(count, 1);
+        }
+        Ok(())
     })
     .unwrap();
     assert!(
@@ -301,7 +307,7 @@ fn redis_migration_renews_in_chunks_and_keeps_progress_on_conflict() {
     // handled here and the live sibling still published.
     gated_io(|| {
         conditional::redis_call_raw(&proxy, |conn| {
-            dispatch::redis_page(conn, &[removed, kept.clone()], &[100, 100], |_| Ok(()))
+            dispatch::redis_chunk(conn, &[removed, kept.clone()], &[100, 100], |_| Ok(()))
         })
     })
     .unwrap();
@@ -563,4 +569,73 @@ fn redis_migration_can_finish_after_a_slow_primary_read() {
     assert_eq!(th.join().unwrap(), b"+PONG\r\n");
     assert!(result.is_ok(), "migration lost progress: {result:?}");
     assert!(conditional::redis_call(&h, ready_index_initialized).unwrap());
+}
+#[test]
+fn paused_exact_claim_never_widens_to_another_job() {
+    let h = open_kv("sqlite::memory:").unwrap();
+    set_sqlite_test_time(&h, 100);
+    let only = put(&h, "paused", "hold", 25, 1, false, false);
+    let peer = put(&h, "other", "mail", 25, 2, false, false);
+    kv_set(
+        &h,
+        "jobs:paused:hold",
+        &Value::String("paused".into()),
+        None,
+    )
+    .unwrap();
+    let picked =
+        retry_test_contention(HANG_GUARD, || claim(&h, &only, &only, "slot", 60_000)).unwrap();
+    assert!(picked.is_none(), "exact claim escaped its bounds");
+    assert!(matches!(kv_get(&h,&peer).unwrap(), Value::String(s) if s=="other"));
+    assert_eq!(pick(&h, None).unwrap().id, "other");
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_malformed_legacy_pairs_do_not_block_other_bands() {
+    let (_, h) = redis_fixture();
+    let bad = "jobs:pending:01:00000000000000000000:broken";
+    let wrong = "jobs:pending:01:00000000000000000001:wrong";
+    let healthy = put(&h, "good", "mail", 50, 3, false, false);
+    kv_set(&h, bad, &Value::String("broken".into()), None).unwrap();
+    conditional::redis_call(&h, |conn| {
+        redis::pipe()
+            .cmd("RPUSH")
+            .arg("jobs:data:broken")
+            .arg("old")
+            .ignore()
+            .cmd("RPUSH")
+            .arg(wrong)
+            .arg("old")
+            .ignore()
+            .del(READY)
+            .ignore()
+            .query::<()>(conn)
+    })
+    .unwrap();
+    let claimed = claim(&h, "jobs:pending:50:", "jobs:pending:50:~", "slot", 60_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, "good");
+    assert!(matches!(kv_get(&h, &healthy).unwrap(), Value::Unit));
+    assert!(matches!(kv_get(&h,bad).unwrap(),Value::String(s) if s=="broken"));
+    conditional::redis_call(&h, |conn| {
+        for key in ["jobs:data:broken", wrong] {
+            assert_eq!(
+                redis::cmd("LINDEX").arg(key).arg(0).query::<String>(conn)?,
+                "old"
+            );
+        }
+        assert_eq!(
+            redis::cmd("ZLEXCOUNT")
+                .arg(READY)
+                .arg("[jobs:dispatch:v1:")
+                .arg("(jobs:dispatch:v1;")
+                .query::<usize>(conn)?,
+            0
+        );
+        assert!(ready_index_initialized(conn)?);
+        Ok(())
+    })
+    .unwrap();
 }
