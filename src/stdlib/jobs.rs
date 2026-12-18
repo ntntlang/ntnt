@@ -314,6 +314,9 @@ pub struct JobRuntime {
     paused_cache_updated_at: Mutex<std::time::Instant>,
     /// Process-wide lease-recovery gate. Any live worker may win each interval.
     recovery_gate: Mutex<RecoveryGate>,
+    /// Owed batch callbacks have their own gate: a slow publication must not
+    /// delay another worker's lease recovery.
+    callback_gate: Mutex<RecoveryGate>,
 }
 
 struct RecoveryGate {
@@ -321,14 +324,48 @@ struct RecoveryGate {
     in_flight: bool,
 }
 
+impl RecoveryGate {
+    fn new() -> Mutex<Self> {
+        Mutex::new(RecoveryGate {
+            next_at: std::time::Instant::now(),
+            in_flight: false,
+        })
+    }
+
+    fn begin(gate: &Mutex<Self>, now: std::time::Instant) -> Option<RecoveryPermit<'_>> {
+        let Ok(mut state) = gate.try_lock() else {
+            return None;
+        };
+        if state.in_flight || now < state.next_at {
+            return None;
+        }
+        state.in_flight = true;
+        Some(RecoveryPermit {
+            gate,
+            finished: false,
+        })
+    }
+
+    fn finish(gate: &Mutex<Self>, now: std::time::Instant, retry_soon: bool) {
+        let mut state = gate.lock().expect("job recovery gate lock poisoned");
+        state.in_flight = false;
+        state.next_at = now
+            + if retry_soon {
+                std::time::Duration::from_millis(25)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
+    }
+}
+
 struct RecoveryPermit<'a> {
-    runtime: &'a JobRuntime,
+    gate: &'a Mutex<RecoveryGate>,
     finished: bool,
 }
 
 impl RecoveryPermit<'_> {
     fn finish(mut self, now: std::time::Instant, retry_soon: bool) {
-        self.runtime.finish_recovery(now, retry_soon);
+        RecoveryGate::finish(self.gate, now, retry_soon);
         self.finished = true;
     }
 }
@@ -336,8 +373,7 @@ impl RecoveryPermit<'_> {
 impl Drop for RecoveryPermit<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.runtime
-                .finish_recovery(std::time::Instant::now(), true);
+            RecoveryGate::finish(self.gate, std::time::Instant::now(), true);
         }
     }
 }
@@ -363,39 +399,17 @@ impl JobRuntime {
             paused_cache_updated_at: Mutex::new(
                 std::time::Instant::now() - std::time::Duration::from_secs(10),
             ),
-            recovery_gate: Mutex::new(RecoveryGate {
-                next_at: std::time::Instant::now(),
-                in_flight: false,
-            }),
+            recovery_gate: RecoveryGate::new(),
+            callback_gate: RecoveryGate::new(),
         }
     }
 
     fn begin_recovery(&self, now: std::time::Instant) -> Option<RecoveryPermit<'_>> {
-        let Ok(mut gate) = self.recovery_gate.try_lock() else {
-            return None;
-        };
-        if gate.in_flight || now < gate.next_at {
-            return None;
-        }
-        gate.in_flight = true;
-        Some(RecoveryPermit {
-            runtime: self,
-            finished: false,
-        })
+        RecoveryGate::begin(&self.recovery_gate, now)
     }
 
-    fn finish_recovery(&self, now: std::time::Instant, retry_soon: bool) {
-        let mut gate = self
-            .recovery_gate
-            .lock()
-            .expect("job recovery gate lock poisoned");
-        gate.in_flight = false;
-        gate.next_at = now
-            + if retry_soon {
-                std::time::Duration::from_millis(25)
-            } else {
-                std::time::Duration::from_secs(5)
-            };
+    fn begin_callbacks(&self, now: std::time::Instant) -> Option<RecoveryPermit<'_>> {
+        RecoveryGate::begin(&self.callback_gate, now)
     }
 
     /// Register a job definition. Idempotent — silently skips if a job with the
@@ -1858,7 +1872,7 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
         let ceiling = band.ceiling_key();
 
         if let Some(recovery) = JOB_RUNTIME.begin_recovery(std::time::Instant::now()) {
-            let mut retry_soon = match kv::job_leases::recover(&kv_handle, 64) {
+            let retry_soon = match kv::job_leases::recover(&kv_handle, 64) {
                 Ok(recovered) => {
                     RECOVERY_DEFERRED_LOG
                         .lock()
@@ -1888,8 +1902,11 @@ fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<Strin
                     label.is_some()
                 }
             };
-            retry_soon |= publish_owed_callbacks(&kv_handle, &mut owed_cursor);
             recovery.finish(std::time::Instant::now(), retry_soon);
+        }
+        if let Some(callbacks) = JOB_RUNTIME.begin_callbacks(std::time::Instant::now()) {
+            let more = publish_owed_callbacks(&kv_handle, &mut owed_cursor);
+            callbacks.finish(std::time::Instant::now(), more);
         }
         let sent = std::time::Instant::now();
         let claim = match kv::job_leases::claim(
@@ -3549,11 +3566,23 @@ pub fn get_batch_detail(batch_id: &str) -> Result<HashMap<String, Value>> {
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
     let meta_key = format!("jobs:batch:{}", batch_id);
 
+    let callbacks = kv::job_leases::batch::callback_flags(&kv_handle, batch_id)?;
     let mut m = match kv::kv_get(&kv_handle, &meta_key)? {
         Value::Map(m) => m,
         _ => {
+            // Owed records outlive closed batch metadata; say so.
+            let owed: Vec<&str> = callbacks
+                .iter()
+                .filter(|(_, owed, _)| *owed)
+                .map(|(kind, _, _)| *kind)
+                .collect();
+            let note = match owed.as_slice() {
+                [] => String::new(),
+                [kind] => format!("; its {kind} callback is still owed"),
+                kinds => format!("; its {} callbacks are still owed", kinds.join(", ")),
+            };
             return Err(IntentError::runtime_error(format!(
-                "Batch '{}' not found — it may have expired or the ID is invalid",
+                "Batch '{}' not found — it may have expired or the ID is invalid{note}",
                 batch_id
             )));
         }
@@ -3579,18 +3608,13 @@ pub fn get_batch_detail(batch_id: &str) -> Result<HashMap<String, Value>> {
     }
 
     // Include fired callback flags, and callbacks decided but not yet published.
-    let fired_prefix = format!("jobs:batch:{}:fired:", batch_id);
-    for cb in &["on_death", "on_complete", "on_success"] {
-        let fired_key = format!("{}{}", fired_prefix, cb);
-        if let Ok(Value::Bool(true)) = kv::kv_get(&kv_handle, &fired_key) {
-            m.insert(
-                format!("fired_{}", cb.replace("on_", "")),
-                Value::Bool(true),
-            );
+    for (kind, owed, fired) in callbacks {
+        let name = kind.trim_start_matches("on_");
+        if fired {
+            m.insert(format!("fired_{name}"), Value::Bool(true));
         }
-        let owed = kv::job_leases::batch::owed_key(batch_id, cb);
-        if !matches!(kv::kv_get(&kv_handle, &owed)?, Value::Unit) {
-            m.insert(format!("owed_{}", cb.replace("on_", "")), Value::Bool(true));
+        if owed {
+            m.insert(format!("owed_{name}"), Value::Bool(true));
         }
     }
 
@@ -6251,6 +6275,31 @@ pub(crate) mod tests {
         assert!(resource.is_none());
         assert_eq!(attempts, 3);
         assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn callback_publication_does_not_hold_the_lease_recovery_gate() {
+        let runtime = JobRuntime::new();
+        let now = std::time::Instant::now();
+        let callbacks = runtime
+            .begin_callbacks(now)
+            .expect("a callback pass is due at startup");
+        // A slow publication must not keep another worker from lease recovery.
+        let recovery = runtime
+            .begin_recovery(now)
+            .expect("lease recovery stays available");
+        assert!(
+            runtime.begin_callbacks(now).is_none(),
+            "one callback pass at a time"
+        );
+        recovery.finish(now, false);
+        callbacks.finish(now, false);
+        assert!(runtime
+            .begin_callbacks(now + std::time::Duration::from_secs(4))
+            .is_none());
+        assert!(runtime
+            .begin_callbacks(now + std::time::Duration::from_secs(5))
+            .is_some());
     }
 
     #[test]

@@ -500,6 +500,33 @@ fn rejected_callback_publication_keeps_the_cancellation_and_owes_the_callback() 
 }
 
 #[test]
+fn expired_batch_metadata_still_names_owed_callbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("batch.db");
+    with_store(file.to_str().unwrap(), |handle| {
+        one_member_batch(handle);
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_callback BEFORE INSERT ON _kv
+            WHEN NEW.key='{CALLBACK}' BEGIN SELECT RAISE(ABORT,'unavailable'); END"
+        ))
+        .unwrap();
+        cancel_job_by_id("last", false).unwrap();
+        // Closed batch metadata expires after a day; the obligation does not.
+        kv::kv_del(handle, "jobs:batch:atomic").unwrap();
+        let error = get_batch_detail("atomic").unwrap_err().to_string();
+        assert!(
+            error.contains("not found") && error.contains("on_complete callback is still owed"),
+            "{error}"
+        );
+        assert!(get_batch_detail("other")
+            .unwrap_err()
+            .to_string()
+            .contains("not found"));
+    });
+}
+
+#[test]
 fn retried_dead_member_owes_on_death_once() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("batch.db");

@@ -3431,6 +3431,18 @@ mod tests {
         assert!(kv_list(&handle, Some("jobs:pending:")).unwrap().is_empty());
     }
 
+    /// A temporary ACL user, deleted even when the test fails first.
+    struct AclUser<'a>(&'a Value, String);
+    impl Drop for AclUser<'_> {
+        fn drop(&mut self) {
+            let _ = conditional::redis_call(self.0, |conn| {
+                redis::cmd("ACL")
+                    .arg("DELUSER")
+                    .arg(&self.1)
+                    .query::<i64>(conn)
+            });
+        }
+    }
     /// Record the batch's on_complete obligation without publishing it: the
     /// immediate attempt is denied a ready-index write.
     fn owe_unpublished(url: &str, handle: &Value) -> String {
@@ -3451,6 +3463,7 @@ mod tests {
                 .query::<()>(conn)
         })
         .unwrap();
+        let _user = AclUser(handle, user.clone());
         let mut restricted = reqwest::Url::parse(url).unwrap();
         restricted.set_username(&user).unwrap();
         restricted.set_password(Some("owed-fixture")).unwrap();
@@ -3483,13 +3496,6 @@ mod tests {
             Value::Unit
         ));
         assert!(kv_list(handle, Some("jobs:pending:")).unwrap().is_empty());
-        conditional::redis_call(handle, |conn| {
-            redis::cmd("ACL")
-                .arg("DELUSER")
-                .arg(&user)
-                .query::<i64>(conn)
-        })
-        .unwrap();
         owed
     }
     fn published_once(handle: &Value, owed: &str) {
@@ -3563,6 +3569,33 @@ mod tests {
         assert!(gated_io(|| batch::publish(&proxy, &owed)).is_err());
         assert_eq!(thread.join().unwrap(), REJECTED);
         published_once(&handle, &owed);
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_callback_flags_come_from_one_snapshot() {
+        let (url, handle) = redis_fixture();
+        let owed = owe_unpublished(&url, &handle);
+        assert!(batch::callback_flags(&handle, "untouched-batch")
+            .unwrap()
+            .contains(&("on_complete", true, false)));
+        // A publication between the reads must not read as neither owed nor
+        // fired: the snapshot is refused and read again.
+        let (rival_url, rival_key) = (url.clone(), owed);
+        let (proxy, thread) = exec_proxy(
+            &url,
+            ExecFault::Before(Box::new(move || {
+                let rival = open_kv(&rival_url).unwrap();
+                assert_eq!(
+                    batch::publish(&rival, &rival_key).unwrap(),
+                    batch::Outcome::Published
+                );
+            })),
+        );
+        assert!(gated_io(|| batch::callback_flags(&proxy, "untouched-batch")).is_err());
+        assert_eq!(thread.join().unwrap(), REJECTED);
+        assert!(batch::callback_flags(&handle, "untouched-batch")
+            .unwrap()
+            .contains(&("on_complete", false, true)));
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]

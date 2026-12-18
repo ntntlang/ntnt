@@ -409,6 +409,30 @@ fn publish_in(
     Ok(Outcome::Published)
 }
 
+/// Owed and fired state of each callback kind: `(kind, owed, fired)`, from
+/// one snapshot. Separate reads could straddle a publication and report a
+/// callback as neither owed nor fired.
+pub(crate) fn callback_flags(
+    handle: &Value,
+    batch: &str,
+) -> Result<[(&'static str, bool, bool); 3]> {
+    change(handle, |store| {
+        // SQLite reads inside one transaction; Redis/Valkey recheck every
+        // value read at commit and read again if one changed.
+        store.fence = true;
+        let mut flags = [("", false, false); 3];
+        for (slot, kind) in flags.iter_mut().zip(KINDS) {
+            let owed = store.read(&owed_key(batch, kind))?.is_some();
+            let fired = matches!(
+                store.read_value(&format!("jobs:batch:{batch}:fired:{kind}"))?,
+                Some(Value::Bool(true))
+            );
+            *slot = (kind, owed, fired);
+        }
+        Ok(flags)
+    })
+}
+
 /// One bounded publication pass over owed callbacks.
 #[derive(Debug, Default)]
 pub(crate) struct Dispatch {

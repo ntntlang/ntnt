@@ -3520,8 +3520,10 @@ which upgraded workers ignore, so a mixed fleet enforces each limit per version.
 persistence and a `noeviction` policy appropriate to the required loss window.
 Recovery cannot restore evicted/lost backend data. Redis **7.0+** (or Valkey 7.2+) is
 required: job commits use `redis.acl_check_cmd`, and workers refuse to start on an
-older server. Redis also needs TIME, TYPE, ZADD, ZREM, ZRANGEBYSCORE and PERSIST,
-plus existing KV and scripting permissions.
+older server. Redis also needs TIME, TYPE, ZADD, ZREM, ZRANGEBYSCORE, ZRANGEBYLEX
+and PERSIST, plus existing KV and scripting permissions. Key-scoped ACLs must also
+let workers and anything that cancels jobs read and write `jobs:callback_owed`
+and `jobs:callback_owed:*`; without them a batch job's terminal write is refused.
 Ready-key discovery retains the existing Redis SCAN behavior; the new recovery
 pass uses its due index. This provides recoverable ownership, **not exactly-once
 external effects**.
@@ -3631,7 +3633,7 @@ job ImportUser on imports {
 
 `enqueue_into()` atomically increments the batch's pending and total counters. Callbacks only fire after all jobs (including dynamically added ones) reach terminal state.
 
-A finished job keeps its result even if the store cannot queue its batch callback right away. The callback stays owed and a worker queues it later, at most once. `ntnt jobs batch app.tnt <batch-id>` lists owed callbacks.
+A job's result, the batch counters and the callbacks they make due are saved together. If the store then cannot queue a callback job, the result stands and the callback stays owed until a running worker can queue it, at most once. If the store rejects the result itself, nothing is saved; when the job's lease expires, recovery reports `outcome_unknown`. `ntnt jobs batch app.tnt <batch-id>` lists owed callbacks. Batch metadata expires a day after the batch completes; after that the command still names any callback that is owed.
 
 **Batch status:**
 

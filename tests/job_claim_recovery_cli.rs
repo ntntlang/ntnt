@@ -668,14 +668,32 @@ fn owed_batch_callback_is_published_once_after_restart() {
     });
 }
 
+/// A Redis connection whose replies are bounded, so a stalled server fails
+/// the test instead of hanging an observation inside the hang guard.
+fn bounded_redis(url: &str) -> redis::Connection {
+    let conn = redis::Client::open(url).unwrap().get_connection().unwrap();
+    conn.set_read_timeout(Some(process_gate::HANG_GUARD))
+        .unwrap();
+    conn.set_write_timeout(Some(process_gate::HANG_GUARD))
+        .unwrap();
+    conn
+}
+/// A temporary ACL user, deleted even when the test fails first.
+struct AclUser(redis::Connection, String);
+impl Drop for AclUser {
+    fn drop(&mut self) {
+        let _ = redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(&self.1)
+            .query::<i64>(&mut self.0);
+    }
+}
+
 #[test]
 #[ignore = "requires dedicated NTNT_CLAIMS_TEST_REDIS"]
 fn redis_owed_batch_callback_is_published_once_after_restart() {
     let url = std::env::var("NTNT_CLAIMS_TEST_REDIS").expect("dedicated Redis required");
-    let mut conn = redis::Client::open(url.as_str())
-        .unwrap()
-        .get_connection()
-        .unwrap();
+    let mut conn = bounded_redis(&url);
     redis::cmd("FLUSHDB").query::<()>(&mut conn).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let seeded = batch_fixture(dir.path(), &url);
@@ -695,6 +713,7 @@ fn redis_owed_batch_callback_is_published_once_after_restart() {
         "~job[^s]*",
         "~jobs[^:]*",
     ];
+    let mut admin = AclUser(bounded_redis(&url), user.clone());
     redis::cmd("ACL")
         .arg("SETUSER")
         .arg(&user)
@@ -706,27 +725,19 @@ fn redis_owed_batch_callback_is_published_once_after_restart() {
         .arg("+@all")
         .arg("-set")
         .arg(format!("(+set {})", writable.join(" ")))
-        .query::<()>(&mut conn)
+        .query::<()>(&mut admin.0)
         .unwrap();
     let mut blocked = reqwest::Url::parse(&url).unwrap();
     blocked.set_username(&user).unwrap();
     blocked.set_password(Some("callback-fixture")).unwrap();
-    let mut release = redis::Client::open(url.as_str())
-        .unwrap()
-        .get_connection()
-        .unwrap();
+    // Only the first worker uses the restricted user; the restarted worker
+    // connects as the original user.
     owed_callback_survives_restart(
         dir.path(),
         seeded,
         (&url, blocked.as_str()),
         &mut conn,
-        || {
-            redis::cmd("ACL")
-                .arg("DELUSER")
-                .arg(&user)
-                .query::<i64>(&mut release)
-                .unwrap();
-        },
+        || {},
     );
     // The on_success callback may still be queued; later cases share this database.
     redis::cmd("FLUSHDB").query::<()>(&mut conn).unwrap();
