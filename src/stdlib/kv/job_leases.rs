@@ -5,6 +5,9 @@ use conditional::{wait, wait_now, Snapshot};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+mod admission;
+pub(crate) use admission::admit;
+
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
 
@@ -681,17 +684,20 @@ impl<'a> Store<'a> {
         }))
     }
     fn put(&mut self, key: &str, snapshot: &Snapshot) -> R<()> {
+        self.put_with_ttl(key, snapshot, None)
+    }
+    fn put_with_ttl(&mut self, key: &str, snapshot: &Snapshot, ttl: Option<i64>) -> R<()> {
         if let Some(conn) = self.sql {
-            conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=NULL", params![key, snapshot.raw, snapshot.kind]).map_err(err)?;
+            conditional::sql_put(conn, self.expiry_clock, key, snapshot, ttl).map_err(err)?;
         } else {
             if is_pending_key(key) {
                 self.ready_index()?;
             }
-            self.writes
-                .set(key, &snapshot.raw)
-                .ignore()
-                .del(format!("{key}:__type"))
-                .ignore();
+            self.writes.cmd("SET").arg(key).arg(&snapshot.raw);
+            if let Some(seconds) = ttl {
+                self.writes.arg("EX").arg(seconds);
+            }
+            self.writes.ignore().del(format!("{key}:__type")).ignore();
             add_ready(&mut self.writes, key);
         }
         Ok(())
@@ -1338,7 +1344,11 @@ pub(super) fn redis_write(
     }
     store.writes.del(format!("{key}:__type"));
     for key in remove {
-        if store.raw(key)?.as_deref() == Some(owner) {
+        let value = store.raw(key)?;
+        if value.as_deref() == Some(owner)
+            || (key.starts_with("jobs:unique:")
+                && value.as_deref().and_then(|v| v.strip_prefix("v1:")) == Some(owner))
+        {
             store
                 .writes
                 .cmd("DEL")
@@ -2130,6 +2140,8 @@ mod tests {
         Pass,
         ExpireAuthorization { key: String, deadline: i64 },
         LoseAck,
+        Compete(Box<dyn FnOnce() + Send>),
+        LoseAckAfter(Box<dyn FnOnce() + Send>),
     }
     impl ExecFault {
         fn expire(claim: &Claim) -> Self {
@@ -2196,6 +2208,7 @@ mod tests {
             upstream.set_write_timeout(Some(HANG_GUARD)).unwrap();
             let mut requests = BufReader::new(client.try_clone().unwrap());
             let mut responses = BufReader::new(upstream.try_clone().unwrap());
+            let mut fault = fault;
             loop {
                 let request = resp_frame(&mut requests).unwrap();
                 let is_exec = request
@@ -2222,8 +2235,28 @@ mod tests {
                             .unwrap());
                     }
                 }
+                let competing = is_exec && matches!(fault, ExecFault::Compete(_));
+                if competing {
+                    if let ExecFault::Compete(submit) =
+                        std::mem::replace(&mut fault, ExecFault::Pass)
+                    {
+                        submit(); // Both reads saw an empty slot. The other producer wins.
+                    }
+                }
                 upstream.write_all(&request).unwrap();
                 let response = resp_frame(&mut responses).unwrap();
+                if competing {
+                    assert_eq!(response, REJECTED);
+                    client.write_all(&response).unwrap();
+                    continue; // The loser must confirm the winner through a fenced read.
+                }
+                if is_exec {
+                    if let ExecFault::LoseAckAfter(action) = fault {
+                        assert_eq!(response, COMMITTED);
+                        action();
+                        return response;
+                    }
+                }
                 if is_exec && matches!(fault, ExecFault::LoseAck) {
                     return response; // Drop the successful reply and connection.
                 }
@@ -3163,6 +3196,110 @@ mod tests {
             kv_del(&handle, &get_pending(&handle, &claim.id)).unwrap();
         }
     }
+    fn submit_unique(handle: &Value, id: &str, key: &str) -> Result<Option<String>> {
+        let ready = format!("jobs:pending:05:00000000000000000000:{id}");
+        let next = Snapshot::prepare(
+            handle,
+            &Value::Map(HashMap::from([
+                ("id".into(), Value::String(id.into())),
+                ("status".into(), Value::String("pending".into())),
+                ("pending_key".into(), Value::String(ready.clone())),
+            ])),
+        )?;
+        gated_io(|| admit(handle, id, &ready, &next, Some((key, 315360000))))
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_competing_producer_wins_before_commit() {
+        let (url, handle) = redis_fixture();
+        let key = "jobs:unique:race";
+        let loser = uuid::Uuid::new_v4().to_string();
+        let winner = uuid::Uuid::new_v4().to_string();
+        let other = url.clone();
+        let id = winner.clone();
+        let (proxy, thread) = exec_proxy(
+            &url,
+            ExecFault::Compete(Box::new(move || {
+                assert_eq!(
+                    submit_unique(&open_kv(&other).unwrap(), &id, key).unwrap(),
+                    None
+                );
+            })),
+        );
+        let outcome = submit_unique(&proxy, &loser, key);
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        assert_eq!(outcome.unwrap(), Some(winner.clone()));
+        assert_eq!(take(&handle).id, winner);
+        assert!(matches!(
+            kv_get(&handle, &data_key(&loser)).unwrap(),
+            Value::Unit
+        ));
+        assert!(kv_list(&handle, Some("jobs:pending:")).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_admission_lost_ack_checks_only_the_original_candidate() {
+        for stage in ["ready", "claimed", "only receipt", "gone", "replaced"] {
+            let (url, handle) = redis_fixture();
+            let key = "jobs:unique:receipt";
+            let id = uuid::Uuid::new_v4().to_string();
+            let successor = format!("v1:{}", uuid::Uuid::new_v4());
+            let (other, original, replacement) = (url.clone(), id.clone(), successor.clone());
+            let fault = ExecFault::LoseAckAfter(Box::new(move || {
+                let direct = open_kv(&other).unwrap();
+                if stage == "ready" {
+                    return;
+                }
+                assert_eq!(take(&direct).id, original);
+                if stage == "claimed" {
+                    return;
+                }
+                kv_del(&direct, &data_key(&original)).unwrap();
+                if stage == "only receipt" {
+                    return;
+                }
+                kv_del(&direct, key).unwrap();
+                if stage == "replaced" {
+                    kv_set(&direct, key, &Value::String(replacement), None).unwrap();
+                }
+            }));
+            let (proxy, thread) = exec_proxy(&url, fault);
+            let result = submit_unique(&proxy, &id, key);
+            assert_eq!(thread.join().unwrap(), COMMITTED);
+            let provable = !matches!(stage, "gone" | "replaced");
+            // The first read may precede reconnect. Once connected, proof
+            // depends on the original candidate alone, never its successor.
+            match result {
+                Ok(None) if provable => {}
+                Err(e) => assert!(
+                    e.to_string().contains(&format!("unconfirmed for {id}")),
+                    "{e}"
+                ),
+                other => panic!("{stage}: {other:?}"),
+            }
+            conditional::wait_for_reconnect(&proxy);
+            assert_eq!(admission::confirm(&proxy, &id, Some(key)).is_ok(), provable);
+            if stage == "claimed" {
+                assert!(admission::confirm(&proxy, &id, None).is_ok());
+            }
+            if stage == "replaced" {
+                assert!(
+                    matches!(kv_get(&handle, key).unwrap(), Value::String(s) if s == successor)
+                );
+            }
+            let ready = kv_list(&handle, Some("jobs:pending:")).unwrap();
+            assert_eq!(ready.len(), usize::from(stage == "ready"), "{stage}");
+            if !provable {
+                assert!(matches!(
+                    kv_get(&handle, &data_key(&id)).unwrap(),
+                    Value::Unit
+                ));
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_terminal_ready_lost_ack_receipts() {

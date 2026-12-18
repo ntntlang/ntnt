@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Commit ordinary job enqueue, readiness and uniqueness together. Upgrade all queue writers together; [check rollback constraints](docs/release-notes/unreleased.md) before downgrading.
 - Read live worker counts and execution statistics per process with `ntnt workers status --json` on Unix, without adding shared queue counts across workers.
 
 ## 0.6.10

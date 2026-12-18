@@ -224,6 +224,29 @@ pub(super) fn sql_read(
     .optional()
     .map_err(error)
 }
+/// A trigger can ignore a required write without returning an SQL error.
+/// Treat zero changes as failure so the caller rolls back the other keys.
+pub(super) fn sql_put(
+    conn: &Connection,
+    clock: ExpiryClock,
+    key: &str,
+    value: &Snapshot,
+    ttl: Option<i64>,
+) -> Result<()> {
+    let expires = ttl
+        .map(|t| clock.now().checked_add(t).ok_or_else(|| error(())))
+        .transpose()?;
+    let rows = conn.execute(
+        "INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",
+        params![key, value.raw, value.kind, expires],
+    ).map_err(error)?;
+    if rows != 1 {
+        return Err(error(()));
+    }
+    Ok(())
+}
+
 pub(super) fn redis_call_raw<T>(
     handle: &Value,
     call: impl FnOnce(&mut redis::Connection) -> redis::RedisResult<T>,
@@ -398,16 +421,33 @@ pub(crate) fn write(
             if !job_leases::sql_transition(&tx, clock, key, expected, next, require_lease)? {
                 return Ok(false);
             }
-            tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,next.raw,next.kind,ttl.map(|t|clock.now()+t)]).map_err(error)?;
+            sql_put(&tx, clock, key, next, ttl)?;
             for key in remove {
-                tx.execute(
-                    "DELETE FROM _kv WHERE key=? AND value=? AND type='string'",
-                    params![key, owner],
-                )
-                .map_err(error)?;
+                let tagged = key
+                    .starts_with("jobs:unique:")
+                    .then(|| format!("v1:{owner}"));
+                let removed = tx
+                    .execute(
+                        "DELETE FROM _kv WHERE key=?1 AND type='string' AND value IN (?2,?3)",
+                        params![key, owner, tagged],
+                    )
+                    .map_err(error)?;
+                // Absence and a newer owner are fine. A skipped release isn't.
+                if removed == 0 && (tagged.is_some() || job_leases::is_pending_key(key)) {
+                    if let Some(row) = sql_read(&tx, key, clock)? {
+                        if row.raw == owner || tagged.as_ref() == Some(&row.raw) {
+                            return Err(error(()));
+                        }
+                    }
+                }
             }
             if let Some(key) = pending {
-                tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,'string',NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type='string',expires_at=NULL",params![key,owner]).map_err(error)?;
+                let ready = Snapshot {
+                    raw: owner.to_owned(),
+                    kind: Some("string".into()),
+                    redis: false,
+                };
+                sql_put(&tx, clock, key, &ready, None)?;
             }
             tx.commit().map_err(error)?;
             Ok(true)

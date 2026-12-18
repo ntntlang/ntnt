@@ -9087,13 +9087,13 @@ Returns a batch handle (Map with _batch_id field). Jobs enqueued via enqueue(han
 **Examples:**
 
 ```ntnt
-batch("csv-import", map { "on_success": fn(s) { print("done") } })  // Create batch with callback
+batch("csv-import")  // Buffer an import
 batch("daily-report")  // Create batch without callbacks
 ```
 
 **Gotchas:**
 
-- Callbacks (on_success, on_complete, on_death) are accepted for API forward-compatibility but are not executed until Phase 2. Providing them now is safe and encouraged for future-proofing.
+- Callback options are accepted but do not invoke application code. Internal callback records are not proof that an application handler ran.
 
 **See also:** `seal`, `batch_status`, `enqueue`
 
@@ -9280,7 +9280,7 @@ enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
 
 Enqueue a background job for processing, or buffer a job into an open batch.
 
-Two-arg form: enqueue(job_name, args) — writes job to KV immediately and returns the job ID string. Three-arg form: enqueue(batch_handle, job_name, args) — buffers the job in memory until seal() is called. Does not write to KV; returns Ok(Unit) instead of a job ID (the job has no KV identity until sealed).
+Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form: enqueue(batch_handle, job_name, args) — buffers the job in memory until seal() is called. Does not write to KV; returns Ok(Unit) instead of a job ID (the job has no KV identity until sealed).
 
 **Parameters:**
 
@@ -9339,7 +9339,7 @@ enqueue_batch(job_name: String, args: Array<Map>) -> Result<Array<String>, Strin
 
 Enqueue multiple jobs of the same type in one call.
 
-Validates the job name and all payload types upfront before any writes. Then enqueues each payload map from the array. Respects dedup (unique option) and test mode. Returns an array of job IDs. If the job has `unique` set and two items have identical payloads, the same job ID is returned for both — no duplicate job is created. Note: if a KV error occurs mid-batch, earlier jobs are already enqueued (no rollback). This matches the behavior of calling enqueue() in a loop.
+Validates the job, all argument maps and unique payloads before writing. Returns one ID per item. In persistent queues, a repeated unique item returns the prior ID while its window is live. Testing mode captures every item with a fresh ID. Note: if a KV error occurs mid-batch, earlier jobs are already enqueued (no rollback). This matches the behavior of calling enqueue() in a loop.
 
 **Parameters:**
 
@@ -9401,7 +9401,7 @@ enqueue_into(batch_id_or_handle: String | Map, job_type: String, args: Map) -> R
 
 Dynamically add a job to a sealed batch.
 
-Writes the job directly to KV and atomically increments the batch's pending and total counters. Use this from within a batch job's perform block to add more work to the same batch.
+Updates the pending and total counters separately from publishing the job. Use this from within a batch job's perform block to add more work to the same batch.
 
 **Parameters:**
 
@@ -9599,9 +9599,9 @@ seal(b)  // Seal a batch after buffering all jobs
 
 **Gotchas:**
 
-- Callbacks (on_success, on_complete, on_death) registered via batch() are accepted for API forward-compatibility but are not executed until Phase 2.
+- The callback options on batch() do not invoke application code.
 - Idempotency is sequential only. Calling seal() after a batch is already sealed returns Ok (no-op). However, concurrent seal() calls while the first seal is still in progress return an error. Do not call seal() from multiple threads simultaneously.
-- If enqueue_internal fails mid-write for a single job (e.g., data key written but pending key not), that job's flushed flag stays false and retry will re-enqueue with a new ID, potentially creating a duplicate. This is a known limitation of the non-transactional KV backend.
+- Sealing is not atomic. Inspect the stored members before retrying after a lost reply; an unconfirmed member may already be queued.
 
 **See also:** `batch`, `batch_status`
 
