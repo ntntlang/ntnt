@@ -65,6 +65,7 @@ mod leases;
 mod persistence_tests;
 mod reconciliation;
 mod resolution;
+pub(crate) use reconciliation::begin_cli_configuration;
 pub use reconciliation::{job_reconciliation, with_reconciliation_config};
 pub use resolution::{job_resolution, resolve_job};
 mod status;
@@ -4569,7 +4570,6 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: None,
             func: |args| {
-                reconciliation::begin_configuration();
                 if args.len() != 1 {
                     return Err(IntentError::type_error(
                         "configure_queue() requires 1 argument (opts)".to_string(),

@@ -33,7 +33,7 @@ pub(super) fn in_cli() -> bool {
 
 // An explicitly requested store must open successfully, even if source
 // code catches a validation or open error and returns a non-error value.
-pub(super) fn begin_configuration() {
+pub(crate) fn begin_cli_configuration() {
     let _ = CLI_READER.try_with(|slot| *slot.borrow_mut() = CliReader::Invalid);
 }
 

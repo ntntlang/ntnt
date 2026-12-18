@@ -2252,7 +2252,10 @@ fn jobs_eval_config(path: &PathBuf) -> anyhow::Result<()> {
     if matches!(result, ntnt::interpreter::Value::EnumValue { enum_name, variant, .. }
         if enum_name == "Result" && variant == "Err")
     {
-        anyhow::bail!("job queue configuration returned an error");
+        anyhow::bail!(
+            "{}: job queue configuration returned an error",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -2265,10 +2268,12 @@ fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
             ntnt::stdlib::jobs::with_reconciliation_config(|| {
                 jobs_eval_config(&file).map_err(|_| {
                     anyhow::anyhow!(
-                        "job status unavailable; check the configuration file and store access"
+                        "{}: job status unavailable; check the configuration file and store access",
+                        file.display()
                     )
                 })?;
-                let report = ntnt::stdlib::jobs::jobs_status().map_err(anyhow::Error::msg)?;
+                let report = ntnt::stdlib::jobs::jobs_status()
+                    .map_err(|message| anyhow::anyhow!("{}: {message}", file.display()))?;
                 println!("{report}");
                 Ok(())
             })

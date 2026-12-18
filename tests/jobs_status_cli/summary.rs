@@ -200,6 +200,30 @@ let cfg = configure_queue(map {{"store":"missing.db"}}) otherwise {{ {exit} }}
             "{exit} selected another store"
         );
     }
+    // Reject caught failures before the native handler is entered, including
+    // through aliases and after a previous successful selection.
+    for expression in [
+        r#"select_store(map {"store":"other.db"}, 0)"#,
+        r#"select_store(unwrap(Err("no config")))"#,
+    ] {
+        std::fs::write(
+            &store.app,
+            format!(
+                r#"import {{ configure_queue }} from "std/jobs"
+unwrap(configure_queue(map {{}}))
+let select_store = configure_queue
+let cfg = {expression} otherwise {{ return 0 }}
+"#
+            ),
+        )
+        .unwrap();
+        let out = summary(&store.app);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{expression} used the prior queue"
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("app.tnt"));
+    }
     // Even a successfully opened reader must not override a failed setup.
     std::fs::write(
         &store.app,
@@ -211,6 +235,11 @@ return Err("configuration incomplete")
     .unwrap();
     let out = summary(&store.app);
     assert!(!out.status.success() && out.stdout.is_empty());
+    let text = command(&store.app)
+        .args(["jobs", "status"])
+        .arg(&store.app)
+        .bounded_output();
+    assert!(!text.status.success() && String::from_utf8_lossy(&text.stderr).contains("app.tnt"));
     assert_eq!(rows(&store.db), before);
     assert!(!store.app.with_file_name("missing.db").exists());
 }
@@ -248,7 +277,8 @@ fn shared_status_never_creates_or_repairs_a_store_or_reads_test_capture() {
     std::fs::write(&broken, format!(r#"unwrap(Err("{CANARY}"))"#)).unwrap();
     let failure = summary(&broken);
     assert!(!failure.status.success() && failure.stdout.is_empty());
-    assert!(!String::from_utf8_lossy(&failure.stderr).contains(CANARY));
+    let error = String::from_utf8_lossy(&failure.stderr);
+    assert!(error.contains("broken.tnt") && !error.contains(CANARY));
     let script = store.app.with_file_name("reader.tnt");
     std::fs::write(
         &script,

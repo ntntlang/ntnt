@@ -4,7 +4,9 @@
 
 `ntnt jobs status queue.tnt --json` and `jobs_status()` in `std/jobs` report shared queue state, not per-process worker counters. [Check each metric’s quality](../AI_AGENT_GUIDE.md#shared-queue-status) before using its value. A missing SQLite queue is an error, not a newly created empty queue. Use a trusted configuration-only file that writes nothing to stdout.
 
-The default text layout is retained. Both forms read a job and its lease together. Legacy force-cancellations with signs of execution count as unknown; legacy `failed` jobs count separately when present. Invalid or mismatched records contribute to unreadable counts. A failed store walk fails the request. An unavailable lease index leaves status and due-work counts usable. Redis/Valkey status readers need `EVAL` or `EVAL_RO` on job/lease keys for the no-writes pair read. Queue CLI commands now reject a top-level `Result::Err` from setup instead of continuing with a potentially different store.
+The default text layout is retained. Both forms read a job and its lease together. Legacy force-cancellations with signs of execution count as unknown; legacy `failed` jobs count separately when present. Invalid or mismatched records contribute to unreadable counts. A failed store walk fails the request. An unavailable lease index leaves status and due-work counts usable. Redis/Valkey status readers need `EVAL` or `EVAL_RO` on job/lease keys for the no-writes pair read. **This applies to existing text monitoring too.** Test both formats as the monitoring account against a nonempty queue before cutover; an empty store or successful setup probe does not exercise that permission. Grant key-scoped `EVAL_RO` if needed. Rust embedders using exhaustive `JobStatusCounts` literals must include `failed`.
+
+Queue CLI commands now reject a top-level `Result::Err` from setup instead of continuing with a potentially different store.
 
 ## Explicit job resolution
 

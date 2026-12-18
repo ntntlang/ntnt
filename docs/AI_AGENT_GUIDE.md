@@ -3472,6 +3472,14 @@ default queue. Redis/Valkey need `TIME`, `SCAN`, script support, job and lease
 reads with type hints and due-index reads. Allow the no-writes script on job
 and lease keys with `EVAL` or `EVAL_RO`, in addition to the normal server probe
 and recovery-index script. Status does not read audit receipts.
+
+**Before upgrading a restricted Redis/Valkey reader**, use its actual role on
+an isolated queue containing a known job. Check the job's count with both
+`ntnt jobs status queue.tnt` and `ntnt jobs status queue.tnt --json` and verify
+recovery quality. An empty queue never exercises the pair script. A role with
+only direct `GET` on job and lease keys can lose **text status too**. Allow
+key-scoped `EVAL_RO` for those keys and their type hints rather than granting
+broader write access. Retest before switching monitoring to the new binary.
 No recovery, retry, resolution or repair runs during inspection.
 
 ### Read-only reconciliation
