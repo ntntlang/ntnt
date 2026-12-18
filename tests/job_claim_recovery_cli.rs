@@ -585,6 +585,10 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             .ignore();
     }
     writes
+        .set("jobs:active:j2", "canary")
+        .ignore()
+        .set("jobs:lease_auth:j3", "canary")
+        .ignore()
         .cmd("RPUSH")
         .arg("jobs:lease:j1")
         .arg("canary")
@@ -617,7 +621,11 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             gaps += page["unreadable"].as_i64().unwrap();
             for row in page["items"].as_array().unwrap() {
                 assert_eq!(row["source"], "projected");
-                seen.insert(row["id"].as_str().unwrap().to_owned());
+                let id = row["id"].as_str().unwrap();
+                let eligible = !matches!(id, "j2" | "j3");
+                assert_eq!(row["can_resolve"], eligible);
+                assert_eq!(row["observation_id"].is_string(), eligible);
+                seen.insert(id.to_owned());
             }
             cursor = page["next_cursor"].as_str().map(str::to_owned);
             if cursor.is_none() {
@@ -633,7 +641,7 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             assert_eq!(gaps, 0, "wrong-type lease in excluded queue");
         }
     }
-    assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 141);
+    assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 143);
     assert_eq!(
         redis::cmd("LLEN")
             .arg("jobs:lease:j1")

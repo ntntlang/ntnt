@@ -18,7 +18,15 @@ fn lost(h: &Value) -> (String, Claim, Decision) {
     job.unique = Some((UNIQUE.into(), 86400));
     batch::seal(h, &id, &summary(h, &id, 1), &[job], &mut false).unwrap();
     let claim = active(h);
+    let allowed = || {
+        retry_test_contention(HANG_GUARD, || {
+            authorize_failure_handler(h, &claim.id, &claim.token, &claim.snapshot)
+        })
+        .unwrap()
+    };
+    assert!(allowed());
     expire(h, &claim.id);
+    assert!(!allowed(), "the primary alone still says active");
     let counts = retry_test_contention(HANG_GUARD, || recover(h, 1)).unwrap();
     assert_eq!(counts.unknown, 1);
     let raw = conditional::read(h, &data_key(&claim.id)).unwrap().unwrap();
@@ -37,6 +45,15 @@ fn lost(h: &Value) -> (String, Claim, Decision) {
 fn non_success(h: &Value, bid: &str, claim: &Claim, d: &Decision) {
     let id = &claim.id;
     let saved = resolution::lookup(h, id).unwrap();
+    assert!(
+        !retry_test_contention(HANG_GUARD, || authorize_failure_handler(
+            h,
+            id,
+            &claim.token,
+            &claim.snapshot
+        ))
+        .unwrap()
+    );
     assert_eq!(saved.decision, *d);
     assert_eq!(text(&state(h, id), "status"), Some("resolved_non_success"));
     let summary_key = format!("jobs:batch:{bid}");

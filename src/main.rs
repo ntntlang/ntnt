@@ -2190,6 +2190,12 @@ fn run_jobs_status_command(path: &PathBuf) -> anyhow::Result<()> {
 /// Load a .tnt file, run strict type checking, evaluate it to register jobs
 /// and initialize the KV store. Returns the KV handle for querying job data.
 fn jobs_load_kv(path: &PathBuf) -> anyhow::Result<ntnt::interpreter::Value> {
+    jobs_eval_config(path)?;
+    Ok(ntnt::stdlib::jobs::JOB_RUNTIME.get_or_init_kv()?)
+}
+
+// Resolution must reject test capture before lazily opening a writable default.
+fn jobs_eval_config(path: &PathBuf) -> anyhow::Result<()> {
     let source = fs::read_to_string(path)?;
     let mut interpreter = Interpreter::new();
     let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
@@ -2232,8 +2238,7 @@ fn jobs_load_kv(path: &PathBuf) -> anyhow::Result<ntnt::interpreter::Value> {
     // Other top-level code still runs; loading a source file is not a sandbox.
     interpreter.set_execution_mode(ExecutionMode::Worker);
     interpreter.eval(&ast)?;
-    let kv_handle = ntnt::stdlib::jobs::JOB_RUNTIME.get_or_init_kv()?;
-    Ok(kv_handle)
+    Ok(())
 }
 
 /// Dispatch jobs subcommands
@@ -2249,7 +2254,7 @@ fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
             reason,
             evidence_ref,
         } => {
-            jobs_load_kv(&file)?;
+            jobs_eval_config(&file)?;
             let decision = serde_json::json!({"observation_id":observation_id,"outcome":outcome,
                 "actor":actor,"reason":reason,"evidence_ref":evidence_ref});
             let receipt =

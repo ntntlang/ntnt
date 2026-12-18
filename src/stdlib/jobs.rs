@@ -541,8 +541,11 @@ impl JobRuntime {
             IntentError::runtime_error(format!("Job KV handle lock poisoned: {}", e))
         })?;
 
-        // Fast path: already initialized
-        if let Some(ref h) = *info {
+        self.init_locked(&mut info)
+    }
+
+    fn init_locked(&self, info: &mut Option<KvHandleInfo>) -> Result<Value> {
+        if let Some(h) = info.as_ref() {
             return Ok(h.to_value());
         }
 
@@ -2021,9 +2024,9 @@ fn reenqueue_job(
     }
 }
 
-/// Retry momentary store contention for a slot operation. `wait` pauses
+/// Retry momentary store contention for a worker operation. `wait` pauses
 /// before the next attempt and returns true to give up instead.
-fn retry_slot_contention<T>(
+fn retry_worker_contention<T>(
     mut wait: impl FnMut() -> bool,
     mut operation: impl FnMut() -> Result<T>,
 ) -> Result<T> {
@@ -2035,7 +2038,7 @@ fn retry_slot_contention<T>(
     }
 }
 
-const SLOT_CONTENTION_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+const WORKER_CONTENTION_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// The concurrency slot an executing attempt holds. Its lease keeps it: a
 /// crashed attempt's slot frees once that lease is lost. Dropping the guard
@@ -2054,13 +2057,13 @@ impl ConcurrencyGuard {
     fn release(&mut self) {
         if let Some((job_type, id, token)) = self.slot.take() {
             let mut waits = 0;
-            let _ = retry_slot_contention(
+            let _ = retry_worker_contention(
                 || {
                     waits += 1;
                     if waits > 40 {
                         return true;
                     }
-                    std::thread::sleep(SLOT_CONTENTION_RETRY);
+                    std::thread::sleep(WORKER_CONTENTION_RETRY);
                     false
                 },
                 || kv::job_leases::release_slot(&self.kv_handle, &job_type, &id, &token),
@@ -2672,8 +2675,8 @@ fn run_worker(
             let max = (*max_slots).max(1);
             let limit = usize::try_from(max).unwrap_or(usize::MAX);
             // The attempt's lease token ends this wait if the lease is lost.
-            let acquired = retry_slot_contention(
-                || sleep_cancellable(SLOT_CONTENTION_RETRY),
+            let acquired = retry_worker_contention(
+                || sleep_cancellable(WORKER_CONTENTION_RETRY),
                 || {
                     kv::job_leases::acquire_slot(
                         &kv_handle,
@@ -2918,16 +2921,39 @@ fn run_worker(
             continue;
         }
 
-        // A force-stop can already have been resolved and even cleared
-        // before the interrupted body returns. Never start a failure handler
-        // for a visibly superseded attempt. The commit still fences races.
-        if let Ok(fresh) = kv::kv_get(&kv_handle, &data_key) {
-            if !matches!(fresh, Value::Map(ref m) if matches!(m.get("status"),Some(Value::String(s)) if s=="active")
-                && matches!(m.get("claim_token"),Some(Value::String(t)) if t==&claim_token))
-            {
+        // A force-stop may already be resolved or cleared. An unreadable
+        // record must not authorize another external effect, but the worker
+        // can still try persisting its result under the usual commit guards.
+        let run_handler = if exec_result.is_err() && def.on_failure.is_some() {
+            let Some(active) = expected.as_ref() else {
                 continue;
+            };
+            match retry_worker_contention(
+                || sleep_cancellable(WORKER_CONTENTION_RETRY),
+                || {
+                    kv::job_leases::authorize_failure_handler(
+                        &kv_handle,
+                        &job_id,
+                        &claim_token,
+                        active,
+                    )
+                },
+            ) {
+                Ok(true) => true,
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!("[ntnt] job '{job_id}': skipping on_failure; cannot confirm ownership: {error}");
+                    false
+                }
             }
-        }
+        } else {
+            if let Ok(fresh) = kv::conditional::read(&kv_handle, &data_key) {
+                if fresh != expected {
+                    continue;
+                }
+            }
+            false
+        };
 
         // Record elapsed time for band stats
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -2995,8 +3021,9 @@ fn run_worker(
                 if _lease_scope.cancel.is_cancelled() {
                     continue;
                 }
-                // Call on_failure handler (fire-and-forget)
-                execute_on_failure_in_worker(&mut interp, &def, &err_msg, new_attempts);
+                if run_handler {
+                    execute_on_failure_in_worker(&mut interp, &def, &err_msg, new_attempts);
+                }
                 if _lease_scope.cancel.is_cancelled() {
                     continue;
                 }

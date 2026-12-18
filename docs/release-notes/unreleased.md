@@ -4,7 +4,9 @@
 
 After independently verifying the outcome of an interrupted execution, pass its `observation_id`, `success` or `non_success`, actor and reason to `resolve_job` or `ntnt jobs resolve`. An evidence reference is optional. Never use a timeout alone. Resolution does not retry the job. Success preserves uniqueness; `resolved_non_success` is a separate terminal job and batch outcome, not a dead job. Update status consumers and all queue writers together. Legacy split-counter members remain inspection-only.
 
-`job_resolution` and `ntnt jobs resolution` read the decision receipt even after job history is cleared. The default is 90 days; `retention.resolution_days` stays finite even with ordinary history expiry disabled. Authorize access to these records separately. [Review the decision contract and store permissions](../AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt) before enabling operator writes. Do not downgrade writers over the new batch outcomes.
+`job_resolution` and `ntnt jobs resolution` read the decision receipt even after job history is cleared. The default is 90 days; `retention.resolution_days` stays finite even with ordinary history expiry disabled. Authorize access to these records separately. [Review the decision contract and store permissions](../AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt) before enabling operator writes. Inspection also needs `EXISTS` on active, lease authorization and pending keys.
+
+**Rollback:** Keep a compatible binary and configuration-only file for read-only `jobs reconciliation` and `jobs resolution` against the original store. Before enabling resolution, verify both reads on a disposable queue with a retained non-success. Older tools can reject `resolution_days`, miss non-success counts, report those records as unreadable or lack receipt lookup entirely. Stopping new writers does not change that. Never delete decisions to make an old scan pass or downgrade writers over new outcomes.
 
 ## Reconciliation inspection
 

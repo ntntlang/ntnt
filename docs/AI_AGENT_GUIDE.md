@@ -3458,14 +3458,17 @@ print(stringify(page))
 - `next_action: verify_external_effects` means check the downstream system.
   `can_replay` is always false. When `can_resolve` is true, `observation_id`
   identifies the exact stored job snapshot, even without an attempt token.
-  This means the record format supports resolution, not that evidence exists
-  or a later write will succeed. Inspection changes no job, lease, reservation
+  Inspection withholds that ID and reports `can_resolve: false` for legacy
+  split-counter batches or a live active, authorization or recorded pending
+  marker. A `true` value proves neither the effect nor that a later write will
+  succeed. Inspection changes no job, lease, reservation
   or batch. It returns no payload, raw error or ownership token.
 
 No network endpoint is installed. Applications exposing this view must
 check caller access to queue metadata separately from any permission to
 modify jobs. A filter is not tenant isolation. Redis/Valkey need `TIME`,
-`EVAL_RO` and `GET` for job, lease and type-hint keys, plus `SCAN` for discovery,
+`EVAL_RO` and `GET` for job, lease and type-hint keys, `EXISTS` for
+`jobs:active:*`, `jobs:lease_auth:*` and `jobs:pending:*`, plus `SCAN` for discovery,
 in addition to normal queue setup permissions.
 
 ### Resolving an uncertain attempt
@@ -3499,10 +3502,15 @@ assert(saved["decision_id"] == receipt["decision_id"])
   uniqueness deadline. `non_success` records `resolved_non_success`, counts a
   separate terminal outcome and releases only the matching reservation. It is
   not a dead job or a cancellation. Neither outcome enables retry or runs
-  the job, its failure handler or an application callback.
+  the job, its failure handler or an application callback. A returning worker
+  needs a fresh ownership check before starting `on_failure`. If it cannot
+  confirm ownership, it skips the handler. A stop cannot undo a handler
+  already authorized.
 - The job, receipt, reservation change, tracked batch counts and any internal
   completion records commit together. A changed job, lease, live authorization,
-  legacy active marker or remaining matching pending entry blocks the decision.
+  legacy active marker or live entry at the recorded pending key blocks the
+  decision. Unreferenced old positions cannot authorize execution: workers
+  recheck the primary status before claiming.
   Old split-counter batch members are inspection-only: NTNT cannot establish
   whether they already counted. Drain old writers before upgrading.
 - The caller supplies a nonblank single-line `actor` (up to 128 UTF-8 bytes),

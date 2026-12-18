@@ -733,6 +733,9 @@ impl<'a> Store<'a> {
             }
             self.now_ms.ok_or_else(|| err(()))
         } else {
+            if let Some(now) = self.now_ms {
+                return Ok(now);
+            }
             #[cfg(test)]
             if let Some(seconds) = self.expiry_clock.fixed {
                 return Ok(seconds * 1000);
@@ -1175,6 +1178,34 @@ pub(crate) fn delete_history(handle: &Value, id: &str, expected: &Snapshot) -> R
             Ok(true)
         }),
     }
+}
+
+/// Authorize the start of a failure handler, not its eventual result. A
+/// stop after this check can still race external effects, just as for perform.
+pub(crate) fn authorize_failure_handler(
+    handle: &Value,
+    id: &str,
+    token: &str,
+    active: &Snapshot,
+) -> Result<bool> {
+    transaction(handle, |store| {
+        store.prefetch(&job_keys(id, None), true)?;
+        let Some(lease) = store.lease(id)? else {
+            return Ok(false);
+        };
+        if lease.phase != "executing"
+            || lease.token != token
+            || store.read(&data_key(id))?.as_ref() != Some(active)
+            || lease.deadline_ms <= store.now()?
+            || !store.authorized(id, token)?
+        {
+            return Ok(false);
+        }
+        // Even without a write, check the Redis authorization key and the
+        // primary together at commit, not in separate preflight reads.
+        store.fence = true;
+        Ok(true)
+    })
 }
 
 pub(crate) fn get(handle: &Value, id: &str) -> Result<Option<Lease>> {

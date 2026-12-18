@@ -109,7 +109,9 @@ fn resolution_success_receipt_survives_clear_and_refuses_replay() {
         [],
     )
     .unwrap();
-    assert!(!cli(&store, &["resolution", "x"]).status.success());
+    let missing = cli(&store, &["resolution", "x"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("job 'x'"));
     assert!(!decide(&store, "x", obs, "success").status.success());
     assert!(!rows(&store.db)
         .iter()
@@ -133,7 +135,10 @@ fn resolution_requires_unchanged_state_and_no_lease() {
     assert_eq!(fresh["attempt_id"], row["attempt_id"]);
     assert_ne!(fresh["observation_id"], row["observation_id"]);
     let before = rows(&store.db);
-    assert!(!decide(&store, "x", obs, "success").status.success());
+    let stale = decide(&store, "x", obs, "success");
+    assert!(!stale.status.success());
+    let message = String::from_utf8_lossy(&stale.stderr);
+    assert!(message.contains("job 'x'") && !message.contains(CANARY));
     assert_eq!(before, rows(&store.db));
     lease(&store.db, "x", "another", "executing", 1);
     let before = rows(&store.db);
@@ -157,6 +162,47 @@ fn resolution_requires_unchanged_state_and_no_lease() {
 }
 
 #[test]
+fn resolve_rejects_testing_configuration_before_opening_the_default_store() {
+    let store = store();
+    std::fs::write(
+        &store.app,
+        r#"import { configure_queue } from "std/jobs"
+unwrap(configure_queue(map { "mode": "testing" }))
+"#,
+    )
+    .unwrap();
+    let out = decide(&store, "test", &"a".repeat(64), "success");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("testing mode"));
+    assert!(!store.db.exists());
+}
+
+#[test]
+fn legacy_pending_pointer_is_guarded_even_without_an_id_suffix() {
+    let store = store();
+    status(&store.app);
+    let key = "jobs:pending:50:00000000000000000001";
+    job(
+        &store.db,
+        "old",
+        json!({"status":"active","pending_key":key}),
+    );
+    let row = inspect(&store, "old");
+    let obs = row["observation_id"].as_str().unwrap();
+    put(&store.db, key, "old", "string");
+    assert_eq!(inspect(&store, "old")["can_resolve"], false);
+    let before = rows(&store.db);
+    assert!(!decide(&store, "old", obs, "success").status.success());
+    assert_eq!(before, rows(&store.db));
+    let db = rusqlite::Connection::open(&store.db).unwrap();
+    db.execute("DELETE FROM _kv WHERE key=?", [key]).unwrap();
+    assert_eq!(
+        ok(decide(&store, "old", obs, "success"))["outcome"],
+        "success"
+    );
+}
+
+#[test]
 fn lease_less_observation_does_not_invent_an_attempt_or_disable_audit_expiry() {
     let store = store();
     let src = std::fs::read_to_string(&store.app).unwrap();
@@ -173,6 +219,9 @@ fn lease_less_observation_does_not_invent_an_attempt_or_disable_audit_expiry() {
     let row = inspect(&store, "legacy");
     let obs = row["observation_id"].as_str().unwrap();
     put(&store.db, "jobs:active:legacy", "marker", "string");
+    let blocked = inspect(&store, "legacy");
+    assert_eq!(blocked["can_resolve"], false);
+    assert!(blocked["observation_id"].is_null());
     let before = rows(&store.db);
     assert!(!decide(&store, "legacy", obs, "non_success")
         .status

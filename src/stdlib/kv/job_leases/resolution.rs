@@ -9,6 +9,16 @@ const STALE: &str = "job changed or is not resolvable; inspect it again";
 const CONFLICT: &str = "a different resolution already exists";
 const STORAGE: &str = "resolution storage failure; check the receipt before retrying";
 
+fn storage_error(error: IntentError) -> &'static str {
+    if conditional::is_permission_error(&error) {
+        "resolution storage permission denied"
+    } else if conditional::is_contention_error(&error) {
+        "resolution store busy; check the receipt before retrying"
+    } else {
+        STORAGE
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
@@ -96,7 +106,7 @@ pub(crate) fn lookup(handle: &Value, id: &str) -> DecisionResult<Receipt> {
         // GET distinguishes an invalid receipt from a missing one.
         KVBackend::Redis => conditional::redis_call(handle, |conn| Store::redis(conn).read(&key)),
     }
-    .map_err(|_| STORAGE)?
+    .map_err(storage_error)?
     .ok_or("no retained resolution receipt")?;
     decode(id, &raw).map_err(|_| STORAGE)
 }
@@ -145,6 +155,14 @@ pub(crate) fn resolve(
             // Check receipts first: history can have expired or been cleared.
             // A duplicate must not extend either TTL or repeat settlement.
             store.fence = true;
+            // SQLite's writer lock excludes other writers, not the passage
+            // of time. Never combine a live primary with a marker that only
+            // disappears at or after the primary's own expiry.
+            if store.sql.is_some() {
+                let now = store.now()?;
+                store.expiry_clock.fixed = Some(now / 1000);
+                store.now_ms = Some(now);
+            }
             if let Some(raw) = store.read(&receipt_key)? {
                 let prior = decode(id, &raw)?;
                 return Ok(if prior.decision == *decision {
@@ -166,9 +184,9 @@ pub(crate) fn resolve(
             {
                 return Ok(Err(STALE));
             }
-            if let Some(pending) = text(&old, "pending_key")
-                .filter(|k| is_pending_key(k) && k.ends_with(&format!(":{id}")))
-            {
+            // Legacy positions need not end in the ID. The primary's status
+            // fences any unreferenced stale positions in the claim path.
+            if let Some(pending) = text(&old, "pending_key").filter(|k| is_pending_key(k)) {
                 if store.read(pending)?.is_some() {
                     return Ok(Err(STALE));
                 }
@@ -224,5 +242,5 @@ pub(crate) fn resolve(
         }
         return Err("resolution unconfirmed; check the receipt or repeat the identical decision");
     }
-    result.map_err(|_| STORAGE)?
+    result.map_err(storage_error)?
 }

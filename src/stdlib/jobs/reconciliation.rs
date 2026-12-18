@@ -130,7 +130,8 @@ fn inspect(
     let mut unreadable = 0;
     for id in page.ids {
         let pair = store::pair(handle, &id).map_err(|_| UNAVAILABLE)?;
-        match project(&id, pair, queue, sampled_at_ms) {
+        match project(handle, &id, pair, queue, sampled_at_ms) {
+            Err(UNAVAILABLE) => return Err(UNAVAILABLE),
             Ok(Some(row)) => items.push(row),
             Ok(None) if job_id.is_some() => return Err("no matching unresolved job"),
             Ok(None) => (),
@@ -153,6 +154,7 @@ fn millis(ns: Option<&str>) -> Option<i64> {
 }
 
 fn project(
+    handle: &Value,
     id: &str,
     pair: store::Pair,
     queue: Option<&str>,
@@ -251,7 +253,14 @@ fn project(
     // Correlation and the precondition for a write are separate. Legacy
     // attempts can lack a token but still have an exact stored snapshot.
     let attempt_id = kv::job_leases::resolution::attempt_id(&data);
-    let observation = kv::job_leases::resolution::observation(id, &primary, &data);
+    let mut observation = kv::job_leases::resolution::observation(id, &primary, &data);
+    if pair.ownership_marker {
+        observation = None;
+    } else if let (Some(_), Some(key)) = (&observation, text("pending_key")) {
+        if store::pending(handle, key).map_err(|_| UNAVAILABLE)? {
+            observation = None;
+        }
+    }
     Ok(Some(json!({
         "id": id,
         "type": text("type"),
