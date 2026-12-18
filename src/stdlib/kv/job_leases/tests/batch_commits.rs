@@ -8,6 +8,7 @@ fn member(h: &Value, bid: &str) -> Member {
     for (name, value) in [
         ("id", id.as_str()),
         ("batch_id", bid),
+        ("queue", "members"),
         ("status", "pending"),
         ("pending_key", pending.as_str()),
     ] {
@@ -97,6 +98,68 @@ fn active(h: &Value) -> Claim {
 fn finish(h: &Value, c: &Claim) {
     assert!(write(h, c, &next(h, c, "completed"), true));
 }
+fn warm_selection(h: &Value) {
+    let pick = |queue: &str| {
+        retry_test_contention(HANG_GUARD, || {
+            claim_for_queues(
+                h,
+                "jobs:pending:00:",
+                "jobs:pending:99:~",
+                "slot",
+                600_000,
+                Some(&[queue.to_owned()]),
+            )
+        })
+        .unwrap()
+    };
+    // Initialize before publishing anything: cold backfill would mask a
+    // missing writer for a seal, dynamic add or internal notification.
+    assert!(pick("members").is_none());
+    let id = seal(h, 1);
+    let first = pick("members").unwrap();
+    let added = member(h, &id);
+    assert!(batch::add(h, &id, &added).unwrap().is_none());
+    let last = pick("members").unwrap();
+    assert_eq!(last.id, added.id);
+    for mut claim in [first, last] {
+        let start = next(h, &claim, "active");
+        assert!(write(h, &claim, &start, true));
+        claim.snapshot = start;
+        finish(h, &claim);
+    }
+    check(h, &id, 0, 2);
+    assert!(pick("members").is_none());
+    let mut callbacks = [
+        pick("_batch_callbacks").unwrap().id,
+        pick("_batch_callbacks").unwrap().id,
+    ];
+    callbacks.sort();
+    assert_eq!(
+        callbacks,
+        [
+            format!("cb-{id}-on_complete"),
+            format!("cb-{id}-on_success")
+        ]
+    );
+    assert!(pick("_batch_callbacks").is_none());
+    check(h, &id, 0, 2);
+}
+
+#[test]
+fn sqlite_warm_tracked_selection() {
+    let h = open_kv("sqlite::memory:").unwrap();
+    set_sqlite_test_time(&h, 100);
+    warm_selection(&h);
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_warm_tracked_selection() {
+    let (_, h) = redis_fixture();
+    let now = transaction(&h, |store| store.now()).unwrap();
+    REDIS_MS.sync_scope(now, || warm_selection(&h));
+}
+
 fn orders(h: &Value) {
     for reverse in [false, true] {
         let id = seal(h, 2);
@@ -381,4 +444,56 @@ fn redis_restricted_worker_cannot_start_a_job_it_cannot_settle() {
             matches!(kv_get(&h, &key).unwrap(), Value::String(s) if s == format!("cb-{id}-{kind}"))
         );
     }
+}
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_one_seal_cannot_split_across_queue_lookups() {
+    let (url, h) = redis_fixture();
+    conditional::redis_call(&h, ensure_ready_index).unwrap();
+    let publish = url.clone();
+    let (proxy, th) = exec_proxy(
+        &url,
+        ExecFault::AtQueueRead(
+            b"jobs:paused:bulk".to_vec(),
+            Box::new(move || {
+                let other = open_kv(&publish).unwrap();
+                let bid = uuid::Uuid::new_v4().to_string();
+                let members = [("urgent", "05"), ("bulk", "50")].map(|(queue, priority)| {
+                    let mut m = member(&other, &bid);
+                    let Value::Map(mut data) = m.primary.value() else {
+                        panic!()
+                    };
+                    m.pending = m.pending.replacen(":05:", &format!(":{priority}:"), 1);
+                    set_text(&mut data, "pending_key", &m.pending);
+                    set_text(&mut data, "queue", queue);
+                    m.primary = Snapshot::prepare(&other, &Value::Map(data)).unwrap();
+                    m
+                });
+                batch::seal(
+                    &other,
+                    &bid,
+                    &summary(&other, &bid, 2),
+                    &members,
+                    &mut false,
+                )
+                .unwrap();
+            }),
+        ),
+    );
+    let queues = ["urgent".to_owned(), "bulk".to_owned()];
+    let claim = gated_io(|| {
+        claim_for_queues(
+            &proxy,
+            "jobs:pending:00:",
+            "jobs:pending:99:~",
+            "worker",
+            600_000,
+            Some(&queues),
+        )
+    })
+    .unwrap()
+    .unwrap();
+    conditional::redis_call(&proxy, |conn| redis::cmd("PING").query::<String>(conn)).unwrap();
+    assert_eq!(th.join().unwrap(), b"+PONG\r\n");
+    assert_eq!(text(&claim.data, "queue"), Some("urgent"));
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Let workers reach eligible jobs behind excluded or paused queues. [Upgrade queue writers together](docs/release-notes/unreleased.md#worker-queue-selection).
 - Commit new tracked batches, dynamic adds and member outcomes against one summary. Check [batch size, retention and upgrade requirements](docs/release-notes/unreleased.md#tracked-batches) before switching writers.
 - Protect runnable jobs and unknown outcomes from history cleanup. Forced stops of active work now preserve uncertainty. [Move operator calls out of replayed setup](docs/release-notes/unreleased.md#queue-operations).
 - Commit ordinary job enqueue, readiness and uniqueness together. Upgrade all queue writers together; [check rollback constraints](docs/release-notes/unreleased.md) before downgrading.

@@ -55,7 +55,7 @@ pub(super) enum StorageFailure {
 }
 
 impl StorageFailure {
-    fn from_redis(error: &redis::RedisError) -> Self {
+    pub(super) fn from_redis(error: &redis::RedisError) -> Self {
         let message = error.to_string().to_ascii_uppercase();
         if error.is_io_error() {
             Self::Connection
@@ -439,6 +439,9 @@ pub(crate) fn write(
                         params![key, owner, tagged],
                     )
                     .map_err(error)?;
+                if removed == 1 && job_leases::is_pending_key(key) {
+                    job_leases::sql_remove_ready(&tx, clock, key, expected)?;
+                }
                 // Absence and a newer owner are fine. A skipped release isn't.
                 if removed == 0 && (tagged.is_some() || job_leases::is_pending_key(key)) {
                     if let Some(row) = sql_read(&tx, key, clock)? {
@@ -449,12 +452,7 @@ pub(crate) fn write(
                 }
             }
             if let Some(key) = pending {
-                let ready = Snapshot {
-                    raw: owner.to_owned(),
-                    kind: Some("string".into()),
-                    redis: false,
-                };
-                sql_put(&tx, clock, key, &ready, None)?;
+                job_leases::sql_put_ready(&tx, clock, key, owner, next)?;
             }
             tx.commit().map_err(error)?;
             Ok(true)
