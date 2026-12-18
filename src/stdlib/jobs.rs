@@ -744,6 +744,23 @@ const BATCH_COUNTERS: &[&str] = &[
     "total",
 ];
 
+fn merge_batch_counters(handle: &Value, batch_id: &str, meta: &mut HashMap<String, Value>) {
+    for &counter in BATCH_COUNTERS {
+        let key = format!("jobs:batch:{batch_id}:counter:{counter}");
+        match kv::kv_get(handle, &key) {
+            Ok(Value::Int(n)) => {
+                meta.insert(counter.into(), Value::Int(n));
+            }
+            // A legacy batch has no expiry field or counter. Distinguish
+            // missing data from a failed read and preserve any saved count.
+            Ok(Value::Unit) if counter == "expired" => {
+                meta.entry(counter.into()).or_insert(Value::Int(0));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Build batch metadata map with common fields used for tracking job batches.
 /// Caller is responsible for updating status-specific fields (e.g. fired flags, timestamps).
 fn build_batch_meta(
@@ -780,9 +797,8 @@ fn build_batch_meta(
 ///
 /// The job ID is `cb-<batch_id>-<callback_type>` so that retried fires (which
 /// should never happen given the `fired_*` guards, but could in theory due to
-/// KV write failures) are deduped at the pending-key level.  The payload carries
-/// the full batch status snapshot so Phase 3 closures can act on it without an
-/// extra KV round-trip.
+/// KV write failures) are deduped at the pending-key level. The internal
+/// placeholder records batch status but does not run application callbacks.
 ///
 /// Registration of `_BatchCallback` is done lazily here so the function is
 /// self-contained regardless of whether `init()` was called (e.g., in tests
@@ -1224,20 +1240,29 @@ fn update_batch_on_terminal(
     } else {
         false
     };
-    // --- Callback firing: enqueue FIRST, then set fired flags ---
-    // This ordering is safe because:
-    //   - fire_batch_callback checks if jobs:data:<cb_id> exists → skip if present (idempotent enqueue)
-    //   - kv_set_nx on fired flags → only first writer wins (idempotent flag)
-    // If we crash after enqueue but before flag-set, the next worker retries:
-    //   - enqueue sees existing job data → skip (no duplicate)
-    //   - kv_set_nx wins → flag set, self-healed
-    // If enqueue fails, fired flag is never set → next worker retries the whole thing.
-    // Result: reliable exactly-once delivery with automatic retry.
-
-    // Build a metadata snapshot for callback payloads.
+    // Metadata is written after the placeholder enqueue. Seed both views
+    // with this member's known result, then overlay current shared counts.
+    // Reading separate legacy counters is not an atomic batch snapshot.
+    let refresh_counts = |meta: &mut HashMap<String, Value>| {
+        meta.insert("pending".into(), Value::Int(new_pending));
+        meta.insert(terminal_type.into(), Value::Int(updated));
+        merge_batch_counters(kv_handle, &batch_id, meta);
+    };
+    let completed_at = if fire_complete {
+        timestamp_key()
+    } else {
+        String::new()
+    };
     let meta_snapshot = if fire_death || fire_complete || fire_success {
         match kv::kv_get(kv_handle, &meta_key) {
-            Ok(Value::Map(m)) => Some(m),
+            Ok(Value::Map(mut m)) => {
+                refresh_counts(&mut m);
+                if fire_complete {
+                    m.insert("status".into(), Value::String("complete".into()));
+                    m.insert("completed_at".into(), Value::String(completed_at.clone()));
+                }
+                Some(m)
+            }
             _ => None,
         }
     } else {
@@ -1305,16 +1330,7 @@ fn update_batch_on_terminal(
 
     // --- Update metadata map with authoritative counter values ---
     if let Ok(Value::Map(mut meta)) = kv::kv_get(kv_handle, &meta_key) {
-        meta.insert("pending".to_string(), Value::Int(new_pending));
-        for outcome in ["dead", "succeeded", "cancelled", "expired"] {
-            let counter = format!("{counter_prefix}:{outcome}");
-            let count = match kv::kv_get(kv_handle, &counter) {
-                Ok(Value::Int(n)) => n,
-                _ if outcome == terminal_type => updated,
-                _ => continue,
-            };
-            meta.insert(outcome.into(), Value::Int(count));
-        }
+        refresh_counts(&mut meta);
 
         if did_fire_death {
             meta.insert("fired_death".to_string(), Value::Bool(true));
@@ -1322,7 +1338,7 @@ fn update_batch_on_terminal(
         if did_fire_complete {
             meta.insert("fired_complete".to_string(), Value::Bool(true));
             meta.insert("status".to_string(), Value::String("complete".to_string()));
-            meta.insert("completed_at".to_string(), Value::String(timestamp_key()));
+            meta.insert("completed_at".to_string(), Value::String(completed_at));
         }
         if did_fire_success {
             meta.insert("fired_success".to_string(), Value::Bool(true));
@@ -3933,12 +3949,7 @@ pub fn list_batches(opts: ListBatchesOpts) -> Result<Vec<HashMap<String, Value>>
                 Some(Value::String(s)) => s.clone(),
                 _ => continue,
             };
-            let cp = format!("jobs:batch:{}:counter", batch_id);
-            for counter in BATCH_COUNTERS {
-                if let Ok(Value::Int(n)) = kv::kv_get(&kv_handle, &format!("{}:{}", cp, counter)) {
-                    m.insert(counter.to_string(), Value::Int(n));
-                }
-            }
+            merge_batch_counters(&kv_handle, &batch_id, &mut m);
             results.push(m);
         }
     }
@@ -3973,13 +3984,7 @@ pub fn get_batch_detail(batch_id: &str) -> Result<HashMap<String, Value>> {
         }
     };
 
-    // Merge authoritative counter values.
-    let cp = format!("jobs:batch:{}:counter", batch_id);
-    for counter in BATCH_COUNTERS {
-        if let Ok(Value::Int(n)) = kv::kv_get(&kv_handle, &format!("{}:{}", cp, counter)) {
-            m.insert(counter.to_string(), Value::Int(n));
-        }
-    }
+    merge_batch_counters(&kv_handle, batch_id, &mut m);
 
     // Include closed flag.
     let closed_key = format!("jobs:batch:{}:closed", batch_id);
@@ -6208,15 +6213,7 @@ pub fn init() -> HashMap<String, Value> {
                         batch_id
                     ))),
                     Value::Map(mut m) => {
-                        // Merge authoritative counter values from atomic keys.
-                        let cp = format!("jobs:batch:{}:counter", batch_id);
-                        for counter in BATCH_COUNTERS {
-                            if let Ok(Value::Int(n)) =
-                                kv::kv_get(&kv_handle, &format!("{}:{}", cp, counter))
-                            {
-                                m.insert(counter.to_string(), Value::Int(n));
-                            }
-                        }
+                        merge_batch_counters(&kv_handle, &batch_id, &mut m);
                         Ok(Value::ok(Value::Map(m)))
                     }
                     other => Ok(Value::ok(other)),
@@ -7775,6 +7772,16 @@ pub(crate) mod tests {
             let detail = get_batch_detail(&bid).unwrap();
             assert!(matches!(detail.get("pending"), Some(Value::Int(0))));
             assert!(matches!(detail.get("expired"), Some(Value::Int(1))));
+            let callback = job_record(&module, &format!("cb-{bid}-on_complete"));
+            let Some(Value::Map(payload)) = callback.get("payload") else {
+                panic!()
+            };
+            assert!(
+                matches!(payload.get("expired"), Some(Value::Int(1))),
+                "stale expiry count"
+            );
+            assert!(matches!(payload.get("pending"), Some(Value::Int(0))));
+            assert!(matches!(payload.get("status"), Some(Value::String(s)) if s == "complete"));
             assert!(matches!(detail.get("closed"), Some(Value::Bool(true))));
             assert!(matches!(
                 detail.get("fired_success"),
@@ -10173,6 +10180,52 @@ job Limited on default (retry: 0, concurrency: 1) {{
                 matches!(result2, Value::EnumValue { ref variant, .. } if variant == "Ok"),
                 "batch_status by string ID must return Ok"
             );
+        });
+    }
+
+    #[test]
+    fn legacy_batch_expiry_count_is_consistent_across_readers() {
+        with_clean_runtime(|| {
+            let module = init();
+            configure_in_memory(&module);
+            let h = runtime_kv();
+            let id = "legacy";
+            let mut meta = build_batch_meta(id, id, "0", "complete", 3, 0);
+            meta.remove("expired");
+            for expected in 0..=2 {
+                if expected == 1 {
+                    meta.insert("expired".into(), Value::Int(1));
+                }
+                if expected == 2 {
+                    kv::kv_set(
+                        &h,
+                        "jobs:batch:legacy:counter:expired",
+                        &Value::Int(2),
+                        None,
+                    )
+                    .unwrap();
+                }
+                kv::kv_set(&h, "jobs:batch:legacy", &Value::Map(meta.clone()), None).unwrap();
+                let detail = get_batch_detail(id).unwrap();
+                let list = list_batches(ListBatchesOpts {
+                    status: None,
+                    limit: 1,
+                })
+                .unwrap();
+                let status = get_fn(&module, "batch_status")(&[Value::String(id.into())]).unwrap();
+                let Value::EnumValue { values, .. } = status else {
+                    panic!()
+                };
+                let Value::Map(native) = &values[0] else {
+                    panic!()
+                };
+                for view in [&detail, &list[0], native] {
+                    assert!(
+                        matches!(view.get("expired"),Some(Value::Int(n)) if *n==expected),
+                        "expected {expected} expired"
+                    );
+                }
+            }
         });
     }
 
