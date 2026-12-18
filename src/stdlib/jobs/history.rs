@@ -114,10 +114,15 @@ impl Prepared {
         let mut remove = Vec::new();
         if let Some(Value::Map(old)) = expected.as_ref().map(|s| s.value()) {
             if let Some(Value::String(k)) = old.get("pending_key") {
-                remove.push(k.clone());
+                if status != "outcome_unknown"
+                    && k.starts_with("jobs:pending:")
+                    && k.ends_with(&format!(":{owner}"))
+                {
+                    remove.push(k.clone());
+                }
             }
         }
-        if status != "active" {
+        if !matches!(status.as_str(), "active" | "outcome_unknown") {
             remove.push(format!("jobs:active:{owner}"));
         }
         if matches!(status.as_str(), "cancelled" | "dead" | "failed" | "expired") {

@@ -789,9 +789,19 @@ impl<'a> Store<'a> {
     }
     fn remove_lease(&mut self, id: &str, lease: &Lease) -> R<()> {
         self.remove_due(&due_key(id, lease))?;
-        if self.redis.is_some() {
-            self.writes.cmd("DEL").arg(auth_key(id)).ignore();
+        // The transaction already read this lease. A skipped SQLite delete
+        // must not leave a renewable owner after a successful revocation.
+        if let Some(conn) = self.sql {
+            if conn
+                .execute("DELETE FROM _kv WHERE key=?", [lease_key(id)])
+                .map_err(err)?
+                != 1
+            {
+                return Err(err(()));
+            }
+            return Ok(());
         }
+        self.writes.cmd("DEL").arg(auth_key(id)).ignore();
         self.delete(&lease_key(id))
     }
     fn due(&mut self, now: i64, limit: usize) -> R<Vec<(String, String)>> {
@@ -1021,6 +1031,46 @@ fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) 
     }
 }
 
+/// Remove only the terminal snapshot selected by the history filter. A retry,
+/// later death, lease or expiry between selection and commit wins over clear.
+pub(crate) fn delete_history(handle: &Value, id: &str, expected: &Snapshot) -> Result<bool> {
+    let key = data_key(id);
+    match get_backend_type(handle)? {
+        KVBackend::SQLite => {
+            let shared = get_sqlite_kv(handle)?;
+            let mut db = shared.lock().map_err(conditional::error)?;
+            let clock = db.clock;
+            let tx = db
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(conditional::error)?;
+            let changed = tx
+                .execute(
+                    "DELETE FROM _kv WHERE key=?1 AND value=?2 AND type=?3
+                 AND (expires_at IS NULL OR expires_at>?4)
+                 AND NOT EXISTS (SELECT 1 FROM _kv WHERE key=?5)",
+                    params![key, expected.raw, expected.kind, clock.now(), lease_key(id)],
+                )
+                .map_err(conditional::error)?;
+            tx.commit().map_err(conditional::error)?;
+            Ok(changed == 1)
+        }
+        KVBackend::Redis => conditional::redis_call(handle, |conn| {
+            let mut store = Store::redis(conn);
+            store.prefetch(&job_keys(id, None), false)?;
+            if store.read(&key)?.as_ref() != Some(expected)
+                || store.raw(&lease_key(id))?.is_some()
+                || store.raw(&auth_key(id))?.is_some()
+            {
+                return Ok(false);
+            }
+            store.delete(&key)?;
+            store.commit()?;
+            Ok(true)
+        }),
+    }
+}
+
 pub(crate) fn get(handle: &Value, id: &str) -> Result<Option<Lease>> {
     transaction(handle, |store| store.lease(id))
 }
@@ -1229,48 +1279,55 @@ fn transition(
     let Some(id) = key.strip_prefix("jobs:data:") else {
         return Ok(!require_lease);
     };
-    let expected_data = expected.map(Snapshot::value);
-    let expected_token = match &expected_data {
-        Some(Value::Map(m)) => text(m, "claim_token"),
+    let old = match expected.map(Snapshot::value) {
+        Some(Value::Map(m)) => Some(m),
         _ => None,
     };
-    let lease = store.lease(id)?;
-    if require_lease
-        && lease
-            .as_ref()
-            .is_none_or(|l| Some(l.token.as_str()) != expected_token)
-    {
+    let status = old.as_ref().and_then(|m| text(m, "status"));
+    let Some(mut lease) = store.lease(id)? else {
+        // Inspection projects both as unknown when the lease is missing.
+        return Ok(!require_lease && !matches!(status, Some("claimed" | "active")));
+    };
+    let Some(old) = &old else { return Ok(false) };
+    let expected_token = text(old, "claim_token");
+    if Some(lease.token.as_str()) != expected_token {
         return Ok(false);
     }
-    if let Some(mut lease) = lease {
-        if require_lease
-            && (lease.deadline_ms <= store.now()? || !store.authorized(id, &lease.token)?)
+    let Value::Map(data) = next.value() else {
+        return Ok(false);
+    };
+    let next_status = text(&data, "status");
+    if require_lease {
+        if lease.deadline_ms <= store.now()? || !store.authorized(id, &lease.token)? {
+            return Ok(false);
+        }
+    } else {
+        // An operator can revoke an expired lease, but only an unstarted
+        // claim may become a known cancellation. Never settle an execution.
+        if text(old, "worker_id") != Some(lease.owner.as_str())
+            || !matches!(
+                (status, lease.phase.as_str(), next_status),
+                (Some("claimed"), "claimed", Some("cancelled"))
+                    | (Some("active"), "executing", Some("outcome_unknown"))
+            )
         {
             return Ok(false);
         }
-        // Operator writes may cancel an expired lease, but never alter a lease
-        // belonging to a different primary snapshot/token.
-        if Some(lease.token.as_str()) != expected_token {
-            return Ok(false);
-        }
-        let Value::Map(data) = next.value() else {
-            return Ok(false);
-        };
-        match text(&data, "status") {
-            Some("active") => {
-                if text(&data, "claim_token") != expected_token {
-                    return Ok(false);
-                }
-                lease.phase = "executing".into();
-                store.save_lease(id, &lease)?;
+    }
+    match next_status {
+        Some("active") => {
+            if text(&data, "claim_token") != expected_token {
+                return Ok(false);
             }
-            Some("claimed") => {
-                if lease.phase != "claimed" || text(&data, "claim_token") != expected_token {
-                    return Ok(false);
-                }
-            }
-            _ => store.remove_lease(id, &lease)?,
+            lease.phase = "executing".into();
+            store.save_lease(id, &lease)?;
         }
+        Some("claimed") => {
+            if lease.phase != "claimed" || text(&data, "claim_token") != expected_token {
+                return Ok(false);
+            }
+        }
+        _ => store.remove_lease(id, &lease)?,
     }
     Ok(true)
 }
@@ -1290,7 +1347,7 @@ pub(super) fn sql_transition(
         next,
         require_lease,
     )
-    .map_err(conditional::error)
+    .map_err(|e| IntentError::runtime_error(format!("{key}: {}", conditional::error(e))))
 }
 /// Redis side of `conditional::write`: one read round trip, then one commit
 /// script that re-checks every value read and applies all writes or none.
@@ -2240,7 +2297,7 @@ mod tests {
                     if let ExecFault::Compete(submit) =
                         std::mem::replace(&mut fault, ExecFault::Pass)
                     {
-                        submit(); // Both reads saw an empty slot. The other producer wins.
+                        submit(); // Run the competing writer after prefetch, before commit.
                     }
                 }
                 upstream.write_all(&request).unwrap();
@@ -3207,6 +3264,65 @@ mod tests {
             ])),
         )?;
         gated_io(|| admit(handle, id, &ready, &next, Some((key, 315360000))))
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_retry_between_clear_selection_and_commit_wins() {
+        use crate::stdlib::jobs;
+        let _guard = jobs::tests::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (url, handle) = redis_fixture();
+        jobs::JOB_RUNTIME.reset();
+        let Value::NativeFunction { func, .. } = jobs::init()["configure_queue"] else {
+            panic!()
+        };
+        func(&[Value::Map(HashMap::from([(
+            "store".into(),
+            Value::String(url.clone()),
+        )]))])
+        .unwrap();
+        let id = "clear-retry";
+        let key = data_key(id);
+        let dead = Value::Map(HashMap::from([
+            ("id".into(), Value::String(id.into())),
+            ("status".into(), Value::String("dead".into())),
+        ]));
+        kv_set(&handle, &key, &dead, None).unwrap();
+        let old = conditional::read(&handle, &key).unwrap().unwrap();
+        let (proxy, thread) = exec_proxy(
+            &url,
+            ExecFault::Compete(Box::new(|| {
+                assert!(matches!(
+                    jobs::retry_job_by_id("clear-retry").unwrap(),
+                    jobs::RetryResult::Requeued(_)
+                ));
+            })),
+        );
+        let current = gated_io(|| {
+            assert!(!delete_history(&proxy, id, &old).unwrap());
+            // Compete asserts the first script was rejected. Confirm the
+            // winning primary and its readiness together in the next script.
+            transaction(&proxy, |store| {
+                store.fence = true;
+                let Value::Map(live) = store.read(&key)?.unwrap().value() else {
+                    panic!()
+                };
+                assert_eq!(text(&live, "status"), Some("pending"));
+                let ready = text(&live, "pending_key").unwrap();
+                assert!(matches!(store.read(ready)?.unwrap().value(), Value::String(s) if s == id));
+                Ok(ready.to_owned())
+            })
+            .unwrap()
+        });
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        let score: Option<f64> = conditional::redis_call(&handle, |conn| {
+            redis::cmd("ZSCORE").arg(READY).arg(&current).query(conn)
+        })
+        .unwrap();
+        assert_eq!(score, Some(0.0));
+        jobs::JOB_RUNTIME.reset();
     }
 
     #[test]

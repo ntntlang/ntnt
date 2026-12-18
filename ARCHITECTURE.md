@@ -345,6 +345,7 @@ Batch DailyReport {
 - **Worker bands** — Independent thread pools per priority range
 - **KV-backed** — Jobs stored in `std/kv` (SQLite or Redis)
 - **Atomic dedup** — Content-hash deduplication with configurable TTL
+- **Operator actions** — Setup replay rejects queue mutations. Revoking an executing lease records `outcome_unknown` without settling the batch. History cleanup removes only an unchanged, unleased terminal record.
 - **Batch system** — Dynamic adds, `batch_id()` context and TTL expiry. Internal callback records do not execute application callbacks.
 - **Control socket** — Owner-locked Unix endpoint in private runtime storage; stable project/group identity ([details](docs/worker-control.md))
 

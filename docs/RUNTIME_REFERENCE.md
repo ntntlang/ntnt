@@ -541,7 +541,7 @@ ntnt workers scale normal 4 --dir /srv/app --worker-group emails
 ntnt jobs <SUBCOMMAND> <FILE> [OPTIONS]
 ```
 
-Manage and inspect the job queue. All subcommands take the .tnt file that has the queue configuration as the first argument.
+Manage and inspect the job queue. Use a trusted configuration-only .tnt file. Queue operator calls are rejected during bootstrap, but other top-level code still runs.
 
 ### Jobs Status
 
@@ -549,7 +549,7 @@ Manage and inspect the job queue. All subcommands take the .tnt file that has th
 ntnt jobs status <FILE>
 ```
 
-Show job queue status with counts by status (pending, scheduled, active, completed, retrying, dead, cancelled), then due work: queued jobs that are due now, how long the oldest has waited since it became eligible (its scheduled or retry time, not its creation), and expired claims that recovery has not processed yet. Every time-dependent number uses one sample of the job store's clock (Redis/Valkey server time, or the local clock for SQLite). A count that could not be read completely is shown as `at least N` or `unknown`. Reads only: it never recovers or changes a job, and never prints payloads.
+Show job queue status with counts by status (including claimed and outcome_unknown), then due work: queued jobs that are due now, how long the oldest has waited since it became eligible (its scheduled or retry time, not its creation), and expired claims that recovery has not processed yet. Every time-dependent number uses one sample of the job store's clock (Redis/Valkey server time, or the local clock for SQLite). A count that could not be read completely is shown as `at least N` or `unknown`. The status report does not perform recovery or print payloads. The configuration file is evaluated, so keep unrelated side effects out of it.
 
 **Example:**
 ```bash
@@ -612,13 +612,13 @@ ntnt jobs retry server.tnt abc12345
 ntnt jobs cancel <FILE> <JOB_ID>
 ```
 
-Cancel a job. By default, only pending, scheduled, retrying, or failed jobs can be cancelled. Use --force to cancel an active (running) job — the worker will discard the result when it finishes.
+Cancel pending, scheduled, retrying, legacy failed or still-owned claimed work. Use --force to fence active execution as outcome_unknown. Neither cancellation nor retry can resolve an unknown outcome.
 
 **Options:**
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--force` | flag | - | Force-cancel an active (running) job. The worker may still be executing, but the result will be discarded. |
+| `--force` | flag | - | Revoke the matching lease without settling the job. This cannot undo external effects. |
 
 **Examples:**
 ```bash
@@ -632,13 +632,13 @@ ntnt jobs cancel server.tnt abc12345 --force
 ntnt jobs clear <FILE> --status=<STATUS>
 ```
 
-Bulk delete jobs by status. Requires --status to prevent accidental wipe-all. Cannot clear active jobs (workers hold references). Use --older-than to only clear jobs older than a given duration.
+Clear completed, cancelled, dead or expired history only. Each deletion requires an unchanged record without a lease. Age is measured from creation. A store failure can leave a partial clear.
 
 **Options:**
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--status` | STRING | - | Status of jobs to clear (required) |
+| `--status` | STRING | - | One of completed, cancelled, dead, expired (required) |
 | `--older-than` | DURATION | - | Only clear jobs older than this duration (e.g., 7d, 24h, 30m) |
 | `--yes` | flag | - | Skip confirmation prompt |
 

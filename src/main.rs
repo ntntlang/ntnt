@@ -363,7 +363,8 @@ enum Commands {
     ///
     /// Use subcommands to view status, list jobs, inspect details, retry,
     /// cancel, or bulk-clear jobs. All subcommands take the .tnt file that
-    /// has the queue configuration as the first argument.
+    /// has the queue configuration as the first argument. Use a trusted
+    /// configuration-only file: other top-level code still runs.
     ///
     /// Examples:
     ///   ntnt jobs status server.tnt
@@ -615,9 +616,9 @@ enum JobsCommands {
     },
     /// Cancel a job
     ///
-    /// By default, only pending, scheduled, or retrying jobs can be cancelled.
-    /// Use --force to cancel an active (running) job — the worker will discard
-    /// the result when it finishes. Use this for stuck or deadlocked jobs.
+    /// Cancel pending, scheduled, retrying, legacy failed or still-owned claimed work.
+    /// Use --force to fence an active execution as outcome_unknown. This cannot
+    /// undo external effects. Unknown outcomes cannot be cancelled or retried.
     ///
     /// Examples:
     ///   ntnt jobs cancel server.tnt abc12345
@@ -631,7 +632,7 @@ enum JobsCommands {
         #[arg(value_name = "JOB_ID")]
         job_id: String,
 
-        /// Force-cancel an active (running) job
+        /// Revoke the active lease and preserve the job as outcome_unknown
         #[arg(long)]
         force: bool,
     },
@@ -681,10 +682,10 @@ enum JobsCommands {
         #[arg(long)]
         format: Option<String>,
     },
-    /// Bulk delete jobs by status
+    /// Clear completed, cancelled, dead or expired job history
     ///
     /// Requires --status to prevent accidental wipe-all. Use --older-than
-    /// to only clear jobs older than a given duration (e.g., 7d, 24h, 30m).
+    /// to filter by age since creation (e.g., 7d, 24h, 30m).
     ///
     /// Examples:
     ///   ntnt jobs clear server.tnt --status=completed
@@ -2172,8 +2173,8 @@ fn jobs_load_kv(path: &PathBuf) -> anyhow::Result<ntnt::interpreter::Value> {
         exit_with_runtime_cleanup(1);
     }
 
-    // Evaluate in Worker mode — suppresses listen(), work_async(), enqueue(),
-    // schedule(), etc. Only configure_queue() and job definitions run.
+    // Worker mode permits configuration but rejects queue operator calls.
+    // Other top-level code still runs; loading a source file is not a sandbox.
     interpreter.set_execution_mode(ExecutionMode::Worker);
     interpreter.eval(&ast)?;
     let kv_handle = ntnt::stdlib::jobs::JOB_RUNTIME.get_or_init_kv()?;
@@ -2426,6 +2427,9 @@ fn run_jobs_inspect_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> 
     if let Some(Value::String(ts)) = job_data.get("failed_at") {
         print_job_field("Failed At", &format_ns_timestamp(ts));
     }
+    if let Some(Value::String(ts)) = job_data.get("force_stopped_at") {
+        print_job_field("Force Stopped At", &format_ns_timestamp(ts));
+    }
     if let Some(Value::String(ts)) = job_data.get("dead_at") {
         print_job_field("Dead At", &format_ns_timestamp(ts));
     }
@@ -2461,7 +2465,7 @@ fn run_jobs_retry_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> {
         }
         Ok(ntnt::stdlib::jobs::RetryResult::NotRetryable(status)) => {
             eprintln!(
-                "{}: Job '{}' has status '{}' — only retrying or dead jobs can be retried",
+                "{}: Job '{}' has status '{}' — only retrying, legacy failed or dead jobs can be retried",
                 "error".red().bold(),
                 job_id,
                 status
@@ -2475,14 +2479,14 @@ fn run_jobs_retry_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Cancel a pending job by removing it from the queue
+/// Cancel unstarted work or fence an active execution.
 fn run_jobs_cancel_command(path: &PathBuf, job_id: &str, force: bool) -> anyhow::Result<()> {
     let _kv_handle = jobs_load_kv(path)?; // init KV store
     match ntnt::stdlib::jobs::cancel_job_by_id(job_id, force) {
         Ok(ntnt::stdlib::jobs::CancelResult::Cancelled { was_active }) => {
             if was_active {
                 println!(
-                    "{} Job {} force-cancelled (worker will discard result)",
+                    "{} Job {} fenced: outcome_unknown. Check external effects before any replay.",
                     "✓".green().bold(),
                     job_id.cyan()
                 );
@@ -2494,7 +2498,7 @@ fn run_jobs_cancel_command(path: &PathBuf, job_id: &str, force: bool) -> anyhow:
         Ok(ntnt::stdlib::jobs::CancelResult::NotCancellable(status)) => {
             if !force && status == "active" {
                 eprintln!(
-                    "{}: Job '{}' is currently active. Use {} to force-cancel a running job.",
+                    "{}: Job '{}' is currently active. Use {} to fence execution as outcome_unknown.",
                     "error".red().bold(),
                     job_id,
                     "--force".yellow().bold()
@@ -2523,46 +2527,20 @@ fn run_jobs_clear_command(
     older_than: Option<&str>,
     yes: bool,
 ) -> anyhow::Result<()> {
-    // Guard against clearing active jobs
-    if status_arg == "active" {
-        eprintln!(
-            "{}: Clearing active jobs is not safe — workers are currently processing them.\n  Stop all workers first, then retry.",
-            "error".red().bold()
-        );
-        exit_with_runtime_cleanup(1);
-    }
-
-    let older_than_secs = if let Some(dur) = older_than {
-        Some(parse_duration_secs(dur)?)
-    } else {
-        None
+    let filter = ntnt::stdlib::jobs::DeleteJobsOpts {
+        status: status_arg.to_string(),
+        older_than_secs: older_than.map(parse_duration_secs).transpose()?,
     };
+    filter.validate()?;
+    let _kv_handle = jobs_load_kv(path)?;
 
-    let _kv_handle = jobs_load_kv(path)?; // init KV store
-
-    // For the confirmation prompt, do a dry-run count first using list_jobs
+    // Confirm the filter, not a stale count from a different scan.
     if !yes {
-        let count_results =
-            ntnt::stdlib::jobs::list_jobs_filtered(ntnt::stdlib::jobs::ListJobsOpts {
-                status: Some(status_arg.to_string()),
-                queue: None,
-                limit: 100_000, // effectively unlimited for counting
-            })
-            .unwrap_or_default();
-
-        // TODO: older_than filtering for count (list_jobs doesn't support it yet)
-        // For now, show total count for status — close enough for confirmation
-        if count_results.is_empty() {
-            println!("{}", "No matching jobs found.".yellow());
-            return Ok(());
-        }
-
         use std::io::Write;
-        print!(
-            "Clear {} {} job(s)? [y/N]: ",
-            count_results.len().to_string().yellow().bold(),
-            status_arg.cyan()
-        );
+        let age = older_than
+            .map(|s| format!(" older than {s}"))
+            .unwrap_or_default();
+        print!("Clear all {} job history{age}? [y/N]: ", status_arg.cyan());
         std::io::stdout().flush()?;
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
@@ -2572,12 +2550,9 @@ fn run_jobs_clear_command(
         }
     }
 
-    match ntnt::stdlib::jobs::delete_jobs_filtered(ntnt::stdlib::jobs::DeleteJobsOpts {
-        status: status_arg.to_string(),
-        older_than_secs,
-    }) {
+    match ntnt::stdlib::jobs::delete_jobs_filtered(filter) {
         Ok(0) => {
-            println!("{}", "No matching jobs found.".yellow());
+            println!("{}", "No history cleared.".yellow());
             Ok(())
         }
         Ok(cleared) => {
@@ -2920,27 +2895,16 @@ fn format_ns_timestamp(ns_str: &str) -> String {
 
 /// Parse a duration string like "7d", "24h", or "30m" into seconds.
 fn parse_duration_secs(s: &str) -> anyhow::Result<u64> {
-    if let Some(n) = s.strip_suffix('d') {
-        let days: u64 = n
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid duration: '{}'", s))?;
-        Ok(days * 86_400)
-    } else if let Some(n) = s.strip_suffix('h') {
-        let hours: u64 = n
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid duration: '{}'", s))?;
-        Ok(hours * 3_600)
-    } else if let Some(n) = s.strip_suffix('m') {
-        let mins: u64 = n
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid duration: '{}'", s))?;
-        Ok(mins * 60)
-    } else {
-        Err(anyhow::anyhow!(
-            "Invalid duration '{}': use Nd, Nh, or Nm (e.g. 7d, 24h, 30m)",
-            s
-        ))
+    for (suffix, multiplier) in [('d', 86_400), ('h', 3_600), ('m', 60)] {
+        if let Some(n) = s.strip_suffix(suffix) {
+            return n
+                .parse::<u64>()
+                .ok()
+                .and_then(|v| v.checked_mul(multiplier))
+                .ok_or_else(|| anyhow::anyhow!("Invalid duration: '{s}'"));
+        }
     }
+    anyhow::bail!("Invalid duration '{s}': use Nd, Nh, or Nm (e.g. 7d, 24h, 30m)")
 }
 
 /// Test mode: runs an HTTP server, makes requests, then exits
