@@ -331,7 +331,10 @@ fn unique_expiry_does_not_let_an_old_owner_release_its_successor() {
             panic!("duplicate refreshed expiry")
         };
         assert_ne!(new, old);
-        cancel_job_by_id(&old, false).unwrap();
+        assert!(matches!(
+            cancel_job_by_id(&old, false).unwrap(),
+            CancelResult::Cancelled { was_active: false }
+        ));
         assert!(matches!(submit(),EnqueueResult::Deduplicated(id) if id==new));
     });
 }

@@ -98,9 +98,11 @@ impl Prepared {
         // Legacy options could replace the stored owner without changing
         // the primary key. Never use such a record to release another job.
         if owner.is_empty() || key.strip_prefix("jobs:data:") != Some(&owner) {
-            return Err(IntentError::runtime_error(
-                "inconsistent stored job identity",
-            ));
+            let stored = Uuid::parse_str(&owner)
+                .map_or_else(|_| "missing or invalid".to_string(), |id| id.to_string());
+            return Err(IntentError::runtime_error(format!(
+                "inconsistent stored job identity for {key}: owner {stored}"
+            )));
         }
         let status = field("status");
         let mut pending = if matches!(status.as_str(), "pending" | "scheduled" | "retrying") {
@@ -188,9 +190,13 @@ impl Prepared {
             .as_deref()
             .filter(|_| self.owner == id && self.expected.is_none())
             .ok_or_else(|| {
-                IntentError::runtime_error("inconsistent job identity or missing ready key")
+                IntentError::runtime_error(format!(
+                    "inconsistent job identity or missing ready key for {}",
+                    self.key
+                ))
             })?;
         kv::job_leases::admit(handle, id, pending, &self.next, unique)
+            .map_err(|e| IntentError::runtime_error(format!("enqueue candidate {id}: {e}")))
     }
 
     pub fn apply(&self, handle: &Value) -> Result<bool> {

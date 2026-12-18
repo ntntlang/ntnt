@@ -9280,7 +9280,7 @@ enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
 
 Enqueue a background job for processing, or buffer a job into an open batch.
 
-Two-arg form: enqueue(job_name, args) — commits the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. Three-arg form: enqueue(batch_handle, job_name, args) — buffers the job in memory until seal() is called. Does not write to KV; returns Ok(Unit) instead of a job ID (the job has no KV identity until sealed).
+Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form: enqueue(batch_handle, job_name, args) — buffers the job in memory until seal() is called. Does not write to KV; returns Ok(Unit) instead of a job ID (the job has no KV identity until sealed).
 
 **Parameters:**
 
@@ -9339,7 +9339,7 @@ enqueue_batch(job_name: String, args: Array<Map>) -> Result<Array<String>, Strin
 
 Enqueue multiple jobs of the same type in one call.
 
-Validates the job name and all payload types upfront before any writes. Then enqueues each payload map from the array. Respects dedup (unique option) and test mode. Returns an array of job IDs. If the job has `unique` set and two items have identical payloads, the same job ID is returned for both — no duplicate job is created. Note: if a KV error occurs mid-batch, earlier jobs are already enqueued (no rollback). This matches the behavior of calling enqueue() in a loop.
+Validates the job, all argument maps and unique payloads before writing. Returns one ID per item. In persistent queues, a repeated unique item returns the prior ID while its window is live. Testing mode captures every item with a fresh ID. Note: if a KV error occurs mid-batch, earlier jobs are already enqueued (no rollback). This matches the behavior of calling enqueue() in a loop.
 
 **Parameters:**
 

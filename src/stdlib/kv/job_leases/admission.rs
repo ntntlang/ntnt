@@ -88,9 +88,10 @@ pub(crate) fn admit(
     match outcome {
         Admission::Created => Ok(None),
         Admission::Duplicate(prior) => Ok(Some(prior)),
-        Admission::Unconfirmed => Err(IntentError::runtime_error(
-            "prior job admission unconfirmed; inspect the uniqueness reservation before retrying",
-        )),
+        Admission::Unconfirmed => Err(IntentError::runtime_error(format!(
+            "prior job admission unconfirmed; inspect {} before retrying",
+            unique.map_or("the reservation", |(key, _)| key)
+        ))),
     }
 }
 

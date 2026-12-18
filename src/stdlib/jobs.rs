@@ -4544,11 +4544,12 @@ pub fn init() -> HashMap<String, Value> {
     // @signature enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
     // Enqueue a background job for processing, or buffer a job into an open batch.
     //
-    // Two-arg form: enqueue(job_name, args) — commits the job, ready entry and
+    // Two-arg form on persistent queues: commit the job, ready entry and
     // optional uniqueness reservation together. A duplicate returns the original
     // ID without extending its window, even after completed history expires.
     // Use positive integer seconds for unique and JSON data for its payload.
     // On unconfirmed admission inspect the job and its effects before retrying.
+    // Testing mode captures each call with a fresh ID and no uniqueness reservation.
     // Three-arg form: enqueue(batch_handle, job_name, args) — buffers
     // the job in memory until seal() is called. Does not write to KV; returns Ok(Unit)
     // instead of a job ID (the job has no KV identity until sealed).
@@ -5704,11 +5705,10 @@ pub fn init() -> HashMap<String, Value> {
     // @signature enqueue_batch(job_name: String, args: Array<Map>) -> Result<Array<String>, String>
     // Enqueue multiple jobs of the same type in one call.
     //
-    // Validates the job name and all payload types upfront before any writes.
-    // Then enqueues each payload map from the array. Respects dedup (unique
-    // option) and test mode. Returns an array of job IDs.
-    // If the job has `unique` set and two items have identical payloads, the
-    // same job ID is returned for both — no duplicate job is created.
+    // Validates the job, all argument maps and unique payloads before writing.
+    // Returns one ID per item. In persistent queues, a repeated unique item
+    // returns the prior ID while its window is live. Testing mode captures
+    // every item with a fresh ID.
     // Note: if a KV error occurs mid-batch, earlier jobs are already enqueued
     // (no rollback). This matches the behavior of calling enqueue() in a loop.
     // @param job_name The registered job name (e.g., "SendEmail")
@@ -5751,15 +5751,13 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
-                // Fast-fail: validate job exists before any KV writes.
-                // enqueue_internal also re-validates per call (acquires read lock again).
-                let job_def = JOB_RUNTIME.get_job(&job_name)?;
-                if job_def.is_none() {
+                // Preflight and publish against one definition even during hot reload.
+                let Some(job_def) = JOB_RUNTIME.get_job(&job_name)? else {
                     return Err(IntentError::runtime_error(format!(
                         "Job '{}' is not registered. Define it with: job {} on <queue> {{ perform(...) {{ ... }} }}",
                         job_name, job_name
                     )));
-                }
+                };
 
                 // Empty array — return immediately
                 if items.is_empty() {
@@ -5787,9 +5785,12 @@ pub fn init() -> HashMap<String, Value> {
                             item.type_name()
                         )));
                     }
+                    reject_secret_job_payload(item).map_err(|e| IntentError::type_error(format!("enqueue_batch: item {i}: {e}")))?;
+                    if job_def.options.contains_key("unique") && !valid_unique_payload(item) {
+                        return Err(IntentError::type_error(format!("enqueue_batch: item {i} has a non-JSON unique job payload")));
+                    }
                 }
 
-                // Enqueue each item using enqueue_internal (handles dedup, test mode, etc.)
                 // Use base timestamp + per-item offset to preserve FIFO ordering within
                 // the batch — wall-clock resolution is too coarse for tight loops.
                 let base_nanos = SystemTime::now()
@@ -5799,31 +5800,10 @@ pub fn init() -> HashMap<String, Value> {
                 let mut ids = Vec::with_capacity(items.len());
                 for (i, item) in items.into_iter().enumerate() {
                     let ts = format!("{:020}", base_nanos + i as u128);
-                    // Wrap errors with item index so callers know which item failed
-                    let result = enqueue_internal(&job_name, item, &ts, None, None, None)
-                        .map(enqueue_result_to_value)
-                        .map_err(|e| {
-                        IntentError::runtime_error(format!(
-                            "enqueue_batch: item {} failed: {}",
-                            i, e
-                        ))
-                    })?;
-                    // enqueue_internal returns Value::ok(Value::String(job_id))
-                    match result {
-                        Value::EnumValue {
-                            ref variant,
-                            ref values,
-                            ..
-                        } if variant == "Ok" && !values.is_empty() => {
-                            ids.push(values[0].clone());
-                        }
-                        _ => {
-                            return Err(IntentError::runtime_error(format!(
-                                "enqueue_batch: unexpected return type for item {}",
-                                i
-                            )));
-                        }
-                    }
+                    let result = enqueue_internal_with_def(&job_def, &job_name, item, &ts, None, None, None)
+                        .map_err(|e| IntentError::runtime_error(format!("enqueue_batch: item {i} failed: {e}")))?;
+                    let (EnqueueResult::Created(id) | EnqueueResult::Deduplicated(id)) = result;
+                    ids.push(Value::String(id));
                 }
 
                 Ok(Value::ok(Value::array(ids)))

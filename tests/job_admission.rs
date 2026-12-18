@@ -1,4 +1,7 @@
 //! Exercise the public producer, including the reservation before publication.
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+use bounded_output::DEADLINE;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -21,13 +24,16 @@ job Member on default (retry: 0, unique: 315360000) {{ perform() {{ 1 }} }}
 }
 
 fn produce(dir: &Path, store: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ntnt"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ntnt"));
+    child
         .current_dir(dir)
         .env("TEST_QUEUE", store)
         .arg("run")
-        .arg("producer.tnt")
-        .output()
+        .arg("producer.tnt");
+    // The default stalled-command diagnostic includes the environment.
+    bounded_output::try_output_within(&mut child, &[], DEADLINE)
         .unwrap()
+        .unwrap_or_else(|_| panic!("producer timed out and was reaped"))
 }
 
 // Both processes open their own store. Neither one rewrites the fixture.
@@ -113,9 +119,10 @@ fn job_options_cannot_replace_queue_fields() {
 fn redis_rejected_publication_leaves_no_reservation() {
     let url = std::env::var("NTNT_ADMISSION_REDIS").unwrap();
     let mut db = redis::Client::open(url.as_str())
-        .unwrap()
-        .get_connection()
-        .unwrap();
+        .and_then(|client| client.get_connection_with_timeout(DEADLINE))
+        .unwrap_or_else(|_| panic!("cannot open disposable Redis fixture"));
+    db.set_read_timeout(Some(DEADLINE)).unwrap();
+    db.set_write_timeout(Some(DEADLINE)).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     redis::cmd("FLUSHDB").query::<()>(&mut db).unwrap();
@@ -258,7 +265,11 @@ fn legacy_reservation_requires_an_independent_ready_job() {
     update("failed");
     assert_eq!(success(submit()), id);
     update("dead");
-    assert!(rejected(submit()).contains("unconfirmed"));
+    let err = rejected(submit());
+    assert!(
+        err.contains("unconfirmed") && err.contains("jobs:unique:Member:"),
+        "{err}"
+    );
     update("pending");
     db.execute("DELETE FROM _kv WHERE key GLOB 'jobs:pending:*'", [])
         .unwrap();
@@ -291,6 +302,11 @@ fn distinct_values_must_not_collapse_into_a_null_dedup_key() {
     let bad = r#"unwrap(enqueue("Member",map { "n": [Some(1)] }))"#;
     let error = rejected(run(tmp.path(), "jobs.db", bad));
     assert!(error.contains("payload"), "{error}");
+    let bulk = r#"unwrap(enqueue_batch("Member", [map {"n":1}, map {"n":[Some(2)]}]))"#;
+    let err = rejected(run(tmp.path(), "jobs.db", bulk));
+    assert!(err.contains("item 1") && err.contains("payload"), "{err}");
+    let db = rusqlite::Connection::open(tmp.path().join("jobs.db")).unwrap();
+    assert_eq!(count(&db, "data"), 0);
 }
 
 #[test]
@@ -311,7 +327,10 @@ fn cancelling_a_malformed_legacy_record_cannot_release_another_owner() {
         r#"import { cancel_job } from "std/jobs"
 unwrap(cancel_job("legacy"))"#,
     ));
-    assert!(error.contains("identity"), "{error}");
+    assert!(
+        error.contains("identity") && error.contains("jobs:data:legacy") && error.contains(&id),
+        "{error}"
+    );
     assert_eq!(count(&db, "pending"), 1);
     assert_eq!(success(run(dir, "jobs.db", SUBMIT)), id);
 }

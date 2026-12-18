@@ -3612,8 +3612,9 @@ let ids = unwrap(enqueue_batch("SendEmail", [
 ]))
 ```
 
-The job type and item shapes are checked first. If a later item fails, earlier
-items remain committed. Inspect the failing item index before resubmitting.
+The job type, argument maps and unique payloads are checked before any writes.
+A storage failure can leave a committed prefix. Inspect the failing item index
+before resubmitting. Testing mode captures each item without deduplication.
 
 ### Job Batches
 
