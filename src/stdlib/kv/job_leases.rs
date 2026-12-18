@@ -3575,9 +3575,14 @@ mod tests {
     fn redis_callback_flags_come_from_one_snapshot() {
         let (url, handle) = redis_fixture();
         let owed = owe_unpublished(&url, &handle);
-        assert!(batch::callback_flags(&handle, "untouched-batch")
-            .unwrap()
-            .contains(&("on_complete", true, false)));
+        // The batch metadata's fired flag belongs to the same snapshot.
+        let fired_in_metadata = |meta: Option<Value>| match meta {
+            Some(Value::Map(meta)) => matches!(meta.get("fired_complete"), Some(Value::Bool(true))),
+            other => panic!("{other:?}"),
+        };
+        let (meta, flags) = batch::callback_snapshot(&handle, "untouched-batch").unwrap();
+        assert!(flags.contains(&("on_complete", true, false)));
+        assert!(!fired_in_metadata(meta));
         // A publication between the reads must not read as neither owed nor
         // fired: the snapshot is refused and read again.
         let (rival_url, rival_key) = (url.clone(), owed);
@@ -3591,11 +3596,11 @@ mod tests {
                 );
             })),
         );
-        assert!(gated_io(|| batch::callback_flags(&proxy, "untouched-batch")).is_err());
+        assert!(gated_io(|| batch::callback_snapshot(&proxy, "untouched-batch")).is_err());
         assert_eq!(thread.join().unwrap(), REJECTED);
-        assert!(batch::callback_flags(&handle, "untouched-batch")
-            .unwrap()
-            .contains(&("on_complete", false, true)));
+        let (meta, flags) = batch::callback_snapshot(&handle, "untouched-batch").unwrap();
+        assert!(flags.contains(&("on_complete", false, true)));
+        assert!(fired_in_metadata(meta));
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]

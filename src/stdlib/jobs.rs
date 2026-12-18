@@ -3564,11 +3564,12 @@ pub fn list_batches(opts: ListBatchesOpts) -> Result<Vec<HashMap<String, Value>>
 /// Get full detail for a single batch, including counters and closed/fired flags.
 pub fn get_batch_detail(batch_id: &str) -> Result<HashMap<String, Value>> {
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-    let meta_key = format!("jobs:batch:{}", batch_id);
 
-    let callbacks = kv::job_leases::batch::callback_flags(&kv_handle, batch_id)?;
-    let mut m = match kv::kv_get(&kv_handle, &meta_key)? {
-        Value::Map(m) => m,
+    // Metadata and callback state from one snapshot, so a publication in
+    // between cannot show a callback as neither owed nor fired, or as both.
+    let (meta, callbacks) = kv::job_leases::batch::callback_snapshot(&kv_handle, batch_id)?;
+    let mut m = match meta {
+        Some(Value::Map(m)) => m,
         _ => {
             // Owed records outlive closed batch metadata; say so.
             let owed: Vec<&str> = callbacks
