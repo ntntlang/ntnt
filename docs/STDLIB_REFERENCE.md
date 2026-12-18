@@ -8979,7 +8979,7 @@ ws_send(conn, [0, 1, 255])  // => Ok(())  // Send a binary message
 Background job queue with persistent storage
 
 ```ntnt
-import { configure_queue, enqueue, job_status } from "std/jobs"
+import { configure_queue, enqueue, job_reconciliation } from "std/jobs"
 ```
 
 ### Functions
@@ -9001,6 +9001,7 @@ import { configure_queue, enqueue, job_status } from "std/jobs"
 | [`enqueue_batch`](#enqueue_batch) | Enqueue multiple jobs of the same type in one call. |
 | [`enqueue_in`](#enqueue_in) | Enqueue a job to run after a delay in seconds. |
 | [`enqueue_into`](#enqueue_into) | Dynamically add a job to a sealed batch. |
+| [`job_reconciliation`](#job_reconciliation) | Inspect one page of unresolved jobs or a single unresolved attempt. |
 | [`job_status`](#job_status) | Get the current status and data for a job by its ID. |
 | [`list_jobs`](#list_jobs) | List jobs with optional status and queue filters. |
 | [`pause_queue`](#pause_queue) | Pause a queue before new executions. Already authorized jobs can finish. Due jobs can still age-expire while paused, without running their bodies. |
@@ -9416,6 +9417,37 @@ enqueue_into(unwrap(batch_id()), "ProcessChild", map { "id": child.id })  // Add
 ```
 
 **See also:** `batch`, `batch_id`, `enqueue`, `seal`
+
+---
+
+#### `job_reconciliation`
+
+```ntnt
+job_reconciliation(opts?: Map) -> Result<Map, String>
+```
+
+Inspect one page of unresolved jobs or a single unresolved attempt.
+
+Read only. Uses the configured queue or an existing default store, not test capture. Each item has a reason, observed attempt metadata and next_action. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
+
+**Parameters:**
+
+- `opts` — Optional string fields: job_id or cursor, and an exact queue filter
+
+**Returns:** Ok(Map) with schema_version, sampled_at_ms, items, unreadable and next_cursor
+
+**Examples:**
+
+```ntnt
+job_reconciliation()  // Start a reconciliation scan
+job_reconciliation(map { "queue": "mail" })  // Inspect unresolved mail jobs
+```
+
+**Errors:**
+
+- **Err**: Invalid options, unavailable storage or an unmatched/unreadable ID — *Fix: Check the query and store; do not infer an outcome from an error*
+
+**See also:** `job_status`, `list_jobs`
 
 ---
 

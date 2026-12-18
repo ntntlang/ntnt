@@ -63,6 +63,8 @@ mod lease_tests;
 mod leases;
 #[cfg(test)]
 mod persistence_tests;
+mod reconciliation;
+pub use reconciliation::{job_reconciliation, with_reconciliation_config};
 mod status;
 #[cfg(test)]
 mod status_tests;
@@ -401,12 +403,14 @@ impl Drop for RecoveryPermit<'_> {
     }
 }
 
+const DEFAULT_STORE: &str = "sqlite:./jobs.db";
+
 impl JobRuntime {
     fn new() -> Self {
         JobRuntime {
             job_registry: RwLock::new(HashMap::new()),
             kv_handle_info: Mutex::new(None),
-            kv_url: Mutex::new("sqlite:./jobs.db".to_string()),
+            kv_url: Mutex::new(DEFAULT_STORE.to_string()),
             history_retention: RwLock::new(HistoryRetention::default()),
             lease_policy: RwLock::new(leases::Policy::default()),
             test_queue: Mutex::new(None),
@@ -527,6 +531,9 @@ impl JobRuntime {
     /// open_kv(), and end up with different store_ids (especially fatal with
     /// sqlite::memory: where each open creates a separate in-memory DB).
     pub fn get_or_init_kv(&self) -> Result<Value> {
+        if let Some(reader) = reconciliation::cli_reader(None) {
+            return reader;
+        }
         let mut info = self.kv_handle_info.lock().map_err(|e| {
             IntentError::runtime_error(format!("Job KV handle lock poisoned: {}", e))
         })?;
@@ -588,7 +595,7 @@ impl JobRuntime {
             *h = None;
         }
         if let Ok(mut url) = self.kv_url.lock() {
-            *url = "sqlite:./jobs.db".to_string();
+            *url = DEFAULT_STORE.to_string();
         }
         if let Ok(mut tq) = self.test_queue.lock() {
             *tq = None;
@@ -4546,6 +4553,9 @@ pub fn init() -> HashMap<String, Value> {
                 // Check for testing mode
                 if let Some(Value::String(mode)) = opts.get("mode") {
                     if mode == "testing" {
+                        if reconciliation::in_cli() {
+                            return Err(IntentError::runtime_error("Reconciliation requires a persistent queue, not testing mode"));
+                        }
                         let mut tq = JOB_RUNTIME.test_queue.lock().map_err(|e| {
                             IntentError::runtime_error(format!("Lock error: {}", e))
                         })?;
@@ -4562,7 +4572,7 @@ pub fn init() -> HashMap<String, Value> {
                             "configure_queue() 'store' option must be a string".to_string(),
                         ))
                     }
-                    None => "sqlite:./jobs.db".to_string(),
+                    None => DEFAULT_STORE.to_string(),
                 };
 
                 // Validate URL format — redis/valkey need explicit scheme,
@@ -4573,6 +4583,11 @@ pub fn init() -> HashMap<String, Value> {
                     return Err(IntentError::runtime_error(
                         "Invalid store URL. Use a file path for SQLite, or redis://, rediss:// (TLS), valkey:// or valkeys:// (TLS) for Redis/Valkey",
                     ));
+                }
+
+                if let Some(reader) = reconciliation::cli_reader(Some(&store_url)) {
+                    reader?;
+                    return Ok(Value::ok(Value::Unit));
                 }
 
                 // Worker bootstrap re-evaluates configuration. Reuse the same
@@ -4737,6 +4752,32 @@ pub fn init() -> HashMap<String, Value> {
                     )),
                 }
             },
+        },
+    );
+
+    // @ntnt job_reconciliation
+    // @module std/jobs
+    // @signature job_reconciliation(opts?: Map) -> Result<Map, String>
+    // Inspect one page of unresolved jobs or a single unresolved attempt.
+    //
+    // Read only. Uses the configured queue or an existing default store, not test capture.
+    // Each item has a reason, observed attempt metadata and next_action.
+    // No payload, raw error or claim token. Follow next_cursor until null even on
+    // empty pages. Nonzero unreadable means the result is incomplete. No replay.
+    // @param opts Optional string fields: job_id or cursor, and an exact queue filter
+    // @returns Ok(Map) with schema_version, sampled_at_ms, items, unreadable and next_cursor
+    // @error Err ~ "Invalid options, unavailable storage or an unmatched/unreadable ID" fix: "Check the query and store; do not infer an outcome from an error"
+    // @example job_reconciliation() ~ "Start a reconciliation scan"
+    // @example job_reconciliation(map { "queue": "mail" }) ~ "Inspect unresolved mail jobs"
+    // @see_also job_status, list_jobs
+    module.insert(
+        "job_reconciliation".to_string(),
+        Value::NativeFunction {
+            name: "job_reconciliation".to_string(),
+            arity: 0,
+            max_arity: 1,
+            requires: None,
+            func: reconciliation::native,
         },
     );
 
@@ -6680,7 +6721,7 @@ pub(crate) mod tests {
                 *h = None;
             }
             if let Ok(mut u) = JOB_RUNTIME.kv_url.lock() {
-                *u = "sqlite:./jobs.db".to_string();
+                *u = DEFAULT_STORE.to_string();
             }
         });
     }

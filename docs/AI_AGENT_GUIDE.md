@@ -3399,12 +3399,72 @@ ntnt jobs list server.tnt                                # List all jobs (newest
 ntnt jobs list server.tnt --status=dead --limit=20       # Filter by status
 ntnt jobs list server.tnt --queue=emails --format=json   # Filter by queue, JSON output
 ntnt jobs inspect server.tnt <JOB_ID>                    # Full job details
+ntnt jobs reconciliation queue.tnt                      # Unresolved attempts, JSON
+ntnt jobs reconciliation queue.tnt --job-id <JOB_ID>    # One unresolved job
 ntnt jobs retry server.tnt <JOB_ID>                      # Re-queue a dead/retrying job
 ntnt jobs cancel server.tnt <JOB_ID>                     # Cancel pending/scheduled job
 ntnt jobs cancel server.tnt <JOB_ID> --force             # Fence active work as outcome_unknown
 ntnt jobs clear server.tnt --status=completed            # Bulk delete by status
 ntnt jobs clear server.tnt --status=dead --older-than=7d --yes  # Age filter, skip prompt
 ```
+
+### Read-only reconciliation
+
+Use `job_reconciliation` when an operator or agent needs to investigate an
+interrupted execution without receiving its payload. Both interfaces return
+schema version 1. Use a trusted `queue.tnt` that **only** configures the queue
+and writes nothing to stdout: loading it still evaluates top-level code.
+The CLI opens an **existing** SQLite queue read-only, without schema setup or
+expiry maintenance. An unconfigured native call also needs an existing default
+store. Within a running application the function reads the configured handle;
+normal `configure_queue` initialization and background cleanup of already
+expired records still apply. Testing mode has no durable attempts and returns
+an error rather than inspecting a different queue.
+
+```ntnt
+import { configure_queue, job_reconciliation } from "std/jobs"
+import { stringify } from "std/json"
+unwrap(configure_queue(map { "store": "sqlite:./jobs.db" }))
+let page = unwrap(job_reconciliation(map { "queue": "mail" }))
+print(stringify(page))
+```
+
+- Omit options to start a scan. `queue` is an exact filter. Pass the returned
+  `next_cursor` as `cursor` with the same store and filter until it is null,
+  **even when `items` is empty**. In NTNT use `is_none(page["next_cursor"])`
+  to detect the end. The CLI uses `--queue` and `--cursor`.
+  SQLite walks up to 64 KV rows per page; Redis/Valkey use one `SCAN` with a
+  count hint of 64. Keys can repeat across pages. Deduplicate observations by
+  job and attempt, not by page. Never use a cursor as an authorization check.
+- For a known job, use `job_id` (`--job-id`) instead of a cursor. An absent,
+  unreadable or nonmatching job returns `Err` (CLI: nonzero exit). A storage
+  failure is an error, not an empty result. A page with `unreadable` above zero
+  has records that could not be classified. Do not infer a clean queue.
+- `sampled_at_ms` is the page's initial store clock sample. Each job and lease
+  are read together, not the entire page. `source: stored` means NTNT recorded
+  `outcome_unknown` after lease loss or force-stop. `source: projected` means
+  a claimed or active record has no lease, or a legacy force-cancellation
+  retained an executing or unknown phase (`legacy_force_cancel`).
+  `stored_status` preserves the original state, including `cancelled`.
+  An expired lease still present awaits worker recovery.
+- Items identify the job, type, queue, batch, worker and reason. `attempt_id`
+  is a correlation fingerprint, not the raw claim token or permission to act.
+  `recorded_failures` counts saved failures since the last manual retry, not
+  all executions. `manual_retries`, `created_at_ms` and `last_failed_at_ms`
+  report retained facts, not a reconstructed history. Missing fields are null.
+  `unknown_since_ms` is the recovery or force-stop time, not the time of the
+  external effect. `age_ms` is null when that time is absent or ahead of the
+  sample. Force-stop uses the operator's clock. Timestamps are Unix milliseconds.
+- `next_action: verify_external_effects` means check the downstream system.
+  Neither `can_resolve` nor `can_replay` is true. Inspection performs no job,
+  lease, reservation or batch transitions. No payload, raw error or ownership
+  token is returned.
+
+No network endpoint is installed. Applications exposing this view must
+check caller access to queue metadata separately from any permission to
+modify jobs. A filter is not tenant isolation. Redis/Valkey need `TIME`,
+`EVAL_RO` and `GET` for job, lease and type-hint keys, plus `SCAN` for discovery,
+in addition to normal queue setup permissions.
 
 ### Job Status & Control
 

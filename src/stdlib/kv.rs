@@ -2506,7 +2506,30 @@ pub(crate) fn open_scoped_kv(url: &str) -> Result<OwnedKvHandle> {
 }
 
 fn open_public_kv(url: &str) -> Result<Value> {
-    open_store(url, Some(rand::random()))
+    open_store(url, Some(rand::random()), SQLiteKV::new)
+}
+
+/// A cold inspection must not create an empty queue, install schema or
+/// enlist SQLite in TTL maintenance. Drop the scoped reader after use.
+pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
+    let handle = open_store(url, Some(rand::random()), |url| {
+        use rusqlite::OpenFlags;
+        let path = url.strip_prefix("sqlite:").unwrap_or(url);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(path, flags).map_err(|_| {
+            IntentError::runtime_error("Cannot open the existing SQLite job store for inspection")
+        })?;
+        Ok(SQLiteKV {
+            conn,
+            clock: ExpiryClock::default(),
+        })
+    })?;
+    Ok(OwnedKvHandle {
+        handle,
+        owner: Owner::Scope,
+    })
 }
 
 fn close_public_kv(handle: &Value) -> std::result::Result<bool, &'static str> {
@@ -2531,21 +2554,22 @@ fn close_public_kv(handle: &Value) -> std::result::Result<bool, &'static str> {
 
 /// Internal job handles use the `sqlite:` prefix and cannot be closed by app code.
 pub fn open_kv(url: &str) -> Result<Value> {
-    open_store(url, None)
+    open_store(url, None, |url| {
+        SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))
+    })
 }
 
-fn open_store(url: &str, close_key: Option<u128>) -> Result<Value> {
+fn open_store(
+    url: &str,
+    close_key: Option<u128>,
+    sqlite: impl FnOnce(&str) -> Result<SQLiteKV>,
+) -> Result<Value> {
     let id = next_id()?;
     let backend = if crate::stdlib::redis_tls::is_redis_url(url) {
         register(&REDIS_KV_REGISTRY, id, RedisKV::new(url)?, close_key);
         crate::stdlib::redis_tls::backend_name(url)
     } else {
-        let path = if close_key.is_some() {
-            url
-        } else {
-            url.strip_prefix("sqlite:").unwrap_or(url)
-        };
-        register(&SQLITE_KV_REGISTRY, id, SQLiteKV::new(path)?, close_key);
+        register(&SQLITE_KV_REGISTRY, id, sqlite(url)?, close_key);
         "sqlite"
     };
     let mut map = HashMap::from([
