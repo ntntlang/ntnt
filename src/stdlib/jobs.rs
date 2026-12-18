@@ -286,6 +286,12 @@ pub struct EnqueuedJob {
     pub payload_json: String,
 }
 
+#[derive(Default)]
+struct TestQueue {
+    jobs: Vec<EnqueuedJob>,
+    sealed: HashSet<String>,
+}
+
 /// Serializable KV handle info (Send + Sync safe, no Rc).
 #[derive(Debug, Clone)]
 struct KvHandleInfo {
@@ -347,7 +353,7 @@ pub struct JobRuntime {
     history_retention: RwLock<HistoryRetention>,
     lease_policy: RwLock<leases::Policy>,
     /// Test queue: when Some, enqueue() collects here instead of writing to KV.
-    test_queue: Mutex<Option<Vec<EnqueuedJob>>>,
+    test_queue: Mutex<Option<TestQueue>>,
     /// Per-band stats: map from band name to atomic counters.
     pub band_stats: RwLock<HashMap<String, Arc<BandStats>>>,
     /// Running worker task IDs per band (for scale_workers).
@@ -1933,7 +1939,7 @@ fn enqueue_internal_with_def(
             .map_err(|e| {
                 IntentError::runtime_error(format!("Failed to serialize job payload: {}", e))
             })?;
-            queue.push(EnqueuedJob {
+            queue.jobs.push(EnqueuedJob {
                 id: job_id.clone(),
                 job_type: job_name.to_string(),
                 queue: job_def.queue.clone(),
@@ -4611,7 +4617,7 @@ pub fn init() -> HashMap<String, Value> {
                         let mut tq = JOB_RUNTIME.test_queue.lock().map_err(|e| {
                             IntentError::runtime_error(format!("Lock error: {}", e))
                         })?;
-                        *tq = Some(Vec::new());
+                        *tq = Some(TestQueue::default());
                         return Ok(Value::ok(Value::Unit));
                     }
                 }
@@ -5431,7 +5437,7 @@ pub fn init() -> HashMap<String, Value> {
                     .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
                 let queue = match tq.as_ref() {
-                    Some(q) => q,
+                    Some(q) => &q.jobs,
                     None => {
                         return Err(IntentError::runtime_error(
                             "assert_enqueued() requires testing mode. Call configure_queue(map { \"mode\": \"testing\" }) first.".to_string(),
@@ -5525,7 +5531,7 @@ pub fn init() -> HashMap<String, Value> {
                     .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
                 let queue = match tq.as_ref() {
-                    Some(q) => q,
+                    Some(q) => &q.jobs,
                     None => {
                         return Err(IntentError::runtime_error(
                             "assert_not_enqueued() requires testing mode. Call configure_queue(map { \"mode\": \"testing\" }) first.".to_string(),
@@ -5578,7 +5584,7 @@ pub fn init() -> HashMap<String, Value> {
                         .lock()
                         .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
                     match tq.as_mut() {
-                        Some(q) => std::mem::take(q),
+                        Some(q) => std::mem::take(&mut q.jobs),
                         None => {
                             return Err(IntentError::runtime_error(
                                 "drain_jobs() requires testing mode. Call configure_queue(map { \"mode\": \"testing\" }) first.".to_string(),
@@ -5664,7 +5670,7 @@ pub fn init() -> HashMap<String, Value> {
                     .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
                 match tq.as_mut() {
                     Some(q) => {
-                        q.clear();
+                        q.jobs.clear();
                         Ok(Value::ok(Value::Unit))
                     }
                     None => Err(IntentError::runtime_error(
@@ -6121,8 +6127,17 @@ pub fn init() -> HashMap<String, Value> {
                             }
                         }
                         None => {
-                            // Not in memory — check if already sealed in KV (idempotent)
                             drop(batches);
+                            if let Some(test) = JOB_RUNTIME.test_queue.lock()
+                                .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?
+                                .as_ref()
+                            {
+                                return if test.sealed.contains(&batch_id) {
+                                    Ok(Value::ok(Value::Unit))
+                                } else {
+                                    Err(IntentError::runtime_error(format!("Batch '{batch_id}' not found")))
+                                };
+                            }
                             let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
                             let meta_key = format!("jobs:batch:{}", batch_id);
                             return match kv::kv_get(&kv_handle, &meta_key)? {
@@ -7863,7 +7878,7 @@ pub(crate) mod tests {
 
             // Verify it ended up in test_queue
             let tq = JOB_RUNTIME.test_queue.lock().unwrap();
-            let queue = tq.as_ref().unwrap();
+            let queue = &tq.as_ref().unwrap().jobs;
             assert_eq!(queue.len(), 1);
             assert_eq!(queue[0].job_type, "TmJob");
         });
@@ -8031,7 +8046,7 @@ pub(crate) mod tests {
             // Queue should now be empty
             let tq = JOB_RUNTIME.test_queue.lock().unwrap();
             assert!(
-                tq.as_ref().unwrap().is_empty(),
+                tq.as_ref().unwrap().jobs.is_empty(),
                 "Queue should be empty after drain"
             );
         });
@@ -8056,7 +8071,7 @@ pub(crate) mod tests {
             // Verify something is in the queue
             {
                 let tq = JOB_RUNTIME.test_queue.lock().unwrap();
-                assert_eq!(tq.as_ref().unwrap().len(), 1);
+                assert_eq!(tq.as_ref().unwrap().jobs.len(), 1);
             }
 
             let clear_fn = get_fn(&module, "clear_jobs");
@@ -8069,7 +8084,7 @@ pub(crate) mod tests {
             // Queue should be empty
             let tq = JOB_RUNTIME.test_queue.lock().unwrap();
             assert!(
-                tq.as_ref().unwrap().is_empty(),
+                tq.as_ref().unwrap().jobs.is_empty(),
                 "Queue should be empty after clear"
             );
         });
@@ -8517,7 +8532,7 @@ pub(crate) mod tests {
             // Check test queue has 2 items
             let tq = JOB_RUNTIME.test_queue.lock().unwrap();
             assert_eq!(
-                tq.as_ref().unwrap().len(),
+                tq.as_ref().unwrap().jobs.len(),
                 2,
                 "Test queue should have 2 items"
             );

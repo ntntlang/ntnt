@@ -576,6 +576,7 @@ mod tests {
             deadline_ms: 1,
             pending_key: String::new(),
             ready_status: "pending".into(),
+            notification_stamp: None,
         };
         for id in ["plain", "batch:callback:7", ""] {
             assert_eq!(member_id(&due_key(id, &lease)).as_deref(), Some(id));

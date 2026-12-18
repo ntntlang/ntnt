@@ -3669,6 +3669,8 @@ job ImportUser on imports {
 
 For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together; their split counters do not have this guarantee.
 
+Testing mode captures each buffered call, even for identical unique inputs. Repeating `seal` in the same capture session does not capture more jobs. On Redis/Valkey, give workers access to the batch summary and internal notification keys before enabling tracked jobs. The runtime checks those permissions before execution, not just at completion.
+
 **Batch status:**
 
 ```ntnt

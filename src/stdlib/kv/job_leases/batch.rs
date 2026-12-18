@@ -76,11 +76,15 @@ fn publish<T>(
         KVBackend::Redis => conditional::redis_call(handle, |conn| {
             let mut store = Store::redis(conn);
             let result = plan(&mut store)?;
+            let publishes = !store.writes.is_empty();
             if let Err(e) = store.commit() {
-                *uncertain = matches!(
-                    e.kind(),
-                    redis::ErrorKind::IoError | redis::ErrorKind::ParseError
-                );
+                // A duplicate only fences its read. A lost fence response
+                // cannot have published the unused candidate ID.
+                *uncertain = publishes
+                    && matches!(
+                        e.kind(),
+                        redis::ErrorKind::IoError | redis::ErrorKind::ParseError
+                    );
                 return Err(e);
             }
             Ok(result)
@@ -195,9 +199,54 @@ pub(crate) fn add(handle: &Value, id: &str, member: &Member) -> Result<Option<St
     result?.map_err(|why| IntentError::runtime_error(format!("{why}: {id}")))
 }
 
+fn notification_keys(batch: &str, kind: &str, stamp: &str) -> (String, String) {
+    let id = format!("cb-{batch}-{kind}");
+    let pending = format!("jobs:pending:50:{stamp}:{id}");
+    (id, pending)
+}
+
+// Any member can be the first death or the last finisher. Check the extra
+// Redis authority in the activation commit, without reading or reserving a
+// future outcome. Settlement still checks its actual writes if ACLs change.
+pub(super) fn authorize(store: &mut Store<'_>, old: &Map, lease: &mut Lease) -> R<()> {
+    if store.redis.is_none() || !current(old) {
+        return Ok(());
+    }
+    let batch = text(old, "batch_id").ok_or_else(|| err(()))?;
+    let stamp = lease
+        .notification_stamp
+        .get_or_insert_with(crate::stdlib::jobs::timestamp_key);
+    store.ready_index()?;
+    let checks = &mut store.acl_only;
+    let summary = format!("jobs:batch:{batch}");
+    checks
+        .cmd("GET")
+        .arg(&summary)
+        .cmd("GET")
+        .arg(format!("{summary}:__type"));
+    let mut targets = vec![summary];
+    for kind in ["on_death", "on_complete", "on_success"] {
+        let (id, pending) = notification_keys(batch, kind, stamp);
+        for key in job_keys(&id, Some(&pending)) {
+            checks.cmd("GET").arg(key);
+        }
+        add_ready(checks, &pending);
+        targets.extend([data_key(&id), pending]);
+    }
+    for key in targets {
+        checks
+            .cmd("SET")
+            .arg(&key)
+            .arg("")
+            .cmd("DEL")
+            .arg(format!("{key}:__type"));
+    }
+    Ok(())
+}
+
 // Only called after a successful primary comparison and lease check. An
 // identical receipt bypasses this function even after a sibling has closed.
-pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map) -> R<()> {
+pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map, stamp: Option<&str>) -> R<()> {
     if !current(old) {
         return Ok(());
     }
@@ -236,7 +285,7 @@ pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map) -> R<()> {
         (success, "on_success"),
     ] {
         if due {
-            notification(store, id, &meta, kind, &now)?;
+            notification(store, id, &meta, kind, &now, stamp.unwrap_or(&now))?;
         }
     }
     let summary = store.snapshot(&Value::Map(meta))?;
@@ -249,13 +298,19 @@ pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map) -> R<()> {
 
 // Preserve the existing internal records, not application callbacks. Their
 // payload is the very summary committed here, never a later read of counters.
-fn notification(store: &mut Store<'_>, batch: &str, meta: &Map, kind: &str, now: &str) -> R<()> {
+fn notification(
+    store: &mut Store<'_>,
+    batch: &str,
+    meta: &Map,
+    kind: &str,
+    now: &str,
+    stamp: &str,
+) -> R<()> {
     let mut payload = meta.clone();
     payload.retain(|key, _| !key.starts_with('_'));
     set_text(&mut payload, "batch_id", batch);
     set_text(&mut payload, "callback_type", kind);
-    let id = format!("cb-{batch}-{kind}");
-    let pending = format!("jobs:pending:50:{now}:{id}");
+    let (id, pending) = notification_keys(batch, kind, stamp);
     let mut data = Map::new();
     for (key, value) in [
         ("id", id.as_str()),

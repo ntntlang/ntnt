@@ -185,3 +185,57 @@ fn manual_retry_cannot_resettle_and_unknown_is_not_terminal() {
         ));
     });
 }
+
+#[test]
+fn capture_reseals_without_publishing_or_duplicating_jobs() {
+    with_temp_kv("capture", |h| {
+        let m = init();
+        activate_testing_mode(&m);
+        let b = buffered(&[1, 1]);
+        let nested = (0..126).fold(Value::Int(1), |n, _| Value::array(vec![n]));
+        let map = Value::Map(HashMap::from([("deep".into(), nested)]));
+        get_fn(&m, "enqueue")(&[b.clone(), Value::String("Member".into()), map]).unwrap();
+        let seal = get_fn(&m, "seal");
+        seal(std::slice::from_ref(&b)).unwrap();
+        seal(std::slice::from_ref(&b)).unwrap();
+        assert!(kv::kv_list(h, Some("jobs:")).unwrap().is_empty());
+        {
+            let queue = JOB_RUNTIME.test_queue.lock().unwrap();
+            let jobs = &queue.as_ref().unwrap().jobs;
+            assert_eq!(jobs.len(), 3);
+            assert_eq!(jobs[0].payload_json, jobs[1].payload_json);
+            assert_ne!(jobs[0].id, jobs[1].id);
+            assert!(jobs[2].payload_json.contains("deep"));
+        }
+        get_fn(&m, "clear_jobs")(&[]).unwrap();
+        seal(&[b]).unwrap();
+        get_fn(&m, "assert_not_enqueued")(&[Value::String("Member".into())]).unwrap();
+        let unknown = Value::Map(HashMap::from([(
+            "_batch_id".into(),
+            Value::String("unknown".into()),
+        )]));
+        assert!(seal(&[unknown]).is_err());
+
+        // One level deeper exceeds the capture decoder itself. Don't let
+        // drain_jobs turn this payload into an empty map, or capture a prefix.
+        let invalid = buffered(&[0]);
+        let too_deep = (0..127).fold(Value::Int(1), |n, _| Value::array(vec![n]));
+        let map = Value::Map(HashMap::from([("deep".into(), too_deep)]));
+        let result = get_fn(&m, "enqueue")(&[invalid.clone(), Value::String("Member".into()), map]);
+        assert!(result.is_err() || seal(&[invalid]).is_err());
+        get_fn(&m, "assert_not_enqueued")(&[Value::String("Member".into())]).unwrap();
+    });
+}
+
+#[test]
+fn reject_payload_that_only_fits_before_the_job_wrapper() {
+    with_temp_kv("nested", |h| {
+        let b = buffered(&[0]);
+        let nested = (0..126).fold(Value::Int(1), |n, _| Value::array(vec![n]));
+        let map = Value::Map(HashMap::from([("deep".into(), nested)]));
+        let m = init();
+        let result = get_fn(&m, "enqueue")(&[b.clone(), Value::String("Member".into()), map]);
+        assert!(result.is_err() || get_fn(&m, "seal")(&[b]).is_err());
+        assert!(kv::kv_list(h, Some("jobs:")).unwrap().is_empty());
+    });
+}

@@ -406,6 +406,10 @@ pub(crate) struct Lease {
     pub deadline_ms: i64,
     pub pending_key: String,
     pub ready_status: String,
+    // Redis ACLs can match the entire pending key, including its ordering
+    // stamp. Keep that key stable from execution authorization to settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_stamp: Option<String>,
 }
 #[derive(Default, Debug)]
 pub(crate) struct RecoveryCounts {
@@ -481,8 +485,8 @@ fn deadline(now: i64, duration: i64) -> R<i64> {
 /// Requires Redis 7.0+ or Valkey 7.2+ (`redis.acl_check_cmd`).
 ///
 /// ARGV: guard count, then (key, present 0/1, value) per guard; index count,
-/// then index keys (must be none or zset); write count, then per write its
-/// argument count followed by the command and arguments.
+/// then index keys (must be none or zset); write count, ACL-only count,
+/// then each command's argument count and arguments (writes first).
 /// Returns 1 when committed and 0 when a guard no longer matches (retry).
 static COMMIT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
     redis::Script::new(
@@ -506,16 +510,14 @@ for _ = 1, tonumber(nxt()) do
         return redis.error_reply('WRONGTYPE job index ' .. key .. ' has the wrong Redis type')
     end
 end
-local writes = {}
-for w = 1, tonumber(nxt()) do
+local writes, count, checks = {}, tonumber(nxt()), tonumber(nxt())
+for w = 1, count + checks do
     local n, command = tonumber(nxt()), {}
     for j = 1, n do command[j] = nxt() end
-    writes[w] = command
-end
-for _, command in ipairs(writes) do
     if not redis.acl_check_cmd(unpack(command)) then
-        return redis.error_reply('NOPERM job state write denied: ' .. command[1])
+        return redis.error_reply('NOPERM job state command denied: ' .. command[1])
     end
+    if w <= count then writes[w] = command end
 end
 for _, command in ipairs(writes) do redis.call(unpack(command)) end
 return 1
@@ -532,6 +534,7 @@ struct Store<'a> {
     expiry_clock: ExpiryClock,
     redis: Option<&'a mut redis::Connection>,
     writes: redis::Pipeline,
+    acl_only: redis::Pipeline,
     index_checked: bool,
     ready_checked: bool,
     /// Raw values read this transaction (key -> value), and the order they
@@ -552,6 +555,7 @@ impl<'a> Store<'a> {
             expiry_clock: ExpiryClock::default(),
             redis,
             writes: redis::pipe(),
+            acl_only: redis::pipe(),
             index_checked: false,
             ready_checked: false,
             cache: HashMap::new(),
@@ -846,8 +850,7 @@ impl<'a> Store<'a> {
         let Some(conn) = self.redis.as_deref_mut() else {
             return Ok(());
         };
-        let writes: Vec<&redis::Cmd> = self.writes.cmd_iter().collect();
-        if writes.is_empty() && !self.fence {
+        if self.writes.is_empty() && !self.fence {
             return Ok(());
         }
         let mut commit = COMMIT.prepare_invoke();
@@ -862,8 +865,8 @@ impl<'a> Store<'a> {
         for key in &self.type_checks {
             commit.arg(*key);
         }
-        commit.arg(writes.len());
-        for cmd in writes {
+        commit.arg(self.writes.len()).arg(self.acl_only.len());
+        for cmd in self.writes.cmd_iter().chain(self.acl_only.cmd_iter()) {
             let args: Vec<&[u8]> = cmd
                 .args_iter()
                 .map(|arg| match arg {
@@ -1153,6 +1156,7 @@ pub(crate) fn claim(
             deadline_ms,
             pending_key: pending_key.clone(),
             ready_status: ready_status.clone(),
+            notification_stamp: None,
         };
         set_text(&mut data, "pending_key", &pending_key);
         set_text(&mut data, "status", "claimed");
@@ -1294,7 +1298,7 @@ fn transition(
             let Value::Map(data) = next.value() else {
                 return Ok(false);
             };
-            batch::settle(store, old, &data)?;
+            batch::settle(store, old, &data, None)?;
         }
         return Ok(true);
     };
@@ -1329,6 +1333,7 @@ fn transition(
             if text(&data, "claim_token") != expected_token {
                 return Ok(false);
             }
+            batch::authorize(store, old, &mut lease)?;
             lease.phase = "executing".into();
             store.save_lease(id, &lease)?;
         }
@@ -1338,7 +1343,7 @@ fn transition(
             }
         }
         _ => {
-            batch::settle(store, old, &data)?;
+            batch::settle(store, old, &data, lease.notification_stamp.as_deref())?;
             store.remove_lease(id, &lease)?;
         }
     }

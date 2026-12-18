@@ -215,3 +215,170 @@ fn redis_lost_seal_reply_never_republishes_consumed_readiness() {
     assert!(matches!(kv_get(&h, &job.pending).unwrap(), Value::Unit));
     check(&h, &id, 0, 1);
 }
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_duplicate_fence_failure_does_not_report_a_phantom_candidate() {
+    let (url, h) = redis_fixture();
+    let id = seal(&h, 1);
+    let candidate = || {
+        let mut m = member(&h, &id);
+        m.unique = Some(("jobs:unique:contract".into(), 3600));
+        m
+    };
+    let won = candidate();
+    batch::add(&h, &id, &won).unwrap();
+    let lost = candidate();
+    let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
+    let error = gated_io(|| batch::add(&proxy, &id, &lost))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(thread.join().unwrap(), COMMITTED);
+    assert!(!error.contains(&lost.id), "{error}");
+    assert_eq!(batch::add(&h, &id, &lost).unwrap(), Some(won.id));
+    check(&h, &id, 2, 0);
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_closure_beats_a_prepared_add_and_survives_lost_finish_reply() {
+    let (url, h) = redis_fixture();
+    let id = seal(&h, 1);
+    let last = active(&h);
+    let job = last.id.clone();
+    let other = url.clone();
+    let add = member(&h, &id);
+    let (proxy, thread) = exec_proxy(
+        &url,
+        ExecFault::Compete(Box::new(move || {
+            let direct = open_kv(&other).unwrap();
+            let old = conditional::read(&direct, &data_key(&job))
+                .unwrap()
+                .unwrap();
+            let mut m = state(&direct, &job);
+            set_text(&mut m, "status", "completed");
+            let next = Snapshot::prepare(&direct, &Value::Map(m)).unwrap();
+            let (lost, reply) = exec_proxy(&other, ExecFault::LoseAck);
+            assert!(gated_io(|| conditional::write(
+                &lost,
+                &data_key(&job),
+                Some(&old),
+                &next,
+                None,
+                &job,
+                &[],
+                None,
+                true
+            ))
+            .is_err());
+            assert_eq!(reply.join().unwrap(), COMMITTED);
+        })),
+    );
+    let rejected = gated_io(|| batch::add(&proxy, &id, &add)).unwrap_err();
+    assert!(rejected.to_string().contains("complete"), "{rejected}");
+    // The negative decision needs no writes. Finish the proxy exchange
+    // with a separate read fence, after checking the original rejection.
+    gated_io(|| {
+        transaction(&proxy, |store| {
+            store.fence = true;
+            store.read(&format!("jobs:batch:{id}"))
+        })
+    })
+    .unwrap();
+    assert_eq!(thread.join().unwrap(), COMMITTED);
+    check(&h, &id, 0, 1);
+    assert!(matches!(
+        kv_get(&h, &data_key(&add.id)).unwrap(),
+        Value::Unit
+    ));
+    assert!(matches!(kv_get(&h, &add.pending).unwrap(), Value::Unit));
+    let ready = kv_list(&h, Some("jobs:pending:")).unwrap();
+    assert_eq!(ready.len(), 2);
+    for key in ready {
+        kv_del(&h, &key).unwrap();
+    }
+    finish(&h, &last);
+    assert!(kv_list(&h, Some("jobs:pending:")).unwrap().is_empty());
+    check(&h, &id, 0, 1);
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_restricted_worker_cannot_start_a_job_it_cannot_settle() {
+    let (url, h) = redis_fixture();
+    let id = seal(&h, 1);
+    let c = take(&h);
+    let start = next(&h, &c, "active");
+    // This connection can read everything and mutate the original job,
+    // its lease and the batch, but not create callback primary keys.
+    let user = format!("batch-fixture-{}", uuid::Uuid::new_v4());
+    let secret = uuid::Uuid::new_v4().to_string();
+    let mut client = reqwest::Url::parse(&url).unwrap();
+    client.set_username(&user).unwrap();
+    client.set_password(Some(&secret)).unwrap();
+    conditional::redis_call(&h, |conn| {
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&user)
+            .arg("reset")
+            .arg("on")
+            .arg(format!(">{secret}"))
+            .arg("+@all")
+            .arg("%R~*")
+            .arg(format!("%W~jobs:data:{}*", c.id))
+            .arg("%W~jobs:lease*")
+            .arg("%W~jobs:pending:*")
+            .arg("%W~jobs:ready*")
+            .arg("%W~jobs:batch:*")
+            .query::<()>(conn)
+    })
+    .unwrap();
+    let restricted = open_kv(client.as_str()).unwrap();
+    // Positive control: the same account can persist this claim.
+    assert!(write(&restricted, &c, &c.snapshot, true));
+    let outcome = conditional::write(
+        &restricted,
+        &data_key(&c.id),
+        Some(&c.snapshot),
+        &start,
+        None,
+        &c.id,
+        &[],
+        None,
+        true,
+    );
+    conditional::redis_call(&h, |conn| {
+        redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(&user)
+            .query::<i64>(conn)
+    })
+    .unwrap();
+    assert!(
+        outcome.is_err_and(|e| e.to_string().contains("permission")),
+        "execution must be refused before body entry"
+    );
+    assert_eq!(text(&state(&h, &c.id), "status"), Some("claimed"));
+    assert_eq!(get(&h, &c.id).unwrap().unwrap().phase, "claimed");
+    check(&h, &id, 1, 0);
+    assert!(write(&h, &c, &start, true));
+    let lease = get(&h, &c.id).unwrap().unwrap();
+    let stamp = lease.notification_stamp.unwrap();
+    assert!(renew(&h, &c.id, &c.token, 120_000).unwrap());
+    check(&h, &id, 1, 0);
+    assert!(kv_list(&h, Some("jobs:pending:")).unwrap().is_empty());
+    finish(
+        &h,
+        &Claim {
+            snapshot: start,
+            ..c
+        },
+    );
+    check(&h, &id, 0, 1);
+    for kind in ["on_complete", "on_success"] {
+        let key = format!("jobs:pending:50:{stamp}:cb-{id}-{kind}");
+        assert!(
+            matches!(kv_get(&h, &key).unwrap(), Value::String(s) if s == format!("cb-{id}-{kind}"))
+        );
+    }
+}

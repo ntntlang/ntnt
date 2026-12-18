@@ -40,6 +40,13 @@ fn prepare(
     );
     data.insert(store::VERSION.into(), Value::Bool(true));
     let write = history::Prepared::new(h, &format!("jobs:data:{id}"), None, data)?;
+    // The job map and Redis envelope consume additional JSON nesting.
+    // A decodable payload alone does not prove the job can be claimed.
+    if !matches!(write.next.value(), Value::Map(_)) {
+        return Err(IntentError::type_error(
+            "tracked batch member exceeds the store's JSON nesting limit",
+        ));
+    }
     Ok(Member {
         id,
         pending,
@@ -92,8 +99,36 @@ pub(super) fn too_large() -> IntentError {
 }
 
 pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
-    let h = JOB_RUNTIME.get_or_init_kv()?;
     let id = state.id.as_str();
+    // Captures are per input, not durable or deduplicated. Keep the
+    // receipt with the test queue, independent of draining captured jobs.
+    if let Some(test) = JOB_RUNTIME
+        .test_queue
+        .lock()
+        .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?
+        .as_mut()
+    {
+        let mut jobs = Vec::with_capacity(state.buffered.len());
+        for (i, item) in state.buffered.iter().enumerate() {
+            // Validate the representation drain_jobs will read, not the
+            // more deeply nested primary used only by durable queues.
+            serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                .map_err(|_| IntentError::runtime_error(format!("Invalid buffered job {i}")))?;
+            let def = JOB_RUNTIME.get_job(&item.job_type)?.ok_or_else(|| {
+                IntentError::runtime_error(format!("Unknown job type '{}'", item.job_type))
+            })?;
+            jobs.push(EnqueuedJob {
+                id: Uuid::new_v4().to_string(),
+                job_type: item.job_type.clone(),
+                queue: def.queue,
+                payload_json: item.payload_json.clone(),
+            });
+        }
+        test.jobs.extend(jobs);
+        test.sealed.insert(id.to_owned());
+        return Ok(());
+    }
+    let h = JOB_RUNTIME.get_or_init_kv()?;
     let start = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -144,32 +179,6 @@ pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
     if bytes.saturating_add(summary.encoded_len()) > store::MAX_BYTES {
         return Err(too_large());
     }
-    // Capture mode must not admit work to a real queue.
-    if let Some(q) = JOB_RUNTIME
-        .test_queue
-        .lock()
-        .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?
-        .as_mut()
-    {
-        for item in members {
-            let Value::Map(mut data) = item.primary.value() else {
-                unreachable!()
-            };
-            let Some(Value::String(job_type)) = data.remove("type") else {
-                unreachable!()
-            };
-            let Some(Value::String(queue)) = data.remove("queue") else {
-                unreachable!()
-            };
-            q.push(EnqueuedJob {
-                id: item.id,
-                job_type,
-                queue,
-                payload_json: kv::value_to_json_public(&data["payload"]).to_string(),
-            });
-        }
-        return Ok(());
-    }
     store::seal(&h, id, &summary, &members, uncertain)?;
     for item in &members {
         announced(item);
@@ -189,7 +198,9 @@ pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
 // Events are best-effort observations. Only the transaction writes the
 // durable callback records, including when a commit acknowledgement is lost.
 pub(super) fn report(h: &Value, id: &str, job: &str) -> Result<()> {
-    let Value::Map(m) = kv::kv_get(h, &format!("jobs:batch:{id}"))? else {
+    let Some(Value::Map(m)) =
+        kv::conditional::read(h, &format!("jobs:batch:{id}"))?.map(|s| s.value())
+    else {
         return Ok(());
     };
     let owns = |key: &str| matches!(m.get(key),Some(Value::String(s)) if s==job);
