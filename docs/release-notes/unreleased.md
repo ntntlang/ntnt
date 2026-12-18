@@ -56,6 +56,8 @@ Older writers cannot maintain the new order. Do not alternate versions on a live
 
 ## Queue operations
 
+Redis and Valkey workers can now renew an active lease while a claim or recovery on another connection waits for a reply. Renewal still checks ownership and expiry at commit. A blocked connection can still delay work that shares it. No lease settings or network timeouts changed.
+
 Use a configuration-only entry point with `ntnt jobs`. Worker setup, job CLI setup and hot reload reject top-level calls to `pause_queue`, `resume_queue`, `cancel_job`, `retry_job`, `resolve_job` and `delete_jobs`, including aliases. Move them to handlers, job bodies or standalone operator scripts. Automatically discovered library and middleware load errors now fail setup rather than silently omitting the module. Other application code still runs during setup. Initial `work_async` and `work_jobs` pools now wait for all workers to load the source before claiming. A replay error or a shared 10-second setup timeout fails startup. A normal script's original top-level effects are not rolled back.
 
 `jobs cancel --force` and `cancel_job` with `force: true` now revoke the active worker's lease and record `outcome_unknown`, not `cancelled`. A successful stop does not prove an external effect stopped. Uniqueness keeps its existing deadline, the member stays unsettled and the record gets no history TTL. Missing leases on active or claimed jobs are also treated as unknown. Do not retry, cancel or clear these outcomes; inspect the downstream operation. Reconciliation remains separate. Scripts must check `job_status` after a forced `Ok(true)`: the Boolean means the request was applied, not that the job reached terminal cancellation.
