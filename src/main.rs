@@ -2637,7 +2637,7 @@ fn run_jobs_batches_command(
             let succeeded = jobs_int_field(batch, "succeeded");
             let dead = jobs_int_field(batch, "dead");
             let cancelled = jobs_int_field(batch, "cancelled");
-            let done = succeeded + dead + cancelled;
+            let done = succeeded + dead + cancelled + jobs_int_field(batch, "expired");
             let total = jobs_int_field(batch, "total");
             let created_at = format_ns_timestamp(&jobs_str_field(batch, "created_at"));
             println!(
@@ -2726,6 +2726,11 @@ fn run_jobs_batch_command(
             } else {
                 "0".to_string()
             }
+        );
+        println!(
+            "  {}  {}",
+            "Expired:".bold(),
+            jobs_int_field(&batch, "expired")
         );
         println!();
         println!("  {}", "Timing".cyan().bold());

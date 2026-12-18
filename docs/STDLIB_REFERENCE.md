@@ -9129,7 +9129,7 @@ batch_status(batch_id_or_handle: Any) -> Result<Map, String>
 
 Get the current status and counters for a batch.
 
-Accepts either a batch ID string or a batch handle map (with _batch_id field). Returns the full batch metadata map from KV. Only available after seal().
+Accepts either a batch ID string or a batch handle map (with _batch_id field). Returns the full batch metadata map from KV. Only available after seal(). Expired jobs count as finished under expired, not succeeded, dead or cancelled.
 
 **Parameters:**
 

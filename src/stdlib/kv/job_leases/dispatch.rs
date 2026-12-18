@@ -137,6 +137,54 @@ pub(super) fn replace(
     Ok(())
 }
 
+pub(super) fn redis_page(
+    conn: &mut redis::Connection,
+    keys: &[String],
+    sizes: &[usize],
+    mut renew: impl FnMut(&mut redis::Connection) -> R<()>,
+) -> R<()> {
+    // Primaries travel both ways as commit guards. Use their observed
+    // lengths to target 1 MiB, processing an oversized job by itself.
+    if keys.len() != sizes.len() {
+        return Err(err(()));
+    }
+    let mut start = 0;
+    while start < keys.len() {
+        let mut end = start + 1;
+        let mut bytes = sizes[start];
+        while end < keys.len()
+            && end - start < CLAIM_WINDOW
+            && bytes.saturating_add(sizes[end]) <= 1024 * 1024
+        {
+            bytes += sizes[end];
+            end += 1;
+        }
+        // A cancellation can win after SCAN. Retry the affected chunk,
+        // not the entire database, without weakening any commit guards.
+        let mut conflicts = 0;
+        loop {
+            renew(conn)?;
+            let mut store = Store::redis(conn);
+            backfill(&mut store, &keys[start..end])?;
+            renew(store.redis.as_deref_mut().ok_or_else(|| err(()))?)?;
+            match store.commit() {
+                Ok(()) => break,
+                Err(e)
+                    if conditional::StorageFailure::from_redis(&e)
+                        == conditional::StorageFailure::Conflict
+                        && conflicts < 31 =>
+                {
+                    conditional::record_redis_transaction_conflict();
+                    conflicts += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 // Backfill only canonical readiness, never retained history. Redis guards the
 // primary and pending values against claims and cancellations during migration.
 pub(super) fn backfill(store: &mut Store<'_>, keys: &[String]) -> R<()> {
@@ -166,7 +214,12 @@ pub(super) fn backfill(store: &mut Store<'_>, keys: &[String]) -> R<()> {
 
 fn range(store: &mut Store<'_>, lo: &str, hi: &str, limit: usize) -> R<Vec<String>> {
     if let Some(conn) = store.sql {
-        let mut statement = conn.prepare_cached("SELECT key FROM _kv WHERE key>=? AND key<? AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT ?").map_err(err)?;
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT key FROM _kv WHERE key>=? AND key<?
+             AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT ?",
+            )
+            .map_err(err)?;
         let rows = statement
             .query_map(
                 params![lo, hi, store.expiry_clock.now(), limit as i64],
@@ -186,21 +239,47 @@ fn range(store: &mut Store<'_>, lo: &str, hi: &str, limit: usize) -> R<Vec<Strin
     }
 }
 
-fn build_sqlite(store: &mut Store<'_>) -> R<()> {
+// Commit the cursor with each page so a keeper can renew between pages
+// and another worker can resume. New writes already index themselves.
+pub(super) fn sqlite_page(store: &mut Store<'_>) -> R<bool> {
+    const CURSOR: &str = "jobs:dispatch_cursor:v1";
     if store.read(BUILT)?.is_some() {
-        return Ok(());
+        return Ok(true);
     }
-    let mut lo = String::from("jobs:pending:");
-    loop {
-        let page = range(store, &lo, "jobs:pending;", PAGE)?;
-        backfill(store, &page)?;
-        if page.len() < PAGE {
-            break;
-        }
-        lo = format!("{}\0", page.last().unwrap());
+    let conn = store.sql.ok_or_else(|| err(()))?;
+    // Fence the pending set against continuous arrivals. Seek by key to
+    // avoid reading retained job history or materializing the full queue.
+    let (ceiling, after): (i64, String) = match store.read(CURSOR)? {
+        Some(cursor) => serde_json::from_str(&cursor.raw).map_err(err)?,
+        None => (
+            conn.query_row("SELECT coalesce(max(rowid),0) FROM _kv", [], |r| r.get(0))
+                .map_err(err)?,
+            "jobs:pending:".into(),
+        ),
+    };
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT key FROM _kv WHERE key>? AND key<'jobs:pending;' AND rowid<=?
+         AND (expires_at IS NULL OR expires_at>?) ORDER BY key LIMIT ?",
+        )
+        .map_err(err)?;
+    let page: Vec<String> = stmt
+        .query_map(
+            params![after, ceiling, store.expiry_clock.now(), PAGE as i64],
+            |row| row.get(0),
+        )
+        .map_err(err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(err)?;
+    backfill(store, &page)?;
+    if page.len() == PAGE {
+        let cursor = serde_json::to_string(&(ceiling, &page[PAGE - 1])).map_err(err)?;
+        store.put(CURSOR, &store.snapshot(&Value::String(cursor))?)?;
+        return Ok(false);
     }
-    let marker = store.snapshot(&Value::String("1".into()))?;
-    store.put(BUILT, &marker)
+    store.delete(CURSOR)?;
+    store.put(BUILT, &store.snapshot(&Value::String("1".into()))?)?;
+    Ok(true)
 }
 
 struct Candidate {
@@ -210,8 +289,8 @@ struct Candidate {
     member: String,
 }
 
-// No scan of skipped jobs: one immediate seek, at most one seek per
-// priority for a scheduled (or paused-expiration) stream plus exhaustion.
+// A manual retry can move a continuously eligible job from scheduled to
+// immediate. Read both heads together: a split read could miss it entirely.
 fn heads(
     store: &mut Store<'_>,
     queue: &str,
@@ -220,31 +299,45 @@ fn heads(
     now: u128,
     width: usize,
 ) -> R<Vec<Candidate>> {
-    let kinds: &[char] = if paused(store, queue)? {
-        &['x']
-    } else {
-        &['i', 's']
-    };
-    let mut result = Vec::new();
-    for kind in kinds {
-        let prefix = format!("{PREFIX}{}:{kind}:", hex::encode(queue));
-        let mut lower = min;
-        while lower <= max {
-            let page = range(
-                store,
-                &format!("{prefix}{lower:02}:"),
-                &format!("{prefix}{max:02};"),
-                width,
-            )?;
+    let held = paused(store, queue)?;
+    let base = format!("{PREFIX}{}:", hex::encode(queue));
+    let immediate = format!("{base}i:");
+    let timed = format!("{base}{}:", if held { 'x' } else { 's' });
+    let mut lower = min;
+    loop {
+        let lo = format!("{timed}{lower:02}:");
+        let hi = format!("{timed}{max:02};");
+        let first = format!("{immediate}{min:02}:");
+        let last = format!("{immediate}{max:02};");
+        let (ready, gated): (Vec<String>, Vec<String>) = if held {
+            (vec![], range(store, &lo, &hi, width)?)
+        } else if let Some(conn) = store.redis.as_deref_mut() {
+            redis::Script::new(r#"
+                local function head(a,b)
+                    return redis.call('ZRANGEBYLEX', KEYS[1], '[' .. a, '(' .. b, 'LIMIT', 0, ARGV[5])
+                end
+                return {head(ARGV[1], ARGV[2]), head(ARGV[3], ARGV[4])}
+            "#).key(INDEX).arg(&first).arg(&last).arg(&lo).arg(&hi).arg(width).invoke(conn)?
+        } else {
+            (
+                range(store, &first, &last, width)?,
+                range(store, &lo, &hi, width)?,
+            )
+        };
+        let mut result = Vec::new();
+        let mut advance = None;
+        for (page, prefix, gated) in [
+            (ready, immediate.as_str(), false),
+            (gated, timed.as_str(), true),
+        ] {
             let mut first = None;
-            let mut advance = None;
             for member in page {
                 let mut fields = member
-                    .strip_prefix(&prefix)
+                    .strip_prefix(prefix)
                     .ok_or_else(|| err(()))?
                     .splitn(3, ':');
                 let priority: u8 = fields.next().ok_or_else(|| err(()))?.parse().map_err(err)?;
-                if priority < lower || priority > max {
+                if priority < min || priority > max || (gated && priority < lower) {
                     return Err(err(()));
                 }
                 if *first.get_or_insert(priority) != priority {
@@ -255,8 +348,9 @@ fn heads(
                     .ok_or_else(|| err(()))?
                     .parse::<u128>()
                     .map_err(err)?;
-                if *kind != 'i' && time > now {
-                    if !result.iter().any(|c: &Candidate| c.priority == priority) {
+                if gated && time > now {
+                    if priority < max && !result.iter().any(|c: &Candidate| c.priority <= priority)
+                    {
                         advance = Some(priority + 1);
                     }
                     break;
@@ -273,11 +367,11 @@ fn heads(
                     member,
                 });
             }
-            let Some(n) = advance else { break };
-            lower = n;
         }
+        // Skip the entire future priority, not its individual members.
+        let Some(n) = advance else { return Ok(result) };
+        lower = n;
     }
-    Ok(result)
 }
 
 pub(super) fn select(
@@ -288,9 +382,6 @@ pub(super) fn select(
     cutoff: &str,
     width: usize,
 ) -> R<Option<(String, String)>> {
-    if store.sql.is_some() {
-        build_sqlite(store)?;
-    }
     let priority = |s: &str| {
         s.strip_prefix("jobs:pending:")
             .and_then(|p| p.get(..2))

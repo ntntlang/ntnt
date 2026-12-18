@@ -168,6 +168,166 @@ fn selection_contract(h: &Value) {
 }
 
 #[test]
+fn obsolete_legacy_position_does_not_overtake_another_job() {
+    let h = open_kv("sqlite::memory:").unwrap();
+    let old = "jobs:pending:05:00000000000000000000:retry";
+    // An old job without pending_key was manually retried. The primary now
+    // identifies the new live position but the original entry survived.
+    kv_set(&h, old, &Value::String("retry".into()), None).unwrap();
+    put(&h, "intervening", "mail", 5, 1, false, false);
+    let current = put(&h, "retry", "mail", 5, 2, false, false);
+    let take = || pick(&h, Some(&["mail".into()]));
+    let first = take().or_else(take).unwrap();
+    assert_eq!(first.id, "intervening");
+    assert!(matches!(kv_get(&h, old).unwrap(), Value::Unit));
+    assert_eq!(
+        text(&take().unwrap().data, "pending_key"),
+        Some(current.as_str())
+    );
+}
+
+#[test]
+fn sqlite_dispatch_commits_progress_before_the_next_page() {
+    let h = open_kv("sqlite::memory:").unwrap();
+    set_sqlite_test_time(&h, 100);
+    let db = get_sqlite_kv(&h).unwrap();
+    for n in 0..129 {
+        let id = format!("old-{n}");
+        let key = format!("jobs:pending:01:{n:020}:{id}");
+        kv_set(
+            &h,
+            &data_key(&id),
+            &Value::Map(HashMap::from([
+                ("id".into(), Value::String(id.clone())),
+                ("queue".into(), Value::String("mail".into())),
+            ])),
+            None,
+        )
+        .unwrap();
+        kv_set(&h, &key, &Value::String(id), None).unwrap();
+    }
+    db.lock()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER interrupt_backfill BEFORE INSERT ON _kv
+         WHEN NEW.key GLOB 'jobs:dispatch:v1:*:old-128'
+         BEGIN SELECT RAISE(ABORT, 'page two'); END;",
+        )
+        .unwrap();
+    let names = ["mail".into()];
+    assert!(retry_test_contention(HANG_GUARD, || claim_for_queues(
+        &h,
+        FLOOR,
+        CEILING,
+        "slot",
+        60_000,
+        Some(&names)
+    ))
+    .is_err());
+    assert_eq!(kv_list(&h, Some("jobs:dispatch:v1:")).unwrap().len(), 128);
+    assert!(matches!(
+        kv_get(&h, "jobs:dispatch_initialized:v1").unwrap(),
+        Value::Unit
+    ));
+    db.lock()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER interrupt_backfill")
+        .unwrap();
+    put(&h, "new", "mail", 0, 1, false, false);
+    assert_eq!(pick(&h, Some(&names)).unwrap().id, "new");
+    assert_eq!(kv_list(&h, Some("jobs:dispatch:v1:")).unwrap().len(), 129);
+}
+
+#[test]
+#[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+fn redis_migration_renews_in_chunks_and_keeps_progress_on_conflict() {
+    let (url, h) = redis_fixture();
+    let (_, a) = fixture(&h, "pending");
+    let (_, b) = fixture(&h, "pending");
+    let mut renewals = 0;
+    conditional::redis_call(&h, |conn| {
+        dispatch::redis_page(conn, &[a.clone(), b.clone()], &[800_000, 800_000], |_| {
+            renewals += 1;
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert!(
+        renewals >= 4,
+        "large primaries shared one migration lock interval"
+    );
+    let (_, removed) = fixture(&h, "pending");
+    let (_, kept) = fixture(&h, "pending");
+    let key = removed.clone();
+    let other = url.clone();
+    let (proxy, thread) = exec_proxy(
+        &url,
+        ExecFault::Compete(Box::new(move || {
+            kv_del(&open_kv(&other).unwrap(), &key).unwrap();
+        })),
+    );
+    // One call, not the whole-scan retry wrapper. The conflict must be
+    // handled here and the live sibling still published.
+    gated_io(|| {
+        conditional::redis_call_raw(&proxy, |conn| {
+            dispatch::redis_page(conn, &[removed, kept.clone()], &[100, 100], |_| Ok(()))
+        })
+    })
+    .unwrap();
+    assert_eq!(thread.join().unwrap(), COMMITTED);
+    let rows: Vec<String> = conditional::redis_call(&h, |conn| {
+        redis::cmd("ZRANGE")
+            .arg(dispatch::INDEX)
+            .arg(0)
+            .arg(-1)
+            .query(conn)
+    })
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|m| m.ends_with(&kept)));
+}
+
+fn pause_order(h: &Value) {
+    put(h, "before", "mail", 1, 0, false, false);
+    let claimed = pick(h, Some(&["mail".into()])).unwrap();
+    let dead = next(h, &claimed, "dead");
+    kv_set(h, "jobs:paused:mail", &Value::String("paused".into()), None).unwrap();
+    assert!(
+        !write(h, &claimed, &dead, true),
+        "paused unknown job must not die"
+    );
+    kv_del(h, "jobs:paused:mail").unwrap();
+    assert!(write(h, &claimed, &dead, true));
+    put(h, "after", "mail", 1, 0, false, false);
+    let claimed = pick(h, Some(&["mail".into()])).unwrap();
+    let active = next(h, &claimed, "active");
+    assert!(write(h, &claimed, &active, true));
+    kv_set(h, "jobs:paused:mail", &Value::String("paused".into()), None).unwrap();
+    assert!(
+        write(h, &claimed, &active, true),
+        "a later pause cannot invalidate a committed receipt"
+    );
+    expire(h, &claimed.id);
+    assert!(!write(h, &claimed, &active, true));
+}
+
+#[test]
+fn sqlite_pause_order() {
+    let h = open_kv("sqlite::memory:").unwrap();
+    set_sqlite_test_time(&h, 100);
+    pause_order(&h);
+}
+
+#[test]
+#[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+fn redis_pause_order() {
+    let (_, h) = redis_fixture();
+    pause_order(&h);
+}
+
+#[test]
 fn sqlite_queue_selection() {
     let h = open_kv("sqlite::memory:").unwrap();
     set_sqlite_test_time(&h, 100);
@@ -203,7 +363,20 @@ fn redis_pause_between_selection_and_commit_reselects() {
             .unwrap();
         })),
     );
-    let claimed = gated_io(|| pick(&proxy, Some(&["mail".into(), "out".into()]))).unwrap();
+    let claimed = controlled(
+        |_, _| {},
+        || {
+            let before = wait_now();
+            let claim = gated_io(|| pick(&proxy, Some(&["mail".into(), "out".into()]))).unwrap();
+            assert!(wait_now() > before, "the conflict must cause a retry");
+            assert_eq!(
+                claim.sent,
+                wait_now(),
+                "the successful lease must not include prior selection and backoff"
+            );
+            claim
+        },
+    );
     assert_eq!(thread.join().unwrap(), COMMITTED);
     assert_eq!(claimed.id, "other");
     assert_eq!(conditional::read(&h, &data_key("held")).unwrap(), original);

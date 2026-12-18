@@ -52,7 +52,7 @@ pub(super) enum StorageFailure {
 }
 
 impl StorageFailure {
-    fn from_redis(error: &redis::RedisError) -> Self {
+    pub(super) fn from_redis(error: &redis::RedisError) -> Self {
         let message = error.to_string().to_ascii_uppercase();
         if error.is_io_error() {
             Self::Connection
@@ -411,17 +411,19 @@ pub(crate) fn write(
             let current = sql_read(&tx, key, clock)?;
             if current.as_ref() == Some(next) {
                 if require_lease && execution_receipt(next) {
-                    return job_leases::sql_transition(&tx, clock, key, expected, next, true);
+                    return job_leases::sql_transition(&tx, clock, key, expected, next, true, true);
                 }
                 return Ok(true);
             }
             if current.as_ref() != expected {
                 return Ok(false);
             }
-            if !job_leases::sql_transition(&tx, clock, key, expected, next, require_lease)? {
+            if !job_leases::sql_transition(&tx, clock, key, expected, next, require_lease, false)? {
                 return Ok(false);
             }
-            job_leases::sql_dispatch(&tx, clock, expected, next, remove, pending)?;
+            job_leases::sql_dispatch(&tx, clock, expected, next, remove, pending).map_err(|e| {
+                IntentError::runtime_error(format!("{key}: dispatch update failed: {e}"))
+            })?;
             sql_put(&tx, clock, key, next, ttl)?;
             for key in remove {
                 let tagged = key

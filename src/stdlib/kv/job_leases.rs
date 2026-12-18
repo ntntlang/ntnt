@@ -162,16 +162,22 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
                 if kind ~= 'none' and kind ~= 'zset' then
                     return redis.error_reply('WRONGTYPE job ready index must be a sorted set')
                 end
+                local sizes = {}
                 for i = 1, #ARGV do
-                    if redis.call('EXISTS', ARGV[i]) == 1 then
+                    local id = redis.call('GET', ARGV[i])
+                    sizes[i] = 0
+                    if id then
                         redis.call('ZADD', KEYS[1], 0, ARGV[i])
+                        -- Existing ACLs need not grant STRLEN. If unavailable,
+                        -- size the chunk conservatively at a single record.
+                        local size = redis.pcall('STRLEN', 'jobs:data:' .. id)
+                        sizes[i] = type(size) == 'number' and size or 1048577
                     end
                 end
-                return 1
+                return sizes
             "#,
         );
-        let mut cursor = 0u64;
-        loop {
+        let renew_lock = |conn: &mut redis::Connection| -> R<()> {
             let renewed: i32 = redis::Script::new(
                 "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end",
             )
@@ -185,6 +191,11 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
                     "READY_INDEX_BUSY migration lock was lost",
                 )));
             }
+            Ok(())
+        };
+        let mut cursor = 0u64;
+        loop {
+            renew_lock(conn)?;
             let (next, mut batch): (u64, Vec<String>) = redis::cmd("SCAN")
                 .arg(cursor)
                 .arg("MATCH")
@@ -199,12 +210,8 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
                 for key in &batch {
                     invocation.arg(key);
                 }
-                invocation.invoke::<i32>(conn)?;
-                for chunk in batch.chunks(CLAIM_WINDOW) {
-                    let mut store = Store::redis(conn);
-                    dispatch::backfill(&mut store, chunk)?;
-                    store.commit()?;
-                }
+                let sizes: Vec<usize> = invocation.invoke(conn)?;
+                dispatch::redis_page(conn, &batch, &sizes, renew_lock)?;
             }
             cursor = next;
             if cursor == 0 {
@@ -406,6 +413,7 @@ pub(crate) struct Claim {
     pub token: String,
     pub deadline_ms: i64,
     pub observed_now_ms: i64,
+    pub sent: std::time::Instant,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Lease {
@@ -1124,9 +1132,13 @@ pub(crate) fn claim_for_queues(
     let mut scoped = queues.is_some();
     loop {
         let mut attempts = 0usize;
-        let mut blocked = false;
+        let mut retry_scoped = false;
         let mut select = |store: &mut Store<'_>| -> R<Option<Claim>> {
-            blocked = false;
+            retry_scoped = false;
+            if scoped && !redis && !dispatch::sqlite_page(store)? {
+                retry_scoped = true;
+                return Ok(None);
+            }
             attempts += 1;
             // Local clock: this only decides whether to spread, not ownership.
             let local = millis();
@@ -1157,6 +1169,9 @@ pub(crate) fn claim_for_queues(
             // Pending keys end in the job ID; if a legacy key does not, the
             // reads below simply fetch the right keys separately.
             let guess = pending_key.rsplit(':').next().unwrap_or_default();
+            // Only this request samples lease time. Don't charge the local
+            // deadline for earlier queue seeks, migration or lost races.
+            let sent = wait_now();
             store.prefetch(&job_keys(guess, Some(&pending_key)), true)?;
             let now = store.now()?;
             let deadline_ms = deadline(now, duration_ms)?;
@@ -1179,6 +1194,22 @@ pub(crate) fn claim_for_queues(
             let Value::Map(mut data) = primary.value() else {
                 return Err(err(()));
             };
+            // A manual retry of a legacy job without pending_key can leave
+            // two positions. Adopt an old key only if no live replacement
+            // for this same job exists. Both reads are commit guards.
+            if let Some(current) =
+                text(&data, "pending_key").filter(|k| is_pending_key(k) && *k != pending_key)
+            {
+                if matches!(store.read(current)?.map(|s|s.value()),Some(Value::String(owner)) if owner==id)
+                {
+                    if let Some(member) = &member {
+                        dispatch::prune(store, member)?;
+                    }
+                    dispatch::track(store, &pending_key, &data, false)?;
+                    store.delete(&pending_key)?;
+                    return Ok(None);
+                }
+            }
             let ready_status = text(&data, "status").unwrap_or("pending").to_owned();
             if !matches!(
                 ready_status.as_str(),
@@ -1202,7 +1233,7 @@ pub(crate) fn claim_for_queues(
                 return Ok(None);
             }
             if dispatch::paused(store, queue)? && !dispatch::expired(&data, &cutoff) {
-                blocked = !scoped;
+                retry_scoped = !scoped;
                 return Ok(None);
             }
             if store.lease(&id)?.is_some() {
@@ -1236,6 +1267,7 @@ pub(crate) fn claim_for_queues(
                 token,
                 deadline_ms,
                 observed_now_ms: now,
+                sent,
             }))
         };
         // Queue lookups can involve several independent seeks. Don't serialize
@@ -1251,7 +1283,7 @@ pub(crate) fn claim_for_queues(
         } else {
             transaction(handle, select)?
         };
-        if !blocked {
+        if !retry_scoped {
             return Ok(picked);
         }
         scoped = true;
@@ -1359,6 +1391,7 @@ fn transition(
     expected: Option<&Snapshot>,
     next: &Snapshot,
     require_lease: bool,
+    receipt: bool,
 ) -> R<bool> {
     let Some(id) = key.strip_prefix("jobs:data:") else {
         return Ok(!require_lease);
@@ -1398,11 +1431,24 @@ fn transition(
             return Ok(false);
         }
     }
+    // A pause can block a new authorization or a missing-definition
+    // failure, not revoke a committed activation or inhibit age expiry.
+    if !receipt
+        && lease.phase == "claimed"
+        && matches!(next_status, Some("active" | "dead"))
+        && dispatch::paused(store, text(old, "queue").unwrap_or_default())?
+    {
+        return Ok(false);
+    }
     match next_status {
         Some("active") => {
-            if text(&data, "claim_token") != expected_token
-                || dispatch::paused(store, text(old, "queue").unwrap_or_default())?
-            {
+            if text(&data, "claim_token") != expected_token {
+                return Ok(false);
+            }
+            if receipt {
+                return Ok(lease.phase == "executing");
+            }
+            if lease.phase != "claimed" {
                 return Ok(false);
             }
             lease.phase = "executing".into();
@@ -1443,6 +1489,7 @@ pub(super) fn sql_transition(
     expected: Option<&Snapshot>,
     next: &Snapshot,
     require_lease: bool,
+    receipt: bool,
 ) -> Result<bool> {
     transition(
         &mut Store::sql(conn, clock),
@@ -1450,6 +1497,7 @@ pub(super) fn sql_transition(
         expected,
         next,
         require_lease,
+        receipt,
     )
     .map_err(|e| IntentError::runtime_error(format!("{key}: {}", conditional::error(e))))
 }
@@ -1482,7 +1530,7 @@ pub(super) fn redis_write(
     let current = store.read(key)?;
     if current.as_ref() == Some(next) {
         if require_lease && receipt(next) {
-            if !transition(&mut store, key, expected, next, true)? {
+            if !transition(&mut store, key, expected, next, true, true)? {
                 return Ok(false);
             }
             // A receipt must not replay writes, but it still runs the commit
@@ -1496,7 +1544,7 @@ pub(super) fn redis_write(
     if current.as_ref() != expected {
         return Ok(false);
     }
-    if !transition(&mut store, key, expected, next, require_lease)? {
+    if !transition(&mut store, key, expected, next, require_lease, false)? {
         return Ok(false);
     }
     dispatch::replace(&mut store, expected, next, remove, pending)?;
@@ -2469,7 +2517,10 @@ mod tests {
         (Value::Map(handle), thread)
     }
     fn redis_fixture() -> (String, Value) {
-        // These disposable-DB contracts run serially, as configured in CI.
+        // The contracts run serially. FLUSHDB alone leaves a prior conflict's
+        // process-wide spread enabled, so a fresh store can randomly skip
+        // stale heads instead of exercising the uncontended prune path.
+        LAST_CLAIM_CONTENTION_MS.store(i64::MIN / 2, std::sync::atomic::Ordering::Relaxed);
         let url = std::env::var("NTNT_RETENTION_TEST_REDIS").unwrap();
         let handle = open_kv(&url).unwrap();
         conditional::redis_call(&handle, |conn| redis::cmd("FLUSHDB").query::<()>(conn)).unwrap();
@@ -2774,7 +2825,8 @@ mod tests {
     fn redis_claim_prunes_stale_ready_members() {
         let (_, handle) = redis_fixture();
         let (id, _) = fixture(&handle, "pending");
-        let stale = "jobs:pending:05:0000000000:00000000-stale";
+        // Sort before every UUID, including one starting with eight zeroes.
+        let stale = "jobs:pending:05:0000000000:-stale";
         conditional::redis_call(&handle, |conn| {
             let mut tx = redis::pipe();
             for n in 0..1300 {
