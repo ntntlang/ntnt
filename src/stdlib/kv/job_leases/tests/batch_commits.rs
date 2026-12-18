@@ -334,19 +334,12 @@ fn redis_restricted_worker_cannot_start_a_job_it_cannot_settle() {
     })
     .unwrap();
     let restricted = open_kv(client.as_str()).unwrap();
-    // Positive control: the same account can persist this claim.
-    assert!(write(&restricted, &c, &c.snapshot, true));
-    let outcome = conditional::write(
-        &restricted,
-        &data_key(&c.id),
-        Some(&c.snapshot),
-        &start,
-        None,
-        &c.id,
-        &[],
-        None,
-        true,
-    );
+    // A matching write receipt would only exercise a read fence.
+    assert!(renew(&restricted, &c.id, &c.token, 120_000).unwrap());
+    assert!(get(&h, &c.id).unwrap().unwrap().deadline_ms > c.deadline_ms);
+    let outcomes = ["active", "expired"].map(|status| {
+        crate::stdlib::jobs::tests::batch_boundary::retry_claim(&restricted, &c, status)
+    });
     conditional::redis_call(&h, |conn| {
         redis::cmd("ACL")
             .arg("DELUSER")
@@ -354,17 +347,17 @@ fn redis_restricted_worker_cannot_start_a_job_it_cannot_settle() {
             .query::<i64>(conn)
     })
     .unwrap();
-    assert!(
-        outcome.is_err_and(|e| e.to_string().contains("permission")),
-        "execution must be refused before body entry"
-    );
+    for outcome in outcomes {
+        assert!(
+            outcome.is_err_and(|e| conditional::is_permission_error(&e)),
+            "denied activation or expiry must return without retrying"
+        );
+    }
     assert_eq!(text(&state(&h, &c.id), "status"), Some("claimed"));
     assert_eq!(get(&h, &c.id).unwrap().unwrap().phase, "claimed");
     check(&h, &id, 1, 0);
     assert!(write(&h, &c, &start, true));
-    let lease = get(&h, &c.id).unwrap().unwrap();
-    let stamp = lease.notification_stamp.unwrap();
-    assert!(renew(&h, &c.id, &c.token, 120_000).unwrap());
+    assert!(renew(&h, &c.id, &c.token, 240_000).unwrap());
     check(&h, &id, 1, 0);
     assert!(kv_list(&h, Some("jobs:pending:")).unwrap().is_empty());
     finish(
@@ -376,7 +369,14 @@ fn redis_restricted_worker_cannot_start_a_job_it_cannot_settle() {
     );
     check(&h, &id, 0, 1);
     for kind in ["on_complete", "on_success"] {
+        let record = state(&h, &format!("cb-{id}-{kind}"));
+        let stamp = text(&record, "created_at").unwrap();
         let key = format!("jobs:pending:50:{stamp}:cb-{id}-{kind}");
+        assert_eq!(
+            text(&record, "pending_key"),
+            Some(key.as_str()),
+            "must not backdate callbacks to activation"
+        );
         assert!(
             matches!(kv_get(&h, &key).unwrap(), Value::String(s) if s == format!("cb-{id}-{kind}"))
         );

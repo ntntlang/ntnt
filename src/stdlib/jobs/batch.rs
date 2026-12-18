@@ -98,6 +98,28 @@ pub(super) fn too_large() -> IntentError {
     ))
 }
 
+// A test queue can be enabled after a durable seal. A capture receipt
+// suffices; a miss may consult the old store, but must not create one.
+pub(super) fn reseal_store(id: &str) -> Result<Option<Value>> {
+    let receipt = JOB_RUNTIME
+        .test_queue
+        .lock()
+        .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?
+        .as_ref()
+        .map(|test| test.sealed.contains(id));
+    match receipt {
+        Some(true) => Ok(None),
+        Some(false) => JOB_RUNTIME
+            .kv_handle_info
+            .lock()
+            .map_err(|_| IntentError::runtime_error("job KV handle lock poisoned"))?
+            .as_ref()
+            .map(|h| Some(h.to_value()))
+            .ok_or_else(|| IntentError::runtime_error(format!("Batch '{id}' not found"))),
+        None => JOB_RUNTIME.get_or_init_kv().map(Some),
+    }
+}
+
 pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
     let id = state.id.as_str();
     // Captures are per input, not durable or deduplicated. Keep the
@@ -117,6 +139,7 @@ pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
             let def = JOB_RUNTIME.get_job(&item.job_type)?.ok_or_else(|| {
                 IntentError::runtime_error(format!("Unknown job type '{}'", item.job_type))
             })?;
+            job_priority(&def)?;
             jobs.push(EnqueuedJob {
                 id: Uuid::new_v4().to_string(),
                 job_type: item.job_type.clone(),

@@ -208,14 +208,15 @@ fn notification_keys(batch: &str, kind: &str, stamp: &str) -> (String, String) {
 // Any member can be the first death or the last finisher. Check the extra
 // Redis authority in the activation commit, without reading or reserving a
 // future outcome. Settlement still checks its actual writes if ACLs change.
-pub(super) fn authorize(store: &mut Store<'_>, old: &Map, lease: &mut Lease) -> R<()> {
+pub(super) fn authorize(store: &mut Store<'_>, old: &Map) -> R<()> {
     if store.redis.is_none() || !current(old) {
         return Ok(());
     }
     let batch = text(old, "batch_id").ok_or_else(|| err(()))?;
-    let stamp = lease
-        .notification_stamp
-        .get_or_insert_with(crate::stdlib::jobs::timestamp_key);
+    // Publication time is not known until settlement. Workers must have
+    // access across timestamps; probe the key family now and validate the
+    // actual key at publication. Backdating it can overtake waiting work.
+    let stamp = crate::stdlib::jobs::timestamp_key();
     store.ready_index()?;
     let checks = &mut store.acl_only;
     let summary = format!("jobs:batch:{batch}");
@@ -226,7 +227,7 @@ pub(super) fn authorize(store: &mut Store<'_>, old: &Map, lease: &mut Lease) -> 
         .arg(format!("{summary}:__type"));
     let mut targets = vec![summary];
     for kind in ["on_death", "on_complete", "on_success"] {
-        let (id, pending) = notification_keys(batch, kind, stamp);
+        let (id, pending) = notification_keys(batch, kind, &stamp);
         for key in job_keys(&id, Some(&pending)) {
             checks.cmd("GET").arg(key);
         }
@@ -246,7 +247,7 @@ pub(super) fn authorize(store: &mut Store<'_>, old: &Map, lease: &mut Lease) -> 
 
 // Only called after a successful primary comparison and lease check. An
 // identical receipt bypasses this function even after a sibling has closed.
-pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map, stamp: Option<&str>) -> R<()> {
+pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map) -> R<()> {
     if !current(old) {
         return Ok(());
     }
@@ -285,7 +286,7 @@ pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map, stamp: Option
         (success, "on_success"),
     ] {
         if due {
-            notification(store, id, &meta, kind, &now, stamp.unwrap_or(&now))?;
+            notification(store, id, &meta, kind, &now)?;
         }
     }
     let summary = store.snapshot(&Value::Map(meta))?;
@@ -298,19 +299,12 @@ pub(super) fn settle(store: &mut Store<'_>, old: &Map, next: &Map, stamp: Option
 
 // Preserve the existing internal records, not application callbacks. Their
 // payload is the very summary committed here, never a later read of counters.
-fn notification(
-    store: &mut Store<'_>,
-    batch: &str,
-    meta: &Map,
-    kind: &str,
-    now: &str,
-    stamp: &str,
-) -> R<()> {
+fn notification(store: &mut Store<'_>, batch: &str, meta: &Map, kind: &str, now: &str) -> R<()> {
     let mut payload = meta.clone();
     payload.retain(|key, _| !key.starts_with('_'));
     set_text(&mut payload, "batch_id", batch);
     set_text(&mut payload, "callback_type", kind);
-    let (id, pending) = notification_keys(batch, kind, stamp);
+    let (id, pending) = notification_keys(batch, kind, now);
     let mut data = Map::new();
     for (key, value) in [
         ("id", id.as_str()),

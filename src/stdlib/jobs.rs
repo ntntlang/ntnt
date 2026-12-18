@@ -1674,19 +1674,11 @@ fn enqueue_internal(
     )
 }
 
-fn job_options(
-    job_def: &JobDefinition,
-    job_name: &str,
-    payload: &Value,
-    batch_id: Option<&str>,
-) -> Result<(u8, Option<String>, Option<i64>)> {
-    reject_secret_job_payload(payload)?;
-    job_def.validate_options()?;
-
+fn job_priority(job_def: &JobDefinition) -> Result<u8> {
     // Resolve numeric priority from job options
     // Named: critical=5, high=25, normal=50 (default), low=85
     // Numeric: 0-99 inclusive
-    let priority: u8 = match job_def.options.get("priority") {
+    Ok(match job_def.options.get("priority") {
         Some(JobOptionValue::String(s)) => match s.as_str() {
             "critical" => 5,
             "high" => 25,
@@ -1713,7 +1705,19 @@ fn job_options(
             )));
         }
         None => 50, // default: "normal"
-    };
+    })
+}
+
+fn job_options(
+    job_def: &JobDefinition,
+    job_name: &str,
+    payload: &Value,
+    batch_id: Option<&str>,
+) -> Result<(u8, Option<String>, Option<i64>)> {
+    reject_secret_job_payload(payload)?;
+    job_def.validate_options()?;
+
+    let priority = job_priority(job_def)?;
 
     // Dedup: if job has `unique` option, compute deterministic hash and check for existing job.
     // Hash determinism: value_to_json_public converts HashMap to serde_json::Map backed by
@@ -2652,9 +2656,18 @@ fn run_worker(
         match activation {
             Ok(true) => expected = Some(active_write.next),
             Ok(false) => continue, // A concurrent state change won.
-            Err(_) => {
+            Err(error) => {
+                // A denied claim remains recoverable after its lease expires.
+                // Returning it to the same head now would starve unrelated work.
+                // Still undo an exact activation whose reply may have been lost.
+                let denied = kv::conditional::is_permission_error(&error);
+                if denied {
+                    eprintln!("[ntnt] job '{job_id}': activation refused: {error}; releasing worker for other jobs");
+                }
                 let mut restored = false;
-                for previous in [Some(active_write.next), expected.clone()] {
+                let previous_states = std::iter::once(Some(active_write.next))
+                    .chain((!denied).then_some(expected.clone()));
+                for previous in previous_states {
                     if let Ok(write) = history::Prepared::new(
                         &kv_handle,
                         &data_key,
@@ -2667,7 +2680,7 @@ fn run_worker(
                         }
                     }
                 }
-                if !restored {
+                if !restored && !denied {
                     eprintln!("[ntnt] job '{job_id}': active transition interrupted; indexed lease recovery will classify it");
                 }
                 continue;
@@ -6128,20 +6141,13 @@ pub fn init() -> HashMap<String, Value> {
                         }
                         None => {
                             drop(batches);
-                            if let Some(test) = JOB_RUNTIME.test_queue.lock()
-                                .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?
-                                .as_ref()
-                            {
-                                return if test.sealed.contains(&batch_id) {
-                                    Ok(Value::ok(Value::Unit))
-                                } else {
-                                    Err(IntentError::runtime_error(format!("Batch '{batch_id}' not found")))
-                                };
-                            }
-                            let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
+                            let kv_handle = match batch::reseal_store(&batch_id)? {
+                                None => return Ok(Value::ok(Value::Unit)),
+                                Some(h) => h,
+                            };
                             let meta_key = format!("jobs:batch:{}", batch_id);
-                            return match kv::kv_get(&kv_handle, &meta_key)? {
-                                Value::Map(m) => {
+                            return match kv::conditional::read(&kv_handle, &meta_key)?.map(|s| s.value()) {
+                                Some(Value::Map(m)) => {
                                     // Only treat as idempotent if status is terminal
                                     let status = m.get("status").and_then(|v| match v {
                                         Value::String(s) => Some(s.as_str()),
@@ -6368,7 +6374,7 @@ pub fn init() -> HashMap<String, Value> {
 pub(crate) mod tests {
     use super::*;
 
-    mod batch_boundary;
+    pub(crate) mod batch_boundary;
 
     /// Serialize tests that use the global JOB_RUNTIME.
     /// Parallel tests that call reset() or configure_queue() will race.

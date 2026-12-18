@@ -3669,7 +3669,7 @@ job ImportUser on imports {
 
 For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together; their split counters do not have this guarantee.
 
-Testing mode captures each buffered call, even for identical unique inputs. Repeating `seal` in the same capture session does not capture more jobs. On Redis/Valkey, give workers access to the batch summary and internal notification keys before enabling tracked jobs. The runtime checks those permissions before execution, not just at completion.
+Testing mode captures each buffered call, even for identical unique inputs. Repeating `seal` in the same capture session does not capture more jobs. On Redis/Valkey, workers and cancelling operators need summary and notification publication permissions across all ready-key timestamps. Activation preflights publication with a sample timestamp; settlement checks the actual keys. Processing notification jobs separately requires ordinary claim and lease permissions. A rejected cancellation does not stop execution.
 
 **Batch status:**
 

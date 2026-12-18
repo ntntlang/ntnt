@@ -1,5 +1,19 @@
 use super::*;
 
+// The Redis lease fixture owns the restricted connection. Exercise the
+// worker retry policy there, not just the single transaction below it.
+pub(crate) fn retry_claim(h: &Value, c: &kv::job_leases::Claim, status: &str) -> Result<bool> {
+    let mut data = c.data.clone();
+    data.insert("status".into(), Value::String(status.into()));
+    history::Prepared::new(
+        h,
+        &format!("jobs:data:{}", c.id),
+        Some(c.snapshot.clone()),
+        data,
+    )?
+    .retry(h)
+}
+
 fn payload(n: i64) -> Value {
     Value::Map(HashMap::from([("n".into(), Value::Int(n))]))
 }
@@ -224,6 +238,44 @@ fn capture_reseals_without_publishing_or_duplicating_jobs() {
         let result = get_fn(&m, "enqueue")(&[invalid.clone(), Value::String("Member".into()), map]);
         assert!(result.is_err() || seal(&[invalid]).is_err());
         get_fn(&m, "assert_not_enqueued")(&[Value::String("Member".into())]).unwrap();
+    });
+}
+
+#[test]
+fn capture_still_validates_priority_before_pushing_any_input() {
+    with_clean_runtime(|| {
+        let m = init();
+        activate_testing_mode(&m);
+        let b = buffered(&[1]);
+        JOB_RUNTIME
+            .register_job(test_job_def_with_opts(
+                "Invalid",
+                "imports",
+                HashMap::from([("priority".into(), JobOptionValue::Int(100))]),
+            ))
+            .unwrap();
+        get_fn(&m, "enqueue")(&[b.clone(), Value::String("Invalid".into()), payload(2)]).unwrap();
+        assert!(get_fn(&m, "seal")(&[b])
+            .unwrap_err()
+            .to_string()
+            .contains("0-99"));
+        get_fn(&m, "assert_not_enqueued")(&[Value::String("Member".into())]).unwrap();
+        assert!(JOB_RUNTIME.kv_handle_info.lock().unwrap().is_none());
+    });
+}
+
+#[test]
+fn capture_can_acknowledge_an_existing_durable_seal() {
+    with_temp_kv("reseal", |h| {
+        let m = init();
+        let b = buffered(&[1]);
+        let seal = get_fn(&m, "seal");
+        seal(std::slice::from_ref(&b)).unwrap();
+        let before = kv::kv_list(h, Some("jobs:")).unwrap();
+        activate_testing_mode(&m);
+        seal(&[b]).unwrap();
+        get_fn(&m, "assert_not_enqueued")(&[Value::String("Member".into())]).unwrap();
+        assert_eq!(before, kv::kv_list(h, Some("jobs:")).unwrap());
     });
 }
 

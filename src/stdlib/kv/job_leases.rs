@@ -406,10 +406,6 @@ pub(crate) struct Lease {
     pub deadline_ms: i64,
     pub pending_key: String,
     pub ready_status: String,
-    // Redis ACLs can match the entire pending key, including its ordering
-    // stamp. Keep that key stable from execution authorization to settlement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    notification_stamp: Option<String>,
 }
 #[derive(Default, Debug)]
 pub(crate) struct RecoveryCounts {
@@ -1156,7 +1152,6 @@ pub(crate) fn claim(
             deadline_ms,
             pending_key: pending_key.clone(),
             ready_status: ready_status.clone(),
-            notification_stamp: None,
         };
         set_text(&mut data, "pending_key", &pending_key);
         set_text(&mut data, "status", "claimed");
@@ -1298,7 +1293,7 @@ fn transition(
             let Value::Map(data) = next.value() else {
                 return Ok(false);
             };
-            batch::settle(store, old, &data, None)?;
+            batch::settle(store, old, &data)?;
         }
         return Ok(true);
     };
@@ -1333,7 +1328,7 @@ fn transition(
             if text(&data, "claim_token") != expected_token {
                 return Ok(false);
             }
-            batch::authorize(store, old, &mut lease)?;
+            batch::authorize(store, old)?;
             lease.phase = "executing".into();
             store.save_lease(id, &lease)?;
         }
@@ -1343,7 +1338,7 @@ fn transition(
             }
         }
         _ => {
-            batch::settle(store, old, &data, lease.notification_stamp.as_deref())?;
+            batch::settle(store, old, &data)?;
             store.remove_lease(id, &lease)?;
         }
     }
