@@ -313,6 +313,10 @@ fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     assert!(!action("cancel", "run", true).status.success());
     assert!(!action("retry", "run", false).status.success());
     assert_eq!(rows(&store.db), after);
+    let unresolved = reconciliation(&store.app, &["--job-id", "run"]);
+    assert_eq!(unresolved["items"][0]["reason"], "operator_force_stop");
+    assert_eq!(unresolved["items"][0]["batch_id"], "batch");
+    assert_eq!(rows(&store.db), after);
     let inspected = action("inspect", "run", false);
     assert!(inspected.status.success());
     assert!(String::from_utf8_lossy(&inspected.stdout).contains("operator_force_stop"));
@@ -558,5 +562,246 @@ fn status_reports_due_work_lag_and_expired_claims_without_changes() {
         due[2],
         "  Recovery:   at least 2 expired claims awaiting recovery \
          (1 unstarted, 1 will need reconciliation; 1 lease entry unreadable)"
+    );
+}
+
+fn reconciliation(app: &Path, args: &[&str]) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(app.parent().unwrap())
+        .args(["jobs", "reconciliation"])
+        .arg(app)
+        .args(args)
+        .bounded_output();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains(CANARY) && !stderr.contains(CANARY));
+    serde_json::from_str(&stdout).unwrap()
+}
+
+#[test]
+fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
+    let store = store();
+    status(&store.app);
+    let db = &store.db;
+    job(
+        db,
+        "stopped",
+        serde_json::json!({"status":"outcome_unknown", "claim_token":CANARY,
+        "execution_phase":"outcome_unknown", "error":CANARY, "dedup_key":CANARY,
+        "recovery_reason":"operator_force_stop", "force_stopped_at":"00000000001234000000",
+        "attempts":2,"batch_id":"group", "worker_id":"slot-1"}),
+    );
+    job(db, "legacy", serde_json::json!({"status":"active"}));
+    job(
+        db,
+        "missing",
+        serde_json::json!({"status":"claimed","claim_token":"token-2"}),
+    );
+    job(
+        db,
+        "owned",
+        serde_json::json!({"status":"active","claim_token":"t","worker_id":"worker"}),
+    );
+    // Even when due, lease recovery is the worker's decision, not inspection's.
+    lease(db, "owned", "t", "executing", 1);
+    job(
+        db,
+        "mismatch",
+        serde_json::json!({"status":"claimed","claim_token":"wrong"}),
+    );
+    lease(db, "mismatch", "current", "claimed", 1);
+    job(
+        db,
+        "bad",
+        serde_json::json!({"id":"alias","status":"outcome_unknown"}),
+    );
+    job(db, "done", serde_json::json!({"status":"completed"}));
+    put(db, "jobs:data:invalid", CANARY, "string");
+    let before = rows(db);
+    let mut page = reconciliation(&store.app, &[]);
+    assert_eq!(page["schema_version"], 1);
+    assert_eq!(page["unreadable"], 3);
+    assert_eq!(page["next_cursor"], serde_json::Value::Null);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let item = |id: &str| items.iter().find(|v| v["id"] == id).unwrap();
+    let stopped = item("stopped");
+    assert_eq!(stopped["source"], "stored");
+    assert_eq!(stopped["reason"], "operator_force_stop");
+    assert_eq!(stopped["unknown_since_ms"], 1234);
+    assert_eq!(
+        stopped["age_ms"].as_i64().unwrap(),
+        page["sampled_at_ms"].as_i64().unwrap() - 1234
+    );
+    assert_eq!(stopped["batch_id"], "group");
+    assert_eq!(stopped["recorded_failures"], 2);
+    assert!(stopped["attempt_id"].is_string());
+    assert_eq!(item("legacy")["reason"], "legacy_active_without_lease");
+    assert!(item("legacy")["attempt_id"].is_null());
+    assert!(item("legacy")["age_ms"].is_null());
+    assert_eq!(item("missing")["reason"], "missing_lease");
+    for row in items {
+        assert_eq!(row["status"], "outcome_unknown");
+        assert_eq!(row["next_action"], "verify_external_effects");
+        assert_eq!(row["can_replay"], false);
+        assert_eq!(row["can_resolve"], false);
+    }
+    let single = reconciliation(&store.app, &["--job-id", "stopped"]);
+    assert_eq!(single["items"].as_array().unwrap().len(), 1);
+    assert_eq!(single["items"][0]["attempt_id"], stopped["attempt_id"]);
+    let src = std::fs::read_to_string(&store.app).unwrap();
+    let script = store.app.with_file_name("agent.tnt");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import {{ job_reconciliation }} from "std/jobs"
+import {{ stringify }} from "std/json"
+{src}
+assert(is_err(job_reconciliation(map {{ "unknown_option": "no" }})))
+assert(is_err(job_reconciliation(map {{ "queue": 123 }})))
+assert(is_err(job_reconciliation(map {{ "job_id": "done" }})))
+assert(is_err(job_reconciliation(map {{ "job_id": "bad" }})))
+assert(is_err(job_reconciliation(map {{ "cursor": "s:4:1" }})))
+let entry = unwrap(job_reconciliation(map {{ "job_id": "stopped", "queue": "default" }}))
+assert(entry["items"][0]["reason"] == "operator_force_stop")
+assert(is_none(entry["next_cursor"]))
+assert(is_none(entry["items"][0]["last_failed_at_ms"]))
+print(stringify(unwrap(job_reconciliation())))
+"#
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .env("NTNT_TYPE_MODE", "strict")
+        .arg("run")
+        .arg(script)
+        .bounded_output();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut native: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for p in [&mut native, &mut page] {
+        p.as_object_mut().unwrap().remove("sampled_at_ms");
+        for row in p["items"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("age_ms");
+        }
+    }
+    assert_eq!(native, page);
+    assert_eq!(rows(db), before);
+}
+
+#[test]
+fn reconciliation_continues_after_empty_pages_and_rejects_invalid_queries() {
+    let store = store();
+    status(&store.app);
+    for n in 0..130 {
+        job(
+            &store.db,
+            &format!("done-{n}"),
+            serde_json::json!({"status":"completed"}),
+        );
+    }
+    job(
+        &store.db,
+        "last",
+        serde_json::json!({"status":"outcome_unknown","recovery_reason":"execution_lease_expired","recovered_at_ms":4321,"queue":"mail"}),
+    );
+    let before = rows(&store.db);
+    let mut p = reconciliation(&store.app, &["--queue", "mail"]);
+    assert_eq!(p["items"], serde_json::json!([]));
+    assert!(p["next_cursor"].is_string());
+    let mut found = vec![];
+    for _ in 0..4 {
+        let Some(cursor) = p["next_cursor"].as_str() else {
+            break;
+        };
+        p = reconciliation(&store.app, &["--queue", "mail", "--cursor", cursor]);
+        found.extend(p["items"].as_array().unwrap().clone());
+    }
+    assert!(p["next_cursor"].is_null());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["id"], "last");
+    assert_eq!(found[0]["unknown_since_ms"], 4321);
+    for args in [
+        vec!["--cursor", "bogus"],
+        vec!["--job-id", "absent"],
+        vec!["--job-id", "done-1"],
+        vec!["--job-id", "last", "--cursor", "1"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .args(["jobs", "reconciliation"])
+            .arg(&store.app)
+            .args(args)
+            .bounded_output();
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    assert_eq!(rows(&store.db), before);
+}
+
+#[test]
+fn reconciliation_distinguishes_legacy_force_stops_from_known_cancellations() {
+    let store = store();
+    status(&store.app);
+    for phase in ["executing", "outcome_unknown", "claimed", "unexpected"] {
+        job(
+            &store.db,
+            phase,
+            serde_json::json!({"status":"cancelled","execution_phase":phase}),
+        );
+    }
+    job(
+        &store.db,
+        "pending-cancel",
+        serde_json::json!({"status":"cancelled"}),
+    );
+    let before = rows(&store.db);
+    let page = reconciliation(&store.app, &[]);
+    let rows_seen = page["items"].as_array().unwrap();
+    assert_eq!(rows_seen.len(), 2);
+    assert_eq!(page["unreadable"], 1);
+    for row in rows_seen {
+        assert!(matches!(
+            row["id"].as_str(),
+            Some("executing" | "outcome_unknown")
+        ));
+        assert_eq!(row["stored_status"], "cancelled");
+        assert_eq!(row["reason"], "legacy_force_cancel");
+        assert_eq!(row["source"], "projected");
+        assert!(row["unknown_since_ms"].is_null());
+    }
+    assert_eq!(before, rows(&store.db));
+}
+
+#[test]
+fn reconciliation_isolates_bad_sqlite_fields_and_filters_before_lease_errors() {
+    let store = store();
+    status(&store.app);
+    job(
+        &store.db,
+        "keep",
+        serde_json::json!({"status":"outcome_unknown","recovery_reason":CANARY}),
+    );
+    job(
+        &store.db,
+        "other",
+        serde_json::json!({"status":"active","queue":"other"}),
+    );
+    let db = rusqlite::Connection::open(&store.db).unwrap();
+    db.execute_batch("INSERT INTO _kv(key,value,type) VALUES ('jobs:data:blob',x'ff','map'), ('jobs:lease:other',x'fe','map')").unwrap();
+    job(
+        &store.db,
+        "other-bad-id",
+        serde_json::json!({"queue":"other", "status":"active", "id":"wrong"}),
+    );
+    let page = reconciliation(&store.app, &[]);
+    assert_eq!(page["unreadable"], 3);
+    assert_eq!(page["items"][0]["id"], "keep");
+    assert_eq!(page["items"][0]["reason"], "unknown");
+    assert_eq!(
+        reconciliation(&store.app, &["--queue", "default"])["unreadable"],
+        1
     );
 }

@@ -345,6 +345,7 @@ Batch DailyReport {
 - **Worker bands** — Independent thread pools per priority range
 - **KV-backed** — Jobs stored in `std/kv` (SQLite or Redis)
 - **Atomic dedup** — Content-hash deduplication with configurable TTL
+- **Reconciliation inspection** — `jobs/reconciliation.rs` builds the same metadata view for `std/jobs` and the CLI. `kv/job_leases/reconciliation.rs` pairs each primary and lease in one SQLite query or read-only Redis script. Discovery pages are not global snapshots. Inspection neither invokes recovery nor interprets missing evidence as a known outcome.
 - **Operator actions** — Setup replay rejects queue mutations. Revoking an executing lease records `outcome_unknown` without settling the batch. History cleanup removes only an unchanged, unleased terminal record.
 - **Worker selection** — `kv/job_leases/dispatch.rs` indexes waiting jobs by queue, priority and readiness time. Redis uses disjoint member ranges in the existing ready set; SQLite uses ordered KV keys. The claim still checks the original pending entry and primary. Durable pauses fence both claim and execution authorization, not an already authorized body.
 - **Tracked batches** — `jobs/batch.rs` prepares bounded sets. `kv/job_leases/batch.rs` commits membership, outcomes and closure against a single versioned summary using the same SQLite transaction or guarded Redis script as the jobs. Internal callback records do not execute application callbacks. Older split counters are not combined with the new format.

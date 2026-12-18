@@ -1,5 +1,9 @@
 # Unreleased
 
+## Reconciliation inspection
+
+`job_reconciliation()` in `std/jobs` and `ntnt jobs reconciliation queue.tnt` return the same versioned, read-only view. Use an optional `job_id` (`--job-id`) to inspect a specific unknown attempt. For discovery, follow `next_cursor` until null, including across empty pages, and check `unreadable`. Use a trusted configuration-only file with no stdout. Redis/Valkey inspection needs `EVAL_RO` and discovery needs `SCAN`. See [inspection and permissions](../AI_AGENT_GUIDE.md#read-only-reconciliation). This does not resolve or retry jobs, add a remote endpoint or change retention.
+
 ## Live job worker statistics
 
 On Unix, `ntnt workers status --json` reports each worker process separately. Check how many workers are running or active in each band, successful and failed executions, average duration and Redis transaction conflicts. With 0.6.11 workers the command reads process counters without querying the queue store. Older workers can still read the store and report no PID or sample time. The default table is unchanged.

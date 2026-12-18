@@ -368,6 +368,7 @@ enum Commands {
     ///
     /// Examples:
     ///   ntnt jobs status server.tnt
+    ///   ntnt jobs reconciliation server.tnt
     ///   ntnt jobs list server.tnt --status=failed
     ///   ntnt jobs inspect server.tnt <JOB_ID>
     ///   ntnt jobs retry server.tnt <JOB_ID>
@@ -555,6 +556,24 @@ enum JobsCommands {
         /// The source file containing job/queue configuration
         #[arg(value_name = "FILE")]
         file: PathBuf,
+    },
+    /// Inspect unresolved attempts as JSON without recovering or replaying work
+    ///
+    /// Use a trusted configuration-only file that prints nothing. Continue with
+    /// --cursor until next_cursor is null. A nonzero unreadable count means the
+    /// result is incomplete, even if items is empty.
+    Reconciliation {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Read just this unresolved job
+        #[arg(long, conflicts_with = "cursor")]
+        job_id: Option<String>,
+        /// Only include this queue
+        #[arg(long)]
+        queue: Option<String>,
+        /// Resume the previous scan with the same store and filter
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// List individual jobs with optional filters
     ///
@@ -2185,6 +2204,22 @@ fn jobs_load_kv(path: &PathBuf) -> anyhow::Result<ntnt::interpreter::Value> {
 fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
     match cmd {
         JobsCommands::Status { file } => run_jobs_status_command(&file),
+        JobsCommands::Reconciliation {
+            file,
+            job_id,
+            queue,
+            cursor,
+        } => {
+            jobs_load_kv(&file)?;
+            let page = ntnt::stdlib::jobs::job_reconciliation(
+                job_id.as_deref(),
+                queue.as_deref(),
+                cursor.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!("{page}");
+            Ok(())
+        }
         JobsCommands::List {
             file,
             status,

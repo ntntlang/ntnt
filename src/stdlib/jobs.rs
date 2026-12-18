@@ -63,6 +63,8 @@ mod lease_tests;
 mod leases;
 #[cfg(test)]
 mod persistence_tests;
+mod reconciliation;
+pub use reconciliation::job_reconciliation;
 mod status;
 #[cfg(test)]
 mod status_tests;
@@ -4737,6 +4739,31 @@ pub fn init() -> HashMap<String, Value> {
                     )),
                 }
             },
+        },
+    );
+
+    // @ntnt job_reconciliation
+    // @module std/jobs
+    // @signature job_reconciliation(opts?: Map) -> Result<Map, String>
+    // Inspect one page of unresolved jobs or a single unresolved attempt.
+    //
+    // Read only. Each item has a reason, observed attempt metadata and next_action.
+    // No payload, raw error or claim token. Follow next_cursor until null even on
+    // empty pages. Nonzero unreadable means the result is incomplete. No replay.
+    // @param opts Optional string fields: job_id or cursor, and an exact queue filter
+    // @returns Ok(Map) with schema_version, sampled_at_ms, items, unreadable and next_cursor
+    // @error Err ~ "Invalid options, unavailable storage or an unmatched/unreadable ID" fix: "Check the query and store; do not infer an outcome from an error"
+    // @example job_reconciliation() ~ "Start a reconciliation scan"
+    // @example job_reconciliation(map { "queue": "mail" }) ~ "Inspect unresolved mail jobs"
+    // @see_also job_status, list_jobs
+    module.insert(
+        "job_reconciliation".to_string(),
+        Value::NativeFunction {
+            name: "job_reconciliation".to_string(),
+            arity: 0,
+            max_arity: 1,
+            requires: None,
+            func: reconciliation::native,
         },
     );
 

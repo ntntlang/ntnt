@@ -3,9 +3,32 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
 #[allow(dead_code)]
 #[path = "support/process_gate.rs"]
 mod process_gate;
+use bounded_output::BoundedOutput;
+
+fn inspect_loss(file: &Path, id: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(file.parent().unwrap())
+        .env("CLAIM_FIXTURE_MODE", "work")
+        .env("CLAIM_FIXTURE_GROUP", "inspect")
+        .args(["jobs", "reconciliation"])
+        .arg(file)
+        .args(["--job-id", id])
+        .bounded_output();
+    assert!(out.status.success(), "reconciliation failed");
+    let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &page["items"][0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["reason"], "execution_lease_expired");
+    assert_eq!(row["source"], "stored");
+    assert!(row["attempt_id"].is_string() && row["unknown_since_ms"].is_number());
+    assert_eq!(row["can_replay"], false);
+    assert!(row.get("payload").is_none() && row.get("claim_token").is_none());
+}
 
 struct Worker(Child);
 impl Drop for Worker {
@@ -160,6 +183,7 @@ fn killed_execution_becomes_unknown_without_replaying_effect() {
         record(&conn, &id)["status"] == "outcome_unknown"
     });
     kill(&mut second);
+    inspect_loss(&file, &id);
     assert_eq!(std::fs::read_to_string(&effect).unwrap(), "effect\n");
     let ttl: Option<i64> = conn
         .query_row(
@@ -470,10 +494,97 @@ fn redis_worker_crash_does_not_replay_recorded_effect() {
         status() == "outcome_unknown"
     });
     kill(&mut second);
+    inspect_loss(&file, &id);
     assert_eq!(std::fs::read_to_string(effect).unwrap(), "effect\n");
     let ttl: i64 = redis::cmd("PTTL")
         .arg(format!("jobs:data:{id}"))
         .query(&mut conn)
         .unwrap();
     assert_eq!(ttl, -1);
+}
+
+#[test]
+#[ignore = "requires dedicated NTNT_CLAIMS_TEST_REDIS"]
+fn redis_reconciliation_walk_reports_gaps_without_repair() {
+    let url = std::env::var("NTNT_CLAIMS_TEST_REDIS").unwrap();
+    let mut conn = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    redis::cmd("FLUSHDB").query::<()>(&mut conn).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("inspect.tnt");
+    std::fs::write(
+        &app,
+        r#"import { configure_queue } from "std/jobs"
+import { get_env } from "std/env"
+unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
+"#,
+    )
+    .unwrap();
+    let mut writes = redis::pipe();
+    for n in 0..140 {
+        let id = format!("j{n}");
+        let record = serde_json::json!({"__ntnt_t":"map","v":{"id":id,"type":"Ship","queue":"q","status":"active","payload":"canary","error":"canary"}});
+        writes
+            .set(format!("jobs:data:{id}"), record.to_string())
+            .ignore();
+    }
+    writes
+        .cmd("RPUSH")
+        .arg("jobs:lease:j1")
+        .arg("canary")
+        .ignore()
+        .query::<()>(&mut conn)
+        .unwrap();
+    for filter in [None, Some("not-q")] {
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        let mut gaps = 0;
+        for _ in 0..16 {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ntnt"));
+            cmd.current_dir(dir.path())
+                .args(["jobs", "reconciliation"])
+                .arg(&app);
+            if let Some(q) = filter {
+                cmd.arg("--queue").arg(q);
+            }
+            if let Some(c) = &cursor {
+                cmd.arg("--cursor").arg(c);
+            }
+            let out = cmd.bounded_output();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("canary"));
+            let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            gaps += page["unreadable"].as_i64().unwrap();
+            for row in page["items"].as_array().unwrap() {
+                assert_eq!(row["source"], "projected");
+                seen.insert(row["id"].as_str().unwrap().to_owned());
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none());
+        if filter.is_none() {
+            assert_eq!(seen.len(), 139);
+            assert!(!seen.contains("j1") && gaps >= 1);
+        } else {
+            assert!(seen.is_empty());
+            assert_eq!(gaps, 0, "wrong-type lease in excluded queue");
+        }
+    }
+    assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 141);
+    assert_eq!(
+        redis::cmd("LLEN")
+            .arg("jobs:lease:j1")
+            .query::<i64>(&mut conn)
+            .unwrap(),
+        1
+    );
 }
