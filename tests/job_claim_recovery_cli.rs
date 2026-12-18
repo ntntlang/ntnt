@@ -91,13 +91,21 @@ if unwrap(get_env("CLAIM_FIXTURE_MODE")) == "seed" {{
         quote(&id)
     );
     std::fs::write(&file, source).unwrap();
-    let out = command(&file, "seed").output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    run_seed(&mut command(&file, "seed"), dir);
     (file, db, effect)
+}
+/// Run a seed program to completion. A seed that never exits (a store that
+/// stops answering, say) fails the test instead of hanging it.
+fn run_seed(seed: &mut Command, dir: &Path) {
+    let log = dir.join(format!("seed-{}.log", uuid::Uuid::new_v4()));
+    let mut child = Worker(
+        seed.stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let status = process_gate::until("the seed program to exit", || child.0.try_wait().unwrap());
+    assert!(status.success(), "{}", worker_log(&log));
 }
 fn start(file: &Path) -> Worker {
     Worker(
@@ -137,7 +145,7 @@ fn killed_unstarted_claim_is_recovered_and_executed_once() {
     assert_ne!(record(&conn, &id)["claim_token"], old_token);
     assert_eq!(std::fs::read_to_string(&effect).unwrap(), "effect\n");
     // Completion still owns its independent uniqueness window after recovery.
-    assert!(command(&file, "seed").output().unwrap().status.success());
+    run_seed(&mut command(&file, "seed"), dir.path());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("id.txt")).unwrap(),
         id
@@ -233,12 +241,7 @@ if mode == "work" {{
     file
 }
 fn seed_slot_job(file: &Path, name: &str) -> String {
-    let out = command(file, name).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    run_seed(&mut command(file, name), file.parent().unwrap());
     std::fs::read_to_string(file.parent().unwrap().join(format!("id-{name}"))).unwrap()
 }
 fn start_logged(file: &Path, log: &Path) -> Worker {
@@ -508,14 +511,9 @@ if unwrap(get_env("CLAIM_FIXTURE_MODE")) == "seed" {{
         batch_id = quote(&dir.join("batch-id.txt")),
     );
     std::fs::write(&file, source).unwrap();
-    let out = command(&file, "seed")
-        .env("CLAIM_FIXTURE_STORE", store)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    run_seed(
+        command(&file, "seed").env("CLAIM_FIXTURE_STORE", store),
+        dir,
     );
     let id = std::fs::read_to_string(dir.join("batch-id.txt")).unwrap();
     (file, id)
