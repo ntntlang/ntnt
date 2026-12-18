@@ -346,7 +346,7 @@ Batch DailyReport {
 - **KV-backed** — Jobs stored in `std/kv` (SQLite or Redis)
 - **Atomic dedup** — Content-hash deduplication with configurable TTL
 - **Operator actions** — Setup replay rejects queue mutations. Revoking an executing lease records `outcome_unknown` without settling the batch. History cleanup removes only an unchanged, unleased terminal record.
-- **Batch system** — Dynamic adds, `batch_id()` context and TTL expiry. Internal callback records do not execute application callbacks.
+- **Tracked batches** — `jobs/batch.rs` prepares bounded sets. `kv/job_leases/batch.rs` commits membership, outcomes and closure against a single versioned summary using the same SQLite transaction or guarded Redis script as the jobs. Internal callback records do not execute application callbacks. Older split counters are not combined with the new format.
 - **Control socket** — Owner-locked Unix endpoint in private runtime storage; stable project/group identity ([details](docs/worker-control.md))
 
 ### CLI

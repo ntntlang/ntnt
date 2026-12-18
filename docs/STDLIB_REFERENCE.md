@@ -9008,7 +9008,7 @@ import { configure_queue, enqueue, job_status } from "std/jobs"
 | [`resume_queue`](#resume_queue) | Resume a paused queue — workers resume claiming and executing jobs from it. |
 | [`retry_job`](#retry_job) | Re-queue a failed or dead job for another attempt. |
 | [`scale_workers`](#scale_workers) | Scale the number of worker threads for a named band up or down. |
-| [`seal`](#seal) | Seal a batch, flushing all buffered jobs to KV in order. |
+| [`seal`](#seal) | Publish a tracked batch and its distinct members together. |
 | [`work_async`](#work_async) | Start one or more background worker threads that process jobs from the queue. |
 | [`work_jobs`](#work_jobs) | Run a blocking worker loop that processes jobs from the queue. |
 | [`worker_status`](#worker_status) | Return a status snapshot of the job worker system. |
@@ -9129,7 +9129,7 @@ batch_status(batch_id_or_handle: Any) -> Result<Map, String>
 
 Get the current status and counters for a batch.
 
-Accepts either a batch ID string or a batch handle map (with _batch_id field). Returns the full batch metadata map from KV. Only available after seal().
+Accepts either a batch ID string or a batch handle map (with _batch_id field). After seal, new batches return one committed summary. Expired members count toward completion, not success. Unknown execution stays pending. Unsettled summaries do not expire; completed summaries expire after 24 hours.
 
 **Parameters:**
 
@@ -9278,7 +9278,7 @@ enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
 
 Enqueue a background job for processing, or buffer a job into an open batch.
 
-Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form: enqueue(batch_handle, job_name, args) — buffers the job in memory until seal() is called. Does not write to KV; returns Ok(Unit) instead of a job ID (the job has no KV identity until sealed).
+Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total) in memory, returning Ok(Unit), not a job ID. Seal also checks the size of the encoded records before publishing anything.
 
 **Parameters:**
 
@@ -9399,7 +9399,7 @@ enqueue_into(batch_id_or_handle: String | Map, job_type: String, args: Map) -> R
 
 Dynamically add a job to a sealed batch.
 
-Updates the pending and total counters separately from publishing the job. Use this from within a batch job's perform block to add more work to the same batch.
+For new batches, adds one JSON map (1 MiB encoded member limit) with the pending and total counts, or rejects it if closure won. A duplicate in a live uniqueness window does not increase either count. Inspect an unconfirmed add by its candidate ID before deciding whether to retry.
 
 **Parameters:**
 
@@ -9527,7 +9527,7 @@ retry_job(job_id: String) -> Result<Bool, String>
 
 Re-queue a failed or dead job for another attempt.
 
-Resets the job's status to pending and clears its attempts and errors. A retry already in backoff keeps its scheduled time. Returns Ok(true) on success, Ok(false) unless the status is retrying, failed or dead. This never replays an outcome_unknown job.
+Resets the job's status to pending and clears its attempts and errors. A retry already in backoff keeps its scheduled time. Returns Ok(true) on success, Ok(false) unless the status is retrying, failed or dead. This never replays an outcome_unknown job. Retrying a dead member of a new tracked batch detaches it; the original outcome does not change.
 
 **Parameters:**
 
@@ -9579,9 +9579,9 @@ scale_workers("normal", 1)  // Scale normal band down to 1 worker
 seal(batch_handle: Map) -> Result<Unit, String>
 ```
 
-Seal a batch, flushing all buffered jobs to KV in order.
+Publish a tracked batch and its distinct members together.
 
-After seal(), no more jobs can be buffered. Workers can immediately begin claiming the flushed jobs. Idempotent — sealing an already-sealed batch is a no-op. Empty batches (0 jobs) are immediately marked complete. Note: seal writes metadata then individual jobs sequentially (not transactionally). On failure, already-flushed jobs are tracked and skipped on retry.
+Persistent stores accept up to 256 buffered inputs and 1 MiB of encoded member records, ready keys, uniqueness keys and summary. Repeated unique inputs count once. No members become visible before commit. An empty batch completes immediately. Testing mode only captures jobs in memory.
 
 **Parameters:**
 
@@ -9599,7 +9599,7 @@ seal(b)  // Seal a batch after buffering all jobs
 
 - The callback options on batch() do not invoke application code.
 - Idempotency is sequential only. Calling seal() after a batch is already sealed returns Ok (no-op). However, concurrent seal() calls while the first seal is still in progress return an error. Do not call seal() from multiple threads simultaneously.
-- Sealing is not atomic. Inspect the stored members before retrying after a lost reply; an unconfirmed member may already be queued.
+- An unconfirmed seal is never resubmitted. Inspect the batch by ID. After a definite rejection the original buffer can be sealed again.
 
 **See also:** `batch`, `batch_status`
 

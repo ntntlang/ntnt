@@ -10,6 +10,9 @@ pub(crate) struct Snapshot {
     pub(super) redis: bool,
 }
 impl Snapshot {
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.raw.len()
+    }
     pub fn value(&self) -> Value {
         if self.redis {
             deserialize_value_envelope(&self.raw, self.kind.as_deref())
@@ -88,12 +91,16 @@ impl StorageFailure {
             Self::Other => "other",
         }
     }
-    pub(super) fn intent(self) -> IntentError {
-        IntentError::runtime_error(format!(
-            "job state storage operation failed ({})",
-            self.label()
-        ))
+    fn message(self) -> String {
+        format!("job state storage operation failed ({})", self.label())
     }
+    pub(super) fn intent(self) -> IntentError {
+        IntentError::runtime_error(self.message())
+    }
+}
+
+pub(crate) fn is_permission_error(error: &IntentError) -> bool {
+    matches!(error, IntentError::RuntimeError { message, .. } if message == &StorageFailure::Permission.message())
 }
 
 /// The storage label carried by a retryable contention error, if any.

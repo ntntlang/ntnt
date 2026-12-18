@@ -230,34 +230,33 @@ impl Prepared {
             true,
         )
     }
+    /// Retry the prepared write, never perform or on_failure. An unstarted
+    /// batch claim must not renew forever on a definitive permission denial.
+    /// After body entry, keep trying to preserve the actual result as before.
     pub fn retry(&self, handle: &Value) -> Result<bool> {
-        retry_storage(&self.owner, || {
-            let result = self.apply_owned(handle);
+        let id = &self.owner;
+        let mut warned = false;
+        loop {
+            let error = match self.apply_owned(handle) {
+                Ok(applied) => return Ok(applied),
+                Err(error) => error,
+            };
             #[cfg(test)]
-            if result.is_err() {
-                super::persistence_tests::rejected(&self.next);
+            super::persistence_tests::rejected(&self.next);
+            if kv::conditional::is_permission_error(&error)
+                && matches!(self.expected.as_ref().map(kv::conditional::Snapshot::value),
+                    Some(Value::Map(ref old)) if kv::job_leases::batch::current(old)
+                        && matches!(old.get("status"), Some(Value::String(s)) if s == "claimed"))
+            {
+                return Err(error);
             }
-            result
-        })
-    }
-}
-
-/// Retry storage only: callers retain the prepared result, never rerun perform
-/// or on_failure. Interruption during an outage needs operator reconciliation.
-pub(super) fn retry_storage<T>(id: &str, mut action: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut warned = false;
-    loop {
-        match action() {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                if !warned {
-                    eprintln!("[ntnt] job '{id}': storage unavailable; retrying persistence only");
-                    warned = true;
-                }
-                if sleep_cancellable(std::time::Duration::from_millis(100)) {
-                    eprintln!("[ntnt] job '{id}': persistence interrupted; reconcile durable state before replaying work");
-                    return Err(error);
-                }
+            if !warned {
+                eprintln!("[ntnt] job '{id}': storage unavailable; retrying persistence only");
+                warned = true;
+            }
+            if sleep_cancellable(std::time::Duration::from_millis(100)) {
+                eprintln!("[ntnt] job '{id}': persistence interrupted; reconcile durable state before replaying work");
+                return Err(error);
             }
         }
     }
@@ -281,7 +280,7 @@ pub(super) fn worker_write(
     match result {
         Ok(applied) => applied,
         Err(error) => {
-            eprintln!("[ntnt] job state was not persisted: {error}");
+            eprintln!("[ntnt] {key}: job state was not persisted: {error}");
             false
         }
     }

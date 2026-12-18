@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 mod admission;
+pub(crate) mod batch;
 pub(crate) use admission::admit;
 
 mod slots;
@@ -480,8 +481,8 @@ fn deadline(now: i64, duration: i64) -> R<i64> {
 /// Requires Redis 7.0+ or Valkey 7.2+ (`redis.acl_check_cmd`).
 ///
 /// ARGV: guard count, then (key, present 0/1, value) per guard; index count,
-/// then index keys (must be none or zset); write count, then per write its
-/// argument count followed by the command and arguments.
+/// then index keys (must be none or zset); write count, ACL-only count,
+/// then each command's argument count and arguments (writes first).
 /// Returns 1 when committed and 0 when a guard no longer matches (retry).
 static COMMIT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
     redis::Script::new(
@@ -505,16 +506,14 @@ for _ = 1, tonumber(nxt()) do
         return redis.error_reply('WRONGTYPE job index ' .. key .. ' has the wrong Redis type')
     end
 end
-local writes = {}
-for w = 1, tonumber(nxt()) do
+local writes, count, checks = {}, tonumber(nxt()), tonumber(nxt())
+for w = 1, count + checks do
     local n, command = tonumber(nxt()), {}
     for j = 1, n do command[j] = nxt() end
-    writes[w] = command
-end
-for _, command in ipairs(writes) do
     if not redis.acl_check_cmd(unpack(command)) then
-        return redis.error_reply('NOPERM job state write denied: ' .. command[1])
+        return redis.error_reply('NOPERM job state command denied: ' .. command[1])
     end
+    if w <= count then writes[w] = command end
 end
 for _, command in ipairs(writes) do redis.call(unpack(command)) end
 return 1
@@ -531,6 +530,7 @@ struct Store<'a> {
     expiry_clock: ExpiryClock,
     redis: Option<&'a mut redis::Connection>,
     writes: redis::Pipeline,
+    acl_only: redis::Pipeline,
     index_checked: bool,
     ready_checked: bool,
     /// Raw values read this transaction (key -> value), and the order they
@@ -551,6 +551,7 @@ impl<'a> Store<'a> {
             expiry_clock: ExpiryClock::default(),
             redis,
             writes: redis::pipe(),
+            acl_only: redis::pipe(),
             index_checked: false,
             ready_checked: false,
             cache: HashMap::new(),
@@ -845,8 +846,7 @@ impl<'a> Store<'a> {
         let Some(conn) = self.redis.as_deref_mut() else {
             return Ok(());
         };
-        let writes: Vec<&redis::Cmd> = self.writes.cmd_iter().collect();
-        if writes.is_empty() && !self.fence {
+        if self.writes.is_empty() && !self.fence {
             return Ok(());
         }
         let mut commit = COMMIT.prepare_invoke();
@@ -861,8 +861,8 @@ impl<'a> Store<'a> {
         for key in &self.type_checks {
             commit.arg(*key);
         }
-        commit.arg(writes.len());
-        for cmd in writes {
+        commit.arg(self.writes.len()).arg(self.acl_only.len());
+        for cmd in self.writes.cmd_iter().chain(self.acl_only.cmd_iter()) {
             let args: Vec<&[u8]> = cmd
                 .args_iter()
                 .map(|arg| match arg {
@@ -1286,7 +1286,16 @@ fn transition(
     let status = old.as_ref().and_then(|m| text(m, "status"));
     let Some(mut lease) = store.lease(id)? else {
         // Inspection projects both as unknown when the lease is missing.
-        return Ok(!require_lease && !matches!(status, Some("claimed" | "active")));
+        if require_lease || matches!(status, Some("claimed" | "active")) {
+            return Ok(false);
+        }
+        if let Some(old) = old.as_ref().filter(|m| batch::current(m)) {
+            let Value::Map(data) = next.value() else {
+                return Ok(false);
+            };
+            batch::settle(store, old, &data)?;
+        }
+        return Ok(true);
     };
     let Some(old) = &old else { return Ok(false) };
     let expected_token = text(old, "claim_token");
@@ -1319,6 +1328,7 @@ fn transition(
             if text(&data, "claim_token") != expected_token {
                 return Ok(false);
             }
+            batch::authorize(store, old)?;
             lease.phase = "executing".into();
             store.save_lease(id, &lease)?;
         }
@@ -1327,7 +1337,10 @@ fn transition(
                 return Ok(false);
             }
         }
-        _ => store.remove_lease(id, &lease)?,
+        _ => {
+            batch::settle(store, old, &data)?;
+            store.remove_lease(id, &lease)?;
+        }
     }
     Ok(true)
 }
@@ -1427,6 +1440,8 @@ mod tests {
     use crate::system_fixture::HANG_GUARD;
     use conditional::timing::{controlled, gated_io};
     use std::sync::Barrier;
+
+    mod batch_commits;
 
     tokio::task_local! {
         // Only the transaction's sampled time. Redis enforces PXAT and checks
