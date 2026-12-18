@@ -293,6 +293,18 @@ fn lease_index_beyond_the_bound_is_a_lower_bound() {
         .expect("seeded job was not claimable");
     }
     let status = read(&handle, 112 * SECOND, 2);
+    let report = status.report().unwrap();
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["counts"]["claimed"]["quality"], "exact");
+    assert_eq!(report["recovery"]["truncated"], true);
+    assert_eq!(
+        report["recovery"]["unstarted"],
+        serde_json::json!({"value":2,"quality":"lower_bound"})
+    );
+    assert_eq!(
+        report["recovery"]["executing"],
+        serde_json::json!({"value":null,"quality":"unknown"})
+    );
     assert_eq!(
         status.recovery,
         Ok(RecoveryBacklog {
@@ -388,6 +400,13 @@ fn unreadable_records_make_every_count_a_lower_bound() {
             "Recovery:   unknown (1 lease entry unreadable)",
         ]
     );
+    let report = status.report().unwrap();
+    for (field, value) in [("now", 1), ("oldest_wait_ms", 3000)] {
+        assert_eq!(
+            report["due"][field],
+            serde_json::json!({"value":value,"quality":"lower_bound"})
+        );
+    }
     // Removing the due job leaves no known wait, but still no exact count.
     kv::kv_del(&handle, "jobs:data:due").unwrap();
     let status = read(&handle, NOW, 8);
@@ -449,7 +468,7 @@ fn undecodable_lease_of_a_claimed_job_is_counted_as_unreadable() {
 }
 
 #[test]
-fn contention_inspecting_a_claim_fails_instead_of_undercounting() {
+fn status_reads_the_committed_claim_while_a_writer_changes_its_lease() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("jobs.db");
     let handle = kv::open_kv(path.to_str().unwrap()).unwrap();
@@ -459,14 +478,23 @@ fn contention_inspecting_a_claim_fails_instead_of_undercounting() {
     })
     .unwrap()
     .expect("seeded job was not claimable");
-    // Another process holds the writer: the claim's lease cannot be
-    // inspected now, which says nothing about the record itself.
+    // The previous status path used the lease writer, which needed BEGIN
+    // IMMEDIATE. A reader can still see the committed pair during a write.
     let writer = rusqlite::Connection::open(&path).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let error = retry_local_busy("status", || snapshot(&handle, NOW, 8)).unwrap_err();
-    writer.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(kv::conditional::contention_label(&error), Some("busy"));
-    assert_eq!(read(&handle, NOW, 8).counts.claimed, 1);
+    assert_eq!(
+        writer
+            .execute("DELETE FROM _kv WHERE key='jobs:lease:claimed'", [])
+            .unwrap(),
+        1
+    );
+    let during = read(&handle, NOW, 8);
+    assert_eq!(during.counts.claimed, 1);
+    assert_eq!(during.counts.unreadable, 0);
+    writer.execute_batch("COMMIT").unwrap();
+    let after = read(&handle, NOW, 8);
+    assert_eq!(after.counts.claimed, 0);
+    assert_eq!(after.counts.outcome_unknown, 1);
 }
 
 #[test]

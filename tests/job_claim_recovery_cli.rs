@@ -641,6 +641,34 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             assert_eq!(gaps, 0, "wrong-type lease in excluded queue");
         }
     }
+    // Aggregate status must include all SCAN pages once, not count the
+    // unreadable lease as a projected unknown or expose per-job fields.
+    let report = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(dir.path())
+            .args(["jobs", "status"])
+            .arg(&app)
+            .arg("--json")
+            .bounded_output();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("canary"));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let sample = report();
+    assert_eq!(sample["counts"]["total"], 140);
+    assert_eq!(sample["counts"]["unreadable"], 1);
+    assert_eq!(
+        sample["counts"]["outcome_unknown"],
+        serde_json::json!({"value":139,"quality":"lower_bound"})
+    );
+    assert_eq!(
+        sample["recovery"]["expired"],
+        serde_json::json!({"value":0,"quality":"exact"})
+    );
     assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 143);
     assert_eq!(
         redis::cmd("LLEN")
@@ -648,5 +676,23 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
             .query::<i64>(&mut conn)
             .unwrap(),
         1
+    );
+    redis::cmd("SET")
+        .arg("jobs:lease_due")
+        .arg("canary")
+        .query::<()>(&mut conn)
+        .unwrap();
+    let partial = report();
+    // Prove inspection didn't repair the index, then leave the dedicated
+    // database usable by the real worker-crash case that follows this one.
+    let unchanged: String = redis::cmd("GETDEL")
+        .arg("jobs:lease_due")
+        .query(&mut conn)
+        .unwrap();
+    assert_eq!(unchanged, "canary");
+    assert_eq!(partial["counts"], sample["counts"]);
+    assert_eq!(
+        partial["recovery"]["expired"],
+        serde_json::json!({"value":null,"quality":"unavailable"})
     );
 }

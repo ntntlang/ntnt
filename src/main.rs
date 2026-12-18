@@ -368,6 +368,7 @@ enum Commands {
     ///
     /// Examples:
     ///   ntnt jobs status server.tnt
+    ///   ntnt jobs status queue.tnt --json
     ///   ntnt jobs reconciliation server.tnt
     ///   ntnt jobs resolution server.tnt <JOB_ID>
     ///   ntnt jobs list server.tnt --status=failed
@@ -553,7 +554,12 @@ enum JobsCommands {
     ///
     /// Examples:
     ///   ntnt jobs status server.tnt
+    ///   ntnt jobs status queue.tnt --json
     Status {
+        /// Emit one versioned shared-store report. Use a trusted, silent
+        /// configuration file and an existing queue. Check complete and quality.
+        #[arg(long)]
+        json: bool,
         /// The source file containing job/queue configuration
         #[arg(value_name = "FILE")]
         file: PathBuf,
@@ -2166,6 +2172,9 @@ fn run_jobs_status_command(path: &PathBuf) -> anyhow::Result<()> {
     );
     println!("  Completed:  {}", counts.completed);
     println!("  Retrying:   {}", counts.retrying);
+    if counts.failed > 0 {
+        println!("  Failed:     {} (legacy)", counts.failed);
+    }
     println!("  Dead:       {}", counts.dead);
     println!("  Cancelled:  {}", counts.cancelled);
     println!("  Expired:    {}", counts.expired);
@@ -2237,14 +2246,33 @@ fn jobs_eval_config(path: &PathBuf) -> anyhow::Result<()> {
     // Worker mode permits configuration but rejects queue operator calls.
     // Other top-level code still runs; loading a source file is not a sandbox.
     interpreter.set_execution_mode(ExecutionMode::Worker);
-    interpreter.eval(&ast)?;
+    let result = interpreter.eval(&ast)?;
+    // A top-level `otherwise { return Err(err) }` is a normal interpreter
+    // return, not a successful setup. Never continue on the default store.
+    if matches!(result, ntnt::interpreter::Value::EnumValue { enum_name, variant, .. }
+        if enum_name == "Result" && variant == "Err")
+    {
+        anyhow::bail!("job queue configuration returned an error");
+    }
     Ok(())
 }
 
 /// Dispatch jobs subcommands
 fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
     match cmd {
-        JobsCommands::Status { file } => run_jobs_status_command(&file),
+        JobsCommands::Status { file, json: false } => run_jobs_status_command(&file),
+        JobsCommands::Status { file, json: true } => {
+            ntnt::stdlib::jobs::with_reconciliation_config(|| {
+                jobs_eval_config(&file).map_err(|_| {
+                    anyhow::anyhow!(
+                        "job status unavailable; check the configuration file and store access"
+                    )
+                })?;
+                let report = ntnt::stdlib::jobs::jobs_status().map_err(anyhow::Error::msg)?;
+                println!("{report}");
+                Ok(())
+            })
+        }
         JobsCommands::Resolve {
             file,
             job_id,

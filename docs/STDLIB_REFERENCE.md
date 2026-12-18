@@ -9004,6 +9004,7 @@ import { configure_queue, enqueue, resolve_job } from "std/jobs"
 | [`job_reconciliation`](#job_reconciliation) | Inspect one page of unresolved jobs or a single unresolved attempt. |
 | [`job_resolution`](#job_resolution) | Read the retained decision for one resolved job, independently of job history. |
 | [`job_status`](#job_status) | Get the current status and data for a job by its ID. |
+| [`jobs_status`](#jobs_status) | Read aggregate status of the shared job store, not worker-process counters. |
 | [`list_jobs`](#list_jobs) | List jobs with optional status and queue filters. |
 | [`pause_queue`](#pause_queue) | Pause a queue before new executions. Already authorized jobs can finish. Due jobs can still age-expire while paused, without running their bodies. |
 | [`queue_status`](#queue_status) | Get the current status of a queue, including whether it is paused. |
@@ -9505,6 +9506,33 @@ Returns the full job data map including status, type, queue, payload, attempts, 
 ```ntnt
 job_status("abc-123")  // Check job status
 ```
+
+---
+
+#### `jobs_status`
+
+```ntnt
+jobs_status() -> Result<Map, String>
+```
+
+Read aggregate status of the shared job store, not worker-process counters.
+
+Same schema as ntnt jobs status --json. Check complete and each metric's quality before interpreting a count. An incomplete zero is unknown, not an empty queue. Walks all job records; this is not an atomic queue snapshot.
+
+**Returns:** Ok(Map) with schema_version, scope, sampled_at_ms, complete, counts, due and recovery
+
+**Examples:**
+
+```ntnt
+jobs_status()  // Read shared queue status once
+unwrap(jobs_status())["due"]["now"]  // Inspect the due count and its quality
+```
+
+**Errors:**
+
+- **Err**: Queue unavailable or testing mode — *Fix: Check the configured persistent store and read permissions*
+
+**See also:** `job_reconciliation`, `job_status`, `queue_status`, `worker_status`
 
 ---
 

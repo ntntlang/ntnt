@@ -10,31 +10,51 @@ const UNREADABLE: &str = "unreadable reconciliation record";
 
 // The CLI evaluates configure_queue before inspecting. Give that synchronous
 // replay a private reader instead of publishing it as the worker's store.
+enum CliReader {
+    Default,
+    Invalid,
+    Open(kv::OwnedKvHandle),
+}
+
 tokio::task_local! {
-    static CLI_READER: RefCell<Option<kv::OwnedKvHandle>>;
+    static CLI_READER: RefCell<CliReader>;
 }
 
 /// Scope configuration replay and inspection together. The previous runtime
 /// configuration is not replaced, including when loading the file fails.
 #[doc(hidden)]
 pub fn with_reconciliation_config<T>(run: impl FnOnce() -> T) -> T {
-    CLI_READER.sync_scope(RefCell::new(None), run)
+    CLI_READER.sync_scope(RefCell::new(CliReader::Default), run)
 }
 
 pub(super) fn in_cli() -> bool {
     CLI_READER.try_with(|_| ()).is_ok()
 }
 
+// An explicitly requested store must open successfully, even if source
+// code catches a validation or open error and returns a non-error value.
+pub(super) fn begin_configuration() {
+    let _ = CLI_READER.try_with(|slot| *slot.borrow_mut() = CliReader::Invalid);
+}
+
 pub(super) fn cli_reader(configure: Option<&str>) -> Option<Result<Value>> {
     CLI_READER
         .try_with(|slot| {
             let mut slot = slot.borrow_mut();
-            if let (None, Some(reader)) = (configure, slot.as_ref()) {
-                return Ok(reader.value().clone());
+            if configure.is_none() {
+                match &*slot {
+                    CliReader::Open(reader) => return Ok(reader.value().clone()),
+                    CliReader::Invalid => {
+                        return Err(IntentError::runtime_error("job queue configuration failed"))
+                    }
+                    CliReader::Default => {}
+                }
             }
             let reader = kv::open_job_reader(configure.unwrap_or(DEFAULT_STORE))?;
             kv::job_leases::require_supported_server(reader.value())?;
-            Ok(slot.insert(reader).value().clone())
+            let handle = reader.value().clone();
+            *slot = CliReader::Open(reader);
+            Ok(handle)
         })
         .ok()
 }
@@ -153,19 +173,19 @@ fn millis(ns: Option<&str>) -> Option<i64> {
     i64::try_from(ns / 1_000_000).ok()
 }
 
-fn project(
-    handle: &Value,
+// Inspection and shared queue counts must agree about a missing lease,
+// a legacy force-cancel, or a record whose lease belongs to another attempt.
+pub(super) struct Uncertainty {
+    source: &'static str,
+    reason: &'static str,
+    since: Option<i64>,
+}
+
+pub(super) fn uncertainty(
     id: &str,
-    pair: store::Pair,
-    queue: Option<&str>,
-    sample: i64,
-) -> QueryResult<Option<Json>> {
-    let Some(primary) = pair.primary.map_err(|_| UNREADABLE)? else {
-        return Ok(None); // TTL or cleanup after the key walk.
-    };
-    let Value::Map(data) = primary.value() else {
-        return Err(UNREADABLE);
-    };
+    data: &HashMap<String, Value>,
+    lease: Option<&kv::conditional::Snapshot>,
+) -> QueryResult<Option<Uncertainty>> {
     let text = |name: &str| match data.get(name) {
         Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
         _ => None,
@@ -174,16 +194,10 @@ fn project(
         Some(Value::Int(n)) if *n >= 0 => Some(*n),
         _ => None,
     };
-    if let Some(filter) = queue {
-        if text("queue").ok_or(UNREADABLE)? != filter {
-            return Ok(None);
-        }
-    }
     if text("id") != Some(id) {
         return Err(UNREADABLE);
     }
     let status = text("status").ok_or(UNREADABLE)?;
-    let lease = pair.lease.map_err(|_| UNREADABLE)?;
     let token = text("claim_token");
     let (source, reason, since) = match status {
         "outcome_unknown" if lease.is_none() => {
@@ -250,6 +264,49 @@ fn project(
         }
         _ => return Err(UNREADABLE),
     };
+    Ok(Some(Uncertainty {
+        source,
+        reason,
+        since,
+    }))
+}
+
+fn project(
+    handle: &Value,
+    id: &str,
+    pair: store::Pair,
+    queue: Option<&str>,
+    sample: i64,
+) -> QueryResult<Option<Json>> {
+    let Some(primary) = pair.primary.map_err(|_| UNREADABLE)? else {
+        return Ok(None); // TTL or cleanup after the key walk.
+    };
+    let Value::Map(data) = primary.value() else {
+        return Err(UNREADABLE);
+    };
+    let text = |name: &str| match data.get(name) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    };
+    let number = |name: &str| match data.get(name) {
+        Some(Value::Int(n)) if *n >= 0 => Some(*n),
+        _ => None,
+    };
+    if let Some(filter) = queue {
+        if text("queue").ok_or(UNREADABLE)? != filter {
+            return Ok(None);
+        }
+    }
+    let lease = pair.lease.map_err(|_| UNREADABLE)?;
+    let Some(Uncertainty {
+        source,
+        reason,
+        since,
+    }) = uncertainty(id, &data, lease.as_ref())?
+    else {
+        return Ok(None);
+    };
+    let status = text("status").ok_or(UNREADABLE)?;
     // Correlation and the precondition for a write are separate. Legacy
     // attempts can lack a token but still have an exact stored snapshot.
     let attempt_id = kv::job_leases::resolution::attempt_id(&data);
