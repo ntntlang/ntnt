@@ -21,3 +21,11 @@ Use a configuration-only entry point with `ntnt jobs`. Worker setup, job CLI set
 **Rollback:** do not give older workers, producers or queue tools write access while unresolved attempts remain. They can erase or reclassify the evidence. Expiring uniqueness tags is necessary but not sufficient for a downgrade. Stay upgraded until the outcomes have been reconciled or restore a known-safe backup with separate accounting for intervening effects.
 
 `jobs clear` and `delete_jobs` accept only `completed`, `cancelled`, `dead` and `expired`. Legacy cancellations with an executing or unknown phase are skipped; previously assigned TTLs do not change. Cancel specific waiting jobs instead of clearing queues. Age means time since creation. The prompt confirms the filter, not an estimate. Each deletion checks the observed version and skips changed or leased records. A storage failure can leave earlier deletions committed.
+
+## Worker queue selection
+
+Workers no longer claim and return jobs just because they belong to an excluded or paused queue. Priority applies among eligible jobs in the worker's band. Pausing prevents new execution authorizations, not the completion of already authorized work. Due jobs can still expire while paused. Use `queue.paused` and `queue.resumed` for changes in queue state; workers no longer emit `job.queue_paused` on repeated polls.
+
+Upgrade all queue writers together, including CLI tools. Back up the store first and allow extra time and space for a secondary index of waiting jobs. SQLite populates it on the first queue-specific selection in a write transaction. Redis and Valkey populate it during ready-index initialization; allow the existing job ACLs on `jobs:dispatch:v1` as well as reads of `jobs:paused:*`. Normal operation maintains the index alongside the original pending keys. No application migration is needed.
+
+Older writers do not maintain the new index. In addition to the rollback restrictions above, use a pre-upgrade snapshot for rollback and account separately for intervening effects. Do not switch back and forth on a live store: a later upgrade could otherwise treat an outdated index as complete.

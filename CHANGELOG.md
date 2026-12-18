@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let filtered workers reach eligible jobs behind excluded or paused queues. A pause now blocks new execution authorizations. See [index upgrade notes](docs/release-notes/unreleased.md#worker-queue-selection).
+
 - Protect runnable jobs and unknown outcomes from history cleanup. Forced stops of active work now preserve uncertainty. [Move operator calls out of replayed setup](docs/release-notes/unreleased.md#queue-operations).
 - Commit ordinary job enqueue, readiness and uniqueness together. Upgrade all queue writers together; [check rollback constraints](docs/release-notes/unreleased.md) before downgrading.
 - Read live worker counts and execution statistics per process with `ntnt workers status --json` on Unix, without adding shared queue counts across workers.

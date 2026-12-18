@@ -3685,11 +3685,13 @@ let s = batch_status(b)  // Returns map with status, pending, succeeded, dead, c
 ```ntnt
 import { pause_queue, resume_queue } from "std/jobs"
 
-pause_queue("webhooks")   // Workers stop claiming jobs from this queue
-resume_queue("webhooks")  // Workers resume
+unwrap(pause_queue("webhooks"))   // Block new execution authorizations
+unwrap(resume_queue("webhooks"))  // Eligible on the next matching poll
 ```
 
-Pause state is durable (persisted to KV, survives restarts). Also available via CLI:
+A worker with `queues: ["emails"]` skips other queues without claiming or rewriting their jobs. Priority applies among eligible jobs in the worker's band. An empty queue list selects nothing; omit `queues` to serve all queues.
+
+Pause state is durable. If a pause wins after claim but before execution authorization, the worker returns its unstarted job to the queue. Jobs already authorized can finish. Due jobs in a paused queue can still expire. The CLI also supports pause and resume:
 ```bash
 ntnt workers pause webhooks
 ntnt workers resume webhooks

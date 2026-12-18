@@ -7,6 +7,7 @@
 //! ```text
 //! jobs:pending:<priority>:<timestamp>:<id>               →  job ID (immediate, ordered by enqueue time)
 //! jobs:pending:<priority>:s<timestamp>:<id>              →  job ID (explicit not-before)
+//! jobs:dispatch:v1                                       →  ready order by queue, stream and priority
 //! jobs:data:<id>                                          →  full job data map (type, queue, payload, status, etc.)
 //! jobs:lease:<id>                                        →  durable ownership and execution phase
 //! jobs:lease_due                                         →  bounded recovery index (backend-specific)
@@ -18,7 +19,9 @@
 //! `list(kv, "jobs:pending:")` returns keys in lexicographic order.
 //! Workers compare the heads of the immediate and scheduled subranges by
 //! zero-padded timestamp within each priority. Only `s` keys have a time gate.
-//! Priority is strict among due jobs. On Redis, when several workers are claiming at once,
+//! Filtered workers compare eligible queue heads. Unrestricted workers use
+//! the global order until a pause blocks its head. Priority is strict among
+//! eligible jobs. On Redis, when several workers are claiming at once,
 //! claims pick among the oldest jobs of the head priority band instead of all
 //! racing for the single oldest one, so start order within a band is
 //! approximately (not strictly) FIFO under contention.
@@ -360,11 +363,9 @@ pub struct JobRuntime {
     /// Main source file path — set when a job is registered so workers can recreate a
     /// full interpreter (with imports and user functions) for each job execution.
     source_file: Mutex<Option<String>>,
-    /// In-memory cache of paused queue names (fast read path — no KV round-trip per poll).
+    /// Last known paused queues for status if the store is unavailable.
+    /// Claims and execution authorization always check the durable key.
     pub paused_queues: RwLock<HashSet<String>>,
-    /// Timestamp of last pause cache refresh from KV. Refreshed lazily every 5 seconds
-    /// to pick up pauses from other processes in multi-process deployments.
-    paused_cache_updated_at: Mutex<std::time::Instant>,
     /// Process-wide lease-recovery gate. Any live worker may win each interval.
     recovery_gate: Mutex<RecoveryGate>,
 }
@@ -411,11 +412,6 @@ impl JobRuntime {
             active_queues: Mutex::new(None),
             source_file: Mutex::new(None),
             paused_queues: RwLock::new(HashSet::new()),
-            // Initialize as stale (10s in the past) so first is_queue_paused() call
-            // forces a KV refresh — ensures pauses persisted before restart are respected.
-            paused_cache_updated_at: Mutex::new(
-                std::time::Instant::now() - std::time::Duration::from_secs(10),
-            ),
             recovery_gate: Mutex::new(RecoveryGate {
                 next_at: std::time::Instant::now(),
                 in_flight: false,
@@ -612,10 +608,6 @@ impl JobRuntime {
         }
         if let Ok(mut pq) = self.paused_queues.write() {
             pq.clear();
-        }
-        if let Ok(mut ts) = self.paused_cache_updated_at.lock() {
-            // Reset as stale so next is_queue_paused() refreshes from KV
-            *ts = std::time::Instant::now() - std::time::Duration::from_secs(10);
         }
     }
 }
@@ -1903,7 +1895,7 @@ fn enqueue_internal_with_def(
 
     // Store scheduled_at if provided, and set status to "scheduled" (not "pending")
     // so the CLI can distinguish between ready-to-run and future-dated jobs.
-    // The worker claims by scanning jobs:pending:* keys — the status field is for display only.
+    // Prepared::new also encodes this time in the ready indexes.
     if let Some(sat) = scheduled_at {
         job_data.insert("scheduled_at".to_string(), Value::String(sat.to_string()));
         job_data.insert("status".to_string(), Value::String("scheduled".to_string()));
@@ -2317,12 +2309,13 @@ fn run_worker(
             }
         }
         let sent = std::time::Instant::now();
-        let claim = match kv::job_leases::claim(
+        let claim = match kv::job_leases::claim_for_queues(
             &kv_handle,
             &floor,
             &ceiling,
             &worker_id,
             policy.duration_ms,
+            queues.as_deref(),
         ) {
             Ok(Some(claim)) => {
                 claim_busy = None;
@@ -2368,30 +2361,6 @@ fn run_worker(
         let data_key = format!("jobs:data:{job_id}");
         let mut expected = Some(claim.snapshot);
         let mut job_data = claim.data;
-
-        // Queue filtering: skip jobs whose queue doesn't match our filter
-        if let Some(ref filter) = queues {
-            let job_queue = match job_data.get("queue") {
-                Some(Value::String(s)) => s.clone(),
-                _ => String::new(),
-            };
-            if !filter.contains(&job_queue) {
-                // Re-enqueue: restore pending key so another worker (or next poll)
-                // can pick it up.  Use the original pending_key so ordering is
-                // preserved.
-                reenqueue_job(
-                    &kv_handle,
-                    &mut expected,
-                    &job_data,
-                    &job_id,
-                    &mut _lease_scope,
-                );
-                if sleep_or_break(poll_duration) {
-                    break;
-                }
-                continue;
-            }
-        }
 
         // Check the primary record too: the clock can move backwards after
         // selection, and older manual retries could carry an earlier queue key.
@@ -2510,32 +2479,6 @@ fn run_worker(
             }
         }
 
-        // Check if queue is paused before executing.
-        let job_queue_for_pause = match job_data.get("queue") {
-            Some(Value::String(s)) => s.clone(),
-            _ => String::new(),
-        };
-        if is_queue_paused(&job_queue_for_pause, &kv_handle) {
-            reenqueue_job(
-                &kv_handle,
-                &mut expected,
-                &job_data,
-                &job_id,
-                &mut _lease_scope,
-            );
-            emit_job_event(
-                "job.queue_paused",
-                &[
-                    ("job_id", Value::String(job_id.clone())),
-                    ("queue", Value::String(job_queue_for_pause)),
-                ],
-            );
-            if sleep_or_break(poll_duration) {
-                break;
-            }
-            continue;
-        }
-
         let job_type = match job_data.get("type") {
             Some(Value::String(s)) => s.clone(),
             _ => continue,
@@ -2601,8 +2544,9 @@ fn run_worker(
         claim_tests::observe_activation(&activation);
         match activation {
             Ok(true) => expected = Some(active_write.next),
-            Ok(false) => continue, // A concurrent state change won.
-            Err(_) => {
+            Ok(false) | Err(_) => {
+                // A pause may have won after claim. Restore only our own
+                // unstarted attempt; a superseding worker or cancel wins.
                 let mut restored = false;
                 for previous in [Some(active_write.next), expected.clone()] {
                     if let Ok(write) = history::Prepared::new(
@@ -4115,7 +4059,7 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
 
     let mut result = worker_process_stats();
     if let Ok(kv) = JOB_RUNTIME.get_or_init_kv() {
-        refresh_paused_cache(&kv, true);
+        refresh_paused_cache(&kv);
     }
     let paused_queue_names: Vec<Value> =
         read_paused_cache().into_iter().map(Value::String).collect();
@@ -4368,9 +4312,6 @@ fn set_queue_paused(queue_name: &str, paused: bool) -> crate::error::Result<Valu
             .write()
             .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?
             .insert(queue_name.to_string());
-        if let Ok(mut ts) = JOB_RUNTIME.paused_cache_updated_at.lock() {
-            *ts = std::time::Instant::now();
-        }
         emit_job_event(
             "queue.paused",
             &[
@@ -4385,9 +4326,6 @@ fn set_queue_paused(queue_name: &str, paused: bool) -> crate::error::Result<Valu
             .write()
             .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?
             .remove(queue_name);
-        if let Ok(mut ts) = JOB_RUNTIME.paused_cache_updated_at.lock() {
-            *ts = std::time::Instant::now();
-        }
         emit_job_event(
             "queue.resumed",
             &[("queue", Value::String(queue_name.to_string()))],
@@ -4404,49 +4342,15 @@ pub(crate) fn resume_queue_impl(queue_name: &str) -> crate::error::Result<Value>
     set_queue_paused(queue_name, false)
 }
 
-const PAUSE_CACHE_STALE_SECS: u64 = 5;
-
-#[cfg(test)]
-fn mark_pause_cache_stale() {
-    if let Ok(mut ts) = JOB_RUNTIME.paused_cache_updated_at.lock() {
-        *ts =
-            std::time::Instant::now() - std::time::Duration::from_secs(PAUSE_CACHE_STALE_SECS + 1);
-    }
-}
-
-fn refresh_paused_cache(kv_handle: &Value, force: bool) {
-    // Single critical section: check staleness + claim refresh atomically.
-    let should_refresh = match JOB_RUNTIME.paused_cache_updated_at.lock() {
-        Ok(mut ts) => {
-            if !force && ts.elapsed().as_secs() <= PAUSE_CACHE_STALE_SECS {
-                false
-            } else {
-                *ts = std::time::Instant::now(); // claim refresh
-                true
-            }
-        }
-        Err(_) => true, // poisoned → refresh
-    };
-    if !should_refresh {
-        return;
-    }
-    match kv::kv_list(kv_handle, Some("jobs:paused:")) {
-        Ok(keys) => {
-            let refreshed = keys
-                .iter()
-                .filter_map(|k| k.strip_prefix("jobs:paused:"))
-                .map(str::to_string)
-                .collect();
-            if let Ok(mut paused) = JOB_RUNTIME.paused_queues.write() {
-                *paused = refreshed;
-            }
-        }
-        Err(_) => {
-            // Roll back timestamp so next caller retries
-            if let Ok(mut ts) = JOB_RUNTIME.paused_cache_updated_at.lock() {
-                *ts = std::time::Instant::now()
-                    - std::time::Duration::from_secs(PAUSE_CACHE_STALE_SECS + 1);
-            }
+fn refresh_paused_cache(kv_handle: &Value) {
+    if let Ok(keys) = kv::kv_list(kv_handle, Some("jobs:paused:")) {
+        let refreshed = keys
+            .iter()
+            .filter_map(|k| k.strip_prefix("jobs:paused:"))
+            .map(str::to_string)
+            .collect();
+        if let Ok(mut paused) = JOB_RUNTIME.paused_queues.write() {
+            *paused = refreshed;
         }
     }
 }
@@ -4462,15 +4366,6 @@ fn read_paused_cache() -> Vec<String> {
             names
         })
         .unwrap_or_default()
-}
-
-pub(crate) fn is_queue_paused(queue_name: &str, kv_handle: &Value) -> bool {
-    refresh_paused_cache(kv_handle, false);
-    JOB_RUNTIME
-        .paused_queues
-        .read()
-        .map(|p| p.contains(queue_name))
-        .unwrap_or(false)
 }
 
 /// Return nanosecond epoch as a string (used for paused_at timestamp).
@@ -5201,7 +5096,7 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt pause_queue
     // @module std/jobs
     // @signature pause_queue(queue: String) -> Result<Unit, String>
-    // Pause a queue — workers stop executing jobs from it.
+    // Prevent new execution authorizations on this queue. Already authorized jobs can finish. Due jobs can still expire.
     // @example pause_queue("emails") ~ "Stop processing the emails queue"
     module.insert(
         "pause_queue".to_string(),
@@ -5232,7 +5127,7 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt resume_queue
     // @module std/jobs
     // @signature resume_queue(queue: String) -> Result<Unit, String>
-    // Resume a paused queue — workers resume claiming and executing jobs from it.
+    // Make a paused queue eligible at the next selection by a matching worker.
     // @example resume_queue("emails") ~ "Resume processing the emails queue"
     module.insert(
         "resume_queue".to_string(),
@@ -7677,6 +7572,10 @@ pub(crate) mod tests {
 
     impl IdleWorker {
         fn start(band: BandConfig) -> Self {
+            Self::start_with_queues(band, None)
+        }
+
+        fn start_with_queues(band: BandConfig, queues: Option<Vec<String>>) -> Self {
             let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
             let kv_info = extract_kv_handle_info(&handle).unwrap();
             let cancel = Arc::new(CancelToken::new());
@@ -7689,7 +7588,7 @@ pub(crate) mod tests {
                     idle: idle_tx,
                     resume: held,
                 }));
-                worker_loop(kv_info, band, None);
+                worker_loop(kv_info, band, queues);
             });
             Self {
                 cancel,
@@ -7824,6 +7723,109 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert!(lease.is_none());
+    }
+
+    #[test]
+    fn pause_after_claim_returns_the_same_ready_entry_until_resume() {
+        with_clean_runtime(|| {
+            let module = init();
+            configure_in_memory(&module);
+            let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+            kv::set_sqlite_test_time(&handle, 100);
+            JOB_RUNTIME
+                .register_job(test_job_def("Mail", "mail"))
+                .unwrap();
+            let id = enqueue_job(&module, "Mail", HashMap::new());
+            let pending = |m: HashMap<String, Value>| match m.get("pending_key") {
+                Some(Value::String(s)) => s.clone(),
+                _ => panic!(),
+            };
+            let original = pending(job_record(&module, &id));
+            for expected in [false, true] {
+                if !expected {
+                    claim_tests::AFTER_CLAIM.set(Some(|| {
+                        pause_queue_impl("mail").unwrap();
+                    }));
+                } else {
+                    // Simulate a different process resuming the queue. The local
+                    // cache still says paused and may not veto the claim.
+                    kv::kv_del(&handle, "jobs:paused:mail").unwrap();
+                    claim_tests::AFTER_CLAIM.set(Some(|| {}));
+                }
+                worker_loop(
+                    extract_kv_handle_info(&handle).unwrap(),
+                    BandConfig {
+                        name: "pause".into(),
+                        min_priority: 0,
+                        max_priority: 99,
+                        concurrency: 1,
+                        poll_interval_ms: 1,
+                    },
+                    Some(vec!["mail".into()]),
+                );
+                assert_eq!(claim_tests::ACTIVATION.take(), Some(expected));
+                if !expected {
+                    assert_still_queued(&module, &id, "pending");
+                    assert_eq!(pending(job_record(&module, &id)), original);
+                }
+            }
+            assert_status(&job_record(&module, &id), "completed");
+        });
+    }
+
+    #[test]
+    fn filtered_worker_passes_excluded_callbacks_without_rewriting_them() {
+        with_clean_runtime(|| {
+            let module = init();
+            configure_in_memory(&module);
+            let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
+            JOB_RUNTIME
+                .register_job(test_job_def("Eligible", "mail"))
+                .unwrap();
+            let mut skipped = Vec::new();
+            for n in 0..65 {
+                let EnqueueResult::Created(id) = enqueue_internal(
+                    "_BatchCallback",
+                    Value::Map(HashMap::new()),
+                    &format!("{n:020}"),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap() else {
+                    panic!()
+                };
+                let key = format!("jobs:data:{id}");
+                skipped.push((id, kv::conditional::read(&handle, &key).unwrap()));
+            }
+            let control = enqueue_job(&module, "Eligible", HashMap::new());
+            let worker = IdleWorker::start_with_queues(
+                BandConfig {
+                    name: "filtered".into(),
+                    min_priority: 0,
+                    max_priority: 99,
+                    concurrency: 1,
+                    poll_interval_ms: 1,
+                },
+                Some(vec!["mail".into()]),
+            );
+            // A busy store can cause an idle pass. Stop at a committed
+            // transition, whether it was useful work or an excluded requeue.
+            let (first, original) = &skipped[0];
+            worker.drive_until("worker selected a job", || {
+                kv::conditional::read(&handle, &format!("jobs:data:{first}")).unwrap() != *original
+                    || matches!(kv::kv_get(&handle, &format!("jobs:data:{control}")).unwrap(), Value::Map(m) if matches!(m.get("status"),Some(Value::String(s)) if s=="completed"))
+            });
+            worker.stop();
+            assert_status(&job_record(&module, &control), "completed");
+            for (id, original) in skipped {
+                assert_eq!(
+                    kv::conditional::read(&handle, &format!("jobs:data:{id}")).unwrap(),
+                    original
+                );
+                assert_still_queued(&module, &id, "pending");
+            }
+        });
     }
 
     #[test]
@@ -9640,26 +9642,30 @@ pub(crate) mod tests {
         );
     }
 
+    fn status_pauses() -> Vec<String> {
+        let Value::Map(status) = worker_status_impl().unwrap() else {
+            panic!()
+        };
+        let Some(Value::Array(queues)) = status.get("paused_queues") else {
+            panic!()
+        };
+        queues
+            .iter()
+            .map(|queue| match queue {
+                Value::String(name) => name.clone(),
+                _ => panic!("expected a queue name"),
+            })
+            .collect()
+    }
+
     #[test]
     fn test_pause_resume_queue_basic() {
-        with_temp_kv("ntnt_pause_test.db", |kv| {
-            assert!(
-                !is_queue_paused("emails", kv),
-                "Queue should not be paused initially"
-            );
-
+        with_temp_kv("ntnt_pause_test.db", |_| {
+            assert!(status_pauses().is_empty());
             pause_queue_impl("emails").unwrap();
-            assert!(
-                is_queue_paused("emails", kv),
-                "Queue should be paused after pause_queue_impl"
-            );
-
+            assert_eq!(status_pauses(), vec!["emails".to_string()]);
             resume_queue_impl("emails").unwrap();
-            mark_pause_cache_stale();
-            assert!(
-                !is_queue_paused("emails", kv),
-                "Queue should not be paused after resume_queue_impl"
-            );
+            assert!(status_pauses().is_empty());
         });
     }
 
@@ -9687,7 +9693,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_is_queue_paused_cache_refresh() {
+    fn status_refreshes_an_external_pause() {
         with_temp_kv("ntnt_pause_refresh_test.db", |kv| {
             kv::kv_set(
                 kv,
@@ -9697,12 +9703,7 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-            mark_pause_cache_stale();
-
-            assert!(
-                is_queue_paused("billing", kv),
-                "Cache refresh should detect externally-set pause"
-            );
+            assert_eq!(status_pauses(), vec!["billing".to_string()]);
         });
     }
 

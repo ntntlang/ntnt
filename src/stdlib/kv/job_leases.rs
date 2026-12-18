@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 mod admission;
+mod dispatch;
 pub(crate) use admission::admit;
 
 mod slots;
@@ -70,11 +71,13 @@ fn ready_index_initialized(conn: &mut redis::Connection) -> R<bool> {
             if type(kind) == 'table' then kind = kind['ok'] end
             local sentinel = 0
             if kind == 'zset' and redis.call('ZSCORE', KEYS[2], ARGV[1]) then sentinel = 1 end
+            if sentinel == 1 and not redis.call('ZSCORE', KEYS[3], ARGV[1]) then sentinel = 0 end
             return {exists, kind, sentinel}
         "#,
     )
     .key(READY_INITIALIZED)
     .key(READY)
+    .key(dispatch::INDEX)
     .arg(READY_SENTINEL)
     .invoke(conn)?;
     if !exists {
@@ -193,10 +196,15 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
             if !batch.is_empty() {
                 let mut invocation = add_live.prepare_invoke();
                 invocation.key(READY);
-                for key in batch {
+                for key in &batch {
                     invocation.arg(key);
                 }
                 invocation.invoke::<i32>(conn)?;
+                for chunk in batch.chunks(CLAIM_WINDOW) {
+                    let mut store = Store::redis(conn);
+                    dispatch::backfill(&mut store, chunk)?;
+                    store.commit()?;
+                }
             }
             cursor = next;
             if cursor == 0 {
@@ -207,6 +215,7 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
             r#"
                 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
                 redis.call('ZADD', KEYS[2], 0, ARGV[2])
+                redis.call('ZADD', KEYS[4], 0, ARGV[2])
                 redis.call('SET', KEYS[3], '1')
                 return 1
             "#,
@@ -214,6 +223,7 @@ pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
         .key(READY_MIGRATION_LOCK)
         .key(READY)
         .key(READY_INITIALIZED)
+        .key(dispatch::INDEX)
         .arg(&token)
         .arg(READY_SENTINEL)
         .invoke(conn)?;
@@ -1074,6 +1084,7 @@ pub(crate) fn delete_history(handle: &Value, id: &str, expected: &Snapshot) -> R
 pub(crate) fn get(handle: &Value, id: &str) -> Result<Option<Lease>> {
     transaction(handle, |store| store.lease(id))
 }
+#[cfg(test)]
 pub(crate) fn claim(
     handle: &Value,
     floor: &str,
@@ -1081,7 +1092,22 @@ pub(crate) fn claim(
     worker_id: &str,
     duration_ms: i64,
 ) -> Result<Option<Claim>> {
-    if get_backend_type(handle)? == KVBackend::Redis {
+    claim_for_queues(handle, floor, ceiling, worker_id, duration_ms, None)
+}
+
+pub(crate) fn claim_for_queues(
+    handle: &Value,
+    floor: &str,
+    ceiling: &str,
+    worker_id: &str,
+    duration_ms: i64,
+    queues: Option<&[String]>,
+) -> Result<Option<Claim>> {
+    if queues.is_some_and(<[String]>::is_empty) {
+        return Ok(None);
+    }
+    let redis = get_backend_type(handle)? == KVBackend::Redis;
+    if redis {
         // Serialize the normal fast check with lease transactions, but release
         // the gate before a potentially long cross-process migration wait so
         // keepers can continue renewing.
@@ -1095,84 +1121,141 @@ pub(crate) fn claim(
             conditional::redis_call(handle, ensure_ready_index)?;
         }
     }
-    let mut attempts = 0usize;
-    transaction(handle, |store| {
-        attempts += 1;
-        // Local clock: this only decides whether to spread, not ownership.
-        let local = millis();
-        let contended = attempts > 1
-            || local - LAST_CLAIM_CONTENTION_MS.load(std::sync::atomic::Ordering::Relaxed)
-                < CLAIM_CONTENTION_WINDOW_MS;
-        if attempts > 1 {
-            LAST_CLAIM_CONTENTION_MS.store(local, std::sync::atomic::Ordering::Relaxed);
-        }
-        // Scheduling uses the worker's nanosecond clock, not the backend's
-        // lease/expiry clock. Both selectors use the same inclusive cutoff.
-        let cutoff = crate::stdlib::jobs::timestamp_key();
-        let spread = if contended { CLAIM_SPREAD } else { 1 };
-        let Some(pending_key) = store.due_candidate(floor, ceiling, &cutoff, spread)? else {
-            return Ok(None);
-        };
-        // One round trip for everything the claim reads, plus server time.
-        // Pending keys end in the job ID; if a legacy key does not, the
-        // reads below simply fetch the right keys separately.
-        let guess = pending_key.rsplit(':').next().unwrap_or_default();
-        store.prefetch(&job_keys(guess, Some(&pending_key)), true)?;
-        let now = store.now()?;
-        let deadline_ms = deadline(now, duration_ms)?;
-        let Some(ready) = store.read(&pending_key)? else {
-            return Ok(None);
-        };
-        let Value::String(id) = ready.value() else {
-            return Err(err(()));
-        };
-        let Some(primary) = store.read(&data_key(&id))? else {
+    let mut scoped = queues.is_some();
+    loop {
+        let mut attempts = 0usize;
+        let mut blocked = false;
+        let mut select = |store: &mut Store<'_>| -> R<Option<Claim>> {
+            blocked = false;
+            attempts += 1;
+            // Local clock: this only decides whether to spread, not ownership.
+            let local = millis();
+            let contended = attempts > 1
+                || local - LAST_CLAIM_CONTENTION_MS.load(std::sync::atomic::Ordering::Relaxed)
+                    < CLAIM_CONTENTION_WINDOW_MS;
+            if attempts > 1 {
+                LAST_CLAIM_CONTENTION_MS.store(local, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Scheduling uses the worker's nanosecond clock, not the backend's
+            // lease/expiry clock. Both selectors use the same inclusive cutoff.
+            let cutoff = crate::stdlib::jobs::timestamp_key();
+            let spread = if redis && contended { CLAIM_SPREAD } else { 1 };
+            let (pending_key, member) = if scoped {
+                let Some((key, member)) =
+                    dispatch::select(store, queues, floor, ceiling, &cutoff, spread)?
+                else {
+                    return Ok(None);
+                };
+                (key, Some(member))
+            } else {
+                let Some(key) = store.due_candidate(floor, ceiling, &cutoff, spread)? else {
+                    return Ok(None);
+                };
+                (key, None)
+            };
+            // One round trip for everything the claim reads, plus server time.
+            // Pending keys end in the job ID; if a legacy key does not, the
+            // reads below simply fetch the right keys separately.
+            let guess = pending_key.rsplit(':').next().unwrap_or_default();
+            store.prefetch(&job_keys(guess, Some(&pending_key)), true)?;
+            let now = store.now()?;
+            let deadline_ms = deadline(now, duration_ms)?;
+            let Some(ready) = store.read(&pending_key)? else {
+                if let Some(member) = &member {
+                    dispatch::prune(store, member)?;
+                }
+                return Ok(None);
+            };
+            let Value::String(id) = ready.value() else {
+                return Err(err(()));
+            };
+            let Some(primary) = store.read(&data_key(&id))? else {
+                if let Some(member) = &member {
+                    dispatch::prune(store, member)?;
+                }
+                store.delete(&pending_key)?;
+                return Ok(None);
+            };
+            let Value::Map(mut data) = primary.value() else {
+                return Err(err(()));
+            };
+            let ready_status = text(&data, "status").unwrap_or("pending").to_owned();
+            if !matches!(
+                ready_status.as_str(),
+                "pending" | "scheduled" | "retrying" | "failed"
+            ) {
+                if let Some(member) = &member {
+                    dispatch::prune(store, member)?;
+                }
+                store.delete(&pending_key)?;
+                return Ok(None);
+            }
+            if let Some(member) = &member {
+                if !dispatch::matches(member, &pending_key, &data) {
+                    dispatch::prune(store, member)?;
+                    dispatch::track(store, &pending_key, &data, true)?;
+                    return Ok(None);
+                }
+            }
+            let queue = text(&data, "queue").unwrap_or_default();
+            if queues.is_some_and(|allowed| !allowed.iter().any(|name| name == queue)) {
+                return Ok(None);
+            }
+            if dispatch::paused(store, queue)? && !dispatch::expired(&data, &cutoff) {
+                blocked = !scoped;
+                return Ok(None);
+            }
+            if store.lease(&id)?.is_some() {
+                return Ok(None);
+            }
+            let token = uuid::Uuid::new_v4().to_string();
+            let lease = Lease {
+                owner: worker_id.into(),
+                token: token.clone(),
+                phase: "claimed".into(),
+                deadline_ms,
+                pending_key: pending_key.clone(),
+                ready_status: ready_status.clone(),
+            };
+            dispatch::track(store, &pending_key, &data, false)?;
+            set_text(&mut data, "pending_key", &pending_key);
+            set_text(&mut data, "status", "claimed");
+            set_text(&mut data, "claim_token", &token);
+            set_text(&mut data, "worker_id", worker_id);
+            set_text(&mut data, "execution_phase", "claimed");
+            set_text(&mut data, "_lease_ready_status", &ready_status);
+            data.insert("lease_expires_at_ms".into(), Value::Int(deadline_ms));
+            let snapshot = store.snapshot(&Value::Map(data.clone()))?;
+            store.save_lease(&id, &lease)?;
+            store.put(&data_key(&id), &snapshot)?;
             store.delete(&pending_key)?;
-            return Ok(None);
+            Ok(Some(Claim {
+                snapshot,
+                data,
+                id,
+                token,
+                deadline_ms,
+                observed_now_ms: now,
+            }))
         };
-        let Value::Map(mut data) = primary.value() else {
-            return Err(err(()));
+        // Queue lookups can involve several independent seeks. Don't serialize
+        // lease keepers behind those Redis round trips. Commit still checks the
+        // selected pair, lease and durable pause keys in the guarded script.
+        let picked = if scoped && redis {
+            conditional::redis_call(handle, |conn| {
+                let mut store = Store::redis(conn);
+                let picked = select(&mut store)?;
+                store.commit()?;
+                Ok(picked)
+            })?
+        } else {
+            transaction(handle, select)?
         };
-        let ready_status = text(&data, "status").unwrap_or("pending").to_owned();
-        if !matches!(
-            ready_status.as_str(),
-            "pending" | "scheduled" | "retrying" | "failed"
-        ) {
-            store.delete(&pending_key)?;
-            return Ok(None);
+        if !blocked {
+            return Ok(picked);
         }
-        if store.lease(&id)?.is_some() {
-            return Ok(None);
-        }
-        let token = uuid::Uuid::new_v4().to_string();
-        let lease = Lease {
-            owner: worker_id.into(),
-            token: token.clone(),
-            phase: "claimed".into(),
-            deadline_ms,
-            pending_key: pending_key.clone(),
-            ready_status: ready_status.clone(),
-        };
-        set_text(&mut data, "pending_key", &pending_key);
-        set_text(&mut data, "status", "claimed");
-        set_text(&mut data, "claim_token", &token);
-        set_text(&mut data, "worker_id", worker_id);
-        set_text(&mut data, "execution_phase", "claimed");
-        set_text(&mut data, "_lease_ready_status", &ready_status);
-        data.insert("lease_expires_at_ms".into(), Value::Int(deadline_ms));
-        let snapshot = store.snapshot(&Value::Map(data.clone()))?;
-        store.save_lease(&id, &lease)?;
-        store.put(&data_key(&id), &snapshot)?;
-        store.delete(&pending_key)?;
-        Ok(Some(Claim {
-            snapshot,
-            data,
-            id,
-            token,
-            deadline_ms,
-            observed_now_ms: now,
-        }))
-    })
+        scoped = true;
+    }
 }
 pub(crate) fn renew(handle: &Value, id: &str, token: &str, duration_ms: i64) -> Result<bool> {
     transaction(handle, |store| {
@@ -1241,6 +1324,7 @@ pub(crate) fn recover(handle: &Value, limit: usize) -> Result<RecoveryCounts> {
                             }
                             let ready = store.snapshot(&Value::String(id.clone()))?;
                             store.put(&lease.pending_key, &ready)?;
+                            dispatch::track(store, &lease.pending_key, &data, true)?;
                             counts.requeued += 1;
                         }
                         ("executing", Some("active")) => {
@@ -1316,7 +1400,9 @@ fn transition(
     }
     match next_status {
         Some("active") => {
-            if text(&data, "claim_token") != expected_token {
+            if text(&data, "claim_token") != expected_token
+                || dispatch::paused(store, text(old, "queue").unwrap_or_default())?
+            {
                 return Ok(false);
             }
             lease.phase = "executing".into();
@@ -1330,6 +1416,24 @@ fn transition(
         _ => store.remove_lease(id, &lease)?,
     }
     Ok(true)
+}
+
+pub(super) fn sql_dispatch(
+    conn: &Connection,
+    clock: ExpiryClock,
+    expected: Option<&Snapshot>,
+    next: &Snapshot,
+    remove: &[String],
+    pending: Option<&str>,
+) -> Result<()> {
+    dispatch::replace(
+        &mut Store::sql(conn, clock),
+        expected,
+        next,
+        remove,
+        pending,
+    )
+    .map_err(conditional::error)
 }
 
 pub(super) fn sql_transition(
@@ -1395,6 +1499,7 @@ pub(super) fn redis_write(
     if !transition(&mut store, key, expected, next, require_lease)? {
         return Ok(false);
     }
+    dispatch::replace(&mut store, expected, next, remove, pending)?;
     store.writes.cmd("SET").arg(key).arg(&next.raw);
     if let Some(ttl) = ttl {
         store.writes.arg("EX").arg(ttl);
@@ -1428,6 +1533,8 @@ mod tests {
     use conditional::timing::{controlled, gated_io};
     use std::sync::Barrier;
 
+    mod dispatch_tests;
+
     tokio::task_local! {
         // Only the transaction's sampled time. Redis enforces PXAT and checks
         // authorization in the unmodified commit script.
@@ -1447,6 +1554,35 @@ mod tests {
         kv_set(handle, &data_key(&id), &data, None).unwrap();
         kv_set(handle, &pending, &Value::String(id.clone()), None).unwrap();
         (id, pending)
+    }
+
+    #[test]
+    fn sqlite_pause_fences_claim_and_activation() {
+        let h = open_kv("sqlite::memory:").unwrap();
+        set_sqlite_test_time(&h, 100);
+        let (id, pending) = fixture(&h, "pending");
+        let mut data = state(&h, &id);
+        set_text(&mut data, "queue", "mail");
+        kv_set(&h, &data_key(&id), &Value::Map(data), None).unwrap();
+        let pause = || kv_set(&h, "jobs:paused:mail", &Value::String("1".into()), None).unwrap();
+        let take = || {
+            retry_test_contention(HANG_GUARD, || {
+                claim(&h, "jobs:pending:00:", "jobs:pending:99:~", "worker", 60000)
+            })
+            .unwrap()
+        };
+        pause();
+        assert!(take().is_none(), "paused work must not be claimed");
+        assert!(matches!(kv_get(&h, &pending).unwrap(),Value::String(v) if v==id));
+        kv_del(&h, "jobs:paused:mail").unwrap();
+        let claimed = take().unwrap();
+        let active = next(&h, &claimed, "active");
+        pause();
+        assert!(
+            !write(&h, &claimed, &active, true),
+            "pause won before authorization"
+        );
+        assert_eq!(text(&state(&h, &id), "status"), Some("claimed"));
     }
 
     fn due_claim_contract(handle: &Value) {
@@ -3062,6 +3198,9 @@ mod tests {
     fn redis_late_initial_claim_keeps_recovery_but_not_authorization() {
         let (url, handle) = redis_fixture();
         let (id, pending) = fixture(&handle, "pending");
+        // The proxy intercepts one guarded commit. Finish the cold index
+        // backfill first so that commit is the claim, not the migration.
+        conditional::redis_call(&handle, ensure_ready_index).unwrap();
         // Replay a stale read snapshot. The real commit runs after the
         // absolute deadline without delaying the TCP connection.
         let now = transaction(&handle, |store| store.now()).unwrap();

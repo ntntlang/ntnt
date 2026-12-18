@@ -343,6 +343,7 @@ Batch DailyReport {
 ### Architecture
 - **Priority queues** — 0-99 (named: critical=5, high=25, normal=50, low=85)
 - **Worker bands** — Independent thread pools per priority range
+- **Selection** — Filtered workers compare indexed per-queue heads. Unfiltered workers start with the global order and switch to queue heads if a pause blocks the first candidate. The job and its pending entry remain authoritative. Claim and execution authorization check durable pause state, not process-local status.
 - **KV-backed** — Jobs stored in `std/kv` (SQLite or Redis)
 - **Atomic dedup** — Content-hash deduplication with configurable TTL
 - **Operator actions** — Setup replay rejects queue mutations. Revoking an executing lease records `outcome_unknown` without settling the batch. History cleanup removes only an unchanged, unleased terminal record.

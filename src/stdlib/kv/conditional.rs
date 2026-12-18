@@ -421,6 +421,7 @@ pub(crate) fn write(
             if !job_leases::sql_transition(&tx, clock, key, expected, next, require_lease)? {
                 return Ok(false);
             }
+            job_leases::sql_dispatch(&tx, clock, expected, next, remove, pending)?;
             sql_put(&tx, clock, key, next, ttl)?;
             for key in remove {
                 let tagged = key

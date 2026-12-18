@@ -9003,9 +9003,9 @@ import { configure_queue, enqueue, job_status } from "std/jobs"
 | [`enqueue_into`](#enqueue_into) | Dynamically add a job to a sealed batch. |
 | [`job_status`](#job_status) | Get the current status and data for a job by its ID. |
 | [`list_jobs`](#list_jobs) | List jobs with optional status and queue filters. |
-| [`pause_queue`](#pause_queue) | Pause a queue — workers stop executing jobs from it. |
+| [`pause_queue`](#pause_queue) | Prevent new execution authorizations on this queue. Already authorized jobs can finish. Due jobs can still expire. |
 | [`queue_status`](#queue_status) | Get the current status of a queue, including whether it is paused. |
-| [`resume_queue`](#resume_queue) | Resume a paused queue — workers resume claiming and executing jobs from it. |
+| [`resume_queue`](#resume_queue) | Make a paused queue eligible at the next selection by a matching worker. |
 | [`retry_job`](#retry_job) | Re-queue a failed or dead job for another attempt. |
 | [`scale_workers`](#scale_workers) | Scale the number of worker threads for a named band up or down. |
 | [`seal`](#seal) | Seal a batch, flushing all buffered jobs to KV in order. |
@@ -9477,7 +9477,7 @@ list_jobs(map { "status": "dead", "limit": 10 })  // List up to 10 dead jobs
 pause_queue(queue: String) -> Result<Unit, String>
 ```
 
-Pause a queue — workers stop executing jobs from it.
+Prevent new execution authorizations on this queue. Already authorized jobs can finish. Due jobs can still expire.
 
 **Examples:**
 
@@ -9509,7 +9509,7 @@ queue_status("emails")  // Check if emails queue is paused
 resume_queue(queue: String) -> Result<Unit, String>
 ```
 
-Resume a paused queue — workers resume claiming and executing jobs from it.
+Make a paused queue eligible at the next selection by a matching worker.
 
 **Examples:**
 
