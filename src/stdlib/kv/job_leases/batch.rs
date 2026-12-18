@@ -38,10 +38,7 @@ impl Member {
             return Err(err(()));
         }
         store.put(&key, &self.primary)?;
-        store.put(
-            &self.pending,
-            &store.snapshot(&Value::String(self.id.clone()))?,
-        )?;
+        store.put_ready(&self.pending, &self.id, &self.primary)?;
         if let Some((reservation, ttl)) = &self.unique {
             if store.read(reservation)?.is_some() || !(1..=i64::MAX / 2000).contains(ttl) {
                 return Err(err(()));

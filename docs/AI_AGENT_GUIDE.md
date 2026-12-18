@@ -3589,7 +3589,7 @@ clear_jobs()
 
 ### Priority Queues and Worker Bands
 
-Each priority band gets its own independent thread pool. Within a band, workers choose the highest priority (lowest number) among jobs that are due. A scheduled job or a retry in backoff keeps its priority, but does not block other work before its scheduled time. Manually requeuing a retry resets its attempts without shortening that wait. A plain enqueue is immediately eligible even if the producer's clock runs ahead of the worker's. Use `scheduled_at` for the not-before time; `pending_key` is an opaque internal ordering key.
+Each priority band gets its own independent thread pool. Within a band, workers choose the highest priority (lowest number) among eligible due jobs. A `queues` filter excludes other queues before claim, without rewriting their jobs. Omit the filter to serve all queues; `queues: []` selects none. A scheduled job or a retry in backoff keeps its priority, but does not block other work before its scheduled time. Manually requeuing a retry resets its attempts without shortening that wait. A plain enqueue is immediately eligible even if the producer's clock runs ahead of the worker's. Use `scheduled_at` for the not-before time; `pending_key` is an opaque internal ordering key.
 
 ```ntnt
 job ResetPassword on auth (priority: "critical") {
@@ -3684,11 +3684,11 @@ let s = unwrap(batch_status(b))  // Includes status, pending, succeeded, dead, c
 ```ntnt
 import { pause_queue, resume_queue } from "std/jobs"
 
-pause_queue("webhooks")   // Workers stop claiming jobs from this queue
-resume_queue("webhooks")  // Workers resume
+unwrap(pause_queue("webhooks"))   // Block new execution authorizations
+unwrap(resume_queue("webhooks"))  // Eligible at the next matching poll
 ```
 
-Pause state is durable (persisted to KV, survives restarts). Also available via CLI:
+Pauses survive restarts. A pause that wins between claim and authorization returns the unstarted attempt to the queue. Already authorized jobs can finish. Matching due work can still expire without running. A paused queue does not block other eligible queues. The CLI also supports pause and resume:
 ```bash
 ntnt workers pause webhooks
 ntnt workers resume webhooks

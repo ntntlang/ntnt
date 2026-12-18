@@ -9003,9 +9003,9 @@ import { configure_queue, enqueue, job_status } from "std/jobs"
 | [`enqueue_into`](#enqueue_into) | Dynamically add a job to a sealed batch. |
 | [`job_status`](#job_status) | Get the current status and data for a job by its ID. |
 | [`list_jobs`](#list_jobs) | List jobs with optional status and queue filters. |
-| [`pause_queue`](#pause_queue) | Pause a queue — workers stop executing jobs from it. |
+| [`pause_queue`](#pause_queue) | Pause a queue before new executions. Already authorized jobs can finish. Due jobs can still age-expire while paused, without running their bodies. |
 | [`queue_status`](#queue_status) | Get the current status of a queue, including whether it is paused. |
-| [`resume_queue`](#resume_queue) | Resume a paused queue — workers resume claiming and executing jobs from it. |
+| [`resume_queue`](#resume_queue) | Resume a queue — its jobs are eligible at the next matching poll. |
 | [`retry_job`](#retry_job) | Re-queue a failed or dead job for another attempt. |
 | [`scale_workers`](#scale_workers) | Scale the number of worker threads for a named band up or down. |
 | [`seal`](#seal) | Publish a tracked batch and its distinct members together. |
@@ -9477,7 +9477,7 @@ list_jobs(map { "status": "dead", "limit": 10 })  // List up to 10 dead jobs
 pause_queue(queue: String) -> Result<Unit, String>
 ```
 
-Pause a queue — workers stop executing jobs from it.
+Pause a queue before new executions. Already authorized jobs can finish. Due jobs can still age-expire while paused, without running their bodies.
 
 **Examples:**
 
@@ -9509,7 +9509,7 @@ queue_status("emails")  // Check if emails queue is paused
 resume_queue(queue: String) -> Result<Unit, String>
 ```
 
-Resume a paused queue — workers resume claiming and executing jobs from it.
+Resume a queue — its jobs are eligible at the next matching poll.
 
 **Examples:**
 
@@ -9613,7 +9613,7 @@ work_async(opts?: Map) -> Array<TaskHandle>
 
 Start one or more background worker threads that process jobs from the queue.
 
-Always returns an Array of TaskHandles (even for a single worker) that can be used with cancel_task() to stop the workers. Workers run until cancelled. If configure_queue() hasn't been called, auto-initializes with the default SQLite store.   - "poll_interval": poll interval in milliseconds (default 1000)   - "concurrency": number of parallel worker threads (default 1)   - "queues": array of queue names to process (default: all queues) Control options: "control_socket" and "worker_group" override NTNT_CONTROL_SOCKET and NTNT_WORKER_GROUP. Paths resolve from the source project; see docs/worker-control.md. The initial pool must finish source replay within 10 seconds before any worker can claim a job. Ownership or replay failures raise a startup error.
+Always returns an Array of TaskHandles (even for a single worker) that can be used with cancel_task() to stop the workers. Workers run until cancelled. If configure_queue() hasn't been called, auto-initializes with the default SQLite store.   - "poll_interval": poll interval in milliseconds (default 1000)   - "concurrency": number of parallel worker threads (default 1)   - "queues": only claim matching queues; omit for all, [] for none Control options: "control_socket" and "worker_group" override NTNT_CONTROL_SOCKET and NTNT_WORKER_GROUP. Paths resolve from the source project; see docs/worker-control.md. The initial pool must finish source replay within 10 seconds before any worker can claim a job. Ownership or replay failures raise a startup error.
 
 **Parameters:**
 
@@ -9641,7 +9641,7 @@ work_jobs(opts?: Map) -> Unit
 
 Run a blocking worker loop that processes jobs from the queue.
 
-Runs on the current thread until interrupted (Ctrl-C) or cancelled via cooperative cancellation. Typically called at the end of a worker script. If configure_queue() hasn't been called, auto-initializes with the default SQLite store. The initial pool must finish source replay within 10 seconds. A replay failure raises a startup error rather than waiting with no workers.   - "poll_interval": poll interval in milliseconds (default 1000)   - "queues": array of queue names to process (default: all queues)   - "control_socket": Unix endpoint path (env: NTNT_CONTROL_SOCKET)   - "worker_group": stable group name (env: NTNT_WORKER_GROUP; default "default")
+Runs on the current thread until interrupted (Ctrl-C) or cancelled via cooperative cancellation. Typically called at the end of a worker script. If configure_queue() hasn't been called, auto-initializes with the default SQLite store. The initial pool must finish source replay within 10 seconds. A replay failure raises a startup error rather than waiting with no workers.   - "poll_interval": poll interval in milliseconds (default 1000)   - "queues": only claim matching queues; omit for all, [] for none   - "control_socket": Unix endpoint path (env: NTNT_CONTROL_SOCKET)   - "worker_group": stable group name (env: NTNT_WORKER_GROUP; default "default")
 
 **Parameters:**
 

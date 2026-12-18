@@ -147,10 +147,20 @@ fn redis_rejected_publication_leaves_no_reservation() {
         .arg(-1)
         .query::<Vec<String>>(&mut db)
         .unwrap();
-    assert_eq!(ready.len(), 1);
+    // One job, indexed once in each ordering. The queue projection must
+    // point at that exact global entry, not an independently admitted ID.
+    let [scoped, global] = ready.as_slice() else {
+        panic!("expected one ready pair: {ready:?}")
+    };
+    assert!(global.starts_with("jobs:pending:50:"));
+    assert!(scoped.starts_with(&format!(
+        "jobs:dispatch:v1:{}:i:50:",
+        hex::encode("default")
+    )));
+    assert!(scoped.ends_with(&format!(":{global}")));
     assert_eq!(
         redis::cmd("GET")
-            .arg(&ready[0])
+            .arg(global)
             .query::<String>(&mut db)
             .unwrap(),
         id
@@ -183,6 +193,13 @@ unwrap(cancel_job("{id}"))"#
         .arg(key)
         .query::<bool>(&mut db)
         .unwrap());
+    assert_eq!(
+        redis::cmd("ZCARD")
+            .arg("jobs:ready")
+            .query::<usize>(&mut db)
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

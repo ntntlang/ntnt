@@ -43,7 +43,7 @@ pub(crate) fn admit(
             return Err(err(()));
         }
         store.put(&key, next)?;
-        store.put(pending, &store.snapshot(&Value::String(id.into()))?)?;
+        store.put_ready(pending, id, next)?;
         if let Some((name, ttl)) = unique {
             // Write the proof last. Its lifetime is independent of the job history.
             let receipt = store.snapshot(&Value::String(format!("v1:{id}")))?;
