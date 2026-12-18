@@ -401,8 +401,8 @@ pub(crate) fn write(
             tx.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",params![key,next.raw,next.kind,ttl.map(|t|clock.now()+t)]).map_err(error)?;
             for key in remove {
                 tx.execute(
-                    "DELETE FROM _kv WHERE key=? AND value=? AND type='string'",
-                    params![key, owner],
+                    "DELETE FROM _kv WHERE key=?1 AND type='string' AND (value=?2 OR (?3 AND value='v1:' || ?2))",
+                    params![key, owner, key.starts_with("jobs:unique:")],
                 )
                 .map_err(error)?;
             }

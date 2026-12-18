@@ -222,6 +222,50 @@ pub struct JobDefinition {
     pub on_failure: Option<(Vec<Parameter>, Block)>,
 }
 
+impl JobDefinition {
+    fn validate_options(&self) -> Result<()> {
+        // Options are flattened into the durable record. They must never be
+        // able to change the identity, scheduling or ownership of that record.
+        for key in self.options.keys() {
+            if key.starts_with('_')
+                || matches!(
+                    key.as_str(),
+                    "id" | "type"
+                        | "queue"
+                        | "payload"
+                        | "status"
+                        | "attempts"
+                        | "band"
+                        | "batch_id"
+                        | "pending_key"
+                        | "dedup_key"
+                        | "claim_token"
+                        | "worker_id"
+                        | "execution_phase"
+                        | "lease_expires_at_ms"
+                        | "recovery_reason"
+                        | "recovered_at_ms"
+                        | "created_at"
+                        | "scheduled_at"
+                        | "failed_at"
+                        | "completed_at"
+                        | "expired_at"
+                        | "cancelled_at"
+                        | "dead_at"
+                        | "retry_manually"
+                        | "error"
+                )
+            {
+                return Err(IntentError::runtime_error(format!(
+                    "Job '{}': reserved job option '{key}'",
+                    self.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// An enqueued job stored in the test queue (Send + Sync safe).
 #[derive(Debug, Clone)]
 pub struct EnqueuedJob {
@@ -402,6 +446,7 @@ impl JobRuntime {
     /// same name is already registered (first registration wins). This is intentional:
     /// worker threads re-execute the .tnt file and hit job declarations again.
     pub fn register_job(&self, def: JobDefinition) -> Result<()> {
+        def.validate_options()?;
         let mut registry = self.job_registry.write().map_err(|e| {
             IntentError::runtime_error(format!("Job registry lock poisoned: {}", e))
         })?;
@@ -424,6 +469,7 @@ impl JobRuntime {
     /// Note: workers cache their interpreter at startup, so new imports or helper
     /// functions in the updated definition won't be available until workers restart.
     pub fn register_job_overwrite(&self, def: JobDefinition) -> Result<()> {
+        def.validate_options()?;
         let mut registry = self.job_registry.write().map_err(|e| {
             IntentError::runtime_error(format!("Job registry lock poisoned: {}", e))
         })?;
@@ -1608,6 +1654,7 @@ fn enqueue_internal_with_def(
     override_job_id: Option<&str>,
 ) -> Result<EnqueueResult> {
     reject_secret_job_payload(&payload)?;
+    job_def.validate_options()?;
 
     // Resolve numeric priority from job options
     // Named: critical=5, high=25, normal=50 (default), low=85
@@ -1644,8 +1691,7 @@ fn enqueue_internal_with_def(
     // Dedup: if job has `unique` option, compute deterministic hash and check for existing job.
     // Hash determinism: value_to_json_public converts HashMap to serde_json::Map backed by
     // BTreeMap (no `preserve_order` feature), so keys are sorted automatically.
-    // Race condition note: dedup check (kv_get) and write (kv_set) are not atomic.
-    // Best-effort dedup under concurrent enqueues, same as Sidekiq's unique_for.
+    // Preserve the existing hash so pre-upgrade windows are still visible.
     let unique_secs = match job_def.options.get("unique") {
         Some(JobOptionValue::Int(n)) if *n > 0 => Some(*n),
         _ => None,
@@ -1680,19 +1726,16 @@ fn enqueue_internal_with_def(
         .map(|tq| tq.is_some())
         .unwrap_or(false);
 
-    // Generate job_id early so we can use it as the atomic dedup claim value.
+    // Keep one candidate ID across guarded admission attempts.
     // Internal callers (e.g., batch callback firing) may pass a deterministic override
     // to keep callback job IDs stable and dedup-safe across retries.
     let job_id = override_job_id
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // Atomic dedup: use kv_set_nx to claim the dedup key before writing job data.
-    //
-    // Pre-flight stale check: if the dedup key already exists and references a
-    // terminal job (cancelled/dead/expired/failed), delete it so set_nx can succeed.
-    // Then atomically claim the slot — only one concurrent enqueue wins.
-    if let (Some(ref dk), false) = (&dedup_key, in_test_mode) {
+    // Tracked batches still reserve separately: their counter rollback and
+    // dynamic precheck use bare IDs in a batch-specific key space.
+    if let (Some(_), Some(dk), false) = (batch_id, &dedup_key, in_test_mode) {
         let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
 
         // Check for stale dedup key referencing a terminal job.
@@ -1850,15 +1893,16 @@ fn enqueue_internal_with_def(
         Value::String(pending_key.clone()),
     );
 
-    // Write to KV: jobs:data:<id>
-    let data_key = format!("jobs:data:{}", job_id);
+    let data_key = format!("jobs:data:{job_id}");
     let write = history::Prepared::new(&kv_handle, &data_key, None, job_data)?;
-    if !write.apply(&kv_handle)? {
+    if batch_id.is_none() && override_job_id.is_none() {
+        let unique = dedup_key.as_deref().zip(unique_secs);
+        if let Some(existing) = write.admit(&kv_handle, &job_id, unique)? {
+            return Ok(EnqueueResult::Deduplicated(existing));
+        }
+    } else if !write.apply(&kv_handle)? {
         return Err(IntentError::runtime_error("job already exists"));
     }
-
-    // Note: dedup key was already written atomically via kv_set_nx above (before job_data).
-    // No second write needed here.
 
     emit_job_event(
         "job.enqueued",
@@ -4470,8 +4514,11 @@ pub fn init() -> HashMap<String, Value> {
     // @signature enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
     // Enqueue a background job for processing, or buffer a job into an open batch.
     //
-    // Two-arg form: enqueue(job_name, args) — writes job to KV immediately and returns
-    // the job ID string. Three-arg form: enqueue(batch_handle, job_name, args) — buffers
+    // Two-arg form: enqueue(job_name, args) — commits the job, ready entry and
+    // optional uniqueness reservation together. A duplicate returns the original
+    // ID without extending its window, even after completed history expires.
+    // On unconfirmed admission inspect the reported ID before retrying.
+    // Three-arg form: enqueue(batch_handle, job_name, args) — buffers
     // the job in memory until seal() is called. Does not write to KV; returns Ok(Unit)
     // instead of a job ID (the job has no KV identity until sealed).
     // @param job_name The registered job name (e.g., "SendEmail") — 2-arg form
@@ -5764,8 +5811,8 @@ pub fn init() -> HashMap<String, Value> {
     // @param name Human-readable name for the batch (for observability)
     // @param opts Optional map with "on_success", "on_complete", "on_death" callback functions
     // @returns Batch handle map with _batch_id field
-    // @gotcha Callbacks (on_success, on_complete, on_death) are accepted for API forward-compatibility but are not executed until Phase 2. Providing them now is safe and encouraged for future-proofing.
-    // @example batch("csv-import", map { "on_success": fn(s) { print("done") } }) ~ "Create batch with callback"
+    // @gotcha Callback options are accepted but do not invoke application code. Internal callback records are not proof that an application handler ran.
+    // @example batch("csv-import") ~ "Buffer an import"
     // @example batch("daily-report") ~ "Create batch without callbacks"
     // @see_also seal, batch_status, enqueue
     module.insert(
@@ -5858,9 +5905,9 @@ pub fn init() -> HashMap<String, Value> {
     // On failure, already-flushed jobs are tracked and skipped on retry.
     // @param batch_handle The batch handle returned by batch()
     // @returns Result<Unit, String>
-    // @gotcha Callbacks (on_success, on_complete, on_death) registered via batch() are accepted for API forward-compatibility but are not executed until Phase 2.
+    // @gotcha The callback options on batch() do not invoke application code.
     // @gotcha Idempotency is sequential only. Calling seal() after a batch is already sealed returns Ok (no-op). However, concurrent seal() calls while the first seal is still in progress return an error. Do not call seal() from multiple threads simultaneously.
-    // @gotcha If enqueue_internal fails mid-write for a single job (e.g., data key written but pending key not), that job's flushed flag stays false and retry will re-enqueue with a new ID, potentially creating a duplicate. This is a known limitation of the non-transactional KV backend.
+    // @gotcha Sealing is not atomic. Inspect the stored members before retrying after a lost reply; an unconfirmed member may already be queued.
     // @example seal(b) ~ "Seal a batch after buffering all jobs"
     // @see_also batch, batch_status
     module.insert(
@@ -6247,8 +6294,8 @@ pub fn init() -> HashMap<String, Value> {
     // @signature enqueue_into(batch_id_or_handle: String | Map, job_type: String, args: Map) -> Result<String, String>
     // Dynamically add a job to a sealed batch.
     //
-    // Writes the job directly to KV and atomically increments the batch's
-    // pending and total counters. Use this from within a batch job's perform
+    // Updates the pending and total counters separately from publishing the
+    // job. Use this from within a batch job's perform
     // block to add more work to the same batch.
     // @param batch_id_or_handle Batch ID string or batch handle map (from batch_id() or batch())
     // @param job_type The registered job type name
@@ -8187,10 +8234,8 @@ pub(crate) mod tests {
         });
     }
 
-    /// If the existing job under a dedup key is in a terminal state (e.g., from
-    /// a previous run with a stale key), re-enqueue should succeed with a new ID.
     #[test]
-    fn test_dedup_stale_terminal_job() {
+    fn death_releases_its_unique_reservation_at_commit() {
         with_clean_runtime(|| {
             JOB_RUNTIME
                 .register_job(test_job_def_with_unique(
@@ -8208,20 +8253,23 @@ pub(crate) mod tests {
             // Enqueue first
             let id1 = enqueue_job(&module, "DedupTerminalJob", payload.clone());
 
-            // Manually set the job to "dead" status to simulate a terminal job
             let kv_handle = JOB_RUNTIME.get_or_init_kv().unwrap();
-            let data_key = format!("jobs:data:{}", id1);
-            if let Ok(Value::Map(mut data)) = kv::kv_get(&kv_handle, &data_key) {
-                data.insert("status".to_string(), Value::String("dead".to_string()));
-                kv::kv_set(&kv_handle, &data_key, &Value::Map(data), None).unwrap();
-            }
-
-            // Re-enqueue — the dedup check should see the terminal status and allow a new job
-            let id2 = enqueue_job(&module, "DedupTerminalJob", payload.clone());
-            assert_ne!(
-                id1, id2,
-                "Dedup should allow new job when existing job is in terminal state"
-            );
+            let data_key = format!("jobs:data:{id1}");
+            let current = kv::conditional::read(&kv_handle, &data_key)
+                .unwrap()
+                .unwrap();
+            let Value::Map(mut data) = current.value() else {
+                panic!()
+            };
+            let Value::String(key) = data["dedup_key"].clone() else {
+                panic!()
+            };
+            data.insert("status".into(), Value::String("dead".into()));
+            let death = history::Prepared::new(&kv_handle, &data_key, Some(current), data).unwrap();
+            assert!(death.apply(&kv_handle).unwrap());
+            assert!(matches!(kv::kv_get(&kv_handle, &key).unwrap(), Value::Unit));
+            let id2 = enqueue_job(&module, "DedupTerminalJob", payload);
+            assert_ne!(id1, id2);
         });
     }
 
@@ -9009,25 +9057,6 @@ pub(crate) mod tests {
                 Value::String(s) => assert_eq!(s, "v1", "Value should still be v1"),
                 _ => panic!("Expected String"),
             }
-        });
-    }
-
-    /// Atomic dedup: two enqueues with the same payload return the same job_id.
-    #[test]
-    fn test_atomic_dedup_concurrent_enqueue() {
-        with_clean_runtime(|| {
-            JOB_RUNTIME
-                .register_job(test_job_def_with_unique("ConcurDedupJob", "default", 3600))
-                .unwrap();
-            let module = init();
-            configure_in_memory(&module);
-
-            let mut payload = HashMap::new();
-            payload.insert("user".to_string(), Value::String("alice".to_string()));
-
-            let id1 = enqueue_job(&module, "ConcurDedupJob", payload.clone());
-            let id2 = enqueue_job(&module, "ConcurDedupJob", payload.clone());
-            assert_eq!(id1, id2, "Duplicate enqueues should return the same job_id");
         });
     }
 

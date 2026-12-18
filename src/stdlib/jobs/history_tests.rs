@@ -296,6 +296,47 @@ fn history_configuration_is_validated_and_reuses_store() {
 }
 
 #[test]
+fn unique_expiry_does_not_let_an_old_owner_release_its_successor() {
+    with_store("sqlite::memory:", |handle| {
+        let submit = || {
+            enqueue_internal(
+                "Expiring",
+                Value::Map(HashMap::new()),
+                &timestamp_key(),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        JOB_RUNTIME
+            .register_job(JobDefinition {
+                name: "Expiring".into(),
+                queue: "default".into(),
+                options: HashMap::from([("unique".into(), JobOptionValue::Int(10))]),
+                perform_params: vec![],
+                perform_contract: None,
+                perform_body: Block { statements: vec![] },
+                on_failure: None,
+            })
+            .unwrap();
+        kv::set_sqlite_test_time(handle, 100);
+        let EnqueueResult::Created(old) = submit() else {
+            panic!()
+        };
+        kv::set_sqlite_test_time(handle, 109);
+        assert!(matches!(submit(),EnqueueResult::Deduplicated(id) if id==old));
+        kv::set_sqlite_test_time(handle, 110);
+        let EnqueueResult::Created(new) = submit() else {
+            panic!("duplicate refreshed expiry")
+        };
+        assert_ne!(new, old);
+        cancel_job_by_id(&old, false).unwrap();
+        assert!(matches!(submit(),EnqueueResult::Deduplicated(id) if id==new));
+    });
+}
+
+#[test]
 fn history_expiry_keeps_existing_dedup_and_callback_guards() {
     with_store("sqlite::memory:", |handle| {
         let def = JobDefinition {

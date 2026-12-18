@@ -3344,6 +3344,24 @@ enqueue_in("SendEmail", 3600, map { "to": "bob@example.com", "subject": "Reminde
 enqueue_at("SendEmail", future_nanos, map { "to": "eve@example.com", "subject": "Scheduled" })
 ```
 
+For a persistent queue, `enqueue`, `enqueue_in` and `enqueue_at` commit the
+job, its ready entry and any `unique` reservation together. A duplicate returns
+the original ID without resetting the window or rescheduling the job. That ID
+can outlive the job's completed history. A new ID is not proof of execution.
+
+If the store loses the acknowledgement, NTNT checks the original job or receipt
+without submitting it again. On `admission unconfirmed`, inspect the candidate
+and downstream effects before deciding whether to retry. A failed parent job
+can itself be retried. Use a stable application key for non-repeatable effects.
+
+Upgrade all queue writers together. New `unique` values in the store carry a
+`v1:` prefix, not part of the public job ID. Old reservations without a matching
+ready or leased job are ambiguous; NTNT leaves the window intact and reports
+uncertainty. Before downgrading, stop writers and wait for tagged reservations
+to expire, even if job history is already gone. Do not strip or delete them.
+Job options cannot shadow queue fields such as `id`, `status`, `payload`,
+`pending_key`, `batch_id`, or internal names beginning with `_`.
+
 ### Running Workers
 
 Unix workers use an owner-locked control socket outside the source tree. Use
@@ -3583,7 +3601,7 @@ ntnt workers scale low 1
 ```ntnt
 import { enqueue_batch } from "std/jobs"
 
-// Enqueue multiple jobs atomically (up to 10,000)
+// Enqueue up to 10,000 jobs, one commit per item
 let ids = unwrap(enqueue_batch("SendEmail", [
     map { "to": "alice@example.com" },
     map { "to": "bob@example.com" },
@@ -3591,21 +3609,20 @@ let ids = unwrap(enqueue_batch("SendEmail", [
 ]))
 ```
 
-All-or-nothing validation: if any argument map is invalid, none are enqueued.
+The job type and item shapes are checked first. If a later item fails, earlier
+items remain committed. Inspect the failing item index before resubmitting.
 
 ### Job Batches
 
-Batches group jobs and fire callbacks when all jobs complete:
+Tracked batches buffer jobs in memory until `seal`. Their counters and member
+publication are separate operations. The `on_complete`, `on_success` and
+`on_death` options do **not** invoke application code, even when internal
+callback jobs appear as completed.
 
 ```ntnt
 import { batch, enqueue, seal, batch_status, batch_id, enqueue_into } from "std/jobs"
 
-// Create a batch with callbacks
-let b = batch("import-users", map {
-    "on_complete": "NotifyAdmin",
-    "on_success": "SendReport",
-    "on_death": "AlertOps"
-})
+let b = batch("import-users")
 
 // Buffer jobs (not written to KV yet)
 enqueue(b, "ImportUser", map { "id": 1 })
@@ -3629,7 +3646,7 @@ job ImportUser on imports {
 }
 ```
 
-`enqueue_into()` atomically increments the batch's pending and total counters. Callbacks only fire after all jobs (including dynamically added ones) reach terminal state.
+`enqueue_into()` is not an atomic commit of the member and batch counters. Inspect both if an add fails.
 
 **Batch status:**
 

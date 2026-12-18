@@ -345,7 +345,7 @@ Batch DailyReport {
 - **Worker bands** — Independent thread pools per priority range
 - **KV-backed** — Jobs stored in `std/kv` (SQLite or Redis)
 - **Atomic dedup** — Content-hash deduplication with configurable TTL
-- **Batch system** — Dynamic adds, `batch_id()` context, TTL expiry, completion callbacks
+- **Batch system** — Dynamic adds, `batch_id()` context and TTL expiry. Internal callback records do not execute application callbacks.
 - **Control socket** — Owner-locked Unix endpoint in private runtime storage; stable project/group identity ([details](docs/worker-control.md))
 
 ### CLI

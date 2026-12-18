@@ -5,6 +5,9 @@ use conditional::{wait, wait_now, Snapshot};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+mod admission;
+pub(crate) use admission::admit;
+
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
 
@@ -681,17 +684,35 @@ impl<'a> Store<'a> {
         }))
     }
     fn put(&mut self, key: &str, snapshot: &Snapshot) -> R<()> {
+        self.put_with_ttl(key, snapshot, None)
+    }
+    fn put_with_ttl(&mut self, key: &str, snapshot: &Snapshot, ttl: Option<i64>) -> R<()> {
         if let Some(conn) = self.sql {
-            conn.execute("INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=NULL", params![key, snapshot.raw, snapshot.kind]).map_err(err)?;
+            let expires = ttl
+                .map(|t| {
+                    self.expiry_clock
+                        .now()
+                        .checked_add(t)
+                        .ok_or_else(|| err(()))
+                })
+                .transpose()?;
+            let rows = conn.execute(
+                "INSERT INTO _kv(key,value,type,expires_at) VALUES(?,?,?,?)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value,type=excluded.type,expires_at=excluded.expires_at",
+                params![key, snapshot.raw, snapshot.kind, expires],
+            ).map_err(err)?;
+            if rows != 1 {
+                return Err(err(()));
+            }
         } else {
             if is_pending_key(key) {
                 self.ready_index()?;
             }
-            self.writes
-                .set(key, &snapshot.raw)
-                .ignore()
-                .del(format!("{key}:__type"))
-                .ignore();
+            self.writes.cmd("SET").arg(key).arg(&snapshot.raw);
+            if let Some(seconds) = ttl {
+                self.writes.arg("EX").arg(seconds);
+            }
+            self.writes.ignore().del(format!("{key}:__type")).ignore();
             add_ready(&mut self.writes, key);
         }
         Ok(())
@@ -1338,7 +1359,11 @@ pub(super) fn redis_write(
     }
     store.writes.del(format!("{key}:__type"));
     for key in remove {
-        if store.raw(key)?.as_deref() == Some(owner) {
+        let value = store.raw(key)?;
+        if value.as_deref() == Some(owner)
+            || (key.starts_with("jobs:unique:")
+                && value.as_deref().and_then(|v| v.strip_prefix("v1:")) == Some(owner))
+        {
             store
                 .writes
                 .cmd("DEL")
@@ -3163,6 +3188,55 @@ mod tests {
             kv_del(&handle, &get_pending(&handle, &claim.id)).unwrap();
         }
     }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_admission_lost_ack_checks_only_the_original_candidate() {
+        let (url, handle) = redis_fixture();
+        let key = "jobs:unique:receipt";
+        let id = uuid::Uuid::new_v4().to_string();
+        let ready = format!("jobs:pending:05:00000000000000000000:{id}");
+        let next = Snapshot::prepare(
+            &handle,
+            &Value::Map(HashMap::from([
+                ("id".into(), Value::String(id.clone())),
+                ("status".into(), Value::String("pending".into())),
+                ("pending_key".into(), Value::String(ready.clone())),
+            ])),
+        )
+        .unwrap();
+        let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
+        let result = gated_io(|| admit(&proxy, &id, &ready, &next, Some((key, 315360000))));
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        // Reconnect may or may not have finished before the one read-back.
+        match result {
+            Ok(None) => {}
+            Err(e) => assert!(
+                e.to_string().contains(&format!("unconfirmed for {id}")),
+                "{e}"
+            ),
+            other => panic!("unexpected result: {other:?}"),
+        }
+        conditional::wait_for_reconnect(&proxy);
+        let confirm = || admission::confirm(&proxy, &id, Some(key));
+        assert_eq!(confirm().unwrap(), None);
+        assert_eq!(take(&handle).id, id);
+        assert_eq!(admission::confirm(&proxy, &id, None).unwrap(), None);
+        assert!(matches!(kv_get(&handle, &ready).unwrap(), Value::Unit));
+        kv_del(&handle, &data_key(&id)).unwrap();
+        assert_eq!(confirm().unwrap(), None);
+        kv_del(&handle, key).unwrap();
+        assert!(confirm().unwrap_err().to_string().contains(&id));
+        let successor = format!("v1:{}", uuid::Uuid::new_v4());
+        kv_set(&handle, key, &Value::String(successor.clone()), None).unwrap();
+        assert!(confirm().unwrap_err().to_string().contains(&id));
+        assert!(matches!(kv_get(&handle,key).unwrap(),Value::String(s) if s==successor));
+        assert!(matches!(
+            kv_get(&handle, &data_key(&id)).unwrap(),
+            Value::Unit
+        ));
+        assert!(matches!(kv_get(&handle, &ready).unwrap(), Value::Unit));
+    }
+
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_terminal_ready_lost_ack_receipts() {

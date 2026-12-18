@@ -170,6 +170,24 @@ impl Prepared {
             pending,
         })
     }
+    pub fn admit(
+        &self,
+        handle: &Value,
+        id: &str,
+        unique: Option<(&str, i64)>,
+    ) -> Result<Option<String>> {
+        let pending = self
+            .pending
+            .as_deref()
+            .filter(|_| {
+                self.owner == id && self.key == format!("jobs:data:{id}") && self.expected.is_none()
+            })
+            .ok_or_else(|| {
+                IntentError::runtime_error("inconsistent job identity or missing ready key")
+            })?;
+        kv::job_leases::admit(handle, id, pending, &self.next, unique)
+    }
+
     pub fn apply(&self, handle: &Value) -> Result<bool> {
         kv::conditional::write(
             handle,

@@ -253,6 +253,7 @@ jobs:
           cargo test --locked --lib stdlib::jobs::history_tests::history_ttl_redis_contract -- --ignored --exact --nocapture
           cargo test --locked --lib stdlib::kv::job_leases:: -- --include-ignored --test-threads=1 --nocapture
           cargo test --locked --test job_claim_recovery_cli -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --test job_admission -- --ignored --test-threads=1 --nocapture
           cargo test --locked --test postgres_pool_lifecycle_tests -- --ignored --test-threads=1 --nocapture
           cargo test --locked --lib test_auth_storage_contract_postgres_round_trip_all_record_types -- --test-threads=1 --nocapture
           cargo test --locked --lib test_auth_storage_contract_redis_round_trip_all_record_types -- --test-threads=1 --nocapture
@@ -275,6 +276,7 @@ jobs:
           NTNT_AUTH_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           NTNT_RETENTION_TEST_REDIS: redis://127.0.0.1:6379/15
           NTNT_CLAIMS_TEST_REDIS: redis://127.0.0.1:6379/14
+          NTNT_ADMISSION_REDIS: redis://127.0.0.1:6379/13
 
   # Deliberately separate from auth-backends: a fixture-only control database
   # creates fresh target/scratch databases and distinct unprivileged roles per
