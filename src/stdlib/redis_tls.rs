@@ -5,8 +5,8 @@
 //! (the trust NTNT's other TLS clients use, including `SSL_CERT_FILE` and
 //! `SSL_CERT_DIR`) and the certificate must be valid for the URL's host name.
 //! There is no unverified mode, and a TLS URL never falls back to plaintext.
-//! Every connection has a deadline covering TCP, TLS and the setup commands
-//! (see [`connection`]). Errors never echo the URL, which may hold a password.
+//! The synchronous path bounds individual waits (see [`connection`]). Auth
+//! startup uses `redis_setup` to bound whole attempts and command exchanges.
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
@@ -61,17 +61,25 @@ pub(crate) fn client(url: &str) -> Result<redis::Client, String> {
     Ok(client)
 }
 
+/// Shared URL policy for synchronous clients and bounded startup sessions.
+pub(crate) fn connection_info(url: &str) -> Result<redis::ConnectionInfo, String> {
+    let info = redis::IntoConnectionInfo::into_connection_info(normalize(url).as_str())
+        .map_err(|_| "Invalid Redis URL".to_string())?;
+    match &info.addr {
+        redis::ConnectionAddr::TcpTls { insecure: true, .. } => Err(
+            "TLS certificate verification cannot be disabled: remove #insecure from the rediss:// or valkeys:// URL, or use redis:// for plaintext.".to_string(),
+        ),
+        _ => Ok(info),
+    }
+}
+
 /// [`client`] with the PEM trust anchors for TLS URLs supplied by `roots`.
 fn client_with_roots(
     url: &str,
     roots: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<redis::Client, String> {
-    let info = redis::IntoConnectionInfo::into_connection_info(normalize(url).as_str())
-        .map_err(|error| format!("Invalid Redis URL: {error}"))?;
+    let info = connection_info(url)?;
     match &info.addr {
-        redis::ConnectionAddr::TcpTls { insecure: true, .. } => Err(
-            "TLS certificate verification cannot be disabled: remove #insecure from the rediss:// or valkeys:// URL, or use redis:// for plaintext.".to_string(),
-        ),
         // Supplied roots replace redis's default store, so verification uses
         // exactly the host CA store. The webpki-roots feature only keeps redis
         // from loading the OS store again on every connect (see Cargo.toml).
@@ -230,7 +238,7 @@ fn connect_each_with<C>(
 }
 
 /// The connect deadline (see [`connection`]) for callers that set none of
-/// their own: `std/kv` `open`, the job store and the auth session store. Each
+/// their own: `std/kv` `open`, the job store and ordinary auth operations. Each
 /// step of a connection waits one round trip: a few milliseconds inside a
 /// region, a few hundred milliseconds across continents. So 10 seconds fails
 /// only a server that has stopped answering, while bounding how long a request

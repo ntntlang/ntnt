@@ -10,6 +10,45 @@ use std::time::Duration;
 /// Only a hang reaches this; every exchange with the stand-in takes milliseconds.
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(60);
 
+// Prevent a paused Tokio clock from auto-advancing during real socket I/O.
+pub(crate) async fn controlled(test: impl std::future::Future<Output = ()>) {
+    let (_done, wait) = mpsc::channel::<()>();
+    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(HANG_GUARD));
+    tokio::select! {
+        _ = guard => panic!("Redis fixture stalled"),
+        _ = test => (),
+    }
+}
+
+pub(crate) async fn commands(peer: &mut (impl tokio::io::AsyncRead + Unpin), expected: &[&str]) {
+    let mut decoder = Default::default();
+    for name in expected {
+        let frame = redis::parse_redis_value_async(&mut decoder, peer)
+            .await
+            .unwrap();
+        let args: Vec<String> = redis::from_redis_value(&frame).unwrap();
+        assert_eq!(args[0], *name);
+    }
+}
+
+// Dropping a stream with unread reply bytes can reset TCP. Rustls also
+// reports an unannounced close as UnexpectedEof rather than Ok(0).
+pub(crate) async fn closed(peer: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    use std::io::ErrorKind;
+    use tokio::io::AsyncReadExt;
+    match peer.read(&mut [0]).await {
+        Ok(0) => (),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+            ) => {}
+        result => panic!("expected close without another command, got {result:?}"),
+    }
+}
+
 /// What the stand-in does with one connection.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Plan {
@@ -90,7 +129,7 @@ pub(crate) fn start(plans: Vec<Plan>, tls: Option<Arc<rustls::ServerConfig>>) ->
     StandIn { port, events }
 }
 
-/// A server certificate for `127.0.0.1` from a throwaway CA: the server
+/// A server certificate for `127.0.0.1` and `redis.test` from a throwaway CA: the server
 /// configuration and the CA certificate a client must trust.
 pub(crate) fn tls_identity() -> (
     Arc<rustls::ServerConfig>,
@@ -102,7 +141,7 @@ pub(crate) fn tls_identity() -> (
     let ca_key = KeyPair::generate().unwrap();
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let leaf_key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["127.0.0.1".to_string()])
+    let leaf = CertificateParams::new(vec!["127.0.0.1".to_string(), "redis.test".to_string()])
         .unwrap()
         .signed_by(&leaf_key, &ca, &ca_key)
         .unwrap();

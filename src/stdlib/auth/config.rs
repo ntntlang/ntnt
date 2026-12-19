@@ -6,7 +6,10 @@ pub(super) fn initialize_session_store(config: &AuthConfig) -> std::result::Resu
     match &config.session_store {
         SessionStore::Sqlite(path) => init_sqlite_sessions(path),
         SessionStore::Postgres(url) => init_postgres_sessions(url, config.return_to_requested_url),
-        SessionStore::Redis(url) => init_redis_sessions(url),
+        SessionStore::Redis(url) => crate::stdlib::redis_setup::run(init_redis_sessions(
+            url,
+            crate::stdlib::redis_tls::default_connect_timeout(),
+        )),
         SessionStore::Memory => Ok(()),
     }
 }
@@ -811,57 +814,49 @@ fn init_postgres_sessions(url: &str, oauth_return_to: bool) -> std::result::Resu
     Ok(())
 }
 
-fn purge_legacy_redis_password_reset_keys(
-    conn: &mut redis::Connection,
+pub(super) async fn init_redis_sessions(
+    url: &str,
+    limit: std::time::Duration,
 ) -> std::result::Result<(), String> {
+    let mut conn = crate::stdlib::redis_setup::Session::connect(url, limit)
+        .await
+        .map_err(|e| format!("Failed to connect to Redis: {e}"))?;
+    let _: String = conn
+        .query(&redis::cmd("PING"))
+        .await
+        .map_err(|e| format!("Redis PING failed: {e}"))?;
     for pattern in [
         "ntnt:local_password_reset:*",
         "ntnt:local_password_resets_for_user:*",
     ] {
         let mut cursor = 0_u64;
         loop {
-            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(pattern)
-                .arg("COUNT")
-                .arg(256)
-                .query(conn)
-                .map_err(|e| format!("Failed to scan legacy Redis password reset keys: {}", e))?;
+            let (next_cursor, keys): (u64, Vec<String>) = conn
+                .query(
+                    redis::cmd("SCAN")
+                        .arg(cursor)
+                        .arg("MATCH")
+                        .arg(pattern)
+                        .arg("COUNT")
+                        .arg(256),
+                )
+                .await
+                .map_err(|e| format!("Failed to scan legacy Redis password reset keys: {e}"))?;
             if !keys.is_empty() {
-                redis::cmd("DEL")
-                    .arg(keys)
-                    .query::<usize>(conn)
+                conn.query::<usize>(redis::cmd("DEL").arg(keys))
+                    .await
                     .map_err(|e| {
-                        format!("Failed to purge legacy Redis password reset keys: {}", e)
+                        format!("Failed to purge legacy Redis password reset keys: {e}")
                     })?;
             }
-            cursor = next_cursor;
-            if cursor == 0 {
+            if next_cursor == 0 {
                 break;
             }
+            cursor = next_cursor;
         }
     }
-    Ok(())
-}
-
-/// Initialize Redis session storage
-fn init_redis_sessions(url: &str) -> std::result::Result<(), String> {
-    // valkey:// and valkeys:// become the redis crate's redis:// and rediss://.
-    let redis_url = crate::stdlib::redis_tls::normalize(url);
-
-    // Test connection (TLS for rediss://, verified against the host CA store)
-    let mut conn = auth_redis_connection(&redis_url)
-        .map_err(|e| format!("Failed to connect to Redis: {}", e))?;
-
-    // Test with a PING
-    let _: String = redis::cmd("PING")
-        .query(&mut conn)
-        .map_err(|e| format!("Redis PING failed: {}", e))?;
-    purge_legacy_redis_password_reset_keys(&mut conn)?;
-
-    // Store URL for later connections
-    let mut redis_url_store = REDIS_URL.lock().unwrap();
-    *redis_url_store = Some(redis_url);
+    // Never publish a partially initialized store or retry an unacknowledged
+    // deletion. A later explicit startup will scan the remaining legacy keys.
+    *REDIS_URL.lock().unwrap() = Some(crate::stdlib::redis_tls::normalize(url));
     Ok(())
 }
