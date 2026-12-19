@@ -91,19 +91,10 @@ async fn check(exchange: Exchange) {
         }
     };
     peer.write_all(partial).await.unwrap();
-    advance(if matches!(exchange, Exchange::Transaction) {
-        LIMIT / 2
-    } else {
-        LIMIT
-    })
-    .await;
-    // Withhold the final byte entirely on one path. On the others it may
-    // race the timeout, but a reply at the deadline is never timely.
-    if !matches!(exchange, Exchange::Write) {
-        let _ = peer.write_all(b"\n").await;
-    }
+    // A transport failure, not elapsed time, makes this reply incomplete.
+    // The client must retire this socket before the next operation.
+    peer.shutdown().await.unwrap();
     let error = result.await.unwrap().unwrap_err();
-    assert!(error.contains("timed out"), "{exchange:?}: {error}");
     if matches!(
         exchange,
         Exchange::Hint | Exchange::Cleanup | Exchange::SetCleanup
@@ -118,19 +109,20 @@ async fn check(exchange: Exchange) {
     closed(&mut peer).await;
     resume.send(()).unwrap();
     let mut next = accept(&listener).await;
-    let timely = LIMIT - Duration::from_secs(1);
+    // Reopening must not turn the setup budget into a command cutoff.
+    let beyond_setup = LIMIT * 2;
     if matches!(exchange, Exchange::Transaction) {
         commands(&mut next, &["TYPE"]).await;
-        advance(timely).await;
+        advance(beyond_setup).await;
         next.write_all(b"+zset\r\n").await.unwrap();
         commands(&mut next, &["MULTI", "DEL", "DEL", "ZREM", "EXEC"]).await;
-        advance(timely).await;
+        advance(beyond_setup).await;
         next.write_all(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n:1\r\n:0\r\n:1\r\n")
             .await
             .unwrap();
     } else {
         commands(&mut next, &["GET"]).await;
-        advance(timely).await;
+        advance(beyond_setup).await;
         next.write_all(b"$-1\r\n").await.unwrap();
     }
     client.await.unwrap();
@@ -138,33 +130,61 @@ async fn check(exchange: Exchange) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_read_is_not_a_miss() {
+async fn interrupted_read_is_not_a_miss() {
     controlled(check(Exchange::Read)).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_write_is_not_replayed() {
+async fn interrupted_write_is_not_replayed() {
     controlled(check(Exchange::Write)).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn transaction_shares_one_deadline_through_exec() {
+async fn interrupted_exec_is_not_replayed_and_a_later_slow_pipeline_succeeds() {
     controlled(check(Exchange::Transaction)).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_legacy_hint_is_not_a_string() {
+async fn interrupted_legacy_hint_is_not_a_string() {
     controlled(check(Exchange::Hint)).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_cleanup_preserves_the_confirmed_delete() {
+async fn interrupted_cleanup_preserves_the_confirmed_delete() {
     controlled(check(Exchange::Cleanup)).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_cleanup_preserves_the_confirmed_set() {
+async fn interrupted_cleanup_preserves_the_confirmed_set() {
     controlled(check(Exchange::SetCleanup)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_script_and_follow_up_read_do_not_inherit_the_setup_deadline() {
+    controlled(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}/0", listener.local_addr().unwrap());
+        let client = tokio::task::spawn_blocking(move || {
+            TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+            let mut kv = RedisKV::new(&url).unwrap();
+            assert_eq!(kv.incr("effect", 1).unwrap(), 1);
+            assert!(kv.get("check").unwrap().is_none());
+            TEST_RUNTIME.take();
+        });
+        let mut peer = accept(&listener).await;
+        commands(&mut peer, &["EVALSHA"]).await;
+        // Once sent, a delayed acknowledgement must finish the same request.
+        advance(LIMIT * 2).await;
+        peer.write_all(b":1\r\n").await.unwrap();
+        commands(&mut peer, &["GET"]).await;
+        for byte in b"$-1\r\n" {
+            advance(LIMIT / 2).await;
+            peer.write_all(&[*byte]).await.unwrap();
+        }
+        client.await.unwrap();
+        closed(&mut peer).await;
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

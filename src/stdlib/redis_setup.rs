@@ -1,4 +1,4 @@
-//! Bounded, single-owner Redis/Valkey sessions. Only the connection
+//! Single-owner Redis/Valkey sessions with bounded setup. Only the connection
 //! handshake may fail over. After setup, a missing reply can mean a committed
 //! write, so discard the stream and let the caller decide what to do next.
 mod blocking;
@@ -214,7 +214,7 @@ async fn finish_connection(
 
 pub(crate) struct Session {
     socket: Option<Socket>,
-    limit: Duration,
+    command_timeout: Option<Duration>,
 }
 
 impl Session {
@@ -285,8 +285,14 @@ impl Session {
                 Ok(socket) => {
                     return Ok(Self {
                         socket: Some(socket),
-                        limit,
-                    })
+                        // Setup is bounded for both callers. A public KV command
+                        // does not inherit that limit: a slow reply can otherwise
+                        // turn a committed write into a retry of the entire job.
+                        command_timeout: match purpose {
+                            Purpose::Auth => Some(limit),
+                            Purpose::PublicKv => None,
+                        },
+                    });
                 }
                 Err(Failure::Stop(reason)) => return Err(format!("{reason} at {addr}")),
                 Err(Failure::Transport(reason)) => last = format!("{reason} at {addr}"),
@@ -307,13 +313,11 @@ impl Session {
             .and_then(redis::from_owned_redis_value);
         result.map_err(|error| {
             self.socket = None;
-            if error.is_timeout() {
-                format!(
-                    "Redis command timed out after {:?}; outcome unconfirmed",
-                    self.limit
-                )
-            } else {
-                format!("Redis command failed ({:?})", error.kind())
+            match self.command_timeout {
+                Some(limit) if error.is_timeout() => {
+                    format!("Redis command timed out after {limit:?}; outcome unconfirmed")
+                }
+                _ => format!("Redis command failed ({:?})", error.kind()),
             }
         })
     }
@@ -336,7 +340,7 @@ impl Session {
         let mut socket = self.socket.take().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "Redis connection closed")
         })?;
-        let (reply, closed) = until(Instant::now() + self.limit, async {
+        let exchange = async {
             let query = send(&mut socket.client);
             tokio::pin!(query);
             tokio::select! {
@@ -345,14 +349,18 @@ impl Session {
                 // Finish the same request, never send another on this stream.
                 () = &mut socket.driver => (query.await, true),
             }
-        })
-        .await
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Redis command timed out; outcome unconfirmed",
-            )
-        })?;
+        };
+        let (reply, closed) = match self.command_timeout {
+            None => exchange.await,
+            Some(limit) => until(Instant::now() + limit, exchange)
+                .await
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Redis command timed out; outcome unconfirmed",
+                    )
+                })?,
+        };
         let reply = reply?;
         if !closed {
             self.socket = Some(socket);

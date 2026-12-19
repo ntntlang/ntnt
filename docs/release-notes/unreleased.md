@@ -2,11 +2,11 @@
 
 ## Redis and Valkey KV deadlines
 
-For `std/kv` stores opened with `open()` or `with_store()`, the 10-second connection budget now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. Each command or pipeline gets a separate 10 seconds through the final reply, even when bytes keep arriving.
+For `std/kv` stores opened with `open()` or `with_store()`, the 10-second connection budget now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. This is a setup limit, not a command limit. As in 0.6.10, an established public KV command or pipeline can wait indefinitely, including after reconnect.
 
 For multi-address plaintext hosts, check each endpoint before upgrading. A partial reply during setup that includes login, protocol negotiation or database selection now stops the attempt rather than risk hiding a refusal. A partial reply to metadata-only setup (RESP2 without a password on database 0) still permits failover on transport loss or timeout.
 
-Check backend latency before upgrading. A command timeout raises a runtime error and closes the socket. The next call can reconnect; NTNT never resends the timed-out command. A write may already have committed. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
+Test connection setup before upgrading: separate waits that each fit in 10 seconds may now exceed the combined budget. On connection loss, the client discards the socket without resending a command. A later call can reconnect. A write may already have committed; an unhandled error can still trigger a retry of the entire job. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
 
 ## Redis and Valkey auth storage
 

@@ -370,7 +370,7 @@ async fn preserve_a_complete_final_reply_when_the_driver_also_observes_eof() {
             .unwrap();
             let mut session = Session {
                 socket: Some(socket),
-                limit: LIMIT,
+                command_timeout: Some(LIMIT),
             };
             let result = session.query::<usize>(redis::cmd("DEL").arg("old")).await;
             assert!(session.query::<String>(&redis::cmd("PING")).await.is_err());
@@ -411,7 +411,7 @@ async fn trickled_reply_and_blocked_write_retire_the_driver_at_the_original_dead
                 .unwrap();
                 let mut session = Session {
                     socket: Some(socket),
-                    limit: LIMIT,
+                    command_timeout: Some(LIMIT),
                 };
                 let mut cmd = redis::cmd("PING");
                 if blocked_write {
