@@ -1,5 +1,11 @@
 # Unreleased
 
+## Redis and Valkey auth startup
+
+`enable_auth()` now counts host trust, DNS, TCP, TLS and login against a 10-second connection budget. TLS shares that budget across addresses and uses the first TCP peer, matching live auth. Ordinary plaintext connections get a fresh budget for each additional address. Each `PING`, `SCAN` page and legacy cleanup `DEL` gets a separate 10 seconds, even if the server sends its reply a byte at a time.
+
+If initialization times out, fix the connection before starting again. NTNT does not retry a command or switch to in-memory storage. A deletion may already have taken effect; a new startup scans for remaining legacy keys. This change does not set command deadlines for live sessions, KV operations or job workers.
+
 ## Shared queue status
 
 `ntnt jobs status queue.tnt --json` and `jobs_status()` in `std/jobs` report shared queue state, not per-process worker counters. [Check each metric’s quality](../AI_AGENT_GUIDE.md#shared-queue-status) before using its value. A missing SQLite queue is an error, not a newly created empty queue. Use a trusted configuration-only file that writes nothing to stdout.

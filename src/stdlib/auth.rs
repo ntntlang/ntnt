@@ -665,7 +665,7 @@ fn auth_postgres_client(
     crate::stdlib::postgres::blocking::connect(url)
 }
 
-/// Every auth-store Redis/Valkey connection: rediss:// and valkeys:// use TLS
+/// After initialization, auth-store rediss:// and valkeys:// use TLS
 /// verified against the host CA store; redis:// and valkey:// are plaintext.
 /// Each wait for the server while connecting (TCP, TLS and setup) is bounded
 /// by the default deadline; the host name lookup and the attempt as a whole are
@@ -3305,10 +3305,12 @@ pub fn init() -> HashMap<String, Value> {
     // PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode
     // honored; without it, verify-full unless every host is local). rediss:// and
     // valkeys:// use TLS verified against the host CA store; redis:// and
-    // valkey:// are plaintext. TLS never falls back to plaintext. Each Redis or
-    // Valkey store connection waits at most 10 seconds for each answer from the
-    // server (TCP connect, TLS handshake, setup), so a store that stops
-    // answering fails the operation with a timeout instead of hanging it.
+    // valkey:// are plaintext. TLS never falls back to plaintext. During
+    // enable_auth(), Redis and Valkey bound lookup and setup together.
+    // TLS shares 10 seconds across addresses and uses the first TCP peer,
+    // as live auth does. Ordinary plaintext addresses get separate budgets.
+    // Each startup PING, SCAN and DEL gets its own 10 seconds.
+    // Later auth operations still bound individual connection waits only.
     // Built-in presets: "consumer", "admin", "internal", "strict".
     // Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions,
     // refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure,
@@ -9866,6 +9868,49 @@ mod tests {
         assert!(error.contains("timed out: no answer within 1s"), "{error}");
         let event = server.next();
         assert!(matches!(event, Event::ClosedByClient { .. }), "{event:?}");
+        assert!(REDIS_URL.lock().unwrap().is_none());
+        reset_auth_test_state();
+    }
+
+    #[test]
+    fn redis_startup_abandons_unconfirmed_cleanup_without_publishing_or_resending() {
+        use crate::stdlib::redis_test_server::{closed, commands, controlled};
+        use crate::stdlib::redis_tls::CONNECT_TIMEOUT;
+        use tokio::io::AsyncWriteExt;
+        let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+        reset_auth_test_state();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(controlled(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("valkey://{}/0", listener.local_addr().unwrap());
+            let startup = config::init_redis_sessions(&url, CONNECT_TIMEOUT);
+            let server = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+                peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+                commands(&mut peer, &["PING"]).await;
+                peer.write_all(b"+PONG\r\n").await.unwrap();
+                commands(&mut peer, &["SCAN"]).await;
+                peer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$27\r\nntnt:local_password_reset:x\r\n")
+                    .await
+                    .unwrap();
+                commands(&mut peer, &["DEL"]).await;
+                // Only the last byte is missing. The deletion can already be durable.
+                peer.write_all(b":1\r").await.unwrap();
+                tokio::time::advance(CONNECT_TIMEOUT).await;
+                closed(&mut peer).await;
+            };
+            let (result, ()) = tokio::join!(startup, server);
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("purge") && error.contains("timed out"),
+                "{error}"
+            );
+        }));
         assert!(REDIS_URL.lock().unwrap().is_none());
         reset_auth_test_state();
     }
