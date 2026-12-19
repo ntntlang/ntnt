@@ -5,8 +5,8 @@
 //! (the trust NTNT's other TLS clients use, including `SSL_CERT_FILE` and
 //! `SSL_CERT_DIR`) and the certificate must be valid for the URL's host name.
 //! There is no unverified mode, and a TLS URL never falls back to plaintext.
-//! The synchronous path bounds individual waits (see [`connection`]). Auth
-//! startup uses `redis_setup` to bound whole attempts and command exchanges.
+//! The synchronous driver bounds individual waits (see [`connection`]). Auth
+//! startup and checked sign-in operations use `redis_setup` for whole exchanges.
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
@@ -61,7 +61,7 @@ pub(crate) fn client(url: &str) -> Result<redis::Client, String> {
     Ok(client)
 }
 
-/// Shared URL policy for synchronous clients and bounded startup sessions.
+/// Shared URL policy for synchronous clients and bounded auth sessions.
 pub(crate) fn connection_info(url: &str) -> Result<redis::ConnectionInfo, String> {
     let info = redis::IntoConnectionInfo::into_connection_info(normalize(url).as_str())
         .map_err(|_| "Invalid Redis URL".to_string())?;

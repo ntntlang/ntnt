@@ -665,7 +665,7 @@ fn auth_postgres_client(
     crate::stdlib::postgres::blocking::connect(url)
 }
 
-/// After initialization, auth-store rediss:// and valkeys:// use TLS
+/// For auth operations still on the synchronous driver, rediss:// and valkeys:// use TLS
 /// verified against the host CA store; redis:// and valkey:// are plaintext.
 /// Each wait for the server while connecting (TCP, TLS and setup) is bounded
 /// by the default deadline; the host name lookup and the attempt as a whole are
@@ -680,16 +680,17 @@ fn auth_redis_connection(url: &str) -> std::result::Result<redis::Connection, St
     .map_err(|e| format!("Redis connection error: {}", e))
 }
 
-/// A connection to the initialized Redis auth store. The URL is copied and its
-/// lock released before connecting, so one operation's slow connect never
-/// holds up the others.
-fn redis_store_connection() -> std::result::Result<redis::Connection, String> {
-    let url = REDIS_URL
+// Never hold the URL lock while resolving a name or waiting on a peer.
+fn redis_store_url() -> std::result::Result<String, String> {
+    REDIS_URL
         .lock()
         .unwrap()
         .clone()
-        .ok_or_else(|| "Redis not initialized".to_string())?;
-    auth_redis_connection(&url)
+        .ok_or_else(|| "Redis not initialized".to_string())
+}
+
+fn redis_store_connection() -> std::result::Result<redis::Connection, String> {
+    auth_redis_connection(&redis_store_url()?)
 }
 
 // Global auth config
@@ -3280,12 +3281,17 @@ pub fn init() -> HashMap<String, Value> {
     // PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode
     // honored; without it, verify-full unless every host is local). rediss:// and
     // valkeys:// use TLS verified against the host CA store; redis:// and
-    // valkey:// are plaintext. TLS never falls back to plaintext. During
-    // enable_auth(), Redis and Valkey bound lookup and setup together.
-    // TLS shares 10 seconds across addresses and uses the first TCP peer,
-    // as live auth does. Ordinary plaintext addresses get separate budgets.
-    // Each startup PING, SCAN and DEL gets its own 10 seconds.
-    // Later auth operations still bound individual connection waits only.
+    // valkey:// are plaintext. TLS never falls back to plaintext. Redis
+    // and Valkey bound lookup and setup together for startup, individual
+    // session lookups, session creation and rotation, OAuth state and
+    // exchange records, challenge creation, lookup and consumption, and
+    // magic-link counters.
+    // TLS shares 10 seconds across addresses and uses the first TCP peer.
+    // Ordinary plaintext addresses get separate budgets. Each command on
+    // these paths gets another 10 seconds through the complete reply.
+    // Session listing (user_sessions) and other Redis store operations
+    // still bound individual setup waits only.
+    // These are not deadlines for the whole request or sign-in flow.
     // With Redis or Valkey, session creation, staged challenges, OAuth
     // state and exchange records require store confirmation. A miss or
     // failed operation does not switch to process memory. After an

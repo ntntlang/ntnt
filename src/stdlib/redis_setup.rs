@@ -1,8 +1,17 @@
-//! Bounded, single-owner Redis/Valkey startup sessions. Only the connection
+//! Bounded, single-owner Redis/Valkey sessions. Only the connection
 //! handshake may fail over. After setup, a missing reply can mean a committed
 //! write, so discard the stream and let the caller decide what to do next.
+mod blocking;
+pub(crate) use blocking::Connection;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+thread_local! {
+    // Let a blocking store call use the same paused clock as its loopback peer.
+    pub(crate) static TEST_RUNTIME: std::cell::RefCell<Option<tokio::runtime::Handle>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 use super::{redis_tls, tls_trust};
 use redis::{aio::MultiplexedConnection, ConnectionAddr, FromRedisValue, RedisConnectionInfo};
@@ -56,7 +65,7 @@ async fn until<F: Future>(end: Instant, work: F) -> Option<F::Output> {
     }
 }
 
-// The permit follows the OS call, not its waiter. Retrying a stalled startup
+// The permit follows the OS call, not its waiter. Repeated stalled lookups
 // cannot create an unbounded collection of abandoned native threads.
 async fn native<T: Send + 'static>(
     slots: &'static Semaphore,
@@ -268,12 +277,36 @@ impl Session {
     }
 
     pub(crate) async fn query<T: FromRedisValue>(&mut self, cmd: &redis::Cmd) -> Result<T, String> {
+        let result = self
+            .request(cmd)
+            .await
+            .and_then(redis::Value::extract_error)
+            .and_then(redis::from_owned_redis_value);
+        result.map_err(|error| {
+            self.socket = None;
+            if error.is_timeout() {
+                format!(
+                    "Redis command timed out after {:?}; outcome unconfirmed",
+                    self.limit
+                )
+            } else {
+                format!("Redis command failed ({:?})", error.kind())
+            }
+        })
+    }
+
+    // A complete server error is still a reply. The command layer needs the
+    // original response to distinguish NOSCRIPT or unsupported GETDEL from
+    // an incomplete exchange, which must never trigger a second command.
+    async fn request(&mut self, cmd: &redis::Cmd) -> redis::RedisResult<redis::Value> {
         // Poll the driver in this future. Dropping just a multiplexed request
         // leaves the driver reading late replies. On cancellation, failure or
         // timeout, dropping the local Socket also drops the driver and stream.
-        let mut socket = self.socket.take().ok_or("Redis connection closed")?;
+        let mut socket = self.socket.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "Redis connection closed")
+        })?;
         let (reply, closed) = until(Instant::now() + self.limit, async {
-            let query = cmd.query_async::<T>(&mut socket.client);
+            let query = socket.client.send_packed_command(cmd);
             tokio::pin!(query);
             tokio::select! {
                 result = &mut query => (result, false),
@@ -284,12 +317,12 @@ impl Session {
         })
         .await
         .ok_or_else(|| {
-            format!(
-                "Redis command timed out after {:?}; outcome unconfirmed",
-                self.limit
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Redis command timed out; outcome unconfirmed",
             )
         })?;
-        let reply = reply.map_err(|e| format!("Redis command failed ({:?})", e.kind()))?;
+        let reply = reply?;
         if !closed {
             self.socket = Some(socket);
         }

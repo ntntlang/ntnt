@@ -166,6 +166,111 @@ fn redis_unavailability_does_not_consult_process_memory() {
     );
 }
 
+// Exercise synchronous storage calls while the loopback peer controls time.
+// No real socket deadline competes with the clock at the reply boundary.
+fn live_reply(command: &str, reply: &[u8], operation: fn() -> std::result::Result<(), String>) {
+    use crate::stdlib::redis_setup::TEST_RUNTIME;
+    use crate::stdlib::redis_test_server::{closed, commands, controlled};
+    use crate::stdlib::redis_tls::CONNECT_TIMEOUT;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::advance;
+
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    unavailable();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(controlled(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *REDIS_URL.lock().unwrap() = Some(format!("valkey://{}/0", listener.local_addr().unwrap()));
+        for late in [true, false] {
+            let client = tokio::task::spawn_blocking(move || {
+                TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let result = operation();
+                TEST_RUNTIME.take();
+                result
+            });
+            let (mut peer, _) = listener.accept().await.unwrap();
+            commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            advance(CONNECT_TIMEOUT / 2).await;
+            peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+            commands(&mut peer, &[command]).await;
+            if command == "EVALSHA" {
+                // A definite cache miss permits loading the script. Only the
+                // final command can have applied the increment.
+                peer.write_all(b"-NOSCRIPT Not loaded\r\n").await.unwrap();
+                commands(&mut peer, &["SCRIPT"]).await;
+                peer.write_all(b"+OK\r\n").await.unwrap();
+                commands(&mut peer, &["EVALSHA"]).await;
+            }
+            peer.write_all(reply).await.unwrap();
+            // The command gets a fresh budget, but its final byte must be on time.
+            advance(CONNECT_TIMEOUT - std::time::Duration::from_secs(1)).await;
+            if late {
+                advance(std::time::Duration::from_secs(1)).await;
+                // A held GETDEL must time out without another byte. For the
+                // other cases, also reject a final byte queued at expiry.
+                if command != "GETDEL" {
+                    let _ = peer.write_all(b"\n").await;
+                }
+            } else {
+                peer.write_all(b"\n").await.unwrap();
+            }
+            let result = client.await.unwrap();
+            closed(&mut peer).await;
+            if late {
+                let error = result.unwrap_err();
+                if command == "EVALSHA" {
+                    assert!(error.contains("timed out"), "{error}");
+                } else {
+                    assert_eq!(error, storage::UNAVAILABLE);
+                }
+            } else {
+                result.unwrap();
+            }
+        }
+    }));
+    reset_auth_test_state();
+}
+
+#[test]
+fn live_exchange_discards_a_late_reply_and_a_fresh_lookup_can_succeed() {
+    live_reply("GETDEL", b"$2\r\nok\r", || {
+        let result = storage::consume_exchange_token("fixture")?;
+        assert_eq!(result.as_deref(), Some("ok"));
+        Ok(())
+    });
+}
+
+#[test]
+fn live_session_read_distinguishes_a_late_miss_from_a_confirmed_miss() {
+    live_reply("GET", b"$-1\r", || {
+        assert!(storage::lookup_session("fixture")?.is_none());
+        Ok(())
+    });
+}
+
+#[test]
+fn live_sign_in_requires_a_timely_store_reply() {
+    live_reply("SETEX", b"+OK\r", || {
+        let spec = HashMap::from([("subject_id".into(), Value::String("fixture".into()))]);
+        let mut session = create_manual_session(&spec, 86400).unwrap();
+        session.expires_at = 4_102_444_800;
+        sessions::try_store_session(&session)
+    });
+}
+
+#[test]
+fn live_rate_limit_does_not_reissue_an_unconfirmed_increment() {
+    live_reply("EVALSHA", b"*2\r\n:1\r\n:120\r", || {
+        let bucket = increment_auth_rate_limit_record("client", &"a".repeat(64), 60, 60)?;
+        assert_eq!((bucket.count, bucket.expires_at), (1, 120));
+        Ok(())
+    });
+}
+
 // The stand-in records only command names. Drive the real Redis client through
 // setup, then provide the result for a single storage operation.
 fn exchange<T>(reply: &[u8], operation: impl FnOnce() -> T + Send + 'static) -> (T, Vec<String>)
@@ -177,7 +282,11 @@ where
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     *REDIS_URL.lock().unwrap() = Some(format!("redis://{}/0", listener.local_addr().unwrap()));
     let accept = in_background(move || listener.accept().unwrap().0);
-    let result = in_background(operation);
+    // The protocol tests control the reply, not the deadline. Keep both setup
+    // and command timeouts outside their watchdog even on a paused runner.
+    let result = in_background(move || {
+        crate::stdlib::redis_tls::with_default_connect_timeout(10 * HANG_GUARD, operation)
+    });
     let mut peer = BufReader::new(accept.recv_timeout(HANG_GUARD).unwrap());
     peer.get_ref().set_nonblocking(false).unwrap();
     peer.get_ref().set_read_timeout(Some(HANG_GUARD)).unwrap();

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bound [Redis and Valkey sign-in storage](docs/release-notes/unreleased.md#redis-and-valkey-sign-in-deadlines) through the last byte of each command reply.
 - Require [Redis and Valkey sign-in storage confirmation](docs/release-notes/unreleased.md#redis-and-valkey-auth-storage) when configured.
 - [Bound Redis and Valkey auth startup](docs/release-notes/unreleased.md#redis-and-valkey-auth-startup) through connection setup, the health check and each legacy cleanup command.
 - Let Redis and Valkey workers renew job leases while a claim or recovery waits on another connection.

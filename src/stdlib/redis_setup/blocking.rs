@@ -1,0 +1,92 @@
+//! Sync adapter for the auth store's single commands and redis-rs scripts.
+//! Only the I/O reactor is shared; every operation owns its session.
+use super::Session;
+use redis::{Cmd, ConnectionLike, RedisResult, Value};
+use std::future::Future;
+use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::runtime::{Builder, Handle, Runtime};
+
+pub(crate) struct Connection(Session);
+
+// No command tasks or driver tasks are spawned. The caller polls both, so a
+// timeout drops the socket before control returns to the interpreter. A
+// separate reactor keeps I/O and timers running even in a synchronous call
+// from inside an unrelated single-thread Tokio runtime.
+fn drive<T: Send>(work: impl Future<Output = T> + Send) -> Result<T, &'static str> {
+    const FAILED: &str = "Redis runtime unavailable";
+    static RUNTIME: LazyLock<Result<Runtime, &'static str>> = LazyLock::new(|| {
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("ntnt-redis-io")
+            .enable_all()
+            .build()
+            .map_err(|_| FAILED)
+    });
+    let handle = RUNTIME.as_ref().map_err(|_| FAILED)?.handle();
+    #[cfg(test)]
+    let clock = super::TEST_RUNTIME.with_borrow(Clone::clone);
+    #[cfg(test)]
+    let handle = clock.as_ref().unwrap_or(handle);
+    if Handle::try_current().is_err() {
+        return Ok(handle.block_on(work));
+    }
+    // Tokio forbids a nested block_on. Join the borrowed operation rather
+    // than detaching a new owner of an unconfirmed write.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("ntnt-redis-call".into())
+            .spawn_scoped(scope, || handle.block_on(work))
+            .map_err(|_| FAILED)?
+            .join()
+            .map_err(|_| FAILED)
+    })
+}
+
+impl Connection {
+    pub(crate) fn connect(url: &str, limit: Duration) -> Result<Self, String> {
+        drive(Session::connect(url, limit))?.map(Self)
+    }
+}
+
+impl ConnectionLike for Connection {
+    fn req_command(&mut self, cmd: &Cmd) -> RedisResult<Value> {
+        drive(self.0.request(cmd)).map_err(std::io::Error::other)?
+    }
+
+    // Cmd::query and Script::invoke both enter through req_command. The
+    // async driver takes typed commands, not pre-encoded byte streams.
+    fn req_packed_command(&mut self, _: &[u8]) -> RedisResult<Value> {
+        Err((
+            redis::ErrorKind::ClientError,
+            "Packed auth commands are unsupported",
+        )
+            .into())
+    }
+
+    fn req_packed_commands(&mut self, _: &[u8], _: usize, _: usize) -> RedisResult<Vec<Value>> {
+        Err((
+            redis::ErrorKind::ClientError,
+            "Auth pipelines are unsupported",
+        )
+            .into())
+    }
+
+    fn supports_pipelining(&self) -> bool {
+        false
+    }
+
+    fn get_db(&self) -> i64 {
+        self.0.socket.as_ref().map_or(0, |socket| {
+            redis::aio::ConnectionLike::get_db(&socket.client)
+        })
+    }
+
+    fn check_connection(&mut self) -> bool {
+        redis::cmd("PING").query::<String>(self).is_ok()
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.socket.is_some()
+    }
+}
