@@ -2920,7 +2920,7 @@ Values are automatically serialized — maps and arrays are stored as JSON.
 
 `open()` and `with_store()` count host trust, DNS, TCP, TLS and setup against the [connection budget](#runtime-tls-postgresql-redisvalkey). That budget ends when the connection is ready. As in 0.6.10, there is no automatic command or inactivity timeout on an established public KV connection. This includes scripts, pipelines through `EXEC`, and each `SCAN` page, also after reconnect. A silent peer can block the caller and other users of the same handle indefinitely.
 
-Connection loss raises a runtime error. Use `try` to catch it. The client discards the broken socket without resending the command. A later independent operation on the same handle can reconnect. A write may already have committed. If the error escapes a job, the worker can retry the **entire body**, including earlier successful operations. Check durable effects before retrying; make repeatable work idempotent.
+Connection loss raises a runtime error. Use `try` to catch it. The client discards the broken socket without resending the command. A later independent operation on the same handle can reconnect. A write may already have committed. When a public KV interruption escapes a persistent job, the worker [preserves the attempt for reconciliation](#public-kv-interruptions) instead of retrying the entire body. Application code can still repeat a write. Check durable effects before retrying; make repeatable work idempotent.
 
 For legacy records, a connection lost during type lookup is an error, not a string or a missing value. If a `set` or `del` error says `primary reply confirmed`, the primary command replied and the separate legacy type cleanup was interrupted. Do not repeat the primary write just to retry cleanup. These errors identify the primary key by `key_sha256` (the first 16 hex digits of its UTF-8 SHA-256 digest), not its raw text. SQLite and the internal job store have separate policies.
 
@@ -3225,7 +3225,7 @@ job SendEmail on emails (retry: 5, backoff: "exponential") {
 **Syntax:** `job Name on queue_name (options) { perform(params) { body } on_failure(params) { body } }`
 
 - `on queue_name` — assigns the job to a named queue (optional, defaults to `"default"`)
-- `on_failure` is optional. An ordinary failure invokes it with the error message and attempt number after the worker confirms ownership. An explicit job timeout skips it. A later force-stop or lease loss cannot undo a handler that already ran.
+- `on_failure` is optional. An ordinary failure invokes it with the error message and attempt number after the worker confirms ownership. An explicit job timeout or unresolved public KV interruption in `perform` skips it. A later force-stop or lease loss cannot undo a handler that already ran.
 
 ### Job Options
 
@@ -3266,6 +3266,39 @@ job ProcessPayment on payments (
     }
 }
 ```
+
+### Public KV interruptions
+
+Suppose `perform` increments a counter, then loses the reply to a read. Retrying
+the **job** could increment the counter again, even though the last command was
+read-only. For synchronous public Redis/Valkey calls through `open()` or
+`with_store()`, a persistent worker records `outcome_unknown` with a reason:
+
+- `kv_reply_lost`: an established exchange was interrupted. A write may have committed.
+- `kv_cleanup_interrupted`: the primary `set` or `del` replied; the separate legacy
+  type cleanup did not. Do not repeat the primary just to finish cleanup.
+- `kv_setup_timeout`: setup failed and at least one address or preparation step
+  timed out. The new command did not start. Earlier effects may still need
+  verification. Successful failover does not count as a setup failure.
+
+If `perform` fails after an interruption, changing the error message or making
+another successful call does not make the earlier effect safe to repeat. The
+reason describes an observed interruption, not a list of all effects. Catching
+the error and returning normally remains application-controlled. A returned
+language `Err` is still a value. If a `defer` raises an error after a KV
+interruption, the worker cannot tell whether cleanup re-raised the original
+error. It preserves the attempt for verification even if the body otherwise
+succeeded. The job's own timeout takes precedence if it fired.
+
+The `on_failure_` prefix identifies an interruption in the authorized handler,
+for example `on_failure_kv_reply_lost`. Even catching it there cannot authorize
+another run of the failed body. `on_failure_panic` identifies a handler panic
+without a recorded KV interruption. Verify both blocks. No new failed attempt is
+counted, no automatic replay occurs, and a tracked member remains outstanding.
+
+A complete server refusal or ordinary application error alone follows the existing
+failure policy. This is not a guarantee for arbitrary external I/O, child job
+admission, or work outside the synchronous invocation. No new deadline is imposed.
 
 ### Job Contracts (requires/ensures)
 
@@ -3545,7 +3578,8 @@ print(stringify(page))
   has records that could not be classified. Do not infer a clean queue.
 - `sampled_at_ms` is the page's initial store clock sample. Each job and lease
   are read together, not the entire page. `source: stored` means NTNT recorded
-  `outcome_unknown` after lease loss, force-stop or a job timeout. `source: projected` means
+  `outcome_unknown` after lease loss, force-stop, a job timeout or a
+  [worker interruption](#public-kv-interruptions). `source: projected` means
   a claimed or active record has no lease, or a legacy force-cancellation
   retained an executing or unknown phase (`legacy_force_cancel`).
   `stored_status` preserves the original state, including `cancelled`.
@@ -3556,7 +3590,7 @@ print(stringify(page))
   all executions. `manual_retries`, `created_at_ms` and `last_failed_at_ms`
   report retained facts, not a reconstructed history. Missing fields are null.
   `unknown_since_ms` records when uncertainty was observed, not when the
-  external effect occurred. `job_timeout` uses the worker's clock and force-stop
+  external effect occurred. Worker decisions use the worker's clock and force-stop
   uses the operator's clock. `age_ms` is null when that time is absent or ahead
   of the sample. Timestamps are Unix milliseconds.
 - `next_action: verify_external_effects` means check the downstream system.
@@ -3973,7 +4007,7 @@ Pending   → Active → Completed
 Scheduled → Active → Completed
                  ├→ Retrying (retries left, waiting for backoff) → Active (retry)
                  ├→ Dead (retries exhausted)
-                 └→ Outcome unknown (job timeout, lease loss or force-stop)
+                 └→ Outcome unknown (timeout, worker interruption, lease loss or force-stop)
 ```
 - `pending` — ready to run immediately
 - `scheduled` — enqueued for the future (`enqueue_at`/`enqueue_in`)

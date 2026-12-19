@@ -47,6 +47,56 @@ async fn stalled_native_work_keeps_its_permit_but_not_the_caller() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn setup_io_timeout_stays_typed_but_refusal_does_not() {
+    use std::io::ErrorKind;
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused] {
+        let result = Session::open_with(
+            LIMIT,
+            async { Ok((vec![addr], None)) },
+            &RedisConnectionInfo::default(),
+            Purpose::PublicKv,
+            |_| std::future::ready(Err(std::io::Error::from(kind))),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            matches!(result, Err(ConnectError::Timeout(_))),
+            kind == ErrorKind::TimedOut
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_reset_cannot_hide_a_setup_timeout_when_no_address_succeeded() {
+    use std::io::ErrorKind;
+    let first = SocketAddr::from(([127, 0, 0, 1], 1));
+    let second = SocketAddr::from(([127, 0, 0, 2], 1));
+    let mut dialed = Vec::new();
+    let error = Session::open_with(
+        LIMIT,
+        async { Ok((vec![first, second], None)) },
+        &RedisConnectionInfo::default(),
+        Purpose::PublicKv,
+        |addr| {
+            dialed.push(addr);
+            let kind = if addr == first {
+                ErrorKind::TimedOut
+            } else {
+                ErrorKind::ConnectionReset
+            };
+            std::future::ready(Err(std::io::Error::from(kind)))
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(dialed, [first, second]);
+    assert!(error.to_string().contains("ConnectionReset"));
+    assert!(matches!(error, ConnectError::Timeout(_)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_lookup_cannot_dial_even_the_second_address() {
     controlled(async {
         let server = listener().await;
@@ -59,7 +109,7 @@ async fn a_late_lookup_cannot_dial_even_the_second_address() {
         tokio::select! {
             _ = server.accept() => panic!("started a connection after lookup expired"),
             result = Session::open(LIMIT, prepare, &info, Purpose::Auth) => {
-                assert!(result.err().unwrap().contains("timed out"));
+                assert!(matches!(result, Err(ConnectError::Timeout(_))));
             }
         }
     })
@@ -120,7 +170,7 @@ async fn tls_startup_cannot_skip_a_tcp_peer_that_live_auth_will_choose() {
             }
             tokio::select! {
                 _ = b.accept() => panic!("startup tried an address live TLS auth cannot reach"),
-                result = task => assert!(result.unwrap().err().unwrap().contains("timed out")),
+                result = task => assert!(matches!(result.unwrap(), Err(ConnectError::Timeout(_)))),
             }
         }
     })
@@ -193,7 +243,7 @@ async fn kv_can_move_past_partial_client_metadata_but_not_a_database_reply() {
             peer.shutdown().await.unwrap();
             let (mut healthy, _) = tokio::select! {
                 result = &mut task => {
-                    let reason = result.unwrap().err().unwrap();
+                    let reason = result.unwrap().err().unwrap().to_string();
                     assert_ne!(db, 0, "stopped on optional metadata: {reason}");
                     assert!(reason.contains("incomplete"));
                     continue;
@@ -233,7 +283,7 @@ async fn only_partial_client_metadata_can_time_out_as_a_transport_failure() {
             if retry {
                 assert!(matches!(failure, Failure::Timeout));
             } else {
-                assert!(matches!(failure, Failure::Stop(_)));
+                assert!(matches!(failure, Failure::IncompleteTimeout));
             }
         }
     })
@@ -258,7 +308,8 @@ async fn tcp_refusal_reports_the_peer_and_allows_tls_to_try_the_next_address() {
         )
         .await
         .err()
-        .unwrap();
+        .unwrap()
+        .to_string();
         assert!(
             error.contains(&address.to_string()) && error.contains("ConnectionRefused"),
             "{error}"
@@ -325,7 +376,7 @@ async fn a_rejected_database_does_not_try_another_address_or_echo_server_text() 
         tokio::select! {
             _ = b.accept() => panic!("retried a rejected SELECT"),
             result = task => {
-                let message = result.unwrap().err().unwrap();
+                let message = result.unwrap().err().unwrap().to_string();
                 assert!(message.contains("rejected") && !message.contains("private-detail"));
             }
         }

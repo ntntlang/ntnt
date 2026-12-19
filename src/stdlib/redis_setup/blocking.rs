@@ -48,8 +48,10 @@ impl Connection {
         drive(Session::connect(url, limit))?.map(Self)
     }
 
-    pub(crate) fn connect_kv(url: &str, limit: Duration) -> Result<Self, String> {
-        drive(Session::connect_for(url, limit, super::Purpose::PublicKv))?.map(Self)
+    pub(crate) fn connect_kv(url: &str, limit: Duration) -> Result<Self, super::ConnectError> {
+        drive(Session::connect_for(url, limit, super::Purpose::PublicKv))
+            .map_err(str::to_owned)?
+            .map(Self)
     }
 
     // Pass the typed pipeline to redis-rs, which knows how to frame MULTI/EXEC,

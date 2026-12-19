@@ -86,11 +86,12 @@ async fn prepare(
     host: String,
     port: u16,
     secure: bool,
-) -> Result<(Vec<SocketAddr>, Option<Tls>), String> {
+) -> Result<(Vec<SocketAddr>, Option<Tls>), ConnectError> {
     static ROOTS: Semaphore = Semaphore::const_new(1);
     static DNS: Semaphore = Semaphore::const_new(32);
     let tls = if secure {
-        let name = ServerName::try_from(host.clone()).map_err(|_| "Invalid Redis TLS host name")?;
+        let name = ServerName::try_from(host.clone())
+            .map_err(|_| "Invalid Redis TLS host name".to_owned())?;
         let roots = native(&ROOTS, || tls_trust::host_trust().map(|t| t.roots.clone())).await?;
         tls_trust::ensure_default_rustls_provider();
         let config = rustls::ClientConfig::builder()
@@ -103,15 +104,14 @@ async fn prepare(
     let addresses = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => {
+            let endpoint = format!("{host}:{port}");
             native(&DNS, move || {
-                (host.as_str(), port)
+                Ok((host.as_str(), port)
                     .to_socket_addrs()
-                    .map(Iterator::collect)
-                    .map_err(|error| {
-                        format!("Redis lookup for {host}:{port} failed ({:?})", error.kind())
-                    })
+                    .map(Iterator::collect))
             })
             .await?
+            .map_err(|e| ConnectError::io(format!("Redis lookup for {endpoint}"), e))?
         }
     };
     Ok((addresses, tls))
@@ -127,6 +127,7 @@ enum Purpose {
 enum Failure {
     Transport(String),
     Timeout,
+    IncompleteTimeout,
     Stop(String),
 }
 
@@ -168,6 +169,8 @@ async fn setup(
             client,
             driver: Box::pin(driver),
         }),
+        Some(Err(e)) if e.is_timeout() && ambiguous => Err(Failure::IncompleteTimeout),
+        Some(Err(e)) if e.is_timeout() => Err(Failure::Timeout),
         Some(Err(e)) if e.kind() == redis::ErrorKind::IoError && !ambiguous => Err(
             Failure::Transport("Redis connection lost during setup".into()),
         ),
@@ -175,9 +178,7 @@ async fn setup(
             "Redis setup rejected or incomplete ({:?})",
             e.kind()
         ))),
-        None if ambiguous => Err(Failure::Stop(
-            "Redis setup timed out with an incomplete reply".into(),
-        )),
+        None if ambiguous => Err(Failure::IncompleteTimeout),
         None => Err(Failure::Timeout),
     }
 }
@@ -195,7 +196,9 @@ async fn finish_connection(
             .await
             .ok_or(Failure::Timeout)?
             .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::InvalidData {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    Failure::Timeout
+                } else if e.kind() == std::io::ErrorKind::InvalidData {
                     let reason = redis_tls::describe(&e.into());
                     Failure::Stop(if reason.starts_with("TLS: ") {
                         reason
@@ -212,6 +215,33 @@ async fn finish_connection(
     }
 }
 
+// Preserve timeout evidence across the blocking bridge on failed setup.
+// A successful failover must not leave timeout evidence on the worker.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConnectError {
+    #[error("{0}")]
+    Timeout(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl ConnectError {
+    fn io(operation: String, e: std::io::Error) -> Self {
+        let message = format!("{operation} failed ({:?})", e.kind());
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            Self::Timeout(message)
+        } else {
+            Self::Other(message)
+        }
+    }
+}
+
+impl From<String> for ConnectError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 pub(crate) struct Session {
     socket: Option<Socket>,
     command_timeout: Option<Duration>,
@@ -219,49 +249,63 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) async fn connect(url: &str, limit: Duration) -> Result<Self, String> {
-        Self::connect_for(url, limit, Purpose::Auth).await
+        Self::connect_for(url, limit, Purpose::Auth)
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    async fn connect_for(url: &str, limit: Duration, purpose: Purpose) -> Result<Self, String> {
+    async fn connect_for(
+        url: &str,
+        limit: Duration,
+        purpose: Purpose,
+    ) -> Result<Self, ConnectError> {
         let info = redis_tls::connection_info(url)?;
         let (host, port, secure) = match info.addr {
             ConnectionAddr::Tcp(host, port) => (host, port, false),
             ConnectionAddr::TcpTls { host, port, .. } => (host, port, true),
-            _ => return Err("Expected a Redis or Valkey TCP URL".into()),
+            _ => {
+                return Err(ConnectError::Other(
+                    "Expected a Redis or Valkey TCP URL".into(),
+                ))
+            }
         };
         Self::open(limit, prepare(host, port, secure), &info.redis, purpose).await
     }
 
     async fn open(
         limit: Duration,
-        prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), String>>,
+        prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), ConnectError>>,
         info: &RedisConnectionInfo,
         purpose: Purpose,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ConnectError> {
         Self::open_with(limit, prepare, info, purpose, TcpStream::connect).await
     }
 
     async fn open_with<F: Future<Output = std::io::Result<TcpStream>>>(
         limit: Duration,
-        prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), String>>,
+        prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), ConnectError>>,
         info: &RedisConnectionInfo,
         purpose: Purpose,
         mut dial: impl FnMut(SocketAddr) -> F,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ConnectError> {
         let first = Instant::now() + limit;
         let timeout = || {
             format!(
                 "connection timed out: no answer within {limit:?} during Redis connection setup"
             )
         };
-        let (addresses, tls) = until(first, prepare).await.ok_or_else(timeout)??;
+        let (addresses, tls) = until(first, prepare)
+            .await
+            .ok_or_else(|| ConnectError::Timeout(timeout()))??;
         // Match the live connector. It can pin ordinary plaintext addresses
         // independently. For TLS (and scoped IPv6) it shares the budget and
         // commits to the first TCP peer. Skipping that peer after a handshake
         // stall would certify a store the live client cannot reach.
         let independent = tls.is_none() && redis_tls::pinnable(&addresses);
-        let mut last = "Redis host has no addresses".to_string();
+        let mut last = ConnectError::Other("Redis host has no addresses".into());
+        let mut prior_timeout = false;
         for (index, addr) in addresses.into_iter().enumerate() {
+            prior_timeout |= matches!(last, ConnectError::Timeout(_));
             let end = if independent && index > 0 {
                 Instant::now() + limit
             } else {
@@ -270,11 +314,11 @@ impl Session {
             let stream = match until(end, dial(addr)).await {
                 Some(Ok(stream)) => stream,
                 Some(Err(e)) => {
-                    last = format!("Redis TCP connect to {addr} failed ({:?})", e.kind());
+                    last = ConnectError::io(format!("Redis TCP connect to {addr}"), e);
                     continue;
                 }
                 None => {
-                    last = format!("{} at {addr}", timeout());
+                    last = ConnectError::Timeout(format!("{} at {addr}", timeout()));
                     if !independent {
                         break;
                     }
@@ -294,15 +338,32 @@ impl Session {
                         },
                     });
                 }
-                Err(Failure::Stop(reason)) => return Err(format!("{reason} at {addr}")),
-                Err(Failure::Transport(reason)) => last = format!("{reason} at {addr}"),
-                Err(Failure::Timeout) => last = format!("{} at {addr}", timeout()),
+                Err(Failure::Stop(reason)) => {
+                    last = ConnectError::Other(format!("{reason} at {addr}"));
+                    break;
+                }
+                Err(Failure::IncompleteTimeout) => {
+                    return Err(ConnectError::Timeout(format!(
+                        "Redis setup timed out with an incomplete reply at {addr}"
+                    )))
+                }
+                Err(Failure::Transport(reason)) => {
+                    last = ConnectError::Other(format!("{reason} at {addr}"))
+                }
+                Err(Failure::Timeout) => {
+                    last = ConnectError::Timeout(format!("{} at {addr}", timeout()))
+                }
             }
             if !independent {
                 break;
             }
         }
-        Err(last)
+        // Keep the last diagnostic, but a reset on another address cannot
+        // make the worker forget a timeout. Success returned above.
+        Err(match last {
+            ConnectError::Other(message) if prior_timeout => ConnectError::Timeout(message),
+            error => error,
+        })
     }
 
     pub(crate) async fn query<T: FromRedisValue>(&mut self, cmd: &redis::Cmd) -> Result<T, String> {
