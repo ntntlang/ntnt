@@ -207,6 +207,15 @@ impl Session {
         prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), String>>,
         info: &RedisConnectionInfo,
     ) -> Result<Self, String> {
+        Self::open_with(limit, prepare, info, TcpStream::connect).await
+    }
+
+    async fn open_with<F: Future<Output = std::io::Result<TcpStream>>>(
+        limit: Duration,
+        prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), String>>,
+        info: &RedisConnectionInfo,
+        mut dial: impl FnMut(SocketAddr) -> F,
+    ) -> Result<Self, String> {
         let first = Instant::now() + limit;
         let timeout = || {
             format!(
@@ -226,7 +235,7 @@ impl Session {
             } else {
                 first
             };
-            let stream = match until(end, TcpStream::connect(addr)).await {
+            let stream = match until(end, dial(addr)).await {
                 Some(Ok(stream)) => stream,
                 Some(Err(e)) => {
                     last = format!("Redis TCP connect to {addr} failed ({:?})", e.kind());

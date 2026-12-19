@@ -158,15 +158,21 @@ async fn plaintext_failover_and_the_next_command_get_fresh_budgets() {
 #[tokio::test(start_paused = true)]
 async fn tcp_refusal_reports_the_peer_and_allows_tls_to_try_the_next_address() {
     controlled(async {
-        // Keep the port reserved, with no listener. Another test cannot take it.
-        let sock =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-            .unwrap();
-        let address = sock.local_addr().unwrap().as_socket().unwrap();
+        // A bound non-listening port need not refuse a connection on all
+        // kernels. Inject only the refusal, then use real TCP and verified TLS.
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
         let label = "fixture-user";
-        let url = format!("redis://{label}@{address}/3");
-        let error = Session::connect(&url, LIMIT).await.err().unwrap();
+        let info = redis_tls::connection_info(&format!("redis://{label}@{address}/3")).unwrap();
+        let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let error = Session::open_with(
+            LIMIT,
+            async { Ok((vec![address], None)) },
+            &info.redis,
+            |_| std::future::ready(Err(refused())),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(
             error.contains(&address.to_string()) && error.contains("ConnectionRefused"),
             "{error}"
@@ -175,16 +181,32 @@ async fn tcp_refusal_reports_the_peer_and_allows_tls_to_try_the_next_address() {
 
         let (accept, tls) = tls_pair();
         let server = listener().await;
-        let addresses = vec![address, server.local_addr().unwrap()];
-        let task = tokio::spawn(async move {
-            Session::open(
+        let healthy = server.local_addr().unwrap();
+        let mut task = tokio::spawn(async move {
+            let mut attempts = Vec::new();
+            let session = Session::open_with(
                 LIMIT,
-                async { Ok((addresses, Some(tls))) },
+                async { Ok((vec![address, healthy], Some(tls))) },
                 &RedisConnectionInfo::default(),
+                |addr| {
+                    attempts.push(addr);
+                    async move {
+                        if addr == address {
+                            Err(refused())
+                        } else {
+                            TcpStream::connect(addr).await
+                        }
+                    }
+                },
             )
-            .await
+            .await;
+            assert_eq!(attempts, [address, healthy]);
+            session
         });
-        let (stream, _) = server.accept().await.unwrap();
+        let (stream, _) = tokio::select! {
+            result = server.accept() => result.unwrap(),
+            _ = &mut task => panic!("startup did not reach the second address"),
+        };
         let mut peer = accept.accept(stream).await.unwrap();
         assert_eq!(peer.get_ref().1.server_name(), Some("redis.test"));
         commands(&mut peer, &["CLIENT", "CLIENT"]).await;
