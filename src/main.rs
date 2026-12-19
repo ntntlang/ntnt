@@ -1756,28 +1756,30 @@ fn run_worker_command(
             ntnt::interpreter::Value::String(group),
         );
     }
-    let module = ntnt::stdlib::jobs::init();
-
-    // For multi-worker, use work_async + blocking wait
+    // For multi-worker, use the async starter and keep the post-start signal wait.
     if concurrency > 1 {
         opts.insert(
             "concurrency".to_string(),
             ntnt::interpreter::Value::Int(concurrency as i64),
         );
-        let func = match module.get("work_async") {
-            Some(ntnt::interpreter::Value::NativeFunction { func, .. }) => *func,
-            _ => anyhow::bail!("work_async not found in std/jobs module"),
-        };
-        // Register Ctrl-C handler BEFORE spawning workers so shutdown is always reachable
         let (tx, rx) = std::sync::mpsc::channel();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = shutdown.clone();
         ctrlc::set_handler(move || {
+            signal.store(true, std::sync::atomic::Ordering::Release);
             let _ = tx.send(());
         })
         .map_err(|e| anyhow::anyhow!("Failed to set Ctrl-C handler: {}", e))?;
 
-        ntnt::control_socket::with_source(Some(&canonical_path), || {
-            func(&[ntnt::interpreter::Value::Map(opts)])
+        let started = ntnt::control_socket::with_source(Some(&canonical_path), || {
+            ntnt::stdlib::jobs::start_async_workers(
+                &[ntnt::interpreter::Value::Map(opts)],
+                &shutdown,
+            )
         })?;
+        if started.is_none() {
+            return Ok(());
+        }
 
         // Block until Ctrl-C, then shut down all workers
         let _ = rx.recv();
@@ -1786,6 +1788,7 @@ fn run_worker_command(
     }
 
     // Single worker — use work_jobs (blocks until Ctrl-C)
+    let module = ntnt::stdlib::jobs::init();
     let func = match module.get("work_jobs") {
         Some(ntnt::interpreter::Value::NativeFunction { func, .. }) => *func,
         _ => anyhow::bail!("work_jobs not found in std/jobs module"),

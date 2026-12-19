@@ -81,8 +81,11 @@ impl Drop for Process {
     }
 }
 fn isolated(name: &str, method: &str, existing: bool) {
+    run_child(name, || scenario(method, existing));
+}
+fn run_child(name: &str, run: impl FnOnce()) {
     if std::env::var("NTNT_STARTUP_CHILD").as_deref() == Ok(name) {
-        scenario(method, existing);
+        run();
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -106,14 +109,8 @@ fn isolated(name: &str, method: &str, existing: bool) {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "worker startup child timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    wait_for(|| child.0.try_wait().unwrap().is_some());
+    let status = child.0.wait().unwrap();
     use std::io::{Read, Seek};
     let mut output = output;
     output.rewind().unwrap();
@@ -148,8 +145,7 @@ fn scenario(method: &str, existing: bool) {
     let queues = JOB_RUNTIME.active_queues.lock().unwrap().clone();
     let baseline = active_tasks();
     let returned = Arc::new(AtomicBool::new(false));
-    // Race status and no-op scaling against publication. Startup holds every
-    // pool lock while it stages workers, so sample once staged workers hold
+    // Race status and no-op scaling against publication. Sample once staged workers hold
     // slots (or startup has already returned), then again after it returns.
     // Each snapshot must describe the original pool, never staged bands paired
     // with old task IDs.
@@ -325,6 +321,157 @@ fn scenario(method: &str, existing: bool) {
     }
     ntnt::control_socket::stop_control_socket();
 }
+#[test]
+fn cancelled_start_preserves_pool() {
+    run_child("cancelled_start_preserves_pool", || {
+        use ntnt::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+        jobs::use_host_shutdown_handler();
+        call(
+            "configure_queue",
+            &[map(vec![(
+                "store",
+                Value::String("sqlite::memory:".into()),
+            )])],
+        )
+        .unwrap();
+        call(
+            "work_async",
+            &[options(vec![band("old", 0, 99, 1)], "live", "live.sock")],
+        )
+        .unwrap();
+        let ids = JOB_RUNTIME.band_worker_task_ids.lock().unwrap().clone();
+        let original = JOB_RUNTIME.band_cancel_arcs.lock().unwrap()["old"][0].clone();
+        let caller = Arc::new(CancelToken::new());
+        caller.cancel();
+        CURRENT_CANCEL_TOKEN.set(Some(caller));
+        let opts = options(vec![band("new", 0, 99, 1)], "rejected", "new.sock");
+        let async_start = call("work_async", std::slice::from_ref(&opts));
+        assert!(async_start.unwrap_err().to_string().contains("cancelled"));
+        assert!(matches!(call("work_jobs", &[opts]).unwrap(), Value::Unit));
+        CURRENT_CANCEL_TOKEN.set(None);
+        wait_for(|| active_tasks() == 1);
+        assert_eq!(*JOB_RUNTIME.band_worker_task_ids.lock().unwrap(), ids);
+        assert!(!original.is_cancelled());
+        assert!(!JOB_RUNTIME.band_stats.read().unwrap().contains_key("new"));
+        #[cfg(unix)]
+        {
+            assert!(std::path::Path::new("live.sock").exists());
+            assert!(!std::path::Path::new("new.sock").exists());
+        }
+        original.cancel();
+        ntnt::control_socket::stop_control_socket();
+    });
+}
+
+#[test]
+fn cancellation_at_publication_keeps_ready_workers_out_of_the_loop() {
+    run_child(
+        "cancellation_at_publication_keeps_ready_workers_out_of_the_loop",
+        || {
+            use ntnt::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+            call(
+                "configure_queue",
+                &[map(vec![(
+                    "store",
+                    Value::String("sqlite::memory:".into()),
+                )])],
+            )
+            .unwrap();
+            // Hold the last publication lock until the starter has every report
+            // and owns the first lock. No other task in this child touches either.
+            let queues = JOB_RUNTIME.active_queues.lock().unwrap();
+            let caller = Arc::new(CancelToken::new());
+            let token = caller.clone();
+            let starter = std::thread::spawn(move || {
+                CURRENT_CANCEL_TOKEN.set(Some(token));
+                call(
+                    "work_async",
+                    &[options(
+                        vec![band("staged", 0, 99, 2)],
+                        "ignored",
+                        "late.sock",
+                    )],
+                )
+                .unwrap_err()
+                .to_string()
+            });
+            wait_for(|| {
+                assert!(!starter.is_finished());
+                JOB_RUNTIME.band_worker_task_ids.try_lock().is_err()
+            });
+            caller.cancel();
+            drop(queues);
+            assert!(starter.join().unwrap().contains("cancelled"));
+            wait_for(|| active_tasks() == 0);
+            assert!(JOB_RUNTIME.band_worker_task_ids.lock().unwrap().is_empty());
+            assert!(JOB_RUNTIME.active_bands.lock().unwrap().is_empty());
+            assert!(JOB_RUNTIME.band_stats.read().unwrap().is_empty());
+            assert!(!std::path::Path::new("late.sock").exists());
+        },
+    );
+}
+
+#[test]
+fn retired_blocking_caller_drains_only_its_scaled_workers() {
+    run_child(
+        "retired_blocking_caller_drains_only_its_scaled_workers",
+        || {
+            use ntnt::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+            jobs::use_host_shutdown_handler();
+            call(
+                "configure_queue",
+                &[map(vec![(
+                    "store",
+                    Value::String("sqlite::memory:".into()),
+                )])],
+            )
+            .unwrap();
+            let caller = Arc::new(CancelToken::new());
+            let token = caller.clone();
+            let old = std::thread::spawn(move || {
+                CURRENT_CANCEL_TOKEN.set(Some(token));
+                call(
+                    "work_jobs",
+                    &[options(vec![band("old", 0, 99, 1)], "old", "same.sock")],
+                )
+                .unwrap();
+            });
+            wait_for(|| {
+                JOB_RUNTIME
+                    .active_bands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.name == "old")
+            });
+            call(
+                "scale_workers",
+                &[Value::String("old".into()), Value::Int(2)],
+            )
+            .unwrap();
+            wait_for(|| active_tasks() == 2);
+            let old_tokens = JOB_RUNTIME.band_cancel_arcs.lock().unwrap()["old"].clone();
+            assert_eq!(old_tokens.len(), 2);
+            call(
+                "work_async",
+                &[options(vec![band("next", 0, 99, 1)], "next", "same.sock")],
+            )
+            .unwrap();
+            let new_token = JOB_RUNTIME.band_cancel_arcs.lock().unwrap()["next"][0].clone();
+            caller.cancel();
+            wait_for(|| old.is_finished());
+            old.join().unwrap();
+            assert!(old_tokens.iter().all(|token| token.is_cancelled()));
+            assert!(!new_token.is_cancelled());
+            wait_for(|| active_tasks() == 1);
+            #[cfg(unix)]
+            assert!(std::path::Path::new("same.sock").exists());
+            new_token.cancel();
+            ntnt::control_socket::stop_control_socket();
+        },
+    );
+}
+
 #[test]
 fn failed_async_start_preserves_pool() {
     isolated("failed_async_start_preserves_pool", "work_async", true);

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Let shutdown interrupt [job worker startup](docs/release-notes/unreleased.md#queue-operations) without waiting for source replay or letting late workers claim jobs.
 - Preserve [uncertain child admissions](docs/release-notes/unreleased.md#job-admission) and partially published bulk jobs for reconciliation without automatic parent replay.
 - Keep [public KV interruptions](docs/release-notes/unreleased.md#public-kv-interruptions-in-jobs) in job bodies and failure handlers from triggering unsafe whole-job retries. Inspect the specific reason with `jobs reconciliation`.
 - Record [explicit job timeouts](docs/release-notes/unreleased.md#explicit-job-timeouts) as `outcome_unknown` instead of retrying potentially completed work or running its failure handler.

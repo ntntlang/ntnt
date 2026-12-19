@@ -2,9 +2,7 @@
 //! Protocol: one newline-delimited JSON request and response per connection.
 
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// Explicit options take precedence over NTNT_CONTROL_SOCKET / NTNT_WORKER_GROUP.
@@ -386,46 +384,187 @@ pub fn validate_client_endpoint(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-static SOCKET_HANDLE: LazyLock<Mutex<Option<SocketHandle>>> = LazyLock::new(|| Mutex::new(None));
-
-/// A staged listener: dropping on startup failure preserves the previous listener.
-/// Commit only after all workers have been started successfully.
-pub struct Startup {
+// Shutdown must be able to retire both listeners even if the caller is still
+// running application setup. Only the reservation travels with that caller.
+#[derive(Default)]
+struct Listeners {
+    published: Option<Arc<AtomicBool>>,
+    pending: Option<Arc<AtomicBool>>,
     #[cfg(unix)]
-    guard: std::sync::MutexGuard<'static, Option<SocketHandle>>,
+    active: Option<SocketHandle>,
     #[cfg(unix)]
-    new: Option<SocketHandle>,
+    staged: Option<SocketHandle>,
+    #[cfg(unix)]
+    restage_error: Option<std::io::Error>,
 }
+
+static SOCKET_HANDLE: LazyLock<Mutex<Listeners>> =
+    LazyLock::new(|| Mutex::new(Listeners::default()));
+static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+static SHUTDOWN_EPOCH: AtomicUsize = AtomicUsize::new(0);
+
+/// Dropping a reservation rolls back only its own staged listener.
+pub struct Startup {
+    stopped: Arc<AtomicBool>,
+}
+
 impl Startup {
-    pub fn commit(self) {
-        #[cfg(unix)]
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn owns(&self, listeners: &Listeners) -> bool {
+        listeners
+            .pending
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.stopped))
+    }
+
+    // Called only after signalling the pool and releasing all scaling locks.
+    // A pending successor may be reusing this endpoint.
+    pub(crate) fn retire(&self) {
+        let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if !listeners
+            .published
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.stopped))
         {
-            let mut startup = self;
-            if let Some(new) = startup.new.take() {
-                new.ready.store(true, Ordering::Release);
-                *startup.guard = Some(new);
+            return;
+        }
+        listeners.published = None;
+        #[cfg(unix)]
+        if let Some(active) = listeners.active.take() {
+            if listeners.pending.is_some() && listeners.staged.is_none() {
+                // A retiring caller must not pass accepted or queued commands
+                // to a new pool. Keep the sidecar lock, not the old stream.
+                match active.restage() {
+                    Ok(next) => listeners.staged = Some(next),
+                    Err(error) => listeners.restage_error = Some(error),
+                }
             }
         }
+    }
+
+    // Take before the pool locks. Never hold it across source evaluation.
+    pub(crate) fn publication(&self) -> std::io::Result<Publication<'_>> {
+        let listeners = SOCKET_HANDLE
+            .lock()
+            .map_err(|_| std::io::Error::other("listener mutex poisoned"))?;
+        if !self.owns(&listeners) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "job worker startup cancelled",
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(error) = &listeners.restage_error {
+            return Err(std::io::Error::other(format!(
+                "cannot restage worker control endpoint: {error}"
+            )));
+        }
+        #[cfg(unix)]
+        if !listeners
+            .staged
+            .as_ref()
+            .or(listeners.active.as_ref())
+            .is_some_and(SocketHandle::live)
+        {
+            return Err(std::io::Error::other(
+                "worker control endpoint changed during startup",
+            ));
+        }
+        Ok(Publication(listeners))
+    }
+
+    /// A stop that won during setup invalidates this reservation permanently.
+    pub fn commit(self) {
+        if let Ok(publication) = self.publication() {
+            publication.commit(None, || {});
+        }
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.owns(&listeners) {
+            listeners.pending = None;
+            AVAILABLE.notify_all();
+            #[cfg(unix)]
+            drop(listeners.staged.take());
+        }
+    }
+}
+
+pub(crate) struct Publication<'a>(std::sync::MutexGuard<'a, Listeners>);
+
+impl Publication<'_> {
+    // Pool locks must be released first: the retiring listener can be serving
+    // status or scale. Stop cannot interleave between publication and release.
+    pub(crate) fn commit(mut self, pool: crate::stdlib::jobs::PoolId, release: impl FnOnce()) {
+        self.0.published = self.0.pending.take();
+        AVAILABLE.notify_all();
+        #[cfg(unix)]
+        if let Some(new) = self.0.staged.take() {
+            self.0.active = Some(new);
+        }
+        #[cfg(unix)]
+        if let Some(active) = &self.0.active {
+            *active.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
+        }
+        #[cfg(not(unix))]
+        drop(pool);
+        release();
+    }
+}
+
+// Concurrent starts used to serialize behind the listener lock. Preserve that
+// order without making shutdown wait too, or restarting a pre-stop waiter.
+fn await_turn(
+    epoch: usize,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<std::sync::MutexGuard<'static, Listeners>> {
+    let mut listeners = SOCKET_HANDLE
+        .lock()
+        .map_err(|_| std::io::Error::other("listener mutex poisoned"))?;
+    loop {
+        if SHUTDOWN_EPOCH.load(Ordering::Acquire) != epoch || cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "job worker startup cancelled",
+            ));
+        }
+        if listeners.pending.is_none() {
+            return Ok(listeners);
+        }
+        (listeners, _) = AVAILABLE
+            .wait_timeout(listeners, std::time::Duration::from_millis(50))
+            .map_err(|_| std::io::Error::other("listener mutex poisoned"))?;
     }
 }
 
 /// Acquire ownership and start listening before any workers run.
 pub fn start_control_socket(options: &ControlOptions) -> std::io::Result<Startup> {
+    reserve(options, &AtomicBool::new(false))
+}
+
+pub(crate) fn reserve(options: &ControlOptions, shutdown: &AtomicBool) -> std::io::Result<Startup> {
     #[cfg(not(unix))]
+    if options.control_socket.is_some()
+        || options.worker_group.is_some()
+        || std::env::var_os("NTNT_CONTROL_SOCKET").is_some()
+        || std::env::var_os("NTNT_WORKER_GROUP").is_some()
     {
-        if options.control_socket.is_some()
-            || options.worker_group.is_some()
-            || std::env::var_os("NTNT_CONTROL_SOCKET").is_some()
-            || std::env::var_os("NTNT_WORKER_GROUP").is_some()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Unix worker control sockets and worker groups are unsupported on Windows",
-            ));
-        }
-        Ok(Startup {})
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix worker control sockets and worker groups are unsupported on Windows",
+        ));
     }
+    // Include time spent waiting for the first lock, not just the condvar.
+    let epoch = SHUTDOWN_EPOCH.load(Ordering::Acquire);
+    let mut listeners = await_turn(epoch, || {
+        shutdown.load(Ordering::Acquire) || crate::stdlib::concurrent::is_current_task_cancelled()
+    })?;
     #[cfg(unix)]
     {
         let context = SOURCE
@@ -433,58 +572,70 @@ pub fn start_control_socket(options: &ControlOptions) -> std::io::Result<Startup
             .map(Ok)
             .unwrap_or_else(std::env::current_dir)?;
         let base = resolve(&context, options)?;
-        let guard = SOCKET_HANDLE
-            .lock()
-            .map_err(|_| endpoint_error(&base, "listener mutex poisoned"))?;
-        if guard.as_ref().is_some_and(|h| {
-            h.endpoint == base && h.owns_path() && !h.thread.as_ref().unwrap().is_finished()
-        }) {
-            return Ok(Startup { guard, new: None });
+        listeners.restage_error = None;
+        if !listeners
+            .active
+            .as_ref()
+            .is_some_and(|h| h.endpoint == base && h.live())
+        {
+            listeners.staged = Some(bind_listener(base, options)?);
         }
-        let slots = if explicit_path(options) {
-            1
-        } else {
-            MAX_GROUP_INSTANCES
-        };
-        let mut last = None;
-        for slot in 0..slots {
-            let path = instance_path(&base, slot);
-            if std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).len() > 103 {
-                return Err(endpoint_error(
-                    &path,
-                    "Unix socket path must be at most 103 bytes and contain no NUL",
-                ));
-            }
-            match SocketHandle::bind(&path) {
-                Ok(mut new) => {
-                    new.endpoint = base.clone();
-                    return Ok(Startup {
-                        guard,
-                        new: Some(new),
-                    });
-                }
-                // Another live process owns this slot: try the next one.
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && slots > 1 => {
-                    last = Some(endpoint_error(&path, e))
-                }
-                Err(e) => return Err(endpoint_error(&path, e)),
-            }
-        }
-        Err(last.unwrap_or_else(|| endpoint_error(&base, "no free worker group slot")))
     }
+    let stopped = Arc::new(AtomicBool::new(false));
+    listeners.pending = Some(stopped.clone());
+    Ok(Startup { stopped })
 }
 
-/// Stop accepting, join the listener, remove only its inode, then release the lock.
+#[cfg(unix)]
+fn bind_listener(base: PathBuf, options: &ControlOptions) -> std::io::Result<SocketHandle> {
+    let slots = if explicit_path(options) {
+        1
+    } else {
+        MAX_GROUP_INSTANCES
+    };
+    let mut last = None;
+    for slot in 0..slots {
+        let path = instance_path(&base, slot);
+        if std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).len() > 103 {
+            return Err(endpoint_error(
+                &path,
+                "Unix socket path must be at most 103 bytes and contain no NUL",
+            ));
+        }
+        match SocketHandle::bind(&path) {
+            Ok(mut new) => {
+                new.endpoint = base.clone();
+                return Ok(new);
+            }
+            // Another live process owns this slot: try the next one.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && slots > 1 => {
+                last = Some(endpoint_error(&path, e))
+            }
+            Err(e) => return Err(endpoint_error(&path, e)),
+        }
+    }
+    Err(last.unwrap_or_else(|| endpoint_error(&base, "no free worker group slot")))
+}
+
+/// Invalidate any pending publication, then retire only the endpoints we own.
 pub fn stop_control_socket() {
+    let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+    SHUTDOWN_EPOCH.fetch_add(1, Ordering::Release);
+    listeners.published = None;
+    if let Some(stopped) = listeners.pending.take() {
+        stopped.store(true, Ordering::Release);
+        AVAILABLE.notify_all();
+    }
     #[cfg(unix)]
-    if let Ok(mut guard) = SOCKET_HANDLE.lock() {
-        *guard = None;
+    {
+        drop(listeners.staged.take());
+        drop(listeners.active.take());
     }
 }
 
 #[cfg(unix)]
 struct SocketHandle {
-    ready: Arc<AtomicBool>,
+    ready: Arc<Mutex<Option<crate::stdlib::jobs::PoolId>>>,
     cancel: Arc<AtomicBool>,
     path: PathBuf,
     /// Resolved group endpoint (slot 0); equals `path` for explicit sockets.
@@ -497,14 +648,21 @@ struct SocketHandle {
 
 #[cfg(unix)]
 impl SocketHandle {
+    fn live(&self) -> bool {
+        self.owns_path()
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+    }
+
     fn owns_path(&self) -> bool {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         std::fs::symlink_metadata(&self.path)
             .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == self.identity)
     }
     fn bind(path: &Path) -> std::io::Result<Self> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-        use std::os::unix::net::UnixListener;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
         validate_parent(path)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
@@ -567,10 +725,26 @@ impl SocketHandle {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let listener = UnixListener::bind(path)?;
+        Self::bind_owned(path, lock)
+    }
+
+    fn restage(self) -> std::io::Result<Self> {
+        let lock = self._lock.try_clone()?;
+        let path = self.path.clone();
+        let endpoint = self.endpoint.clone();
+        drop(self);
+        validate_parent(&path)?;
+        let mut new = Self::bind_owned(&path, lock)?;
+        new.endpoint = endpoint;
+        Ok(new)
+    }
+
+    fn bind_owned(path: &Path, lock: std::fs::File) -> std::io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let listener = std::os::unix::net::UnixListener::bind(path)?;
         let m = std::fs::symlink_metadata(path)?;
         let mut handle = Self {
-            ready: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(Mutex::new(None)),
             cancel: Arc::new(AtomicBool::new(false)),
             path: path.to_path_buf(),
             endpoint: path.to_path_buf(),
@@ -617,15 +791,18 @@ impl Drop for SocketHandle {
 fn run_accept_loop(
     listener: std::os::unix::net::UnixListener,
     cancel: Arc<AtomicBool>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<Mutex<Option<crate::stdlib::jobs::PoolId>>>,
 ) {
     while !cancel.load(Ordering::Acquire) {
-        if !ready.load(Ordering::Acquire) {
+        // Snapshot the generation published on this endpoint, not a global
+        // pool that may have been published on a different socket meanwhile.
+        let pool = ready.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(pool) = pool else {
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
-        }
+        };
         match listener.accept() {
-            Ok((stream, _)) => handle_connection(stream, &cancel),
+            Ok((stream, _)) => handle_connection(stream, &cancel, pool),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(std::time::Duration::from_millis(25))
             }
@@ -639,7 +816,11 @@ fn run_accept_loop(
 }
 
 #[cfg(unix)]
-fn handle_connection(mut stream: std::os::unix::net::UnixStream, cancel: &AtomicBool) {
+fn handle_connection(
+    mut stream: std::os::unix::net::UnixStream,
+    cancel: &AtomicBool,
+    pool: crate::stdlib::jobs::PoolId,
+) {
     use std::io::{Read, Write};
     use std::time::Duration;
     if stream.set_nonblocking(true).is_err() {
@@ -668,14 +849,14 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, cancel: &Atomic
     }
     let response = if let Some(end) = line.iter().position(|b| *b == b'\n') {
         match std::str::from_utf8(&line[..end]) {
-            Ok(line) => dispatch_command(line.trim()),
+            Ok(line) => dispatch(line.trim(), Some(&pool)),
             Err(_) => return,
         }
     } else if line.len() == 65_536 {
         serde_json::json!({"error": "request too large (max 64KB)"}).to_string()
     } else {
         match std::str::from_utf8(&line) {
-            Ok(line) => dispatch_command(line.trim()),
+            Ok(line) => dispatch(line.trim(), Some(&pool)),
             Err(_) => return,
         }
     };
@@ -696,7 +877,13 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, cancel: &Atomic
 
 // ── Command dispatch ──────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn dispatch_command(line: &str) -> String {
+    dispatch(line, None)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn dispatch(line: &str, pool: Option<&crate::stdlib::jobs::PoolId>) -> String {
     let cmd: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -735,7 +922,7 @@ fn dispatch_command(line: &str) -> String {
                         .to_string()
                 }
             };
-            cmd_scale(&band, count)
+            cmd_scale(&band, count, pool)
         }
         Some("pause") => match get_queue(&cmd) {
             Ok(q) => cmd_queue_paused(&q, true),
@@ -774,8 +961,8 @@ fn cmd_status() -> String {
     }
 }
 
-fn cmd_scale(band: &str, count: usize) -> String {
-    match crate::stdlib::jobs::scale_workers_impl(band, count) {
+fn cmd_scale(band: &str, count: usize, pool: Option<&crate::stdlib::jobs::PoolId>) -> String {
+    match crate::stdlib::jobs::scale_workers_for_pool(band, count, pool) {
         Ok(_) => serde_json::json!({ "ok": true, "band": band, "count": count }).to_string(),
         Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
     }
@@ -1033,7 +1220,7 @@ mod ownership_tests {
             &[10],
             move || stop.store(true, Ordering::Release),
             || {
-                handle_connection(server, &cancel);
+                handle_connection(server, &cancel, None);
             },
         );
         // Still holding the write side open: only cancellation can end this read.
@@ -1058,8 +1245,112 @@ mod ownership_tests {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
     }
 
+    static LISTENER_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn shutdown_before_first_lock_invalidates_waiter() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = SHUTDOWN_EPOCH.load(Ordering::Acquire);
+        stop_control_socket();
+        assert!(matches!(await_turn(epoch, || false), Err(e) if e.kind()==ErrorKind::Interrupted));
+    }
+
+    #[test]
+    fn blocking_owner_retires_only_its_own_pool() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let d = directory();
+        let first = d.path().join("one.sock");
+        // A pre-existing CLI stop interrupts the reservation before binding.
+        let flag = AtomicBool::new(true);
+        let args = crate::interpreter::Value::Map(std::collections::HashMap::from([(
+            "control_socket".into(),
+            crate::interpreter::Value::String(first.to_str().unwrap().into()),
+        )]));
+        std::fs::write(&first, "must not attempt to bind").unwrap();
+        assert!(crate::stdlib::jobs::start_async_workers(&[args], &flag)
+            .unwrap()
+            .is_none());
+        std::fs::remove_file(&first).unwrap();
+        for path in [first.clone(), d.path().join("two.sock")] {
+            let options = |p: &Path| ControlOptions {
+                control_socket: Some(p.into()),
+                worker_group: None,
+            };
+            let old = start_control_socket(&options(&first)).unwrap();
+            old.publication().unwrap().commit(None, || {});
+            let new = start_control_socket(&options(&path)).unwrap();
+            let mut queued = UnixStream::connect(&first).unwrap();
+            queued.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            queued.write_all(b"{").unwrap();
+            old.retire();
+            match queued.read(&mut [0]) {
+                Ok(0) => (),
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => (),
+                other => panic!("old request survived handoff: {other:?}"),
+            }
+            assert_eq!(first.exists(), first == path);
+            new.publication().unwrap().commit(None, || {});
+            old.retire();
+            assert!(path.exists());
+            new.retire();
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn stopped_startup_cannot_publish_or_discard_a_successor() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let d = directory();
+        let path = d.path().join("stage.sock");
+        let options = ControlOptions {
+            control_socket: Some(path.clone()),
+            worker_group: None,
+        };
+        let late = start_control_socket(&options).unwrap();
+        use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+        let task = Arc::new(CancelToken::new());
+        task.cancel();
+        let previous = CURRENT_CANCEL_TOKEN.replace(Some(task));
+        let waiting = start_control_socket(&options);
+        CURRENT_CANCEL_TOKEN.set(previous);
+        assert!(matches!(waiting, Err(e) if e.kind() == ErrorKind::Interrupted));
+        assert!(
+            SOCKET_HANDLE.try_lock().is_ok(),
+            "shutdown blocked by staged listener"
+        );
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let queued = std::thread::spawn(move || {
+            let outcome = await_turn(SHUTDOWN_EPOCH.load(Ordering::Acquire), || {
+                let _ = entered.send(());
+                false
+            });
+            assert!(matches!(outcome, Err(e) if e.kind() == ErrorKind::Interrupted));
+        });
+        waiting.recv_timeout(HANG_GUARD).unwrap();
+        stop_control_socket();
+        queued.join().unwrap();
+        assert!(!path.exists());
+        let next = start_control_socket(&options).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        assert!(late.stopped());
+        assert!(late.publication().is_err());
+        late.commit();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        next.commit();
+        let reuse = start_control_socket(&options).unwrap();
+        stop_control_socket();
+        let replacement = start_control_socket(&options).unwrap();
+        drop(reuse);
+        assert!(replacement.publication().is_ok());
+        replacement.commit();
+        assert!(path.exists());
+        stop_control_socket();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn failed_reconfiguration_and_uncommitted_start_preserve_listener() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let d = directory();
         let path = d.path().join("first.sock");
         let options = ControlOptions {

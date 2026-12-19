@@ -3684,6 +3684,11 @@ request handler or job body. This guard does not sandbox other I/O. Normal
 `ntnt run` setup still runs once before a worker pool is requested. `work_async`
 and `work_jobs` require every initial worker to finish source replay within a
 shared 10-second window; no worker can claim work before they all succeed.
+Ctrl-C can interrupt that wait. If the calling task is cancelled during
+startup, `work_async` raises an error instead of returning handles and
+`work_jobs` returns Unit. An abandoned pool cannot claim work later, even
+if an initializer was blocked in application code. Keep setup idempotent:
+cancellation does not undo effects or interrupt arbitrary I/O.
 
 ```ntnt
 import { job_status, cancel_job, retry_job, list_jobs, delete_jobs } from "std/jobs"

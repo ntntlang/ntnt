@@ -135,7 +135,16 @@ device and inode, so a replaced file or socket survives shutdown. Failed
 reconfiguration retains the previous in-process listener. Server connection IO
 has a five-second total deadline and checks cancellation; a trickling client
 cannot extend that deadline indefinitely. Requests remain limited to 64 KiB.
-Runtime shutdown closes the control socket, including for embedded workers.
+Runtime shutdown closes both published and staged control sockets, including
+for embedded workers. A socket path can exist before the pool is ready.
+Concurrent starts in the same process wait their turn without blocking
+shutdown. A stop invalidates staged and waiting starts; a late result cannot
+publish a pool or close a replacement endpoint. Cancelling only the starting
+task leaves the previous listener intact. When a blocking pool retires, it
+leaves a pending or already published replacement alone. A pending replacement
+of the same endpoint gets a fresh listening socket under the same owner lock;
+unfinished requests on the old stream are not carried forward. A scale request
+accepted for an earlier pool cannot scale its successor.
 Clients wait for connection completion within a ten-second deadline, including
 temporary backlog saturation. In-progress connections use readiness polling and
 `SO_ERROR`; a backlog refusal retries only connection establishment, never a

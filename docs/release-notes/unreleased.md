@@ -107,6 +107,8 @@ Older writers cannot maintain the new order. Do not alternate versions on a live
 
 ## Queue operations
 
+Ctrl-C during job worker source replay no longer has to wait for the shared ten-second cutoff. Runtime shutdown retires staged control sockets, and cancelled pools cannot claim jobs when setup eventually returns. A cancelled caller gets a startup error from `work_async` or Unit from `work_jobs`. This does not preempt arbitrary application I/O or change the startup limit.
+
 Redis and Valkey workers can now renew an active lease while a claim or recovery on another connection waits for a reply. Renewal still checks ownership and expiry at commit. A blocked connection can still delay work that shares it. No lease settings or network timeouts changed.
 
 Use a configuration-only entry point with `ntnt jobs`. Worker setup, job CLI setup and hot reload reject top-level calls to `pause_queue`, `resume_queue`, `cancel_job`, `retry_job`, `resolve_job` and `delete_jobs`, including aliases. Move them to handlers, job bodies or standalone operator scripts. Automatically discovered library and middleware load errors now fail setup rather than silently omitting the module. Other application code still runs during setup. Initial `work_async` and `work_jobs` pools now wait for all workers to load the source before claiming. A replay error or a shared 10-second setup timeout fails startup. A normal script's original top-level effects are not rolled back.
