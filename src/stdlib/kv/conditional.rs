@@ -256,7 +256,7 @@ pub(super) fn sql_put(
 
 pub(super) fn redis_call_raw<T>(
     handle: &Value,
-    call: impl FnOnce(&mut redis::Connection) -> redis::RedisResult<T>,
+    call: impl FnOnce(&mut RedisSocket) -> redis::RedisResult<T>,
 ) -> std::result::Result<T, StorageFailure> {
     let Value::Map(map) = handle else {
         return Err(StorageFailure::Other);
@@ -273,22 +273,27 @@ pub(super) fn redis_call_raw<T>(
     let timeout = Duration::from_secs(1);
     #[cfg(test)]
     let timeout = timing::external_limit(timeout);
-    let result = (|| {
-        store.conn.set_read_timeout(Some(timeout))?;
-        store.conn.set_write_timeout(Some(timeout))?;
-        call(&mut store.conn)
-    })();
+    let RedisSocket::Job { socket, .. } = &store.conn else {
+        return Err(StorageFailure::Other);
+    };
+    let result = socket
+        .set_read_timeout(Some(timeout))
+        .and_then(|_| socket.set_write_timeout(Some(timeout)))
+        .and_then(|_| call(&mut store.conn));
+    let RedisSocket::Job { socket, client } = &store.conn else {
+        return Err(StorageFailure::Other);
+    };
     let broken = result.as_ref().is_err_and(|e| e.is_io_error());
     if !broken {
         // Job state commits are single scripts: no MULTI or WATCH state can
         // outlive a failed call on this connection.
-        let _ = store.conn.set_read_timeout(None);
-        let _ = store.conn.set_write_timeout(None);
+        let _ = socket.set_read_timeout(None);
+        let _ = socket.set_write_timeout(None);
     }
     if broken {
         // Only the connector travels with the background task, never the failed
         // command. Mark it pending under the store lock before starting I/O.
-        let client = Arc::clone(&store.client);
+        let client = Arc::clone(client);
         store.reconnecting = true;
         if std::thread::Builder::new()
             .name("ntnt-redis-reconnect".into())
@@ -302,8 +307,8 @@ pub(super) fn redis_call_raw<T>(
                 let mut store = shared
                     .lock()
                     .expect("Redis KV lock poisoned during reconnect");
-                if let Ok(conn) = result {
-                    store.conn = conn;
+                if let (Ok(conn), RedisSocket::Job { socket, .. }) = (result, &mut store.conn) {
+                    **socket = conn;
                 }
                 store.reconnecting = false;
             })
@@ -317,7 +322,7 @@ pub(super) fn redis_call_raw<T>(
 
 pub(super) fn redis_call<T>(
     handle: &Value,
-    mut f: impl FnMut(&mut redis::Connection) -> redis::RedisResult<T>,
+    mut f: impl FnMut(&mut RedisSocket) -> redis::RedisResult<T>,
 ) -> Result<T> {
     const ATTEMPTS: usize = 32;
     for attempt in 0..ATTEMPTS {
@@ -702,7 +707,8 @@ mod tests {
     fn a_pending_reconnect_does_not_keep_a_closed_store_alive() {
         let server = stand_in::start(vec![Plan::Serve, Plan::PauseSetup, Plan::Serve], None);
         let url = format!("redis://127.0.0.1:{}/0", server.port);
-        let handle = open_public_kv(&url).unwrap();
+        let owner = open_job_reader(&url).unwrap();
+        let handle = owner.value().clone();
         let original = Arc::downgrade(&get_redis_kv(&handle).unwrap());
         timing::gated_io(|| {
             redis_call_raw(&handle, |conn| redis::cmd("QUIT").query::<()>(conn)).unwrap();
@@ -725,12 +731,12 @@ mod tests {
                 );
             }
             assert!(original.upgrade().unwrap().try_lock().unwrap().reconnecting);
-            assert_eq!(close_public_kv(&handle), Ok(true));
+            drop(owner);
             assert!(
                 original.upgrade().is_none(),
                 "the connector retained the closed store"
             );
-            let replacement = open_scoped_kv(&url).unwrap();
+            let replacement = open_job_reader(&url).unwrap();
             resume.send(()).unwrap();
             let commands = served(&server, 1);
             assert!(commands.iter().any(|name| name == "CLIENT"));
