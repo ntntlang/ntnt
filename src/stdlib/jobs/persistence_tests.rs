@@ -1,16 +1,23 @@
+use super::lease_tests::retry_local_busy;
 use super::*;
 use crate::system_fixture::HANG_GUARD;
 use std::cell::RefCell;
 use std::sync::mpsc;
+use std::time::Duration;
 
 struct FaultGate {
     rejected: mpsc::Sender<String>,
     release: mpsc::Receiver<()>,
     observed: bool,
+    body_elapsed: Option<Duration>,
 }
 
 thread_local! {
     static GATE: RefCell<Option<FaultGate>> = const { RefCell::new(None) };
+}
+
+pub(super) fn body_elapsed(actual: Duration) -> Duration {
+    GATE.with_borrow(|gate| gate.as_ref().and_then(|g| g.body_elapsed).unwrap_or(actual))
 }
 
 pub(super) fn controlled() -> bool {
@@ -42,6 +49,15 @@ pub(super) fn rejected(next: &kv::conditional::Snapshot) {
 }
 
 fn fault_case(target: &str, competing_cancel: bool) {
+    run_case(
+        target,
+        competing_cancel,
+        None,
+        matches!(target, "dead" | "retrying"),
+    );
+}
+
+fn run_case(target: &str, competing_cancel: bool, body_elapsed: Option<Duration>, fails: bool) {
     let interrupted = target == "interrupted";
     let target = if interrupted { "active" } else { target };
     let _guard = tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -54,17 +70,22 @@ fn fault_case(target: &str, competing_cancel: bool) {
     let effects_path = dir.path().join("effects.db");
     let effects = kv::open_scoped_kv(effects_path.to_str().unwrap()).unwrap();
     let path_literal = serde_json::to_string(effects_path.to_str().unwrap()).unwrap();
-    let body = if matches!(target, "dead" | "retrying") {
-        "1 / 0"
+    let body = if fails { "1 / 0" } else { "1" };
+    let retries = if target == "retrying" || (body_elapsed.is_some() && !fails) {
+        2
     } else {
-        "1"
+        0
     };
-    let retries = if target == "retrying" { 2 } else { 0 };
+    let timeout = if body_elapsed.is_some() {
+        ", timeout: 1"
+    } else {
+        ""
+    };
     let source = format!(
         r#"
 import {{ open, incr }} from "std/kv"
 let db=unwrap(open({path_literal}))
-job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {{
+job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{timeout}) {{
  perform() {{ unwrap(incr(db,"runs"))
  {body} }}
  on_failure(error,attempt) {{ unwrap(incr(db,"failures")) }}
@@ -118,7 +139,16 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
     history::save(&handle, &key, record).unwrap();
     let observer = rusqlite::Connection::open(&path).unwrap();
     // Real backend rejection: every matching state write fails until unblocked.
-    observer.execute_batch(&format!("CREATE TRIGGER fault BEFORE INSERT ON _kv WHEN NEW.key='{key}' AND json_extract(NEW.value,'$.status')='{target}' BEGIN SELECT RAISE(ABORT,'injected write failure'); END")).unwrap();
+    // Catch the actual post-body decision, even if a regression sends it
+    // down the ordinary failure path. Don't block the competing operator.
+    let condition = if body_elapsed.is_some() {
+        "json_extract(NEW.value,'$.status') IN ('completed','dead','retrying','outcome_unknown')
+         AND json_extract(NEW.value,'$.recovery_reason') IS NOT 'operator_force_stop'"
+            .to_owned()
+    } else {
+        format!("json_extract(NEW.value,'$.status')='{target}'")
+    };
+    observer.execute_batch(&format!("CREATE TRIGGER fault BEFORE INSERT ON _kv WHEN NEW.key='{key}' AND {condition} BEGIN SELECT RAISE(ABORT,'injected write failure'); END")).unwrap();
     let cancel = Arc::new(CancelToken::new());
     let stop = cancel.clone();
     let info = extract_kv_handle_info(&handle).unwrap();
@@ -130,6 +160,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
             rejected,
             release,
             observed: false,
+            body_elapsed,
         }));
         CURRENT_CANCEL_TOKEN.with(|c| *c.borrow_mut() = Some(stop));
         worker_loop(
@@ -170,8 +201,9 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
             "write must still be blocked"
         );
         if competing_cancel {
+            let cancelled = retry_local_busy("force-stop", || cancel_job_by_id(&id, true)).unwrap();
             assert!(
-                matches!(cancel_job_by_id(&id, true).unwrap(), CancelResult::Cancelled { was_active } if was_active == ran)
+                matches!(cancelled, CancelResult::Cancelled { was_active } if was_active == ran)
             );
         }
         if interrupted {
@@ -192,7 +224,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
     let final_status = if interrupted {
         assert!(matches!(kv::kv_get(&handle,&pending).unwrap(),Value::String(s) if s==id));
         "pending"
-    } else if competing_cancel && target == "completed" {
+    } else if competing_cancel && matches!(target, "completed" | "outcome_unknown") {
         "outcome_unknown"
     } else if competing_cancel {
         "cancelled"
@@ -204,6 +236,32 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
     assert!(
         matches!(kv::kv_get(&handle,&key).unwrap(),Value::Map(m) if matches!(m.get("status"),Some(Value::String(s)) if s==final_status))
     );
+    if target == "outcome_unknown" {
+        let reason = if competing_cancel {
+            "operator_force_stop"
+        } else {
+            "job_timeout"
+        };
+        let page = job_reconciliation(Some(&id), None, None).unwrap();
+        let item = &page["items"][0];
+        assert_eq!(item["reason"], reason);
+        assert_eq!(item["recorded_failures"], 0);
+        assert!(item["attempt_id"].is_string() && item["unknown_since_ms"].is_number());
+        assert_eq!(item["can_replay"], false);
+        assert_eq!(item["can_resolve"], true);
+        assert!(matches!(
+            retry_job_by_id(&id).unwrap(),
+            RetryResult::NotRetryable(_)
+        ));
+        assert_eq!(kv::kv_ttl(&handle, &key).unwrap(), None);
+        assert!(matches!(
+            kv::kv_get(&handle, &pending).unwrap(),
+            Value::Unit
+        ));
+        let lease =
+            retry_local_busy("check revoked lease", || kv::job_leases::get(&handle, &id)).unwrap();
+        assert!(lease.is_none());
+    }
     if target == "retrying" && !competing_cancel {
         let Value::Map(m) = kv::kv_get(&handle, &key).unwrap() else {
             panic!()
@@ -251,6 +309,33 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
         "storage retries must not replay on_failure"
     );
     JOB_RUNTIME.reset();
+}
+
+#[test]
+fn job_timeout_boundary_is_unknown_even_after_success() {
+    run_case(
+        "outcome_unknown",
+        false,
+        Some(Duration::from_secs(1)),
+        false,
+    );
+}
+
+#[test]
+fn job_timeout_overrides_failure_even_with_no_retries() {
+    run_case("outcome_unknown", false, Some(Duration::from_secs(2)), true);
+}
+
+#[test]
+fn force_stop_wins_while_job_timeout_write_is_blocked() {
+    run_case("outcome_unknown", true, Some(Duration::from_secs(1)), false);
+}
+
+#[test]
+fn just_before_job_timeout_preserves_success_and_ordinary_retry() {
+    let elapsed = Some(Duration::from_secs(1) - Duration::from_nanos(1));
+    run_case("completed", false, elapsed, false);
+    run_case("retrying", false, elapsed, true);
 }
 
 #[test]
