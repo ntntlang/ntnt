@@ -3282,13 +3282,15 @@ pub fn init() -> HashMap<String, Value> {
     // honored; without it, verify-full unless every host is local). rediss:// and
     // valkeys:// use TLS verified against the host CA store; redis:// and
     // valkey:// are plaintext. TLS never falls back to plaintext. Redis
-    // and Valkey bound lookup and setup together for startup, session
-    // reads, creation and rotation, OAuth state and exchange records,
-    // challenge creation, lookup and consumption, and magic-link counters.
+    // and Valkey bound lookup and setup together for startup, individual
+    // session lookups, session creation and rotation, OAuth state and
+    // exchange records, challenge creation, lookup and consumption, and
+    // magic-link counters.
     // TLS shares 10 seconds across addresses and uses the first TCP peer.
     // Ordinary plaintext addresses get separate budgets. Each command on
     // these paths gets another 10 seconds through the complete reply.
-    // Other store operations still bound individual setup waits only.
+    // Session listing (user_sessions) and other Redis store operations
+    // still bound individual setup waits only.
     // These are not deadlines for the whole request or sign-in flow.
     // With Redis or Valkey, session creation, staged challenges, OAuth
     // state and exchange records require store confirmation. A miss or

@@ -8,9 +8,9 @@ The key format, TTLs, explicit memory mode and SQL fallback policies are unchang
 
 ## Redis and Valkey sign-in deadlines
 
-Session reads, creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters now use the [same connection budgets as startup](#redis-and-valkey-auth-startup). Each command has another 10 seconds to send the request and receive the complete reply. This is not a limit on the whole sign-in. Check backend latency before upgrading: a slow command can now time out even if bytes keep arriving.
+Individual session lookups, session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters now use the [same connection budgets as startup](#redis-and-valkey-auth-startup). Each command has another 10 seconds to send the request and receive the complete reply. This is not a limit on the whole sign-in. Check backend latency before upgrading: a slow command can now time out even if bytes keep arriving.
 
-NTNT closes the connection without retrying a timed-out command. A write or consume may already have taken effect. Other auth operations, including refresh writes and revocation, and the KV and job stores retain their previous timeouts.
+NTNT closes the connection without retrying a timed-out command. A write or consume may already have taken effect. Session listing (`user_sessions`), refresh writes, revocation and other auth operations retain their previous timeouts, as do the KV and job stores.
 
 ## Redis and Valkey auth startup
 
