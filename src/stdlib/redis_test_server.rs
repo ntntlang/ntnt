@@ -234,7 +234,7 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>) -> Vec<String> {
 }
 
 /// The name of the next RESP command, upper case; `None` at the end of input.
-fn read_command(reader: &mut impl BufRead) -> Option<String> {
+pub(crate) fn read_command(reader: &mut impl BufRead) -> Option<String> {
     let mut line = String::new();
     reader.read_line(&mut line).ok().filter(|n| *n > 0)?;
     let count: usize = line.trim_end().strip_prefix('*')?.parse().ok()?;

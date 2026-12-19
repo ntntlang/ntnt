@@ -1,5 +1,11 @@
 # Unreleased
 
+## Redis and Valkey auth storage
+
+Redis and Valkey are the sole store for sign-in state when selected. If storage is unavailable, new sign-ins can fail instead of continuing on a single process. Check store availability and permissions before restarting workers. Restart sign-in after a storage failure: a write or consume may have completed even without a reply. `GETDEL` uses the legacy atomic script only when the server explicitly reports that the command is unknown.
+
+The key format, TTLs, explicit memory mode and SQL fallback policies are unchanged. This change adds no live command deadline.
+
 ## Redis and Valkey auth startup
 
 `enable_auth()` now counts host trust, DNS, TCP, TLS and login against a 10-second connection budget. TLS shares that budget across addresses and uses the first TCP peer, matching live auth. Ordinary plaintext connections get a fresh budget for each additional address. Each `PING`, `SCAN` page and legacy cleanup `DEL` gets a separate 10 seconds, even if the server sends its reply a byte at a time.

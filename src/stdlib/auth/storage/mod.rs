@@ -89,30 +89,73 @@ fn take_exchange_token_memory(token: &str) -> Option<String> {
 // storage entrypoints decide whether failures should degrade to memory, return
 // None, or propagate.
 //
-// Canonical fallback/error policy (Phase 4.5C-2):
-// - sessions:
-//   - store/get may fall back to the in-memory store
-//   - refreshable lookup never falls back to memory because memory does not keep
-//     expired sessions available for token refresh
-//   - update/migrate/list/delete-all propagate backend errors
-//   - cleanup is backend-native only (memory backend cleans its own store)
-// - auth challenges:
-//   - store/get/consume may fall back to the in-memory store
-//   - delete ignores missing backend state but still scrubs memory fallback
-//   - cleanup always scrubs memory fallback entries in addition to any backend cleanup
-// - OAuth states:
-//   - store/consume may fall back to the in-memory store
-//   - fallback consume enforces the same TTL window as backend-native consume paths
-//   - cleanup always scrubs memory fallback entries; Redis backend cleanup only affects
-//     fallback memory because Redis native expiry is TTL-driven
-// - exchange tokens:
-//   - store/consume may fall back to the in-memory store
-//   - fallback consume enforces the same TTL window as backend-native consume paths
-//   - cleanup always scrubs memory fallback entries; Redis backend cleanup only affects
-//     fallback memory because Redis native expiry is TTL-driven
+// Redis and Valkey remain authoritative even on a miss or a lost reply.
+// Only the SQL backends have a legacy process-local fallback for transient
+// records. Pass the same backend to dispatch and policy: no second config
+// lookup after I/O can turn an uncertain Redis result into a memory write.
+pub(super) const UNAVAILABLE: &str = "auth store unavailable";
 
-pub(super) fn store_oauth_state_record(state: &OAuthState) -> std::result::Result<(), String> {
-    match active_auth_storage_backend() {
+impl AuthStorageBackend {
+    pub(super) fn uses_fallback(self) -> bool {
+        matches!(self, Self::Sqlite | Self::Postgres)
+    }
+
+    pub(super) fn checked<T>(
+        self,
+        result: std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        if self == Self::Redis {
+            result.map_err(|_| UNAVAILABLE.to_string())
+        } else {
+            result
+        }
+    }
+}
+
+pub(super) fn write_transient(
+    write: impl Fn(AuthStorageBackend) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let backend = active_auth_storage_backend();
+    let result = backend.checked(write(backend));
+    if backend.uses_fallback() && result.is_err() {
+        eprintln!("[auth] {backend:?} transient write failed, using process memory");
+        return write(AuthStorageBackend::Memory);
+    }
+    result
+}
+
+// Session and OAuth lookups historically return None on an unavailable SQL
+// store without a fallback. Challenge helpers instead preserve the SQL error.
+fn optional_record<T>(
+    read: impl Fn(AuthStorageBackend) -> std::result::Result<Option<T>, String>,
+) -> std::result::Result<Option<T>, String> {
+    let backend = active_auth_storage_backend();
+    let result = read_transient(backend, read);
+    if backend.uses_fallback() {
+        Ok(result.ok().flatten())
+    } else {
+        result
+    }
+}
+
+fn read_transient<T>(
+    backend: AuthStorageBackend,
+    read: impl Fn(AuthStorageBackend) -> std::result::Result<Option<T>, String>,
+) -> std::result::Result<Option<T>, String> {
+    let result = backend.checked(read(backend));
+    if backend.uses_fallback() && !matches!(result, Ok(Some(_))) {
+        if let Some(local) = read(AuthStorageBackend::Memory)? {
+            return Ok(Some(local));
+        }
+    }
+    result
+}
+
+pub(super) fn store_oauth_state_record(
+    backend: AuthStorageBackend,
+    state: &OAuthState,
+) -> std::result::Result<(), String> {
+    match backend {
         AuthStorageBackend::Sqlite => store_oauth_state_sqlite(state),
         AuthStorageBackend::Postgres => store_oauth_state_postgres(state),
         AuthStorageBackend::Redis => store_oauth_state_redis(state),
@@ -124,9 +167,10 @@ pub(super) fn store_oauth_state_record(state: &OAuthState) -> std::result::Resul
 }
 
 pub(super) fn consume_oauth_state_record(
+    backend: AuthStorageBackend,
     state: &str,
 ) -> std::result::Result<Option<OAuthState>, String> {
-    match active_auth_storage_backend() {
+    match backend {
         AuthStorageBackend::Sqlite => consume_oauth_state_sqlite(state),
         AuthStorageBackend::Postgres => consume_oauth_state_postgres(state),
         AuthStorageBackend::Redis => consume_oauth_state_redis(state),
@@ -135,10 +179,11 @@ pub(super) fn consume_oauth_state_record(
 }
 
 pub(super) fn store_exchange_token_record(
+    backend: AuthStorageBackend,
     token: &str,
     session_id: &str,
 ) -> std::result::Result<(), String> {
-    match active_auth_storage_backend() {
+    match backend {
         AuthStorageBackend::Sqlite => store_exchange_token_sqlite(token, session_id),
         AuthStorageBackend::Postgres => store_exchange_token_postgres(token, session_id),
         AuthStorageBackend::Redis => store_exchange_token_redis(token, session_id),
@@ -153,9 +198,10 @@ pub(super) fn store_exchange_token_record(
 }
 
 pub(super) fn consume_exchange_token_record(
+    backend: AuthStorageBackend,
     token: &str,
 ) -> std::result::Result<Option<String>, String> {
-    match active_auth_storage_backend() {
+    match backend {
         AuthStorageBackend::Sqlite => consume_exchange_token_sqlite(token),
         AuthStorageBackend::Postgres => consume_exchange_token_postgres(token),
         AuthStorageBackend::Redis => consume_exchange_token_redis(token),
@@ -164,9 +210,10 @@ pub(super) fn consume_exchange_token_record(
 }
 
 pub(super) fn store_auth_challenge_record(
+    backend: AuthStorageBackend,
     challenge: &AuthChallenge,
 ) -> std::result::Result<(), String> {
-    match active_auth_storage_backend() {
+    match backend {
         AuthStorageBackend::Sqlite => store_auth_challenge_sqlite(challenge),
         AuthStorageBackend::Postgres => store_auth_challenge_postgres(challenge),
         AuthStorageBackend::Redis => store_auth_challenge_redis(challenge),
@@ -181,9 +228,10 @@ pub(super) fn store_auth_challenge_record(
 }
 
 pub(super) fn get_auth_challenge_record(
+    backend: AuthStorageBackend,
     id: &str,
 ) -> std::result::Result<Option<AuthChallenge>, String> {
-    match active_auth_storage_backend() {
+    match backend {
         AuthStorageBackend::Sqlite => get_auth_challenge_sqlite(id),
         AuthStorageBackend::Postgres => get_auth_challenge_postgres(id),
         AuthStorageBackend::Redis => get_auth_challenge_redis(id),
@@ -204,9 +252,10 @@ pub(super) fn delete_auth_challenge_record(id: &str) -> std::result::Result<(), 
 }
 
 pub(super) fn consume_auth_challenge_record(
+    backend: AuthStorageBackend,
     id: &str,
 ) -> std::result::Result<Option<AuthChallenge>, String> {
-    match active_auth_storage_backend() {
+    match backend {
         AuthStorageBackend::Sqlite => consume_auth_challenge_sqlite(id),
         AuthStorageBackend::Postgres => consume_auth_challenge_postgres(id),
         AuthStorageBackend::Redis => consume_auth_challenge_redis(id),
@@ -551,7 +600,7 @@ pub fn store_oauth_state(
     user_agent_hash: Option<&str>,
     last_ip_hash: Option<&str>,
 ) {
-    persist_oauth_state(OAuthState {
+    if let Err(error) = persist_oauth_state(OAuthState {
         state: state.to_string(),
         nonce: nonce.map(|s| s.to_string()),
         pkce_verifier: pkce_verifier.map(|s| s.to_string()),
@@ -563,32 +612,13 @@ pub fn store_oauth_state(
         last_ip_hash: last_ip_hash.map(|s| s.to_string()),
         return_to: None,
         created_at: chrono::Utc::now().timestamp(),
-    });
+    }) {
+        eprintln!("[auth] {error}");
+    }
 }
 
-pub(super) fn persist_oauth_state(oauth_state: OAuthState) {
-    let backend = active_auth_storage_backend();
-    if let Err(e) = store_oauth_state_record(&oauth_state) {
-        match backend {
-            AuthStorageBackend::Sqlite => {
-                eprintln!(
-                    "[auth] SQLite oauth state store failed, using memory: {}",
-                    e
-                );
-            }
-            AuthStorageBackend::Postgres => {
-                eprintln!(
-                    "[auth] PostgreSQL oauth state store failed, using memory: {}",
-                    e
-                );
-            }
-            AuthStorageBackend::Redis => {
-                eprintln!("[auth] Redis oauth state store failed, using memory: {}", e);
-            }
-            AuthStorageBackend::Memory => {}
-        }
-        SESSION_STORE.lock().unwrap().set_oauth_state(oauth_state);
-    }
+pub(super) fn persist_oauth_state(state: OAuthState) -> std::result::Result<(), String> {
+    write_transient(|backend| store_oauth_state_record(backend, &state))
 }
 
 fn store_oauth_state_sqlite(state: &OAuthState) -> std::result::Result<(), String> {
@@ -695,14 +725,13 @@ fn store_oauth_state_redis(state: &OAuthState) -> std::result::Result<(), String
 
 /// Retrieve and consume OAuth state
 pub fn consume_oauth_state(state: &str) -> Option<OAuthState> {
-    match active_auth_storage_backend() {
-        AuthStorageBackend::Memory => consume_oauth_state_record(state).ok().flatten(),
-        _ => match consume_oauth_state_record(state) {
-            Ok(Some(oauth_state)) => Some(oauth_state),
-            Ok(None) => take_oauth_state_memory(state),
-            Err(_) => take_oauth_state_memory(state),
-        },
-    }
+    try_consume_oauth_state(state).ok().flatten()
+}
+
+pub(super) fn try_consume_oauth_state(
+    state: &str,
+) -> std::result::Result<Option<OAuthState>, String> {
+    optional_record(|backend| consume_oauth_state_record(backend, state))
 }
 
 fn consume_oauth_state_sqlite(state: &str) -> std::result::Result<Option<OAuthState>, String> {
@@ -782,32 +811,49 @@ fn consume_oauth_state_postgres(state: &str) -> std::result::Result<Option<OAuth
     }
 }
 
-fn consume_oauth_state_redis(state: &str) -> std::result::Result<Option<OAuthState>, String> {
+// Old Redis servers report the command name with single quotes or
+// backticks. An ACL refusal, a different command, a malformed response or
+// lost acknowledgement never authorizes another consumption attempt.
+fn getdel_unsupported(error: &redis::RedisError) -> bool {
+    if error.kind() != redis::ErrorKind::ResponseError {
+        return false;
+    }
+    let Some(detail) = error.detail() else {
+        return false;
+    };
+    let command = detail
+        .split_once(", with args beginning with:")
+        .map_or(detail, |(msg, _)| msg);
+    ["unknown command 'GETDEL'", "unknown command `GETDEL`"]
+        .iter()
+        .any(|pattern| command.eq_ignore_ascii_case(pattern))
+}
+
+fn redis_take(key: &str) -> std::result::Result<Option<String>, String> {
     let mut conn = redis_store_connection()?;
+    redis_take_with(key, |command| command.query(&mut conn))
+}
 
-    let key = format!("ntnt:oauth_state:{}", state);
+pub(super) fn redis_take_with(
+    key: &str,
+    mut send: impl FnMut(&redis::Cmd) -> redis::RedisResult<Option<String>>,
+) -> std::result::Result<Option<String>, String> {
+    const TAKE: &str = r#"
+        local value = redis.call('GET', KEYS[1])
+        if value then redis.call('DEL', KEYS[1]) end
+        return value
+    "#;
+    match send(redis::cmd("GETDEL").arg(key)) {
+        Err(error) if getdel_unsupported(&error) => {
+            send(redis::cmd("EVAL").arg(TAKE).arg(1).arg(key))
+        }
+        result => result,
+    }
+    .map_err(|_| UNAVAILABLE.to_string())
+}
 
-    // Use GETDEL for atomic get-and-delete (Redis 6.2+)
-    // This prevents race conditions where two concurrent requests could both consume the same state
-    let result: Option<String> = redis::cmd("GETDEL")
-        .arg(&key)
-        .query(&mut conn)
-        .or_else(|_| {
-            // Fallback for Redis < 6.2: use Lua script for atomicity
-            let lua_script = r#"
-                local value = redis.call('GET', KEYS[1])
-                if value then
-                    redis.call('DEL', KEYS[1])
-                end
-                return value
-            "#;
-            redis::cmd("EVAL")
-                .arg(lua_script)
-                .arg(1)
-                .arg(&key)
-                .query(&mut conn)
-        })
-        .map_err(|e| format!("Redis GETDEL error: {}", e))?;
+fn consume_oauth_state_redis(state: &str) -> std::result::Result<Option<OAuthState>, String> {
+    let result = redis_take(&format!("ntnt:oauth_state:{state}"))?;
 
     match result {
         Some(json_str) => {
@@ -844,35 +890,11 @@ pub(super) const AUTH_CHALLENGE_TTL: i64 = 1800;
 
 /// Store an exchange token mapping to a session ID.
 /// Used to break the OAuth redirect chain for Safari ITP cookie persistence.
-pub(super) fn store_exchange_token(token: &str, session_id: &str) {
-    let backend = active_auth_storage_backend();
-    if let Err(e) = store_exchange_token_record(token, session_id) {
-        match backend {
-            AuthStorageBackend::Sqlite => {
-                eprintln!(
-                    "[auth] SQLite exchange token store failed, using memory: {}",
-                    e
-                );
-            }
-            AuthStorageBackend::Postgres => {
-                eprintln!(
-                    "[auth] PostgreSQL exchange token store failed, using memory: {}",
-                    e
-                );
-            }
-            AuthStorageBackend::Redis => {
-                eprintln!(
-                    "[auth] Redis exchange token store failed, using memory: {}",
-                    e
-                );
-            }
-            AuthStorageBackend::Memory => {}
-        }
-        SESSION_STORE
-            .lock()
-            .unwrap()
-            .set_exchange_token(token.to_string(), session_id.to_string());
-    }
+pub(super) fn store_exchange_token(
+    token: &str,
+    session_id: &str,
+) -> std::result::Result<(), String> {
+    write_transient(|backend| store_exchange_token_record(backend, token, session_id))
 }
 
 fn store_exchange_token_sqlite(token: &str, session_id: &str) -> std::result::Result<(), String> {
@@ -923,15 +945,8 @@ fn store_exchange_token_redis(token: &str, session_id: &str) -> std::result::Res
 
 /// Consume an exchange token, returning the associated session ID.
 /// The token is deleted after retrieval (one-time use).
-pub(super) fn consume_exchange_token(token: &str) -> Option<String> {
-    match active_auth_storage_backend() {
-        AuthStorageBackend::Memory => consume_exchange_token_record(token).ok().flatten(),
-        _ => match consume_exchange_token_record(token) {
-            Ok(Some(session_id)) => Some(session_id),
-            Ok(None) => take_exchange_token_memory(token),
-            Err(_) => take_exchange_token_memory(token),
-        },
-    }
+pub(super) fn consume_exchange_token(token: &str) -> std::result::Result<Option<String>, String> {
+    optional_record(|backend| consume_exchange_token_record(backend, token))
 }
 
 fn consume_exchange_token_sqlite(token: &str) -> std::result::Result<Option<String>, String> {
@@ -985,32 +1000,7 @@ fn consume_exchange_token_postgres(token: &str) -> std::result::Result<Option<St
 }
 
 fn consume_exchange_token_redis(token: &str) -> std::result::Result<Option<String>, String> {
-    let mut conn = redis_store_connection()?;
-
-    let key = format!("ntnt:auth_exchange:{}", token);
-
-    // Use GETDEL for atomic get-and-delete (Redis 6.2+)
-    let result: Option<String> = redis::cmd("GETDEL")
-        .arg(&key)
-        .query(&mut conn)
-        .or_else(|_| {
-            // Fallback for Redis < 6.2: use Lua script for atomicity
-            let lua_script = r#"
-                local value = redis.call('GET', KEYS[1])
-                if value then
-                    redis.call('DEL', KEYS[1])
-                end
-                return value
-            "#;
-            redis::cmd("EVAL")
-                .arg(lua_script)
-                .arg(1)
-                .arg(&key)
-                .query(&mut conn)
-        })
-        .map_err(|e| format!("Redis GETDEL error: {}", e))?;
-
-    Ok(result)
+    redis_take(&format!("ntnt:auth_exchange:{token}"))
 }
 
 /// Create a session from OAuth user info
@@ -1255,25 +1245,15 @@ pub(super) fn create_manual_session(
 }
 
 pub fn store_auth_challenge(challenge: AuthChallenge) {
-    let backend = active_auth_storage_backend();
-    if let Err(e) = store_auth_challenge_record(&challenge) {
-        match backend {
-            AuthStorageBackend::Sqlite => {
-                eprintln!("[auth] WARNING: SQLite auth challenge store failed: {}", e);
-            }
-            AuthStorageBackend::Postgres => {
-                eprintln!(
-                    "[auth] WARNING: PostgreSQL auth challenge store failed: {}",
-                    e
-                );
-            }
-            AuthStorageBackend::Redis => {
-                eprintln!("[auth] WARNING: Redis auth challenge store failed: {}", e);
-            }
-            AuthStorageBackend::Memory => {}
-        }
-        SESSION_STORE.lock().unwrap().set_auth_challenge(challenge);
+    if let Err(error) = try_store_auth_challenge(&challenge) {
+        eprintln!("[auth] {error}");
     }
+}
+
+pub(super) fn try_store_auth_challenge(
+    challenge: &AuthChallenge,
+) -> std::result::Result<(), String> {
+    write_transient(|backend| store_auth_challenge_record(backend, challenge))
 }
 
 pub(super) fn store_auth_challenge_sqlite(
@@ -1426,14 +1406,9 @@ fn get_auth_challenge_memory(id: &str) -> Option<AuthChallenge> {
 }
 
 pub fn get_auth_challenge_by_id(id: &str) -> std::result::Result<Option<AuthChallenge>, String> {
-    match active_auth_storage_backend() {
-        AuthStorageBackend::Memory => get_auth_challenge_record(id),
-        _ => match get_auth_challenge_record(id) {
-            Ok(Some(challenge)) => Ok(Some(challenge)),
-            Ok(None) => Ok(get_auth_challenge_memory(id)),
-            Err(e) => get_auth_challenge_memory(id).map(Some).ok_or(e),
-        },
-    }
+    read_transient(active_auth_storage_backend(), |backend| {
+        get_auth_challenge_record(backend, id)
+    })
 }
 
 fn get_auth_challenge_sqlite(id: &str) -> std::result::Result<Option<AuthChallenge>, String> {
@@ -1559,17 +1534,9 @@ fn delete_auth_challenge_redis(id: &str) -> std::result::Result<(), String> {
 pub(super) fn consume_auth_challenge(
     id: &str,
 ) -> std::result::Result<Option<AuthChallenge>, String> {
-    match active_auth_storage_backend() {
-        AuthStorageBackend::Memory => consume_auth_challenge_record(id),
-        _ => match consume_auth_challenge_record(id) {
-            Ok(Some(challenge)) => Ok(Some(challenge)),
-            Ok(None) => Ok(SESSION_STORE.lock().unwrap().take_auth_challenge(id)),
-            Err(e) => match SESSION_STORE.lock().unwrap().take_auth_challenge(id) {
-                Some(challenge) => Ok(Some(challenge)),
-                None => Err(e),
-            },
-        },
-    }
+    read_transient(active_auth_storage_backend(), |backend| {
+        consume_auth_challenge_record(backend, id)
+    })
 }
 
 fn consume_auth_challenge_sqlite(id: &str) -> std::result::Result<Option<AuthChallenge>, String> {
@@ -1826,8 +1793,11 @@ fn cleanup_expired_exchange_tokens_postgres(cutoff: i64) -> std::result::Result<
 // Session-specific operations live in the same contract layer for now, even
 // though session lifecycle orchestration still lives in `sessions.rs`.
 
-pub(super) fn store_session_record(session: &Session) -> std::result::Result<(), String> {
-    match active_auth_storage_backend() {
+pub(super) fn store_session_record(
+    backend: AuthStorageBackend,
+    session: &Session,
+) -> std::result::Result<(), String> {
+    match backend {
         AuthStorageBackend::Sqlite => store_session_sqlite(session),
         AuthStorageBackend::Postgres => store_session_postgres(session),
         AuthStorageBackend::Redis => store_session_redis(session),
@@ -1838,8 +1808,11 @@ pub(super) fn store_session_record(session: &Session) -> std::result::Result<(),
     }
 }
 
-pub(super) fn get_session_record(id: &str) -> std::result::Result<Option<Session>, String> {
-    match active_auth_storage_backend() {
+pub(super) fn get_session_record(
+    backend: AuthStorageBackend,
+    id: &str,
+) -> std::result::Result<Option<Session>, String> {
+    match backend {
         AuthStorageBackend::Sqlite => get_session_sqlite(id),
         AuthStorageBackend::Postgres => get_session_postgres(id),
         AuthStorageBackend::Redis => get_session_redis(id),
@@ -1847,34 +1820,16 @@ pub(super) fn get_session_record(id: &str) -> std::result::Result<Option<Session
     }
 }
 
-pub(super) fn get_session_record_with_fallback(id: &str) -> Option<Session> {
-    match active_auth_storage_backend() {
-        AuthStorageBackend::Memory => get_session_record(id).ok().flatten(),
-        _ => match get_session_record(id) {
-            Ok(Some(session)) => Some(session),
-            Ok(None) => SESSION_STORE.lock().unwrap().get_session(id).cloned(),
-            Err(_) => SESSION_STORE.lock().unwrap().get_session(id).cloned(),
-        },
-    }
-}
-
-pub(super) fn get_refreshable_session_record_without_fallback(
-    id: &str,
-    refresh_ttl: i64,
-) -> Option<Session> {
-    match active_auth_storage_backend() {
-        AuthStorageBackend::Memory => None,
-        _ => get_refreshable_session_record(id, refresh_ttl)
-            .ok()
-            .flatten(),
-    }
+pub(super) fn lookup_session(id: &str) -> std::result::Result<Option<Session>, String> {
+    optional_record(|backend| get_session_record(backend, id))
 }
 
 pub(super) fn get_refreshable_session_record(
+    backend: AuthStorageBackend,
     id: &str,
     refresh_ttl: i64,
 ) -> std::result::Result<Option<Session>, String> {
-    match active_auth_storage_backend() {
+    match backend {
         AuthStorageBackend::Sqlite => get_expired_session_sqlite(id, refresh_ttl),
         AuthStorageBackend::Postgres => get_expired_session_postgres(id, refresh_ttl),
         AuthStorageBackend::Redis => get_expired_session_redis(id, refresh_ttl),
@@ -1955,18 +1910,40 @@ pub(super) fn delete_session_record(id: &str) -> std::result::Result<(), String>
     }
 }
 
+// The old session can disappear between lookup and rotation. A definitive
+// refusal is not a Redis outage, and must retain the existing error path.
+#[derive(Debug)]
+pub(super) enum SessionWriteError {
+    Unavailable,
+    Rotation(String),
+}
+
+impl From<SessionWriteError> for String {
+    fn from(error: SessionWriteError) -> Self {
+        match error {
+            SessionWriteError::Unavailable => UNAVAILABLE.into(),
+            SessionWriteError::Rotation(reason) => reason,
+        }
+    }
+}
+
 pub(super) fn migrate_session_record(
+    backend: AuthStorageBackend,
     old_id: &str,
     new_session: &Session,
-) -> std::result::Result<(), String> {
-    match active_auth_storage_backend() {
-        AuthStorageBackend::Sqlite => migrate_session_sqlite(old_id, new_session),
-        AuthStorageBackend::Postgres => migrate_session_postgres(old_id, new_session),
+) -> std::result::Result<(), SessionWriteError> {
+    match backend {
+        AuthStorageBackend::Sqlite => {
+            migrate_session_sqlite(old_id, new_session).map_err(SessionWriteError::Rotation)
+        }
+        AuthStorageBackend::Postgres => {
+            migrate_session_postgres(old_id, new_session).map_err(SessionWriteError::Rotation)
+        }
         AuthStorageBackend::Redis => migrate_session_redis(old_id, new_session),
         AuthStorageBackend::Memory => {
             let mut store = SESSION_STORE.lock().unwrap();
             if store.get_session(old_id).is_none() {
-                return Err("Session not found".to_string());
+                return Err(SessionWriteError::Rotation("Session not found".into()));
             }
             store.delete_session(old_id);
             store.set_session(new_session.clone());
@@ -2791,8 +2768,11 @@ fn migrate_session_postgres(
     Ok(())
 }
 
-fn migrate_session_redis(old_id: &str, new_session: &Session) -> std::result::Result<(), String> {
-    let mut conn = redis_store_connection()?;
+fn migrate_session_redis(
+    old_id: &str,
+    new_session: &Session,
+) -> std::result::Result<(), SessionWriteError> {
+    let mut conn = redis_store_connection().map_err(|_| SessionWriteError::Unavailable)?;
 
     let old_key = format!("ntnt:session:{}", old_id);
     let new_key = format!("ntnt:session:{}", new_session.id);
@@ -2800,7 +2780,9 @@ fn migrate_session_redis(old_id: &str, new_session: &Session) -> std::result::Re
     let session_json = session_to_redis_json(new_session);
 
     if ttl <= 0 {
-        return Err("Session already expired before Redis migration retention window".to_string());
+        return Err(SessionWriteError::Rotation(
+            "Session already expired before Redis migration retention window".into(),
+        ));
     }
 
     let lua_script = r#"
@@ -2817,10 +2799,10 @@ fn migrate_session_redis(old_id: &str, new_session: &Session) -> std::result::Re
         .arg(ttl)
         .arg(&session_json)
         .invoke(&mut conn)
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| SessionWriteError::Unavailable)?;
 
     if migrated == 0 {
-        return Err("Session not found".to_string());
+        return Err(SessionWriteError::Rotation("Session not found".into()));
     }
 
     Ok(())

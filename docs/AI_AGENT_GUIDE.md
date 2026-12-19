@@ -2756,6 +2756,10 @@ fn admin_api(req) {
 
 ### Basic OAuth Setup
 
+With Redis or Valkey configured, `std/auth` uses that store alone for sessions, OAuth state, exchange records and staged challenges. An unavailable store is not a reason to switch to memory. A failed write may already have committed. Wait for the service to recover and start a fresh sign-in rather than resubmitting a one-time operation.
+
+If the store cannot confirm sign-in, built-in OAuth routes return HTTP 503 without a new cookie or redirect. `oauth_start`, `oauth_exchange` and `create_session_from_oauth` report a storage `Err`; response-building sign-in and challenge helpers raise an error. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
+
 ```ntnt
 import { oauth, enable_auth, get_user, logout_user } from "std/auth"
 import { json, html, redirect } from "std/http/server"

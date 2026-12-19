@@ -1,34 +1,46 @@
 use super::storage::{
     active_auth_storage_backend, cleanup_expired_session_records,
     delete_all_session_records_for_user, delete_session_record, extend_session_record_expiry,
-    get_refreshable_session_record_without_fallback, get_session_record_with_fallback,
-    list_session_records_for_user, migrate_session_record, store_session_record,
-    update_session_record_data, update_session_record_tokens, AuthStorageBackend,
+    get_refreshable_session_record, list_session_records_for_user, lookup_session,
+    migrate_session_record, store_session_record, update_session_record_data,
+    update_session_record_tokens, write_transient, SessionWriteError,
 };
 use super::*;
 
-/// Store session
+/// Compatibility entry point for Rust callers. Sign-in paths must check the
+/// write result before giving the caller a session ID or cookie.
 pub fn store_session(session: Session) {
-    let backend = active_auth_storage_backend();
-
-    if let Err(e) = store_session_record(&session) {
-        match backend {
-            AuthStorageBackend::Sqlite => {
-                eprintln!("[auth] WARNING: SQLite store failed: {}", e);
-                eprintln!("[auth] Falling back to memory store - session will be lost on restart!");
-            }
-            AuthStorageBackend::Postgres => {
-                eprintln!("[auth] WARNING: PostgreSQL store failed: {}", e);
-                eprintln!("[auth] Falling back to memory store - session will be lost on restart and not shared across instances!");
-            }
-            AuthStorageBackend::Redis => {
-                eprintln!("[auth] WARNING: Redis store failed: {}", e);
-                eprintln!("[auth] Falling back to memory store - session will be lost on restart and not shared across instances!");
-            }
-            AuthStorageBackend::Memory => {}
-        }
-        SESSION_STORE.lock().unwrap().set_session(session);
+    if let Err(error) = try_store_session(&session) {
+        eprintln!("[auth] {error}");
     }
+}
+
+pub(super) fn try_store_session(session: &Session) -> std::result::Result<(), String> {
+    write_transient(|backend| store_session_record(backend, session))
+}
+
+// Manual, staged and OAuth completions share the same storage decision. An
+// unavailable old session is not proof there is nothing to rotate.
+pub(super) fn persist_for_request(
+    req: &Value,
+    mut session: Session,
+) -> std::result::Result<(), SessionWriteError> {
+    if let Some(old_id) = get_session_id_from_request(req) {
+        let (existing, _) =
+            try_session_for_request(&old_id).map_err(|_| SessionWriteError::Unavailable)?;
+        if let Some(old) = existing {
+            if old_id != session.id {
+                if old.user_id == session.user_id
+                    && session.data_json == "{}"
+                    && old.data_json != "{}"
+                {
+                    session.data_json = old.data_json;
+                }
+                return migrate_session(&old_id, &session);
+            }
+        }
+    }
+    try_store_session(&session).map_err(|_| SessionWriteError::Unavailable)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +56,14 @@ pub(super) enum SessionAccessEffect {
 }
 
 pub(super) fn get_session_for_request(id: &str) -> (Option<Session>, SessionAccessEffect) {
+    try_session_for_request(id).unwrap_or((None, SessionAccessEffect::Unchanged))
+}
+
+pub(super) fn try_session_for_request(
+    id: &str,
+) -> std::result::Result<(Option<Session>, SessionAccessEffect), String> {
     let config = get_auth_config();
-    let mut session = get_session_record_with_fallback(id);
+    let mut session = lookup_session(id)?;
 
     if let Some(active_session) = session.as_mut() {
         let mut effect = SessionAccessEffect::Unchanged;
@@ -54,17 +72,22 @@ pub(super) fn get_session_for_request(id: &str) -> (Option<Session>, SessionAcce
             let capped_expires_at = capped_session_expiry(now, active_session.created_at, config);
             if capped_expires_at <= now {
                 delete_session_by_id(&active_session.id);
-                return (None, SessionAccessEffect::Unchanged);
+                return Ok((None, SessionAccessEffect::Unchanged));
             }
             effect = maybe_slide_session(active_session, config);
         }
-        return (session, effect);
+        return Ok((session, effect));
     }
 
     if let Some(config) = &config {
         if config.store_tokens {
-            let expired_session =
-                get_refreshable_session_record_without_fallback(id, config.refresh_ttl);
+            let backend = active_auth_storage_backend();
+            let result = get_refreshable_session_record(backend, id, config.refresh_ttl);
+            let expired_session = if backend.uses_fallback() {
+                result.ok().flatten()
+            } else {
+                backend.checked(result)?
+            };
 
             if let Some(expired) = expired_session {
                 if let Some(ref refresh_token) = expired.refresh_token {
@@ -79,7 +102,7 @@ pub(super) fn get_session_for_request(id: &str) -> (Option<Session>, SessionAcce
 
                                 if new_expires_at <= now {
                                     delete_session_by_id(&expired.id);
-                                    return (None, SessionAccessEffect::Unchanged);
+                                    return Ok((None, SessionAccessEffect::Unchanged));
                                 }
 
                                 let rotated_refresh_token =
@@ -110,13 +133,13 @@ pub(super) fn get_session_for_request(id: &str) -> (Option<Session>, SessionAcce
                                     .or_else(|| refreshed.refresh_token.clone());
                                 refreshed.token_expires_at = tokens.expires_in.map(|e| now + e);
                                 refreshed.expires_at = new_expires_at;
-                                return (
+                                return Ok((
                                     Some(refreshed),
                                     SessionAccessEffect::TokensRefreshed {
                                         expires_at: new_expires_at,
                                         refresh_rotated: rotated_refresh_token,
                                     },
-                                );
+                                ));
                             }
                             Err(e) => {
                                 eprintln!(
@@ -132,7 +155,7 @@ pub(super) fn get_session_for_request(id: &str) -> (Option<Session>, SessionAcce
         }
     }
 
-    (None, SessionAccessEffect::Unchanged)
+    Ok((None, SessionAccessEffect::Unchanged))
 }
 
 /// Get session by ID
@@ -210,20 +233,23 @@ pub fn delete_session_by_id(id: &str) {
 pub(super) fn migrate_session(
     old_id: &str,
     new_session: &Session,
-) -> std::result::Result<(), String> {
-    migrate_session_record(old_id, new_session)?;
+) -> std::result::Result<(), SessionWriteError> {
+    let backend = active_auth_storage_backend();
+    migrate_session_record(backend, old_id, new_session)?;
 
     let mut store = SESSION_STORE.lock().unwrap();
-    let had_fallback_session = store.get_session(old_id).is_some();
+    let rotate_fallback = backend.uses_fallback() && store.get_session(old_id).is_some();
     store.delete_session(old_id);
-    if had_fallback_session && active_auth_storage_backend() != AuthStorageBackend::Memory {
+    if rotate_fallback {
         store.set_session(new_session.clone());
     }
     Ok(())
 }
 
 pub(super) fn build_rotated_session(session_id: &str) -> std::result::Result<Session, String> {
-    let mut session = get_session_by_id(session_id).ok_or("No active session".to_string())?;
+    let mut session = try_session_for_request(session_id)?
+        .0
+        .ok_or("No active session".to_string())?;
     session.id = generate_session_id();
     session.csrf_token = uuid::Uuid::new_v4().to_string();
     Ok(session)
