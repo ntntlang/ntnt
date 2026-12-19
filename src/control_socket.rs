@@ -1,6 +1,9 @@
 //! Owner-locked Unix worker control endpoints. See docs/worker-control.md.
 //! Protocol: one newline-delimited JSON request and response per connection.
 
+use crate::stdlib::jobs::PoolId;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -388,7 +391,6 @@ pub fn validate_client_endpoint(path: &Path) -> std::io::Result<()> {
 // running application setup. Only the reservation travels with that caller.
 #[derive(Default)]
 struct Listeners {
-    published: Option<Arc<AtomicBool>>,
     pending: Option<Arc<AtomicBool>>,
     #[cfg(unix)]
     active: Option<SocketHandle>,
@@ -418,31 +420,6 @@ impl Startup {
             .pending
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, &self.stopped))
-    }
-
-    // Called only after signalling the pool and releasing all scaling locks.
-    // A pending successor may be reusing this endpoint.
-    pub(crate) fn retire(&self) {
-        let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if !listeners
-            .published
-            .as_ref()
-            .is_some_and(|owner| Arc::ptr_eq(owner, &self.stopped))
-        {
-            return;
-        }
-        listeners.published = None;
-        #[cfg(unix)]
-        if let Some(active) = listeners.active.take() {
-            if listeners.pending.is_some() && listeners.staged.is_none() {
-                // A retiring caller must not pass accepted or queued commands
-                // to a new pool. Keep the sidecar lock, not the old stream.
-                match active.restage() {
-                    Ok(next) => listeners.staged = Some(next),
-                    Err(error) => listeners.restage_error = Some(error),
-                }
-            }
-        }
     }
 
     // Take before the pool locks. Never hold it across source evaluation.
@@ -479,7 +456,7 @@ impl Startup {
     /// A stop that won during setup invalidates this reservation permanently.
     pub fn commit(self) {
         if let Ok(publication) = self.publication() {
-            publication.commit(None, || {});
+            publication.commit(crate::stdlib::jobs::current_pool(), || {});
         }
     }
 }
@@ -499,22 +476,45 @@ impl Drop for Startup {
 pub(crate) struct Publication<'a>(std::sync::MutexGuard<'a, Listeners>);
 
 impl Publication<'_> {
-    // Pool locks must be released first: the retiring listener can be serving
-    // status or scale. Stop cannot interleave between publication and release.
-    pub(crate) fn commit(mut self, pool: crate::stdlib::jobs::PoolId, release: impl FnOnce()) {
-        self.0.published = self.0.pending.take();
-        AVAILABLE.notify_all();
+    // Stop cannot interleave between publication and release.
+    pub(crate) fn commit(mut self, pool: PoolId, release: impl FnOnce()) {
         #[cfg(unix)]
         if let Some(new) = self.0.staged.take() {
             self.0.active = Some(new);
         }
         #[cfg(unix)]
         if let Some(active) = &self.0.active {
-            *active.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
+            active.publish(pool);
         }
         #[cfg(not(unix))]
         drop(pool);
+        self.0.pending = None;
+        AVAILABLE.notify_all();
         release();
+    }
+}
+
+/// Take the same lifecycle guard as publication *before* cancelling the
+/// owned workers. A pending publisher cannot inherit a retired accept queue.
+pub(crate) fn retire_pool(cancel_workers: impl FnOnce() -> bool) {
+    let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if cancel_workers() {
+        listeners.retire_active();
+    }
+}
+
+impl Listeners {
+    fn retire_active(&mut self) {
+        #[cfg(unix)]
+        if let Some(active) = self.active.take() {
+            if self.pending.is_some() && self.staged.is_none() {
+                // Keep the owner lock, not the connections or backlog.
+                match active.restage() {
+                    Ok(next) => self.staged = Some(next),
+                    Err(error) => self.restage_error = Some(error),
+                }
+            }
+        }
     }
 }
 
@@ -621,7 +621,6 @@ fn bind_listener(base: PathBuf, options: &ControlOptions) -> std::io::Result<Soc
 pub fn stop_control_socket() {
     let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
     SHUTDOWN_EPOCH.fetch_add(1, Ordering::Release);
-    listeners.published = None;
     if let Some(stopped) = listeners.pending.take() {
         stopped.store(true, Ordering::Release);
         AVAILABLE.notify_all();
@@ -634,8 +633,15 @@ pub fn stop_control_socket() {
 }
 
 #[cfg(unix)]
+struct Acceptor {
+    listener: UnixListener,
+    pool: Option<PoolId>,
+    serving: Option<Arc<UnixStream>>,
+}
+
+#[cfg(unix)]
 struct SocketHandle {
-    ready: Arc<Mutex<Option<crate::stdlib::jobs::PoolId>>>,
+    acceptor: Arc<Mutex<Option<Acceptor>>>,
     cancel: Arc<AtomicBool>,
     path: PathBuf,
     /// Resolved group endpoint (slot 0); equals `path` for explicit sockets.
@@ -648,6 +654,15 @@ struct SocketHandle {
 
 #[cfg(unix)]
 impl SocketHandle {
+    fn publish(&self, pool: PoolId) {
+        self.acceptor
+            .lock()
+            .expect("acceptor lock")
+            .as_mut()
+            .expect("owned listener")
+            .pool = Some(pool);
+    }
+
     fn live(&self) -> bool {
         self.owns_path()
             && self
@@ -741,10 +756,10 @@ impl SocketHandle {
 
     fn bind_owned(path: &Path, lock: std::fs::File) -> std::io::Result<Self> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let listener = std::os::unix::net::UnixListener::bind(path)?;
+        let listener = UnixListener::bind(path)?;
         let m = std::fs::symlink_metadata(path)?;
         let mut handle = Self {
-            ready: Arc::new(Mutex::new(None)),
+            acceptor: Arc::new(Mutex::new(None)),
             cancel: Arc::new(AtomicBool::new(false)),
             path: path.to_path_buf(),
             endpoint: path.to_path_buf(),
@@ -765,11 +780,16 @@ impl SocketHandle {
             return Err(e);
         }
         let cancel = handle.cancel.clone();
-        let ready = handle.ready.clone();
+        let acceptor = handle.acceptor.clone();
+        *acceptor.lock().expect("new acceptor") = Some(Acceptor {
+            listener,
+            pool: None,
+            serving: None,
+        });
         handle.thread = Some(
             std::thread::Builder::new()
                 .name("ntnt-control-socket".into())
-                .spawn(move || run_accept_loop(listener, cancel, ready))?,
+                .spawn(move || run_accept_loop(acceptor, cancel))?,
         );
         Ok(handle)
     }
@@ -778,8 +798,12 @@ impl SocketHandle {
 impl Drop for SocketHandle {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // Closing the listener drops its kernel accept queue. The dispatch
+        // thread does not own the endpoint or lock and may still be in I/O.
+        if let Some(acceptor) = self.acceptor.lock().expect("acceptor lock").take() {
+            if let Some(stream) = &acceptor.serving {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
         }
         if self.owns_path() {
             let _ = std::fs::remove_file(&self.path);
@@ -788,21 +812,27 @@ impl Drop for SocketHandle {
 }
 
 #[cfg(unix)]
-fn run_accept_loop(
-    listener: std::os::unix::net::UnixListener,
-    cancel: Arc<AtomicBool>,
-    ready: Arc<Mutex<Option<crate::stdlib::jobs::PoolId>>>,
-) {
+fn run_accept_loop(acceptor: Arc<Mutex<Option<Acceptor>>>, cancel: Arc<AtomicBool>) {
     while !cancel.load(Ordering::Acquire) {
-        // Snapshot the generation published on this endpoint, not a global
-        // pool that may have been published on a different socket meanwhile.
-        let pool = ready.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let Some(pool) = pool else {
+        let request = {
+            let mut state = acceptor.lock().expect("acceptor lock");
+            let Some(state) = state.as_mut() else { return };
+            state.serving = None;
+            // Accept and tag together, with no storage operation under this lock.
+            state.pool.clone().map(|pool| {
+                state.listener.accept().map(|(stream, _)| {
+                    let stream = Arc::new(stream);
+                    state.serving = Some(stream.clone());
+                    (stream, pool)
+                })
+            })
+        };
+        let Some(request) = request else {
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         };
-        match listener.accept() {
-            Ok((stream, _)) => handle_connection(stream, &cancel, pool),
+        match request {
+            Ok((stream, pool)) => handle_connection(&stream, &cancel, pool),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(std::time::Duration::from_millis(25))
             }
@@ -816,11 +846,7 @@ fn run_accept_loop(
 }
 
 #[cfg(unix)]
-fn handle_connection(
-    mut stream: std::os::unix::net::UnixStream,
-    cancel: &AtomicBool,
-    pool: crate::stdlib::jobs::PoolId,
-) {
+fn handle_connection(mut stream: &UnixStream, cancel: &AtomicBool, pool: PoolId) {
     use std::io::{Read, Write};
     use std::time::Duration;
     if stream.set_nonblocking(true).is_err() {
@@ -847,17 +873,26 @@ fn handle_connection(
     if line.is_empty() || cancel.load(Ordering::Acquire) {
         return;
     }
-    let response = if let Some(end) = line.iter().position(|b| *b == b'\n') {
-        match std::str::from_utf8(&line[..end]) {
-            Ok(line) => dispatch(line.trim(), Some(&pool)),
-            Err(_) => return,
-        }
-    } else if line.len() == 65_536 {
+    let end = line.iter().position(|b| *b == b'\n');
+    let response = if end.is_none() && line.len() == 65_536 {
         serde_json::json!({"error": "request too large (max 64KB)"}).to_string()
     } else {
-        match std::str::from_utf8(&line) {
-            Ok(line) => dispatch(line.trim(), Some(&pool)),
-            Err(_) => return,
+        let Ok(line) = std::str::from_utf8(&line[..end.unwrap_or(line.len())]) else {
+            return;
+        };
+        match parse_command(line.trim()) {
+            Ok(command) => {
+                let _slot = if workers_only(&command) {
+                    None
+                } else {
+                    let Some(slot) = acquire_dispatch(cancel, deadline) else {
+                        return;
+                    };
+                    Some(slot)
+                };
+                dispatch(&command, Some(&pool))
+            }
+            Err(error) => error,
         }
     };
     let response = format!("{response}\n");
@@ -877,22 +912,59 @@ fn handle_connection(
 
 // ── Command dispatch ──────────────────────────────────────────────────────────
 
+// One control operation may remain in the store after its endpoint closes.
+// Use the existing request deadline while waiting for that slot; do not change
+// the store's command policy or let each rebind strand another blocked read.
+#[cfg(unix)]
+static STORE_DISPATCH: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+fn acquire_dispatch(
+    cancel: &AtomicBool,
+    deadline: std::time::Instant,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+    use std::sync::TryLockError;
+    use std::time::Duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(socket_now());
+        if cancel.load(Ordering::Acquire) || remaining.is_zero() {
+            return None;
+        }
+        let slot = match STORE_DISPATCH.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                socket_wait(remaining.min(Duration::from_millis(10)));
+                continue;
+            }
+        };
+        return (!cancel.load(Ordering::Acquire) && socket_now() < deadline).then_some(slot);
+    }
+}
+
 #[cfg(test)]
 fn dispatch_command(line: &str) -> String {
-    dispatch(line, None)
+    match parse_command(line) {
+        Ok(command) => dispatch(&command, None),
+        Err(error) => error,
+    }
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn dispatch(line: &str, pool: Option<&crate::stdlib::jobs::PoolId>) -> String {
-    let cmd: serde_json::Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            return serde_json::json!({ "error": format!("invalid JSON: {}", e) }).to_string();
-        }
-    };
+fn parse_command(line: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(line)
+        .map_err(|e| serde_json::json!({ "error": format!("invalid JSON: {}", e) }).to_string())
+}
 
+fn workers_only(cmd: &serde_json::Value) -> bool {
+    cmd.get("cmd").and_then(|v| v.as_str()) == Some("status")
+        && cmd.get("workers_only").and_then(|v| v.as_bool()) == Some(true)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn dispatch(cmd: &serde_json::Value, pool: Option<&PoolId>) -> String {
     match cmd.get("cmd").and_then(|v| v.as_str()) {
-        Some("status") if cmd.get("workers_only").and_then(|v| v.as_bool()) == Some(true) => {
+        Some("status") if workers_only(cmd) => {
             let stats = crate::stdlib::jobs::worker_process_stats();
             let mut response = crate::stdlib::json::intent_value_to_json(
                 &crate::interpreter::Value::Map(stats),
@@ -924,11 +996,11 @@ fn dispatch(line: &str, pool: Option<&crate::stdlib::jobs::PoolId>) -> String {
             };
             cmd_scale(&band, count, pool)
         }
-        Some("pause") => match get_queue(&cmd) {
+        Some("pause") => match get_queue(cmd) {
             Ok(q) => cmd_queue_paused(&q, true),
             Err(e) => e,
         },
-        Some("resume") => match get_queue(&cmd) {
+        Some("resume") => match get_queue(cmd) {
             Ok(q) => cmd_queue_paused(&q, false),
             Err(e) => e,
         },
@@ -961,7 +1033,7 @@ fn cmd_status() -> String {
     }
 }
 
-fn cmd_scale(band: &str, count: usize, pool: Option<&crate::stdlib::jobs::PoolId>) -> String {
+fn cmd_scale(band: &str, count: usize, pool: Option<&PoolId>) -> String {
     match crate::stdlib::jobs::scale_workers_for_pool(band, count, pool) {
         Ok(_) => serde_json::json!({ "ok": true, "band": band, "count": count }).to_string(),
         Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
@@ -1220,11 +1292,30 @@ mod ownership_tests {
             &[10],
             move || stop.store(true, Ordering::Release),
             || {
-                handle_connection(server, &cancel, None);
+                handle_connection(&server, &cancel, None);
+                drop(server);
             },
         );
         // Still holding the write side open: only cancellation can end this read.
         assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn dispatch_slot_does_not_renew_the_request_deadline() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = STORE_DISPATCH.lock().unwrap();
+        with_waits(
+            &[10, 10, 5],
+            move || drop(busy),
+            || {
+                let deadline = socket_now() + Duration::from_millis(25);
+                assert!(acquire_dispatch(&AtomicBool::new(false), deadline).is_none());
+                assert!(
+                    STORE_DISPATCH.try_lock().is_ok(),
+                    "slot was released exactly at expiry"
+                );
+            },
+        );
     }
 
     #[test]
@@ -1282,7 +1373,7 @@ mod ownership_tests {
             let mut queued = UnixStream::connect(&first).unwrap();
             queued.set_read_timeout(Some(HANG_GUARD)).unwrap();
             queued.write_all(b"{").unwrap();
-            old.retire();
+            retire_pool(|| true);
             match queued.read(&mut [0]) {
                 Ok(0) => (),
                 Err(e) if e.kind() == ErrorKind::ConnectionReset => (),
@@ -1290,9 +1381,9 @@ mod ownership_tests {
             }
             assert_eq!(first.exists(), first == path);
             new.publication().unwrap().commit(None, || {});
-            old.retire();
+            retire_pool(|| false);
             assert!(path.exists());
-            new.retire();
+            retire_pool(|| true);
             assert!(!path.exists());
         }
     }
@@ -1346,6 +1437,100 @@ mod ownership_tests {
         assert!(path.exists());
         stop_control_socket();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn stalled_status_does_not_own_the_listener() {
+        use crate::interpreter::Value;
+        use crate::stdlib::{jobs, kv, redis_test_server as redis};
+        use std::sync::mpsc;
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _jobs = jobs::tests::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        jobs::JOB_RUNTIME.reset();
+        let server = redis::start(vec![redis::Plan::PauseScan], None);
+        let Value::NativeFunction { func, .. } = jobs::init().remove("configure_queue").unwrap()
+        else {
+            unreachable!()
+        };
+        let store_url = Value::String(format!("redis://127.0.0.1:{}/0", server.port));
+        let config = Value::Map(std::collections::HashMap::from([(
+            "store".into(),
+            store_url,
+        )]));
+        func(&[config]).unwrap();
+        let store = jobs::JOB_RUNTIME.get_or_init_kv().unwrap();
+
+        let dir = directory();
+        let path = dir.path().join("held.sock");
+        let options = ControlOptions {
+            control_socket: Some(path.clone()),
+            worker_group: None,
+        };
+        let old = start_control_socket(&options).unwrap();
+        old.publication().unwrap().commit(None, || {});
+        let next = start_control_socket(&options).unwrap();
+        let mut blocked = UnixStream::connect(&path).unwrap();
+        blocked.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        blocked.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
+        let redis::Event::Paused { resume, .. } = server.next() else {
+            panic!("status did not reach the store")
+        };
+
+        // This request is queued in the old listener, not in an application
+        // worker. A late read of it must not become part of the successor.
+        let mut queued = UnixStream::connect(&path).unwrap();
+        queued.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        queued
+            .write_all(b"{\"cmd\":\"scale\",\"band\":\"normal\",\"count\":2}\n")
+            .unwrap();
+        let (enter, retiring) = mpsc::channel();
+        let (allow, cancel) = mpsc::channel();
+        let retire = std::thread::spawn(move || {
+            retire_pool(|| {
+                enter.send(()).unwrap();
+                cancel.recv_timeout(HANG_GUARD).unwrap();
+                true
+            });
+            drop(old);
+        });
+        retiring.recv_timeout(HANG_GUARD).unwrap();
+        let retirement_owns_publication = SOCKET_HANDLE.try_lock().is_err();
+        let (done, published) = mpsc::channel();
+        let replacement = std::thread::spawn(move || {
+            next.publication().unwrap().commit(None, || {});
+            done.send(()).ok();
+        });
+        allow.send(()).unwrap();
+        let ready = published.recv_timeout(HANG_GUARD);
+        let closed = |peer: &mut UnixStream| match peer.read(&mut [0]) {
+            Ok(0) => true,
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => true,
+            _ => false,
+        };
+        let old_clients_closed = ready.is_ok() && closed(&mut queued) && closed(&mut blocked);
+        resume.send(()).ok();
+        retire.join().unwrap();
+        replacement.join().unwrap();
+        stop_control_socket();
+        let _finished = STORE_DISPATCH.lock().unwrap();
+        let Value::NativeFunction { func: close, .. } =
+            kv::create_kv_module().remove("close").unwrap()
+        else {
+            unreachable!()
+        };
+        close(&[store]).unwrap();
+        jobs::JOB_RUNTIME.reset();
+        assert!(
+            retirement_owns_publication,
+            "pool changed without the publication guard"
+        );
+        ready.expect("replacement waited for an unrelated status read to finish");
+        assert!(
+            old_clients_closed,
+            "accepted or queued connection survived retirement"
+        );
     }
 
     #[test]

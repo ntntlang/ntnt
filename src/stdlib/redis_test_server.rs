@@ -59,6 +59,9 @@ pub(crate) enum Plan {
     LoseSetReply,
     /// Hold the first setup reply until the test allows setup to succeed.
     PauseSetup,
+    /// Accept job store initialization and hold the first SCAN response.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    PauseScan,
     /// Read the client's first bytes (a TLS ClientHello) and never answer.
     StallHandshake,
     /// Complete TLS when the stand-in has a certificate, read the first command
@@ -190,7 +193,10 @@ fn run(
         )),
     };
     let mut reader = BufReader::new(transport);
-    if matches!(plan, Plan::Serve | Plan::LoseSetReply | Plan::PauseSetup) {
+    if matches!(
+        plan,
+        Plan::Serve | Plan::LoseSetReply | Plan::PauseSetup | Plan::PauseScan
+    ) {
         if let Plan::PauseSetup = plan {
             let (resume, gate) = mpsc::channel();
             if !matches!(reader.fill_buf(), Ok(bytes) if !bytes.is_empty())
@@ -201,7 +207,11 @@ fn run(
             }
         }
         drop(release); // No extra socket owner when reporting a completed connection.
-        let commands = serve(&mut reader, plan);
+        let commands = serve(&mut reader, plan, || {
+            let (resume, gate) = mpsc::channel();
+            // The fixture owns the only sender; release or unwind opens the gate.
+            report.send(Event::Paused { connection, resume }).is_ok() && gate.recv().is_ok()
+        });
         // Closed before it is reported, so the report means the connection is gone.
         drop(reader);
         let _ = report.send(Event::Served {
@@ -233,12 +243,21 @@ fn run(
 }
 
 /// Answer RESP commands until disconnect, QUIT or the selected reply loss.
-fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> {
+fn serve(
+    reader: &mut BufReader<Box<dyn Transport>>,
+    plan: Plan,
+    pause_scan: impl FnOnce() -> bool,
+) -> Vec<String> {
+    let mut pause_scan = matches!(plan, Plan::PauseScan).then_some(pause_scan);
     let mut commands = Vec::new();
     while let Some(name) = read_command(reader) {
+        if name == "SCAN" && pause_scan.take().is_some_and(|pause| !pause()) {
+            break;
+        }
         let reply: &[u8] = match name.as_str() {
             "PING" => b"+PONG\r\n",
             "GET" => b"$-1\r\n",
+            "EVAL" if matches!(plan, Plan::PauseScan) => b":1\r\n",
             "SCAN" => b"*2\r\n$1\r\n0\r\n*0\r\n",
             _ => b"+OK\r\n",
         };

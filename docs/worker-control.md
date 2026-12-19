@@ -115,7 +115,7 @@ update custom socket clients to use the new endpoint or an explicit path.
 
 A `0600` regular sidecar file, `<socket>.lock`, holds a nonblocking OS advisory
 exclusive lock (one per group slot). Ownership is acquired before probing or binding and remains
-held until the accept thread has stopped and cleanup has finished. A second
+held until the listening socket closes and pathname cleanup finishes. A second
 process gets an error without disturbing the first. The lock file is deliberately
 never unlinked: deleting it could allow two processes to lock different inodes.
 Do not delete lock files while workers could be starting or running.
@@ -144,7 +144,11 @@ task leaves the previous listener intact. When a blocking pool retires, it
 leaves a pending or already published replacement alone. A pending replacement
 of the same endpoint gets a fresh listening socket under the same owner lock;
 unfinished requests on the old stream are not carried forward. A scale request
-accepted for an earlier pool cannot scale its successor.
+accepted for an earlier pool cannot scale its successor. Retiring an endpoint
+disconnects its clients without waiting for a command already in the store.
+Store-backed control commands share one dispatch slot and wait within the
+existing request deadline; this does not time out or replay an operation
+already sent to the store. Worker-only status does not need that slot.
 Clients wait for connection completion within a ten-second deadline, including
 temporary backlog saturation. In-progress connections use readiness polling and
 `SO_ERROR`; a backlog refusal retries only connection establishment, never a

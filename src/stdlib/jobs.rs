@@ -3676,7 +3676,7 @@ impl Drop for StagedWorkers {
 type WorkerSet = HashMap<String, Vec<Arc<CancelToken>>>;
 pub(crate) type Membership = std::sync::OnceLock<WorkerSet>;
 pub(crate) type PoolId = Option<std::sync::Weak<Membership>>;
-// Mutated with the pool locks; accept only takes a snapshot, never a pool lock.
+// Mutated with the pool locks, inside the control publication/retirement guard.
 static CURRENT_POOL: Mutex<PoolId> = Mutex::new(None);
 
 fn same_pool(expected: &PoolId, actual: &PoolId) -> bool {
@@ -3687,7 +3687,7 @@ fn same_pool(expected: &PoolId, actual: &PoolId) -> bool {
     }
 }
 
-fn current_pool() -> PoolId {
+pub(crate) fn current_pool() -> PoolId {
     CURRENT_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3697,14 +3697,13 @@ fn current_pool() -> PoolId {
 struct StartedPool {
     handles: Vec<Value>,
     displaced: Arc<Membership>,
-    control: crate::control_socket::Startup,
 }
 
 impl StartedPool {
     fn stop(self) {
-        // Serialize with scale and replacement. Removing the active bands
-        // prevents a late scale request from re-creating retired workers.
-        {
+        // Retirement has the same lock order as publication. The successor
+        // either inherits a live listener or starts with a fresh accept queue.
+        crate::control_socket::retire_pool(|| {
             let mut ids = JOB_RUNTIME
                 .band_worker_task_ids
                 .lock()
@@ -3722,7 +3721,8 @@ impl StartedPool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut current = CURRENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            let ours = if same_pool(&current, &Some(Arc::downgrade(&self.displaced))) {
+            let owns_listener = same_pool(&current, &Some(Arc::downgrade(&self.displaced)));
+            let ours = if owns_listener {
                 *current = None;
                 ids.clear();
                 bands.clear();
@@ -3734,8 +3734,8 @@ impl StartedPool {
             for token in ours.into_values().flatten() {
                 token.cancel();
             }
-        }
-        self.control.retire();
+            owns_listener
+        });
     }
 }
 
@@ -3887,19 +3887,15 @@ fn start_worker_pool(
     drop(cancel_arcs);
     drop(task_ids);
 
-    // Replacing a listener joins its thread, which may be serving status/scale;
-    // never hold pool locks while committing (or dropping) the listener guard.
+    // Keep the lifecycle guard through the switch of control authority and
+    // opening the gates. No socket command holds this guard during dispatch.
     publication.commit(identity, || {
         for start in starts {
             let _ = start.send(());
         }
     });
     staged.0.clear();
-    Ok(Some(StartedPool {
-        handles,
-        displaced,
-        control,
-    }))
+    Ok(Some(StartedPool { handles, displaced }))
 }
 
 /// Rust entry point shared by the CLI and `work_async`. `None` denotes an

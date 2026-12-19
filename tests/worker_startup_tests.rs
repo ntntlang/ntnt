@@ -473,6 +473,48 @@ fn retired_blocking_caller_drains_only_its_scaled_workers() {
 }
 
 #[test]
+#[cfg(unix)]
+fn listener_only_recommit_keeps_live_pool_scalable() {
+    run_child("listener_only_recommit_keeps_live_pool_scalable", || {
+        use ntnt::control_socket::{connect_client, start_control_socket, ControlOptions};
+        use std::io::{BufRead, BufReader, Write};
+        let path = std::env::current_dir().unwrap().join("live.sock");
+        call(
+            "configure_queue",
+            &[map(vec![(
+                "store",
+                Value::String("sqlite::memory:".into()),
+            )])],
+        )
+        .unwrap();
+        call(
+            "work_async",
+            &[options(vec![band("live", 0, 99, 1)], "live", "live.sock")],
+        )
+        .unwrap();
+        let options = ControlOptions {
+            control_socket: Some(path.clone()),
+            worker_group: None,
+        };
+        start_control_socket(&options).unwrap().commit();
+        let mut client = connect_client(&path, HANG_GUARD).unwrap();
+        client.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        client
+            .write_all(b"{\"cmd\":\"scale\",\"band\":\"live\",\"count\":2}\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(
+            JOB_RUNTIME.band_cancel_arcs.lock().unwrap()["live"].len(),
+            2
+        );
+        ntnt::stdlib::shutdown_runtimes();
+    });
+}
+
+#[test]
 fn failed_async_start_preserves_pool() {
     isolated("failed_async_start_preserves_pool", "work_async", true);
 }
