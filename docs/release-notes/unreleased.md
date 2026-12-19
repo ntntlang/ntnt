@@ -1,5 +1,11 @@
 # Unreleased
 
+## Redis and Valkey KV deadlines
+
+For `std/kv` stores opened with `open()` or `with_store()`, the 10-second connection budget now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. Each command or pipeline gets a separate 10 seconds through the final reply, even when bytes keep arriving.
+
+Check backend latency before upgrading. A timeout raises a runtime error and closes the socket. The next call can reconnect; NTNT never resends the timed-out command. A write may already have committed. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
+
 ## Redis and Valkey auth storage
 
 Redis and Valkey are the sole store for sign-in state when selected. If storage is unavailable, new sign-ins can fail instead of continuing on a single process. Check store availability and permissions before restarting workers. Restart sign-in after a storage failure: a write or consume may have completed even without a reply. `GETDEL` uses the legacy atomic script only when the server explicitly reports that the command is unknown.
@@ -10,7 +16,7 @@ The key format, TTLs, explicit memory mode and SQL fallback policies are unchang
 
 Individual session lookups, session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters now use the [same connection budgets as startup](#redis-and-valkey-auth-startup). Each command has another 10 seconds to send the request and receive the complete reply. This is not a limit on the whole sign-in. Check backend latency before upgrading: a slow command can now time out even if bytes keep arriving.
 
-NTNT closes the connection without retrying a timed-out command. A write or consume may already have taken effect. Session listing (`user_sessions`), refresh writes, revocation and other auth operations retain their previous timeouts, as do the KV and job stores.
+NTNT closes the connection without retrying a timed-out command. A write or consume may already have taken effect. Session listing (`user_sessions`), refresh writes, revocation and other auth operations retain their previous timeouts, as do internal job stores.
 
 ## Redis and Valkey auth startup
 

@@ -299,6 +299,14 @@ impl Session {
     // original response to distinguish NOSCRIPT or unsupported GETDEL from
     // an incomplete exchange, which must never trigger a second command.
     async fn request(&mut self, cmd: &redis::Cmd) -> redis::RedisResult<redis::Value> {
+        self.exchange(async |client| client.send_packed_command(cmd).await)
+            .await
+    }
+
+    async fn exchange<T>(
+        &mut self,
+        send: impl AsyncFnOnce(&mut MultiplexedConnection) -> redis::RedisResult<T>,
+    ) -> redis::RedisResult<T> {
         // Poll the driver in this future. Dropping just a multiplexed request
         // leaves the driver reading late replies. On cancellation, failure or
         // timeout, dropping the local Socket also drops the driver and stream.
@@ -306,7 +314,7 @@ impl Session {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "Redis connection closed")
         })?;
         let (reply, closed) = until(Instant::now() + self.limit, async {
-            let query = socket.client.send_packed_command(cmd);
+            let query = send(&mut socket.client);
             tokio::pin!(query);
             tokio::select! {
                 result = &mut query => (result, false),

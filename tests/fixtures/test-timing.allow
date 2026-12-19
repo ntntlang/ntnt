@@ -28,8 +28,6 @@ src/stdlib/jobs/history_tests.rs::history_ttl_worker_terminal_paths | deadline 1
 src/stdlib/jobs/history_tests.rs::history_ttl_worker_terminal_paths | sleep Duration :: from_millis (10)
 src/stdlib/jobs/lease_tests.rs::expired_child_stops_even_when_backend_cannot_renew | wait_timeout 0s
 src/stdlib/kv.rs::tests::open_gives_up_on_a_stalled_tls_handshake_at_the_default_deadline | with_default_connect_timeout 1s
-src/stdlib/kv.rs::tests::redis_close_drains_the_acquired_connection_without_replaying_a_write | set_read_timeout 30s
-src/stdlib/kv.rs::tests::redis_close_drains_the_acquired_connection_without_replaying_a_write | set_write_timeout 30s
 src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_while_idle | deadline 6s
 src/stdlib/kv.rs::tests::test_sqlite_kv_ttl_cleanup_while_idle | sleep std :: time :: Duration :: from_millis (50)
 src/stdlib/net/dns_deadline.rs::tests::Fixture::drop_first | sleep timeout / 3

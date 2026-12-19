@@ -1953,7 +1953,9 @@ Each startup `PING`, `SCAN` page and legacy cleanup `DEL` has its own 10 seconds
 
 **Live sign-in storage** uses the same setup policy for individual session lookups (including refresh lookup), session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
 
-This is not a deadline for an entire request. Session listing (`user_sessions`), refresh writes, revocation, cleanup, local identity storage, `std/kv` and job stores retain their previous timeout policy. During setup, the timeout applies to individual socket waits, not the entire attempt. The default is 10 seconds; workers use shorter budgets. For these connections each plaintext address gets a fresh TCP budget, but TLS addresses share one. DNS and slowly arriving bytes can still delay these callers (#410).
+**Public `std/kv` stores** opened by `open()` or `with_store()` use the same setup budgets. Each command or pipeline gets 10 seconds through the final reply. [KV recovery](#redis-and-valkey-deadlines) explains how to handle an uncertain result.
+
+These are not deadlines for an entire request. Session listing (`user_sessions`), refresh writes, revocation, cleanup, local identity storage and job stores retain their previous timeout policy. During setup, the timeout applies to individual socket waits, not the entire attempt. The default is 10 seconds; workers use shorter budgets. For these connections each plaintext address gets a fresh TCP budget, but TLS addresses share one. DNS and slowly arriving bytes can still delay these callers (#410).
 
 ```ntnt
 let cache = unwrap(open("rediss://:secret@cache.example.com:6380/0"))   // verified TLS
@@ -2914,6 +2916,14 @@ unwrap(close(kv))
 
 Values are automatically serialized — maps and arrays are stored as JSON.
 
+### Redis and Valkey deadlines
+
+`open()` and `with_store()` count host trust, DNS, TCP, TLS and setup against the [connection budget](#runtime-tls-postgresql-redisvalkey). Each subsequent command gets 10 seconds to send the request and receive the entire reply. A pipeline shares one deadline through its last reply, including `EXEC`. Each `SCAN` page gets a fresh budget. Waiting for a shared handle, a multi-command operation, and the callback in `with_store()` have no single 10-second deadline.
+
+A timeout raises a runtime error. Use `try` to catch it. NTNT closes that socket and does not resend the operation. The next independent call on the same open handle can reconnect. A write, including a counter increment, may have committed even if the reply was lost. Check the stored result before deciding what to do next.
+
+For legacy records, a timed-out type lookup is an error, not a string or a missing value. If a `set` or `del` error says `primary reply confirmed`, the primary command replied and the separate legacy type cleanup was interrupted. Do not repeat the primary write just to retry cleanup. SQLite and the internal job store do not use these new deadlines.
+
 ### Store lifetime
 
 Keep a long-lived store per HTTP worker. Dropping or reassigning a handle does not close it. `close(kv)` returns `Ok(true)` for the first close and `Ok(false)` when the entry is already gone. It invalidates every copy immediately for new calls (`Invalid or closed KV store`); operations that already acquired the connection may finish. It does not delete persistent data. Treat handles as opaque, process-local values: never log, serialize, or edit them. They may contain credentials and carry close authority.
@@ -2929,7 +2939,7 @@ let answer = with_store(":memory:", fn(db) {
 assert(answer == 42)
 ```
 
-For replacement, probe with a read, clear the worker's cached slot, close the failed handle, then open a replacement. Publish only a successful replacement. If opening fails, leave the slot empty and report unavailable. Never replay a write whose outcome is unknown.
+If you choose to replace the handle instead of letting the next operation reconnect, probe with a read, clear the worker's cached slot, close the failed handle, then open a replacement. Publish only a successful replacement. If opening fails, leave the slot empty and report unavailable. Never replay a write whose outcome is unknown.
 
 ```ntnt
 import { open, close, has as kv_has } from "std/kv"
@@ -2951,7 +2961,7 @@ fn ensure_cache(url) {
 
 ### KV Typed Helpers
 
-One-liners that handle Result unwrap + string conversion + type parsing + default on failure:
+Typed helpers use defaults for missing or unparseable values. A transport timeout raises an error instead of returning the default:
 
 ```ntnt
 import { open, get_int, get_float, get_json, get_str } from "std/kv"

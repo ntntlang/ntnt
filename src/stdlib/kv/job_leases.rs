@@ -55,7 +55,7 @@ pub(super) fn remove_ready(tx: &mut redis::Pipeline, key: &str) {
 /// prune stale members, and fencing on the shared key made every worker
 /// process conflict with every other one (#228). Ownership is fenced by the
 /// per-job keys each transaction watches instead.
-pub(super) fn check_ready_index_type(conn: &mut redis::Connection) -> R<()> {
+pub(super) fn check_ready_index_type(conn: &mut RedisSocket) -> R<()> {
     let kind: String = redis::cmd("TYPE").arg(READY).query(conn)?;
     if kind != "none" && kind != "zset" {
         return Err(redis::RedisError::from((
@@ -66,7 +66,7 @@ pub(super) fn check_ready_index_type(conn: &mut redis::Connection) -> R<()> {
     Ok(())
 }
 
-fn ready_index_initialized(conn: &mut redis::Connection) -> R<bool> {
+fn ready_index_initialized(conn: &mut RedisSocket) -> R<bool> {
     // One round trip on the per-claim fast path. The script avoids ZSCORE's
     // WRONGTYPE error so a wrong type reports as TypeError, as before.
     let (exists, kind, sentinel): (bool, String, bool) = redis::Script::new(
@@ -99,7 +99,7 @@ fn ready_index_initialized(conn: &mut redis::Connection) -> R<bool> {
     Ok(false)
 }
 
-pub(super) fn ensure_ready_index(conn: &mut redis::Connection) -> R<()> {
+pub(super) fn ensure_ready_index(conn: &mut RedisSocket) -> R<()> {
     migrate_ready(|build| build.step(conn))
 }
 
@@ -146,7 +146,7 @@ fn migrate_ready<E>(
 }
 
 impl ReadyBuild {
-    fn step(&mut self, conn: &mut redis::Connection) -> R<Progress> {
+    fn step(&mut self, conn: &mut RedisSocket) -> R<Progress> {
         if self.cursor.is_none() {
             if ready_index_initialized(conn)? {
                 return Ok(Progress::Done);
@@ -188,10 +188,10 @@ impl ReadyBuild {
         result
     }
 
-    fn advance(&mut self, conn: &mut redis::Connection) -> R<Progress> {
+    fn advance(&mut self, conn: &mut RedisSocket) -> R<Progress> {
         let token = self.token.as_str();
         let lock_ms = self.lock_ms;
-        let renew_lock = |conn: &mut redis::Connection| -> R<()> {
+        let renew_lock = |conn: &mut RedisSocket| -> R<()> {
             // The election avoids duplicate scans. It is not a guard on
             // a job: every backfill commit compares its own pending/primary
             // pair. An oversized read may outlast the election, so reacquire
@@ -368,7 +368,7 @@ fn sqlite_ready_candidate(
 }
 
 fn ready_candidate(
-    conn: &mut redis::Connection,
+    conn: &mut RedisSocket,
     floor: &str,
     ceiling: &str,
     spread: usize,
@@ -595,7 +595,7 @@ return 1
 struct Store<'a> {
     sql: Option<&'a Connection>,
     expiry_clock: ExpiryClock,
-    redis: Option<&'a mut redis::Connection>,
+    redis: Option<&'a mut RedisSocket>,
     writes: redis::Pipeline,
     acl_only: redis::Pipeline,
     index_checked: bool,
@@ -651,7 +651,7 @@ fn guarded_write<T>(
 }
 
 impl<'a> Store<'a> {
-    fn new(sql: Option<&'a Connection>, redis: Option<&'a mut redis::Connection>) -> Self {
+    fn new(sql: Option<&'a Connection>, redis: Option<&'a mut RedisSocket>) -> Self {
         Self {
             sql,
             expiry_clock: ExpiryClock::default(),
@@ -673,7 +673,7 @@ impl<'a> Store<'a> {
             ..Self::new(Some(conn), None)
         }
     }
-    fn redis(conn: &'a mut redis::Connection) -> Self {
+    fn redis(conn: &'a mut RedisSocket) -> Self {
         Self::new(None, Some(conn))
     }
     /// Read any uncached keys (and optionally the server clock, sampled after
@@ -701,7 +701,7 @@ impl<'a> Store<'a> {
         if time {
             pipe.cmd("TIME");
         }
-        let mut values: Vec<redis::Value> = pipe.query(conn)?;
+        let mut values: Vec<redis::Value> = conn.pipeline(&pipe)?;
         if time {
             let (sec, micros): (i64, i64) =
                 redis::from_redis_value(&values.pop().ok_or_else(|| err(()))?)?;
@@ -1665,7 +1665,7 @@ pub(super) fn sql_transition(
 /// script that re-checks every value read and applies all writes or none.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn redis_write(
-    conn: &mut redis::Connection,
+    conn: &mut RedisSocket,
     key: &str,
     expected: Option<&Snapshot>,
     next: &Snapshot,
@@ -2662,8 +2662,14 @@ mod tests {
         // Intercept only the first socket. Reconnection belongs to the actual
         // store, so a lost ACK must not send the next lookup to a spent proxy.
         let handle = open_kv(url).unwrap();
-        let proxied = RedisKV::new(proxy_url.as_str()).unwrap();
-        get_redis_kv(&handle).unwrap().lock().unwrap().conn = proxied.conn;
+        let client = crate::stdlib::redis_tls::client(proxy_url.as_str()).unwrap();
+        let proxied = crate::stdlib::redis_tls::connection(&client, HANG_GUARD).unwrap();
+        let store = get_redis_kv(&handle).unwrap();
+        let mut store = store.lock().unwrap();
+        let RedisSocket::Job { socket, .. } = &mut store.conn else {
+            unreachable!()
+        };
+        **socket = proxied;
         (handle, thread)
     }
     fn redis_fixture() -> (String, Value) {

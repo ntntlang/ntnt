@@ -149,10 +149,10 @@ pub(super) fn untrack(store: &mut Store<'_>, key: &str, old: Option<&Snapshot>) 
 }
 
 pub(super) fn redis_chunk(
-    conn: &mut redis::Connection,
+    conn: &mut RedisSocket,
     keys: &[String],
     sizes: &[usize],
-    mut renew: impl FnMut(&mut redis::Connection) -> R<()>,
+    mut renew: impl FnMut(&mut RedisSocket) -> R<()>,
 ) -> R<usize> {
     // Primaries travel both ways as commit guards. Process oversized jobs
     // alone, and give the connection back after every chunk.

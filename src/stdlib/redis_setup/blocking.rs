@@ -1,5 +1,5 @@
-//! Sync adapter for the auth store's single commands and redis-rs scripts.
-//! Only the I/O reactor is shared; every operation owns its session.
+//! Sync adapter for typed commands, scripts and pipelines. Only the I/O
+//! reactor is shared; the caller owns the session and its driver.
 use super::Session;
 use redis::{Cmd, ConnectionLike, RedisResult, Value};
 use std::future::Future;
@@ -47,6 +47,19 @@ impl Connection {
     pub(crate) fn connect(url: &str, limit: Duration) -> Result<Self, String> {
         drive(Session::connect(url, limit))?.map(Self)
     }
+
+    // Pass the typed pipeline to redis-rs, which knows how to frame MULTI/EXEC,
+    // check queued errors and filter ignored replies. One budget covers it all.
+    pub(crate) fn pipeline<T: redis::FromRedisValue + Send>(
+        &mut self,
+        pipeline: &redis::Pipeline,
+    ) -> RedisResult<T> {
+        drive(
+            self.0
+                .exchange(async |client| pipeline.query_async(client).await),
+        )
+        .map_err(std::io::Error::other)?
+    }
 }
 
 impl ConnectionLike for Connection {
@@ -59,7 +72,7 @@ impl ConnectionLike for Connection {
     fn req_packed_command(&mut self, _: &[u8]) -> RedisResult<Value> {
         Err((
             redis::ErrorKind::ClientError,
-            "Packed auth commands are unsupported",
+            "Pre-encoded Redis commands are unsupported",
         )
             .into())
     }
@@ -67,7 +80,7 @@ impl ConnectionLike for Connection {
     fn req_packed_commands(&mut self, _: &[u8], _: usize, _: usize) -> RedisResult<Vec<Value>> {
         Err((
             redis::ErrorKind::ClientError,
-            "Auth pipelines are unsupported",
+            "Use the typed Redis pipeline adapter",
         )
             .into())
     }
