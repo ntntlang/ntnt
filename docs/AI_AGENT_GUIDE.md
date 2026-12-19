@@ -1951,7 +1951,9 @@ Redis/Valkey URLs (`std/kv` `open()`, `std/jobs` `configure_queue` stores and au
 
 Each startup `PING`, `SCAN` page and legacy cleanup `DEL` has its own 10 seconds through the final reply byte. This is not a 10-second limit on the whole migration. A timeout closes the connection and fails initialization without switching stores or retrying the command. A deletion may have committed even if its reply was lost. A later explicit startup scans for remaining legacy keys.
 
-**Other operations** (`open()`, job stores and auth after initialization) still bound each socket wait during connection setup, not the entire attempt. The default is 10 seconds; workers use shorter budgets. For these connections each plaintext address gets a fresh TCP budget, but TLS addresses share one. DNS and slowly arriving bytes can still delay these callers (#410).
+**Live sign-in storage** uses the same setup policy for session reads (including refresh lookup), creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
+
+This is not a deadline for an entire request. Other auth operations, including refresh writes, revocation, cleanup and local identity storage, as well as `std/kv` and job stores, still bound individual socket waits during setup, not the entire attempt. The default is 10 seconds; workers use shorter budgets. For these connections each plaintext address gets a fresh TCP budget, but TLS addresses share one. DNS and slowly arriving bytes can still delay these callers (#410).
 
 ```ntnt
 let cache = unwrap(open("rediss://:secret@cache.example.com:6380/0"))   // verified TLS

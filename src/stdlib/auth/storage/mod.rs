@@ -1,4 +1,5 @@
 use super::*;
+use crate::stdlib::{redis_setup, redis_tls};
 
 mod local;
 
@@ -94,6 +95,12 @@ fn take_exchange_token_memory(token: &str) -> Option<String> {
 // records. Pass the same backend to dispatch and policy: no second config
 // lookup after I/O can turn an uncertain Redis result into a memory write.
 pub(super) const UNAVAILABLE: &str = "auth store unavailable";
+
+// Only callers that handle unconfirmed outcomes should opt in. In particular,
+// refresh and single-session revocation still have best-effort writes.
+fn checked_redis_connection() -> std::result::Result<redis_setup::Connection, String> {
+    redis_setup::Connection::connect(&redis_store_url()?, redis_tls::default_connect_timeout())
+}
 
 impl AuthStorageBackend {
     pub(super) fn uses_fallback(self) -> bool {
@@ -512,7 +519,7 @@ fn increment_auth_rate_limit_redis(
     window_seconds: i64,
     now: i64,
 ) -> std::result::Result<AuthRateBucket, String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let expires_at = now.saturating_add(window_seconds);
     let key = auth_rate_limit_redis_key(scope, key_hash);
@@ -695,7 +702,7 @@ fn store_oauth_state_postgres(state: &OAuthState) -> std::result::Result<(), Str
 }
 
 fn store_oauth_state_redis(state: &OAuthState) -> std::result::Result<(), String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let state_json = serde_json::json!({
         "state": state.state,
@@ -830,7 +837,7 @@ fn getdel_unsupported(error: &redis::RedisError) -> bool {
 }
 
 fn redis_take(key: &str) -> std::result::Result<Option<String>, String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
     redis_take_with(key, |command| command.query(&mut conn))
 }
 
@@ -930,7 +937,7 @@ fn store_exchange_token_postgres(token: &str, session_id: &str) -> std::result::
 }
 
 fn store_exchange_token_redis(token: &str, session_id: &str) -> std::result::Result<(), String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let key = format!("ntnt:auth_exchange:{}", token);
     redis::cmd("SETEX")
@@ -1357,7 +1364,7 @@ pub(super) fn auth_challenge_from_json_str(
 }
 
 fn store_auth_challenge_redis(challenge: &AuthChallenge) -> std::result::Result<(), String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let challenge_json = serde_json::json!({
         "id": challenge.id,
@@ -1472,7 +1479,7 @@ fn get_auth_challenge_postgres(id: &str) -> std::result::Result<Option<AuthChall
 }
 
 fn get_auth_challenge_redis(id: &str) -> std::result::Result<Option<AuthChallenge>, String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let key = auth_challenge_redis_key(id);
     let result: Option<String> = redis::cmd("GET")
@@ -1602,7 +1609,7 @@ fn consume_auth_challenge_postgres(id: &str) -> std::result::Result<Option<AuthC
 }
 
 fn consume_auth_challenge_redis(id: &str) -> std::result::Result<Option<AuthChallenge>, String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let key = auth_challenge_redis_key(id);
     let now = chrono::Utc::now().timestamp();
@@ -2088,7 +2095,7 @@ fn store_session_postgres(session: &Session) -> std::result::Result<(), String> 
 }
 
 fn store_session_redis(session: &Session) -> std::result::Result<(), String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let session_json = session_to_redis_json(session);
     let key = format!("ntnt:session:{}", session.id);
@@ -2383,7 +2390,7 @@ fn get_expired_session_redis(
     let now = chrono::Utc::now().timestamp();
     let refresh_cutoff = now - refresh_ttl;
 
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let key = format!("ntnt:session:{}", id);
     let result: Option<String> = redis::cmd("GET")
@@ -2448,7 +2455,7 @@ fn get_session_postgres(id: &str) -> std::result::Result<Option<Session>, String
 }
 
 fn get_session_redis(id: &str) -> std::result::Result<Option<Session>, String> {
-    let mut conn = redis_store_connection()?;
+    let mut conn = checked_redis_connection()?;
 
     let key = format!("ntnt:session:{}", id);
     let result: Option<String> = redis::cmd("GET")
@@ -2772,7 +2779,7 @@ fn migrate_session_redis(
     old_id: &str,
     new_session: &Session,
 ) -> std::result::Result<(), SessionWriteError> {
-    let mut conn = redis_store_connection().map_err(|_| SessionWriteError::Unavailable)?;
+    let mut conn = checked_redis_connection().map_err(|_| SessionWriteError::Unavailable)?;
 
     let old_key = format!("ntnt:session:{}", old_id);
     let new_key = format!("ntnt:session:{}", new_session.id);
