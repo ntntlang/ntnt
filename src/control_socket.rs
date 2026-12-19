@@ -453,10 +453,20 @@ impl Startup {
         Ok(Publication(listeners))
     }
 
-    /// A stop that won during setup invalidates this reservation permanently.
+    /// Publish a listener or report the reason it could not be published.
+    /// Shutdown that invalidates this reservation returns `Interrupted`.
+    pub fn try_commit(self) -> std::io::Result<()> {
+        self.publication()?
+            .prepare(crate::stdlib::jobs::current_pool())?
+            .release(|| {});
+        Ok(())
+    }
+
+    /// Compatibility entry point. Hosts that require a live endpoint must
+    /// use `try_commit` to distinguish interruption from successful publication.
     pub fn commit(self) {
-        if let Ok(publication) = self.publication() {
-            publication.commit(crate::stdlib::jobs::current_pool(), || {});
+        if let Err(error) = self.try_commit() {
+            eprintln!("[ntnt] cannot publish worker control endpoint: {error}");
         }
     }
 }
@@ -476,19 +486,31 @@ impl Drop for Startup {
 pub(crate) struct Publication<'a>(std::sync::MutexGuard<'a, Listeners>);
 
 impl Publication<'_> {
-    // Stop cannot interleave between publication and release.
-    pub(crate) fn commit(mut self, pool: PoolId, release: impl FnOnce()) {
+    // Recheck at the actual switch: a live accept loop can start exiting
+    // while a pool starter waits on the worker maps. Do not displace a valid
+    // listener if the staged one is already lost.
+    pub(crate) fn prepare(mut self, pool: PoolId) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        if let Some(handle) = self.0.staged.as_ref().or(self.0.active.as_ref()) {
+            handle.publish(pool)?;
+        }
+        #[cfg(not(unix))]
+        drop(pool);
         #[cfg(unix)]
         if let Some(new) = self.0.staged.take() {
             self.0.active = Some(new);
         }
-        #[cfg(unix)]
-        if let Some(active) = &self.0.active {
-            active.publish(pool);
-        }
-        #[cfg(not(unix))]
-        drop(pool);
         self.0.pending = None;
+        Ok(self)
+    }
+
+    #[cfg(all(test, unix))]
+    fn commit(self, pool: PoolId, release: impl FnOnce()) {
+        self.prepare(pool).unwrap().release(release);
+    }
+
+    // Stop cannot interleave between publication and release.
+    pub(crate) fn release(self, release: impl FnOnce()) {
         AVAILABLE.notify_all();
         release();
     }
@@ -649,22 +671,25 @@ struct SocketHandle {
     identity: (u64, u64),
     thread: Option<std::thread::JoinHandle<()>>,
     // Never unlink the sidecar: its stable inode is the cross-process lock identity.
-    _lock: std::fs::File,
+    owner: Arc<std::fs::File>,
 }
 
 #[cfg(unix)]
 impl SocketHandle {
-    fn publish(&self, pool: PoolId) {
-        self.acceptor
-            .lock()
-            .expect("acceptor lock")
-            .as_mut()
-            .expect("owned listener")
-            .pool = Some(pool);
+    fn publish(&self, pool: PoolId) -> std::io::Result<()> {
+        let mut acceptor = self.acceptor.lock().expect("acceptor lock");
+        if !self.live() {
+            return Err(std::io::Error::other(
+                "worker control endpoint changed during startup",
+            ));
+        }
+        acceptor.as_mut().expect("owned listener").pool = Some(pool);
+        Ok(())
     }
 
     fn live(&self) -> bool {
-        self.owns_path()
+        !self.cancel.load(Ordering::Acquire)
+            && self.owns_path()
             && self
                 .thread
                 .as_ref()
@@ -740,11 +765,11 @@ impl SocketHandle {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        Self::bind_owned(path, lock)
+        Self::bind_owned(path, Arc::new(lock))
     }
 
     fn restage(self) -> std::io::Result<Self> {
-        let lock = self._lock.try_clone()?;
+        let lock = self.owner.clone();
         let path = self.path.clone();
         let endpoint = self.endpoint.clone();
         drop(self);
@@ -754,7 +779,7 @@ impl SocketHandle {
         Ok(new)
     }
 
-    fn bind_owned(path: &Path, lock: std::fs::File) -> std::io::Result<Self> {
+    fn bind_owned(path: &Path, owner: Arc<std::fs::File>) -> std::io::Result<Self> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let listener = UnixListener::bind(path)?;
         let m = std::fs::symlink_metadata(path)?;
@@ -765,7 +790,7 @@ impl SocketHandle {
             endpoint: path.to_path_buf(),
             identity: (m.dev(), m.ino()),
             thread: None,
-            _lock: lock,
+            owner,
         };
         let setup = (|| {
             if !handle.owns_path() {
@@ -797,7 +822,7 @@ impl SocketHandle {
 #[cfg(unix)]
 impl Drop for SocketHandle {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        crate::stdlib::jobs::revoke_scale_origin(&self.cancel);
         // Closing the listener drops its kernel accept queue. The dispatch
         // thread does not own the endpoint or lock and may still be in I/O.
         if let Some(acceptor) = self.acceptor.lock().expect("acceptor lock").take() {
@@ -820,9 +845,7 @@ impl Drop for AcceptGuard<'_> {
         // Normal teardown has already detached this endpoint. A terminal
         // accept failure (or unwind) must not strand an unserviced listener
         // and its sidecar lock. Never retire a successor at the same path.
-        if self.0.load(Ordering::Acquire) {
-            return;
-        }
+        self.0.store(true, Ordering::Release);
         let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
         if listeners
             .active
@@ -856,7 +879,15 @@ fn run_accept_loop(acceptor: Arc<Mutex<Option<Acceptor>>>, cancel: Arc<AtomicBoo
             state.serving = None;
             // Accept and tag together, with no storage operation under this lock.
             state.pool.clone().map(|pool| {
-                state.listener.accept().map(|(stream, _)| {
+                let accepted = state.listener.accept();
+                // Record terminal failure under the same short lock used by
+                // publish, before cleanup waits for the lifecycle guard.
+                if let Err(error) = &accepted {
+                    if error.kind() != std::io::ErrorKind::Interrupted && !retry_accept(error) {
+                        cancel.store(true, Ordering::Release);
+                    }
+                }
+                accepted.map(|(stream, _)| {
                     let stream = Arc::new(stream);
                     state.serving = Some(stream.clone());
                     (stream, pool)
@@ -877,6 +908,14 @@ fn run_accept_loop(acceptor: Arc<Mutex<Option<Acceptor>>>, cancel: Arc<AtomicBoo
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn queue_writer_owner(cancel: &AtomicBool) -> Option<Arc<std::fs::File>> {
+    let listeners = SOCKET_HANDLE.lock().ok()?;
+    let active = listeners.active.as_ref()?;
+    (std::ptr::eq(active.cancel.as_ref(), cancel) && !cancel.load(Ordering::Acquire))
+        .then(|| active.owner.clone())
 }
 
 #[cfg(unix)]
@@ -916,13 +955,26 @@ fn handle_connection(mut stream: &UnixStream, cancel: &AtomicBool, pool: PoolId)
         };
         match parse_command(line.trim()) {
             Ok(command) => {
-                let _slot = if workers_only(&command) {
+                let name = command.get("cmd").and_then(|v| v.as_str());
+                let _slot = if workers_only(&command) || name == Some("scale") {
                     None
                 } else {
                     let Some(slot) = acquire_dispatch(cancel, deadline) else {
                         return;
                     };
                     Some(slot)
+                };
+                // An issued queue writer may still be waiting for the local
+                // store handle. Keep the cross-process lock through dispatch,
+                // not the listener or a lifecycle mutex. A same-process
+                // restage shares this owner and serializes via STORE_DISPATCH.
+                let _writer = if matches!(name, Some("pause" | "resume")) {
+                    let Some(lock) = queue_writer_owner(cancel) else {
+                        return;
+                    };
+                    Some(lock)
+                } else {
+                    None
                 };
                 dispatch(
                     &command,
@@ -1379,6 +1431,43 @@ mod ownership_tests {
     static LISTENER_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn checked_commit_reports_failed_restage_and_preserves_replacement() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = directory();
+        let path = dir.path().join("gone.sock");
+        let opts = ControlOptions {
+            control_socket: Some(path.clone()),
+            worker_group: None,
+        };
+        start_control_socket(&opts).unwrap().try_commit().unwrap();
+        let pending = start_control_socket(&opts).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        retire_pool(|| true);
+        let error = pending.try_commit().unwrap_err();
+        assert!(error.to_string().contains("cannot restage"), "{error}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn terminal_listener_is_not_a_publication_target() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = directory();
+        let path = dir.path().join("stop.sock");
+        let handle = SocketHandle::bind(&path).unwrap();
+        let state = handle.acceptor.lock().unwrap();
+        let blocked = SOCKET_HANDLE.lock().unwrap();
+        handle.cancel.store(true, Ordering::Release);
+        let live = handle.live();
+        drop(blocked);
+        drop(state);
+        assert!(
+            !live,
+            "a stopped thread waiting to clean up was publishable"
+        );
+    }
+
+    #[test]
     fn temporary_accept_pressure_does_not_retire_the_listener() {
         for code in [
             libc::EMFILE,
@@ -1516,15 +1605,18 @@ mod ownership_tests {
         let inode = std::fs::metadata(&path).unwrap().ino();
         assert!(late.stopped());
         assert!(late.publication().is_err());
-        late.commit();
+        assert_eq!(
+            late.try_commit().unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
-        next.commit();
+        next.try_commit().unwrap();
         let reuse = start_control_socket(&options).unwrap();
         stop_control_socket();
         let replacement = start_control_socket(&options).unwrap();
         drop(reuse);
         assert!(replacement.publication().is_ok());
-        replacement.commit();
+        replacement.try_commit().unwrap();
         assert!(path.exists());
         stop_control_socket();
         assert!(!path.exists());
@@ -1601,6 +1693,37 @@ mod ownership_tests {
             _ => false,
         };
         let old_clients_closed = ready.is_ok() && closed(&mut queued) && closed(&mut blocked);
+        // Register two worker slots without starting store clients. Scaling
+        // down must cancel only the second while the retired read is held.
+        use crate::stdlib::concurrent::{CancelToken, TaskStartGuard, RUNTIME};
+        let tokens = [Arc::new(CancelToken::new()), Arc::new(CancelToken::new())];
+        let mut ids = Vec::new();
+        let mut guards = Vec::new();
+        for token in &tokens {
+            let id = RUNTIME.register_task(token.clone()).unwrap();
+            RUNTIME.active_tasks.fetch_add(1, Ordering::Release);
+            guards.push(TaskStartGuard::new(&RUNTIME, id));
+            ids.push(id);
+        }
+        jobs::JOB_RUNTIME
+            .band_worker_task_ids
+            .lock()
+            .unwrap()
+            .insert("normal".into(), ids);
+        jobs::JOB_RUNTIME
+            .band_cancel_arcs
+            .lock()
+            .unwrap()
+            .insert("normal".into(), tokens.to_vec());
+        *jobs::JOB_RUNTIME.active_bands.lock().unwrap() = jobs::default_bands();
+        let mut scale = UnixStream::connect(&path).unwrap();
+        scale.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        scale
+            .write_all(b"{\"cmd\":\"scale\",\"band\":\"normal\",\"count\":1}\n")
+            .unwrap();
+        let mut response = String::new();
+        let scale_result =
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(scale), &mut response);
         resume.send(()).ok();
         retire.join().unwrap();
         replacement.join().unwrap();
@@ -1622,6 +1745,64 @@ mod ownership_tests {
             old_clients_closed,
             "accepted or queued connection survived retirement"
         );
+        scale_result.unwrap();
+        let result: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(result["ok"], true, "blocked scale: {response:?}");
+        assert!(!tokens[0].is_cancelled() && tokens[1].is_cancelled());
+    }
+
+    #[test]
+    fn retired_queue_writer_retains_exclusive_endpoint_until_dispatch_finishes() {
+        use crate::interpreter::Value;
+        use crate::stdlib::{jobs, kv};
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _jobs = jobs::tests::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        jobs::JOB_RUNTIME.reset();
+        let Value::NativeFunction { func, .. } = jobs::init().remove("configure_queue").unwrap()
+        else {
+            unreachable!()
+        };
+        func(&[Value::Map(std::collections::HashMap::from([(
+            "store".into(),
+            Value::String("sqlite::memory:".into()),
+        )]))])
+        .unwrap();
+        let store = jobs::JOB_RUNTIME.get_or_init_kv().unwrap();
+        let dir = directory();
+        let path = dir.path().join("write.sock");
+        let opts = ControlOptions {
+            control_socket: Some(path.clone()),
+            worker_group: None,
+        };
+        start_control_socket(&opts).unwrap().try_commit().unwrap();
+        let owner = Arc::downgrade(&SOCKET_HANDLE.lock().unwrap().active.as_ref().unwrap().owner);
+        // Hold the process-local job handle before the DEL can begin.
+        let hold = jobs::JOB_RUNTIME.hold_test_store();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .write_all(b"{\"cmd\":\"resume\",\"queue\":\"held\"}\n")
+            .unwrap();
+        let deadline = Instant::now() + HANG_GUARD;
+        while owner.strong_count() != 2 {
+            assert!(Instant::now() < deadline, "resume never dispatched");
+            std::thread::yield_now();
+        }
+        stop_control_socket();
+        let protected =
+            matches!(SocketHandle::bind(&path), Err(e) if e.kind()==ErrorKind::AddrInUse);
+        drop(hold);
+        let _finished = STORE_DISPATCH.lock().unwrap();
+        let Value::NativeFunction { func: close, .. } =
+            kv::create_kv_module().remove("close").unwrap()
+        else {
+            unreachable!()
+        };
+        close(&[store]).unwrap();
+        jobs::JOB_RUNTIME.reset();
+        assert!(protected, "another owner overtook a dispatched resume");
+        drop(SocketHandle::bind(&path).unwrap());
     }
 
     #[test]

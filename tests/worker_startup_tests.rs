@@ -496,7 +496,10 @@ fn listener_only_recommit_keeps_live_pool_scalable() {
             control_socket: Some(path.clone()),
             worker_group: None,
         };
-        start_control_socket(&options).unwrap().commit();
+        start_control_socket(&options)
+            .unwrap()
+            .try_commit()
+            .unwrap();
         let mut client = connect_client(&path, HANG_GUARD).unwrap();
         client.set_read_timeout(Some(HANG_GUARD)).unwrap();
         client

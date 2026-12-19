@@ -594,6 +594,11 @@ impl JobRuntime {
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn hold_test_store(&self) -> impl Drop + '_ {
+        self.kv_handle_info.lock().unwrap()
+    }
+
     /// Reset the runtime (for testing).
     #[cfg(test)]
     pub fn reset(&self) {
@@ -3563,8 +3568,19 @@ fn parse_bands_and_queues(args: &[Value]) -> Result<(Vec<BandConfig>, Option<Vec
 }
 
 // Each initialized interpreter stays on its own thread. The pool receives
-// only the gate that lets it begin claiming after publication.
-type StartupReport = std::result::Result<Option<std::sync::mpsc::Sender<()>>, String>;
+// only the readiness time and the gate that permits claiming after publication.
+type StartupReport =
+    std::result::Result<Option<(std::time::Instant, std::sync::mpsc::Sender<()>)>, String>;
+
+fn replay_failure(error: &IntentError) -> StartupReport {
+    // Select on the worker, before the error is formatted or queued. A
+    // cancellation during later cleanup cannot erase a selected error.
+    if is_current_task_cancelled() {
+        Ok(None)
+    } else {
+        Err(error.to_string())
+    }
+}
 
 /// Spawn a single worker task registered with the ConcurrencyRuntime.
 ///
@@ -3614,7 +3630,7 @@ fn spawn_worker_task(
                     Ok(interp) => interp,
                     Err(error) => {
                         if let Some(tx) = startup.take() {
-                            let _ = tx.send(Err(error.to_string()));
+                            let _ = tx.send(replay_failure(&error));
                         } else {
                             eprintln!("[ntnt] {error}");
                         }
@@ -3622,8 +3638,9 @@ fn spawn_worker_task(
                     }
                 };
                 if let Some(tx) = startup.take() {
+                    let ready_at = std::time::Instant::now();
                     let (start, published) = std::sync::mpsc::channel();
-                    let reported = tx.send(Ok(Some(start)));
+                    let reported = tx.send(Ok(Some((ready_at, start))));
                     drop(tx);
                     if reported.is_err() || published.recv().is_err() {
                         return Ok(Value::Unit);
@@ -3684,6 +3701,14 @@ pub(crate) struct ScaleOrigin<'a> {
 
 // Mutated with the pool locks, inside the control publication/retirement guard.
 static CURRENT_POOL: Mutex<PoolId> = Mutex::new(None);
+
+// Serialized with the local scale commit below. No lifecycle lock is taken
+// from a worker-map lock and no backend call runs under this guard.
+#[cfg(unix)]
+pub(crate) fn revoke_scale_origin(cancel: &AtomicBool) {
+    let _authority = CURRENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    cancel.store(true, AtomicOrdering::Release);
+}
 
 fn same_pool(expected: &PoolId, actual: &PoolId) -> bool {
     match (expected, actual) {
@@ -3768,7 +3793,18 @@ fn await_worker(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         match reports.recv_timeout(remaining.min(CHECK)) {
-            Ok(report) => return report.map_err(IntentError::runtime_error),
+            // A zero-duration receive can still drain a queued report. Use
+            // worker completion time, not the scheduler's delivery time.
+            Ok(Ok(Some((at, start)))) if at <= deadline => return Ok(Some(start)),
+            Ok(Ok(Some(_))) if interrupted() || staged.cancelled() => return Ok(None),
+            Ok(Ok(Some(_))) => {
+                return Err(IntentError::runtime_error(format!(
+                    "job worker initialization failed: {}",
+                    RecvTimeoutError::Timeout
+                )))
+            }
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(error)) => return Err(IntentError::runtime_error(error)),
             // A direct task-runtime shutdown may cancel only the registered
             // workers. Scan on quiet waits, not once per ready acknowledgement.
             Err(RecvTimeoutError::Timeout) if interrupted() || staged.cancelled() => {
@@ -3871,12 +3907,15 @@ fn start_worker_pool(
         .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
     // Shutdown can win after the last report, including while we waited on
-    // a scaler. This is the last fallible step before the pool becomes live.
+    // a scaler. Validate the acceptor again before replacing any pool maps.
     if cancelled() {
         return Ok(None);
     }
     let displaced = Arc::new(Membership::new());
     let identity = Some(Arc::downgrade(&displaced));
+    let publication = publication
+        .prepare(identity.clone())
+        .map_err(|e| IntentError::runtime_error(e.to_string()))?;
     {
         let mut current = CURRENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let old_workers = std::mem::replace(&mut *cancel_arcs, staged_arcs);
@@ -3895,7 +3934,7 @@ fn start_worker_pool(
 
     // Keep the lifecycle guard through the switch of control authority and
     // opening the gates. No socket command holds this guard during dispatch.
-    publication.commit(identity, || {
+    publication.release(|| {
         for start in starts {
             let _ = start.send(());
         }
@@ -4630,12 +4669,12 @@ fn scale_workers_with_spawn_and_liveness(
     check_endpoint()?;
     let current_count = arcs.len();
     let mut activations = Vec::new();
+    let mut staged_ids = Vec::new();
+    let mut staged_arcs = Vec::new();
     if target_count > current_count {
         // Reuse pool startup's activation protocol: no worker may bootstrap or
         // claim a job before the entire scale-up has succeeded. On error all
         // senders drop, and already-staged threads exit without doing any work.
-        let mut staged_ids = Vec::new();
-        let mut staged_arcs = Vec::new();
         for _ in current_count..target_count {
             let (activate, activation) = std::sync::mpsc::channel();
             let (handle, cancel_arc) = spawn(
@@ -4657,13 +4696,22 @@ fn scale_workers_with_spawn_and_liveness(
             staged_arcs.push(cancel_arc);
             activations.push(activate);
         }
-        ids.extend(staged_ids);
-        arcs.extend(staged_arcs);
-    } else if target_count < current_count {
+    }
+    // A listener-only replacement does not change the pool ID. Linearize
+    // endpoint revocation against the small map-update and gate-open step,
+    // not against registration, storage, or the worker's application code.
+    let authority = accepted
+        .as_ref()
+        .map(|_| CURRENT_POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    check_endpoint()?;
+    if target_count < current_count {
         for arc in arcs.drain(target_count..) {
             arc.cancel();
         }
         ids.drain(target_count..ids.len());
+    } else {
+        ids.extend(staged_ids);
+        arcs.extend(staged_arcs);
     }
 
     // Publish count, IDs and cancellation handles before allowing any new worker
@@ -4678,6 +4726,7 @@ fn scale_workers_with_spawn_and_liveness(
     for activate in activations {
         let _ = activate.send(());
     }
+    drop(authority);
     Ok(Value::ok(Value::Unit))
 }
 
@@ -6979,6 +7028,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn replay_outcome_is_chosen_by_the_reporting_worker() {
+        let token = Arc::new(CancelToken::new());
+        let previous = CURRENT_CANCEL_TOKEN.replace(Some(token.clone()));
+        let error = IntentError::runtime_error("independent setup failure");
+        let genuine = replay_failure(&error);
+        token.cancel();
+        let cancelled = replay_failure(&IntentError::runtime_error("cancelled while waiting"));
+        CURRENT_CANCEL_TOKEN.set(previous);
+        assert!(genuine.unwrap_err().contains("independent setup failure"));
+        assert!(
+            matches!(cancelled, Ok(None)),
+            "cancellation reported as failure"
+        );
+    }
+
+    #[test]
+    fn replay_cutoff_uses_worker_readiness_not_receiver_scheduling() {
+        use std::sync::mpsc;
+        let now = std::time::Instant::now();
+        let cutoff = now - std::time::Duration::from_millis(1);
+        for (completed, late) in [(cutoff, false), (now, true)] {
+            let (tx, rx) = mpsc::channel();
+            let (start, gate) = mpsc::channel();
+            tx.send(Ok(Some((completed, start)))).unwrap();
+            let result = await_worker(&rx, cutoff, || false, &StagedWorkers::default());
+            if late {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("initialization failed"));
+                assert!(gate.recv().is_err());
+            } else {
+                result.unwrap().unwrap().send(()).unwrap();
+                gate.recv().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn interruption_breaks_a_silent_replay_and_rejects_its_late_gate() {
         use std::sync::mpsc;
         let (report, reports) = mpsc::channel();
@@ -6998,7 +7086,9 @@ pub(crate) mod tests {
         );
         assert!(result.unwrap().is_none());
         drop(reports);
-        assert!(report.send(Ok(Some(start))).is_err());
+        assert!(report
+            .send(Ok(Some((std::time::Instant::now(), start))))
+            .is_err());
         assert_eq!(worker.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 

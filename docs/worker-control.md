@@ -115,8 +115,12 @@ update custom socket clients to use the new endpoint or an explicit path.
 
 A `0600` regular sidecar file, `<socket>.lock`, holds a nonblocking OS advisory
 exclusive lock (one per group slot). Ownership is acquired before probing or binding and remains
-held until the listening socket closes and pathname cleanup finishes. A second
-process gets an error without disturbing the first. The lock file is deliberately
+held until the listening socket closes, pathname cleanup finishes and any
+dispatched `pause` or `resume` returns. A queue writer can outlive a client
+disconnect, including while waiting for the local store handle. A new process
+cannot take over that endpoint and issue a conflicting command in the meantime.
+An outstanding status read does not retain ownership. A second process gets
+an error without disturbing the first. The lock file is deliberately
 never unlinked: deleting it could allow two processes to lock different inodes.
 Do not delete lock files while workers could be starting or running.
 
@@ -148,7 +152,15 @@ accepted for an earlier pool cannot scale its successor. Retiring an endpoint
 disconnects its clients without waiting for a command already in the store.
 Store-backed control commands share one dispatch slot and wait within the
 existing request deadline; this does not time out or replay an operation
-already sent to the store. Worker-only status does not need that slot.
+already sent to the store. Worker-only status and scaling do not need that
+slot. A listener replacement and a scale request's final worker activation
+are serialized; losing the client connection is not proof of rollback.
+
+Native Rust hosts that require a published endpoint should use
+`start_control_socket(&options)?.try_commit()?`. This reports a revoked
+reservation as `Interrupted` and returns listener failures. The original
+`commit()` keeps its unit return type and logs failures.
+
 Clients wait for connection completion within a ten-second deadline, including
 temporary backlog saturation. In-progress connections use readiness polling and
 `SO_ERROR`; a backlog refusal retries only connection establishment, never a
