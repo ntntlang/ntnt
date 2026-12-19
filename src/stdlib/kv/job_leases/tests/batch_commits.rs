@@ -281,6 +281,108 @@ fn redis_lost_seal_reply_never_republishes_consumed_readiness() {
 
 #[test]
 #[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_legacy_add_fences_closure_and_never_compensates_a_lost_commit() {
+    let (url, h) = redis_fixture();
+    let id = "old";
+    let mut meta = HashMap::new();
+    set_text(&mut meta, "id", id);
+    set_text(&mut meta, "status", "sealed");
+    kv_set(&h, "jobs:batch:old", &Value::Map(meta), None).unwrap();
+    let pending = "jobs:batch:old:counter:pending";
+    let total = "jobs:batch:old:counter:total";
+    let unique = "jobs:unique:old";
+    let candidate = || {
+        let mut m = member(&h, id);
+        let Value::Map(mut job) = m.primary.value() else {
+            panic!()
+        };
+        job.remove(batch::VERSION);
+        set_text(&mut job, "dedup_key", unique);
+        m.primary = Snapshot::prepare(&h, &Value::Map(job)).unwrap();
+        m.unique = Some((unique.into(), 3600));
+        m
+    };
+    for key in [pending, total] {
+        kv_set(&h, key, &Value::Int(1), Some(86400)).unwrap();
+    }
+    let expiry = |key: &str| {
+        conditional::redis_call(&h, |conn| {
+            redis::cmd("PEXPIRETIME").arg(key).query::<i64>(conn)
+        })
+        .unwrap()
+    };
+    let end = expiry(total);
+    assert!(end > 0);
+    let other = url.clone();
+    let (proxy, thread) = exec_proxy(
+        &url,
+        ExecFault::Compete(Box::new(move || {
+            // The last legacy member finished after prefetch, before setting closed.
+            assert_eq!(kv_incr(&open_kv(&other).unwrap(), pending, -1).unwrap(), 0);
+        })),
+    );
+    let lost = candidate();
+    let error = gated_io(|| batch::add_legacy(&proxy, id, &lost)).unwrap_err();
+    assert!(error.to_string().contains("closing"), "{error}");
+    // Complete the proxy's second exchange with a read fence after rejection.
+    gated_io(|| {
+        transaction(&proxy, |store| {
+            store.fence = true;
+            store.read(pending)
+        })
+    })
+    .unwrap();
+    assert_eq!(thread.join().unwrap(), COMMITTED);
+    for key in [unique, &lost.pending, &data_key(&lost.id)] {
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Unit));
+    }
+    assert!(matches!(kv_get(&h, pending).unwrap(), Value::Int(0)));
+    assert!(matches!(kv_get(&h, total).unwrap(), Value::Int(1)));
+
+    kv_set(&h, pending, &Value::Int(1), None).unwrap();
+    let won = candidate();
+    let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
+    let result = gated_io(|| batch::add_legacy(&proxy, id, &won));
+    assert_eq!(thread.join().unwrap(), COMMITTED);
+    // A confirmation read may beat reconnection, or see the committed job.
+    match result {
+        Ok(None) => (),
+        Err(e) => assert!(
+            e.to_string()
+                .contains(&format!("unconfirmed for {}", won.id)),
+            "{e}"
+        ),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+    assert_eq!(
+        batch::add_legacy(&h, id, &candidate()).unwrap(),
+        Some(won.id.clone())
+    );
+    assert_eq!(expiry(total), end);
+    for key in [pending, total] {
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Int(2)));
+    }
+    assert!(matches!(kv_get(&h, unique).unwrap(), Value::String(v) if v == won.id));
+    // Inspect both orders before a cold claim can rebuild either one.
+    let ready: Vec<String> = conditional::redis_call(&h, |conn| {
+        redis::cmd("ZRANGE").arg(READY).arg(0).arg(-1).query(conn)
+    })
+    .unwrap();
+    let [scoped, global] = ready.as_slice() else {
+        panic!("{ready:?}")
+    };
+    assert_eq!(global, &won.pending);
+    assert!(scoped.starts_with(&format!(
+        "jobs:dispatch:v1:{}:i:05:",
+        hex::encode("members")
+    )));
+    assert!(scoped.ends_with(&format!(":{global}")));
+    assert_eq!(take(&h).id, won.id);
+    assert!(kv_list(&h, Some("jobs:pending:")).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
 fn redis_duplicate_fence_failure_does_not_report_a_phantom_candidate() {
     let (url, h) = redis_fixture();
     let id = seal(&h, 1);

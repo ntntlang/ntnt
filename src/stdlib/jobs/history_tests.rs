@@ -58,7 +58,7 @@ fn assert_ttl(handle: &Value, key: &str, expected: Option<i64>) {
 
 fn conditional_contract(handle: &Value) {
     use history::Prepared;
-    use kv::conditional::{read, release};
+    use kv::conditional::read;
     let key = "jobs:data:conditional";
     let pending = "jobs:pending:50:00000000000000000000:conditional";
     let unique = "jobs:unique:conditional";
@@ -93,12 +93,11 @@ fn conditional_contract(handle: &Value) {
         "retry must not overwrite a concurrent cancellation"
     );
     assert!(matches!(kv::kv_get(handle,unique).unwrap(),Value::String(id) if id=="new-owner"));
-    assert!(!release(handle, unique, "conditional").unwrap());
     assert_ttl(handle, unique, Some(3600));
     kv::kv_expire(handle, key, 17).unwrap();
     assert!(cancel.apply(handle).unwrap());
     assert_ttl(handle, key, Some(17)); // ACK retry must not refresh history TTL.
-    assert!(release(handle, unique, "new-owner").unwrap());
+    assert!(matches!(kv::kv_get(handle,unique).unwrap(),Value::String(id) if id=="new-owner"));
 }
 
 #[test]
@@ -411,7 +410,6 @@ fn unique_expiry_does_not_let_an_old_owner_release_its_successor() {
                 &timestamp_key(),
                 None,
                 None,
-                None,
             )
             .unwrap()
         };
@@ -463,7 +461,6 @@ fn history_expiry_keeps_existing_dedup_and_callback_guards() {
                 "HistoryTest",
                 Value::Map(HashMap::new()),
                 &timestamp_key(),
-                None,
                 None,
                 None,
             )
@@ -542,7 +539,6 @@ fn history_ttl_worker_terminal_paths() {
                 &timestamp_key(),
                 None,
                 None,
-                None,
             )
             .unwrap() else {
                 panic!()
@@ -554,7 +550,6 @@ fn history_ttl_worker_terminal_paths() {
             "Good",
             Value::Map(HashMap::new()),
             &timestamp_key(),
-            None,
             None,
             None,
         )

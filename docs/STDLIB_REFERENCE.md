@@ -9403,7 +9403,7 @@ enqueue_into(batch_id_or_handle: String | Map, job_type: String, args: Map) -> R
 
 Dynamically add a job to a sealed batch.
 
-For new batches, adds one JSON map (1 MiB encoded member limit) with the pending and total counts, or rejects it if closure won. A duplicate in a live uniqueness window does not increase either count. Inspect an unconfirmed add by its candidate ID before deciding whether to retry.
+For new batches, adds one JSON map (1 MiB encoded member limit) with the pending and total counts, or rejects it if closure won. A duplicate in a live uniqueness window does not increase either count. Inspect an unconfirmed add by its candidate ID before deciding whether to retry. For pre-upgrade batches, admission updates the existing split counters together with the job. A missing or exhausted pending counter blocks additions. Older terminal accounting is not converted or repaired.
 
 **Parameters:**
 

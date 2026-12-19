@@ -18,12 +18,13 @@ fn prepare(
     def: &JobDefinition,
     payload: Value,
     when: &str,
+    tracked: bool,
 ) -> Result<Member> {
     let (priority, key, ttl) = job_options(def, &def.name, &payload, Some(batch))?;
     if ttl.is_some_and(|n| n > i64::MAX / 2000) {
         return Err(IntentError::runtime_error("invalid job uniqueness TTL"));
     }
-    if !matches!(payload, Value::Map(_)) || !valid_unique_payload(&payload) {
+    if tracked && (!matches!(payload, Value::Map(_)) || !valid_unique_payload(&payload)) {
         return Err(IntentError::type_error(
             "tracked batch payload must be a JSON map",
         ));
@@ -40,7 +41,9 @@ fn prepare(
         Some(batch),
         key.as_deref(),
     );
-    data.insert(store::VERSION.into(), Value::Bool(true));
+    if tracked {
+        data.insert(store::VERSION.into(), Value::Bool(true));
+    }
     let write = history::Prepared::new(h, &format!("jobs:data:{id}"), None, data)?;
     // The job map and Redis envelope consume additional JSON nesting.
     // A decodable payload alone does not prove the job can be claimed.
@@ -70,7 +73,13 @@ fn announced(member: &Member) {
     }
 }
 
-pub(super) fn add(h: &Value, id: &str, def: &JobDefinition, payload: Value) -> Result<String> {
+pub(super) fn add(
+    h: &Value,
+    id: &str,
+    def: &JobDefinition,
+    payload: Value,
+    tracked: bool,
+) -> Result<String> {
     if JOB_RUNTIME
         .test_queue
         .lock()
@@ -81,11 +90,16 @@ pub(super) fn add(h: &Value, id: &str, def: &JobDefinition, payload: Value) -> R
             "cannot add to a durable batch in job capture mode",
         ));
     }
-    let member = prepare(h, id, def, payload, &timestamp_key())?;
-    if member.bytes() > store::MAX_BYTES {
-        return Err(too_large());
-    }
-    if let Some(existing) = store::add(h, id, &member)? {
+    let member = prepare(h, id, def, payload, &timestamp_key(), tracked)?;
+    let prior = if tracked {
+        if member.bytes() > store::MAX_BYTES {
+            return Err(too_large());
+        }
+        store::add(h, id, &member)?
+    } else {
+        store::add_legacy(h, id, &member)?
+    };
+    if let Some(existing) = prior {
         return Ok(existing);
     }
     announced(&member);
@@ -168,7 +182,14 @@ pub(super) fn seal(state: &BatchState, uncertain: &mut bool) -> Result<()> {
         let payload = serde_json::from_str(&item.payload_json)
             .map(|v| kv::json_to_value_public(&v))
             .map_err(|_| IntentError::runtime_error(format!("Invalid buffered job {i}")))?;
-        let member = prepare(&h, id, &def, payload, &format!("{:020}", start + i as u128))?;
+        let member = prepare(
+            &h,
+            id,
+            &def,
+            payload,
+            &format!("{:020}", start + i as u128),
+            true,
+        )?;
         if let Some((key, _)) = &member.unique {
             if !seen.insert(key.clone()) {
                 continue;

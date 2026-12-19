@@ -638,7 +638,6 @@ pub static JOB_RUNTIME: LazyLock<JobRuntime> = LazyLock::new(JobRuntime::new);
 // ============================================================================
 
 /// Result of an enqueue operation, distinguishing new jobs from dedup collisions.
-/// Used by `enqueue_into()` to roll back batch counters on dedup.
 #[derive(Debug)]
 enum EnqueueResult {
     /// A new job was created and written to KV.
@@ -843,7 +842,6 @@ fn fire_batch_callback(
         Value::Map(payload),
         &timestamp_key(),
         None,
-        None,
         Some(&cb_job_id),
     )?;
 
@@ -882,187 +880,29 @@ fn try_fire_batch_callback(
     false
 }
 
-/// New batches commit membership with the job. Never mix this protocol
-/// with the split counters of a batch that predates this writer.
-///
-/// Returns `Ok(job_id)` on success, or an error if the batch doesn't exist,
-/// is complete, or is closed.
+/// Choose the record format here. The admission transaction rechecks it,
+/// along with closure and membership, before publishing anything.
 fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Result<String> {
     reject_secret_job_payload(&payload)?;
-
-    // Step 1: Validate job type is registered (before any KV access).
-    let job_def = JOB_RUNTIME.get_job(job_name)?.ok_or_else(|| {
+    let def = JOB_RUNTIME.get_job(job_name)?.ok_or_else(|| {
         IntentError::runtime_error(format!(
             "Unknown job type '{}' — define it with a job block before enqueueing",
             job_name
         ))
     })?;
-
-    let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-    let meta_key = format!("jobs:batch:{}", batch_id);
-
-    // Existing unversioned batches keep their legacy protocol until drained.
-    let meta_total = match kv::kv_get(&kv_handle, &meta_key)? {
-        Value::Map(m) if kv::job_leases::batch::current(&m) => {
-            return batch::add(&kv_handle, batch_id, &job_def, payload)
-        }
-        Value::Map(m) => {
-            let status = match m.get("status") {
-                Some(Value::String(s)) => s.clone(),
-                _ => {
-                    return Err(IntentError::runtime_error(format!(
-                        "batch '{}' has missing or invalid status",
-                        batch_id
-                    )));
-                }
-            };
-            if status == "complete" {
-                return Err(IntentError::runtime_error(format!(
-                    "batch '{}' is complete — cannot add jobs after all jobs have reached terminal state",
-                    batch_id
-                )));
-            }
-            if status != "sealing" && status != "sealed" {
-                return Err(IntentError::runtime_error(format!(
-                    "batch '{}' has status '{}' — dynamic adds only allowed for sealing/sealed batches",
-                    batch_id, status
-                )));
-            }
-            // Extract metadata total for legacy counter seeding below.
-            match m.get("total") {
-                Some(Value::Int(n)) => *n,
-                _ => 0,
-            }
-        }
-        _ => {
-            return Err(IntentError::runtime_error(format!(
-                "batch '{}' not found — it may have expired or the ID is invalid",
-                batch_id
-            )));
-        }
+    let handle = JOB_RUNTIME.get_or_init_kv()?;
+    let Value::Map(meta) = kv::kv_get(&handle, &format!("jobs:batch:{batch_id}"))? else {
+        return Err(IntentError::runtime_error(format!(
+            "batch '{batch_id}' not found — it may have expired or the ID is invalid"
+        )));
     };
-
-    // Step 3: Pre-check dedup BEFORE any counter mutation.
-    // If this job type has a `unique` option and the dedup key already exists,
-    // return the existing job ID immediately — no counters touched, no rollback
-    // needed, no risk of absorbing a concurrent completion decrement.
-    let unique_secs = match job_def.options.get("unique") {
-        Some(JobOptionValue::Int(n)) if *n > 0 => Some(*n),
-        _ => None,
-    };
-    if let Some(_ttl) = unique_secs {
-        let pjson = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(&payload))
-            .map_err(|e| {
-                IntentError::runtime_error(format!(
-                    "Failed to serialize payload for dedup hash: {}",
-                    e
-                ))
-            })?;
-        let mut hasher = Sha256::new();
-        // Include batch_id so dedup is scoped per-batch (matches enqueue_internal_with_def).
-        hasher.update(format!("{}:{}:{}", job_name, batch_id, pjson).as_bytes());
-        let full_hash = format!("{:x}", hasher.finalize());
-        let dedup_key = format!("jobs:unique:{}:{}", job_name, &full_hash[..32]);
-
-        // If the dedup key exists and references a live (non-terminal) job,
-        // this is a duplicate — return the existing ID without touching counters.
-        if let Ok(Value::String(existing_id)) = kv::kv_get(&kv_handle, &dedup_key) {
-            let data_key = format!("jobs:data:{}", existing_id);
-            let is_terminal = match kv::kv_get(&kv_handle, &data_key) {
-                Ok(Value::Map(data)) => match data.get("status") {
-                    Some(Value::String(s)) => {
-                        matches!(s.as_str(), "cancelled" | "dead" | "expired" | "failed")
-                    }
-                    _ => true,
-                },
-                _ => false,
-            };
-            if !is_terminal {
-                return Ok(existing_id);
-            }
-        }
-    }
-
-    let counter_prefix = format!("jobs:batch:{}:counter", batch_id);
-
-    // Step 4: Seed counter:total for legacy Phase 2 batches.
-    // Phase 2 batches don't have counter:total — kv_incr on a missing key
-    // initializes to 1, not metadata.total+1. Seed with kv_set_nx so the
-    // first increment produces the correct value. No-op if already set.
-    let _ = kv::kv_set_nx(
-        &kv_handle,
-        &format!("{}:total", counter_prefix),
-        &Value::Int(meta_total),
-        Some(30 * 24 * 3600),
-    );
-
-    // Step 5: Increment counters BEFORE checking closed flag.
-    // This legacy compensation cannot fence concurrent closure.
-    kv::kv_incr(&kv_handle, &format!("{}:pending", counter_prefix), 1).map_err(|e| {
-        IntentError::runtime_error(format!(
-            "batch '{}' pending counter increment failed: {}",
-            batch_id, e
-        ))
-    })?;
-    kv::kv_incr(&kv_handle, &format!("{}:total", counter_prefix), 1).map_err(|e| {
-        // Roll back pending on total increment failure.
-        let _ = kv::kv_incr(&kv_handle, &format!("{}:pending", counter_prefix), -1);
-        IntentError::runtime_error(format!(
-            "batch '{}' total counter increment failed: {}",
-            batch_id, e
-        ))
-    })?;
-
-    // Step 6: Check closed flag AFTER incrementing counters.
-    // If closed, roll back and return error. The batch completed between our
-    // metadata read and counter increment — our increment is stale.
-    let closed_key = format!("jobs:batch:{}:closed", batch_id);
-    match kv::kv_get(&kv_handle, &closed_key) {
-        Ok(Value::Bool(true)) => {
-            rollback_batch_counters(&kv_handle, &counter_prefix);
-            return Err(IntentError::runtime_error(format!(
-                "batch '{}' is closing — a completion callback is in flight, cannot add jobs",
-                batch_id
-            )));
-        }
-        Ok(_) => {} // Key missing (Unit) or false — batch is open, proceed
-        Err(e) => {
-            rollback_batch_counters(&kv_handle, &counter_prefix);
-            return Err(IntentError::runtime_error(format!(
-                "batch '{}' closed flag check failed: {} — refusing to add jobs during KV error",
-                batch_id, e
-            )));
-        }
-    }
-
-    // Step 7: Write job to KV.
-    let result = enqueue_internal_with_def(
-        &job_def,
-        job_name,
+    batch::add(
+        &handle,
+        batch_id,
+        &def,
         payload,
-        &timestamp_key(),
-        None,
-        Some(batch_id),
-        None,
-    );
-
-    match result {
-        Ok(EnqueueResult::Created(job_id)) => Ok(job_id),
-        Ok(EnqueueResult::Deduplicated(existing_id)) => {
-            // Dedup collision (shouldn't happen after pre-check, but defensive).
-            rollback_batch_counters(&kv_handle, &counter_prefix);
-            Ok(existing_id)
-        }
-        Err(e) => {
-            rollback_batch_counters(&kv_handle, &counter_prefix);
-            Err(e)
-        }
-    }
-}
-
-fn rollback_batch_counters(kv_handle: &Value, counter_prefix: &str) {
-    let _ = kv::kv_incr(kv_handle, &format!("{}:pending", counter_prefix), -1);
-    let _ = kv::kv_incr(kv_handle, &format!("{}:total", counter_prefix), -1);
+        kv::job_leases::batch::current(&meta),
+    )
 }
 
 /// Update batch counters when a job reaches a terminal state.
@@ -1246,9 +1086,9 @@ fn update_batch_on_terminal(
     let mut fire_success =
         fire_complete && terminal_type == "succeeded" && new_succeeded == total_jobs;
 
-    // Set closed flag atomically BEFORE firing callbacks.
     // Only the worker that sets this flag proceeds with callbacks.
-    // enqueue_into() checks this flag to reject dynamic adds after completion.
+    // Legacy additions check both this flag and the pending count, which
+    // already reached zero before the closing worker got here.
     let did_close = if fire_complete {
         let closed_key = format!("jobs:batch:{}:closed", batch_id);
         let we_closed = kv::kv_set_nx(kv_handle, &closed_key, &Value::Bool(true), batch_ttl)
@@ -1652,7 +1492,6 @@ fn enqueue_internal(
     payload: Value,
     pending_ts: &str,
     scheduled_at: Option<&str>,
-    batch_id: Option<&str>,
     override_job_id: Option<&str>,
 ) -> Result<EnqueueResult> {
     // Look up job in registry
@@ -1673,7 +1512,6 @@ fn enqueue_internal(
         payload,
         pending_ts,
         scheduled_at,
-        batch_id,
         override_job_id,
     )
 }
@@ -1847,16 +1685,9 @@ fn enqueue_internal_with_def(
     payload: Value,
     pending_ts: &str,
     scheduled_at: Option<&str>,
-    batch_id: Option<&str>,
     override_job_id: Option<&str>,
 ) -> Result<EnqueueResult> {
-    let (priority, dedup_key, unique_secs) = job_options(job_def, job_name, &payload, batch_id)?;
-
-    let in_test_mode = JOB_RUNTIME
-        .test_queue
-        .lock()
-        .map(|tq| tq.is_some())
-        .unwrap_or(false);
+    let (priority, dedup_key, unique_secs) = job_options(job_def, job_name, &payload, None)?;
 
     // Keep one candidate ID across guarded admission attempts.
     // Internal callers (e.g., batch callback firing) may pass a deterministic override
@@ -1864,75 +1695,6 @@ fn enqueue_internal_with_def(
     let job_id = override_job_id
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    // Only unversioned batches reserve separately: their counter rollback and
-    // dynamic precheck use bare IDs in a batch-specific key space.
-    if let (Some(_), Some(dk), false) = (batch_id, &dedup_key, in_test_mode) {
-        let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-
-        // Check for stale dedup key referencing a terminal job.
-        if let Ok(Value::String(ref existing_id)) = kv::kv_get(&kv_handle, dk) {
-            let data_key = format!("jobs:data:{}", existing_id);
-            let is_terminal = match kv::kv_get(&kv_handle, &data_key) {
-                Ok(Value::Map(data)) => match data.get("status") {
-                    Some(Value::String(s)) => {
-                        matches!(s.as_str(), "cancelled" | "dead" | "expired" | "failed")
-                    }
-                    _ => true,
-                },
-                Ok(Value::Unit) => false, // data not yet written — treat as live (set_nx arbitrates)
-                Ok(_) => false,           // unexpected shape — conservative: treat as live
-                Err(_) => {
-                    emit_job_event(
-                        "job.dedup_warning",
-                        &[
-                            ("job_id", Value::String(existing_id.clone())),
-                            (
-                                "reason",
-                                Value::String(
-                                    "KV error checking existing job status; assuming live"
-                                        .to_string(),
-                                ),
-                            ),
-                        ],
-                    );
-                    false
-                }
-            };
-            if is_terminal {
-                kv::conditional::release(&kv_handle, dk, existing_id)?;
-            }
-        }
-
-        // Atomically claim the dedup slot with our new job_id.
-        let ttl = unique_secs;
-        let claimed = kv::kv_set_nx(&kv_handle, dk, &Value::String(job_id.clone()), ttl)
-            .unwrap_or_else(|e| {
-                emit_job_event(
-                    "job.dedup_warning",
-                    &[(
-                        "reason",
-                        Value::String(format!("kv_set_nx error (skipping dedup): {}", e)),
-                    )],
-                );
-                true // fail-open: proceed with enqueue on KV error
-            });
-
-        if !claimed {
-            // Concurrent enqueue already holds the slot — return existing job_id.
-            match kv::kv_get(&kv_handle, dk) {
-                Ok(Value::String(existing_id)) => {
-                    return Ok(EnqueueResult::Deduplicated(existing_id));
-                }
-                _ => {
-                    // Key vanished between set_nx and get (TTL race).
-                    // Re-attempt claiming so subsequent enqueues see a live dedup entry.
-                    let _ =
-                        kv::kv_set_nx(&kv_handle, dk, &Value::String(job_id.clone()), unique_secs);
-                }
-            }
-        }
-    }
 
     // Check test mode
     {
@@ -1968,13 +1730,13 @@ fn enqueue_internal_with_def(
         priority,
         pending_ts,
         scheduled_at,
-        batch_id,
+        None,
         dedup_key.as_deref(),
     );
 
     let data_key = format!("jobs:data:{job_id}");
     let write = history::Prepared::new(&kv_handle, &data_key, None, job_data)?;
-    if batch_id.is_none() && override_job_id.is_none() {
+    if override_job_id.is_none() {
         let unique = dedup_key.as_deref().zip(unique_secs);
         if let Some(existing) = write.admit(&kv_handle, &job_id, unique)? {
             return Ok(EnqueueResult::Deduplicated(existing));
@@ -4701,7 +4463,7 @@ pub fn init() -> HashMap<String, Value> {
                                 ))
                             }
                         };
-                        enqueue_internal(&job_name, payload, &timestamp_key(), None, None, None)
+                        enqueue_internal(&job_name, payload, &timestamp_key(), None, None)
                             .map(enqueue_result_to_value)
                     }
                     3 => {
@@ -5069,15 +4831,8 @@ pub fn init() -> HashMap<String, Value> {
                 };
 
                 let pending_ts = format!("{:020}", ts_nanos);
-                enqueue_internal(
-                    &job_name,
-                    payload,
-                    &pending_ts,
-                    Some(&pending_ts),
-                    None,
-                    None,
-                )
-                .map(enqueue_result_to_value)
+                enqueue_internal(&job_name, payload, &pending_ts, Some(&pending_ts), None)
+                    .map(enqueue_result_to_value)
             },
         },
     );
@@ -5144,15 +4899,8 @@ pub fn init() -> HashMap<String, Value> {
                     .as_nanos()
                     + (delay_secs.max(0) as u128) * 1_000_000_000;
                 let pending_ts = format!("{:020}", future_nanos);
-                enqueue_internal(
-                    &job_name,
-                    payload,
-                    &pending_ts,
-                    Some(&pending_ts),
-                    None,
-                    None,
-                )
-                .map(enqueue_result_to_value)
+                enqueue_internal(&job_name, payload, &pending_ts, Some(&pending_ts), None)
+                    .map(enqueue_result_to_value)
             },
         },
     );
@@ -6037,7 +5785,7 @@ pub fn init() -> HashMap<String, Value> {
                 let mut ids = Vec::with_capacity(items.len());
                 for (i, item) in items.into_iter().enumerate() {
                     let ts = format!("{:020}", base_nanos + i as u128);
-                    let result = enqueue_internal_with_def(&job_def, &job_name, item, &ts, None, None, None)
+                    let result = enqueue_internal_with_def(&job_def, &job_name, item, &ts, None, None)
                         .map_err(|e| IntentError::runtime_error(format!("enqueue_batch: item {i} failed: {e}")))?;
                     let (EnqueueResult::Created(id) | EnqueueResult::Deduplicated(id)) = result;
                     ids.push(Value::String(id));
@@ -6378,6 +6126,9 @@ pub fn init() -> HashMap<String, Value> {
     // the pending and total counts, or rejects it if closure won. A duplicate
     // in a live uniqueness window does not increase either count. Inspect an
     // unconfirmed add by its candidate ID before deciding whether to retry.
+    // For pre-upgrade batches, admission updates the existing split counters
+    // together with the job. A missing or exhausted pending counter blocks
+    // additions. Older terminal accounting is not converted or repaired.
     // @param batch_id_or_handle Batch ID string or batch handle map (from batch_id() or batch())
     // @param job_type The registered job type name
     // @param args The job payload map

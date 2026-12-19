@@ -62,6 +62,12 @@ On Unix, `ntnt workers status --json` reports each worker process separately. Ch
 
 Move job options that collide with internal fields such as `id`, `status`, `payload`, `batch_id` and names beginning with `_` into the job payload. Those option names now fail at registration. Omit `unique` to disable deduplication, or specify positive integer seconds. Ordinary unique jobs reject payload values that would silently become null, such as `Some(...)`; unwrap them before enqueueing.
 
+## Adding to pre-upgrade batches
+
+`enqueue_into()` now updates the old pending and total counters in the same transaction as the job, ready entries and optional uniqueness reservation. A failed check no longer needs a second connection to undo counter increments. Existing counter expirations, unversioned job records and bare reservation IDs are preserved. No migration is required.
+
+Drain old batches before upgrading. Missing or exhausted pending counts, inconsistent counters and unverifiable reservations can now block additions. After a lost commit reply, inspect the reported candidate ID before retrying. The reservation alone is not proof. The old completion and notification steps are still separate. On Redis and Valkey, the producer needs the normal guarded job permissions, including read access to the previous job, ready entry and lease for duplicate checks, and permission to update the batch counters from the commit script.
+
 ## Tracked batches
 
 `enqueue(b, ...)` buffers JSON maps in memory. On persistent stores, `seal(b)` commits the summary, jobs, ready entries and uniqueness reservations together. Repeated unique submissions in the buffer admit one member. `enqueue_into` adds a member and updates the same summary, or rejects the add if closure won. A rejected seal publishes nothing. An **unconfirmed** seal or add might have committed: inspect the batch ID or candidate job ID and downstream effects. Do not submit a replacement blindly.
@@ -70,7 +76,7 @@ Move job options that collide with internal fields such as `id`, `status`, `payl
 - Unsettled summaries no longer expire after 30 days. This includes unknown execution. Completed summaries expire after 24 hours. Age expiry counts as finished under `expired`, never as success. Retrying a dead member detaches it from its old batch. An automatic retry stays in the batch. Internal notification jobs are records, not application callback execution or a guarantee of external delivery.
 - Redis/Valkey workers and operators who cancel tracked jobs must be able to update the batch summary and publish internal notifications. Allow the notification job keys and `jobs:pending:50:*:cb-*` across all timestamps. Activation checks publication permissions with a sample pending timestamp before running a member. Settlement checks the actual keys at publication. Processing those notifications needs normal worker permissions too, including writing their leases; activation does not check that separate step.
 - A permission denial before execution leaves an unstarted claim for lease recovery rather than holding the worker. Fix permissions before retrying. An operator cancellation that returns an error has **not** confirmed a stop: the job can still run. Inspect its current state and retry with settlement authority. Keep permissions stable while jobs run: revocation or storage loss after authorization can still leave an unknown outcome.
-- Drain unversioned batches first and upgrade all queue writers together, including CLI tools. Older batches retain their old split-counter behavior; the runtime does not infer or repair their membership. Older versions cannot settle new batches. Do not downgrade with live new-format batches or outstanding tagged reservations. Keep a pre-upgrade backup and account separately for effects after the backup.
+- Drain unversioned batches first and upgrade all queue writers together, including CLI tools. [Older batches](#adding-to-pre-upgrade-batches) still use split counters for settlement; the runtime does not infer or repair their membership. Older versions cannot settle new batches. Do not downgrade with live new-format batches or outstanding tagged reservations. Keep a pre-upgrade backup and account separately for effects after the backup.
 
 ## Worker queue selection
 

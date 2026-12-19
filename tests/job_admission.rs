@@ -106,6 +106,87 @@ fn sqlite_rejected_publication_leaves_no_reservation() {
     }
 }
 
+const LEGACY_ADD: &str = r#"import { enqueue_into } from "std/jobs"
+print(unwrap(enqueue_into("old", "Member", map { "n": 1 })))"#;
+
+#[test]
+fn legacy_add_publishes_counters_and_reservation_with_the_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    success(run(dir, "jobs.db", ""));
+    let db = rusqlite::Connection::open(dir.join("jobs.db")).unwrap();
+    db.execute_batch(
+        r#"
+        INSERT INTO _kv(key,value,type) VALUES
+          ('jobs:batch:old','{"id":"old","status":"sealed","total":3}', 'map');
+        INSERT INTO _kv(key,value,type,expires_at) VALUES
+          ('jobs:batch:old:counter:pending','1','int',4102444800);
+        CREATE TRIGGER reject BEFORE INSERT ON _kv WHEN NEW.key GLOB 'jobs:pending:*'
+          BEGIN SELECT RAISE(IGNORE); END;
+    "#,
+    )
+    .unwrap();
+    let counters = || -> (String, i64, Option<String>) {
+        db.query_row(
+            "SELECT value, expires_at, (SELECT value FROM _kv WHERE key='jobs:batch:old:counter:total')
+             FROM _kv WHERE key='jobs:batch:old:counter:pending'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap()
+    };
+    rejected(run(dir, "jobs.db", LEGACY_ADD));
+    for k in ["unique", "data", "pending"] {
+        assert_eq!(count(&db, k), 0, "{k}");
+    }
+    assert_eq!(counters(), ("1".into(), 4102444800, None));
+    db.execute_batch("DROP TRIGGER reject").unwrap();
+    let id = compete(dir, "jobs.db");
+    assert_eq!(counters(), ("2".into(), 4102444800, Some("4".into())));
+    let owner = || -> String {
+        db.query_row(
+            "SELECT value FROM _kv WHERE key GLOB 'jobs:unique:*'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(owner(), id);
+    let record: String = db
+        .query_row(
+            "SELECT value FROM _kv WHERE key GLOB 'jobs:data:*'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["id"], id);
+    assert_eq!(record["batch_id"], "old");
+    assert!(record.get("_batch_v1").is_none());
+    for k in ["unique", "data", "pending"] {
+        assert_eq!(count(&db, k), 1, "{k}");
+    }
+
+    // A split writer could leave a reservation without runnable work.
+    // Don't report success or replace the owner on ambiguous evidence.
+    db.execute("DELETE FROM _kv WHERE key GLOB 'jobs:pending:*'", [])
+        .unwrap();
+    let err = rejected(produce(dir, "jobs.db"));
+    assert!(err.contains("unconfirmed"), "{err}");
+    assert_eq!(counters(), ("2".into(), 4102444800, Some("4".into())));
+    assert_eq!(count(&db, "unique"), 1);
+    assert_eq!(owner(), id);
+    assert_eq!(count(&db, "pending"), 0);
+    assert_eq!(count(&db, "data"), 1);
+
+    // A force-cancellation from an older writer can retain evidence of execution.
+    db.execute("UPDATE _kv SET value=json_set(value,'$.status','cancelled','$.execution_phase','executing') WHERE key GLOB 'jobs:data:*'", []).unwrap();
+    assert!(rejected(produce(dir, "jobs.db")).contains("unconfirmed"));
+    assert_eq!(counters(), ("2".into(), 4102444800, Some("4".into())));
+    assert_eq!(count(&db, "unique"), 1);
+    assert_eq!(owner(), id);
+    assert_eq!(count(&db, "pending"), 0);
+}
+
 #[test]
 fn job_options_cannot_replace_queue_fields() {
     let tmp = tempfile::tempdir().unwrap();

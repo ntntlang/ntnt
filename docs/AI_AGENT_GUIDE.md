@@ -3889,7 +3889,9 @@ job ImportUser on imports {
 }
 ```
 
-For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together; their split counters do not have this guarantee.
+For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together.
+
+**Pre-upgrade batches:** `enqueue_into()` still uses the separate `pending` and `total` counters and bare reservation IDs. It now checks closure and publishes the counter changes, reservation, job and ready entries in the same transaction. A missing or zero pending count blocks new work. A batch predating the total counter can still seed it from metadata. If an old reservation cannot be verified, inspect the original job rather than assuming the add succeeded or submitting a replacement. This does not repair historical counts or make the old terminal and callback steps atomic.
 
 Testing mode captures each buffered call, even for identical unique inputs. Repeating `seal` in the same capture session does not capture more jobs. On Redis/Valkey, workers and cancelling operators need summary and notification publication permissions across all ready-key timestamps. Activation preflights publication with a sample timestamp; settlement checks the actual keys. Processing notification jobs separately requires ordinary claim and lease permissions. A rejected cancellation does not stop execution.
 

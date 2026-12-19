@@ -62,7 +62,6 @@ fn worker(role: &str) {
             Value::Map(HashMap::new()),
             &timestamp_key(),
             None,
-            None,
             Some("once"),
         )
         .unwrap();

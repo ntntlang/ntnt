@@ -123,11 +123,23 @@ fn duplicate(store: &mut Store<'_>, value: Value, key: &str, next: &Snapshot) ->
     {
         return Ok(Admission::Unconfirmed);
     }
+    Ok(if runnable_or_owned(store, id, &old)? {
+        Admission::Duplicate(owner)
+    } else {
+        Admission::Unconfirmed
+    })
+}
+
+pub(super) fn runnable_or_owned(
+    store: &mut Store<'_>,
+    id: &str,
+    old: &HashMap<String, Value>,
+) -> R<bool> {
     let lease = store.lease(id)?;
-    let proven = match (text(&old, "status"), lease) {
+    Ok(match (text(old, "status"), lease) {
         (Some("pending" | "scheduled" | "retrying" | "failed"), None) => {
-            let Some(ready) = text(&old, "pending_key") else {
-                return Ok(Admission::Unconfirmed);
+            let Some(ready) = text(old, "pending_key") else {
+                return Ok(false);
             };
             is_pending_key(ready)
                 && ready.ends_with(&format!(":{id}"))
@@ -137,17 +149,12 @@ fn duplicate(store: &mut Store<'_>, value: Value, key: &str, next: &Snapshot) ->
             matches!(
                 (status, lease.phase.as_str()),
                 ("claimed", "claimed") | ("active", "executing")
-            ) && text(&old, "claim_token") == Some(lease.token.as_str())
-                && text(&old, "worker_id") == Some(lease.owner.as_str())
+            ) && text(old, "claim_token") == Some(lease.token.as_str())
+                && text(old, "worker_id") == Some(lease.owner.as_str())
                 && lease.deadline_ms > store.now()?
                 && store.authorized(id, &lease.token)?
         }
         _ => false,
-    };
-    Ok(if proven {
-        Admission::Duplicate(owner)
-    } else {
-        Admission::Unconfirmed
     })
 }
 

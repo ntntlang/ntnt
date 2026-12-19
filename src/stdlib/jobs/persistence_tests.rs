@@ -86,7 +86,6 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60) {
         &timestamp_key(),
         None,
         None,
-        None,
     )
     .unwrap() else {
         panic!()

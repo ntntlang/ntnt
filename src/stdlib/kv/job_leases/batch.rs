@@ -3,6 +3,9 @@
 //! existing guarded job transaction. No worker or callback runs in this code.
 use super::*;
 
+mod legacy;
+pub(crate) use legacy::add_legacy;
+
 type Map = HashMap<String, Value>;
 pub(crate) const VERSION: &str = "_batch_v1";
 pub(crate) const MAX_MEMBERS: usize = 256;
@@ -29,7 +32,7 @@ impl Member {
         }
         keys
     }
-    fn publish(&self, store: &mut Store<'_>) -> R<()> {
+    fn publish_job(&self, store: &mut Store<'_>) -> R<()> {
         let key = data_key(&self.id);
         if store.read(&key)?.is_some()
             || store.read(&self.pending)?.is_some()
@@ -38,7 +41,10 @@ impl Member {
             return Err(err(()));
         }
         store.put(&key, &self.primary)?;
-        store.put_ready(&self.pending, &self.id, &self.primary)?;
+        store.put_ready(&self.pending, &self.id, &self.primary)
+    }
+    fn publish(&self, store: &mut Store<'_>) -> R<()> {
+        self.publish_job(store)?;
         if let Some((reservation, ttl)) = &self.unique {
             if store.read(reservation)?.is_some() || !(1..=i64::MAX / 2000).contains(ttl) {
                 return Err(err(()));
