@@ -179,6 +179,9 @@ pub(crate) fn set_sqlite_test_time(handle: &Value, now: i64) {
 
 /// Wrapper for Redis connection
 pub struct RedisKV {
+    // Keep the configured host, TLS policy and database, not a resolved IP.
+    // A reconnect can resolve the host again without consulting a handle copy.
+    client: Arc<redis::Client>,
     conn: redis::Connection,
     // At most one pending reconnect per store; a stalled AUTH/SELECT handshake
     // must not block workers or spawn another connector on every retry.
@@ -778,6 +781,7 @@ impl RedisKV {
         })?;
 
         Ok(RedisKV {
+            client: Arc::new(client),
             conn,
             reconnecting: false,
         })
@@ -1270,19 +1274,22 @@ fn get_sqlite_kv(handle: &Value) -> Result<Arc<Mutex<SQLiteKV>>> {
     }
 }
 
-/// Get Redis KV store from the registry
+/// Clone the entry before taking the store lock or doing any network I/O.
+fn registered_redis_kv(id: u64) -> Result<Arc<Mutex<RedisKV>>> {
+    let registry = REDIS_KV_REGISTRY
+        .lock()
+        .map_err(|_| IntentError::runtime_error("Redis KV registry lock poisoned"))?;
+    registry
+        .get(&id)
+        .map(|entry| Arc::clone(&entry.store))
+        .ok_or_else(|| IntentError::runtime_error("Invalid or closed KV store"))
+}
+
 fn get_redis_kv(handle: &Value) -> Result<Arc<Mutex<RedisKV>>> {
     match handle {
         Value::Map(map) => {
             if let Some(Value::Int(id)) = map.get("_kv_store_id") {
-                if let Ok(registry) = REDIS_KV_REGISTRY.lock() {
-                    if let Some(kv) = registry.get(&(*id as u64)) {
-                        return Ok(Arc::clone(&kv.store));
-                    }
-                }
-                Err(IntentError::runtime_error(
-                    "Invalid or closed KV store".to_string(),
-                ))
+                registered_redis_kv(*id as u64)
             } else {
                 Err(IntentError::type_error(
                     "Expected a KV store handle".to_string(),

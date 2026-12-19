@@ -18,6 +18,10 @@ NTNT closes the connection without retrying a timed-out command. A write or cons
 
 If initialization times out, fix the connection before starting again. NTNT does not retry a command or switch to in-memory storage. A deletion may already have taken effect; a new startup scans for remaining legacy keys.
 
+## Redis and Valkey job-store reconnects
+
+After an I/O error in a conditional job-state operation, the background connector uses the original store’s host, database and TLS settings. Only one reconnect runs per store. Closing the store during setup discards the late connection. Reconnecting does not resubmit the failed command: a write may already have committed. This does not change timeouts, retry rules or ordinary KV commands.
+
 ## Shared queue status
 
 `ntnt jobs status queue.tnt --json` and `jobs_status()` in `std/jobs` report shared queue state, not per-process worker counters. [Check each metric’s quality](../AI_AGENT_GUIDE.md#shared-queue-status) before using its value. A missing SQLite queue is an error, not a newly created empty queue. Use a trusted configuration-only file that writes nothing to stdout.

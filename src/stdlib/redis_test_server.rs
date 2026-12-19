@@ -55,6 +55,10 @@ pub(crate) enum Plan {
     /// Answer commands: PING, GET (always nil), SCAN (always empty), QUIT
     /// (then close) and `+OK` for anything else.
     Serve,
+    /// Record the first SET but close instead of acknowledging it.
+    LoseSetReply,
+    /// Hold the first setup reply until the test allows setup to succeed.
+    PauseSetup,
     /// Read the client's first bytes (a TLS ClientHello) and never answer.
     StallHandshake,
     /// Complete TLS when the stand-in has a certificate, read the first command
@@ -75,6 +79,10 @@ pub(crate) enum Event {
     ClosedByClient { connection: usize },
     /// The stand-in closed stalled connection `connection` on release.
     Released { connection: usize },
+    Paused {
+        connection: usize,
+        resume: mpsc::Sender<()>,
+    },
     /// Served connection `connection` ended after these commands (upper case).
     Served {
         connection: usize,
@@ -182,8 +190,18 @@ fn run(
         )),
     };
     let mut reader = BufReader::new(transport);
-    if let Plan::Serve = plan {
-        let commands = serve(&mut reader);
+    if matches!(plan, Plan::Serve | Plan::LoseSetReply | Plan::PauseSetup) {
+        if let Plan::PauseSetup = plan {
+            let (resume, gate) = mpsc::channel();
+            if !matches!(reader.fill_buf(), Ok(bytes) if !bytes.is_empty())
+                || report.send(Event::Paused { connection, resume }).is_err()
+                || gate.recv_timeout(HANG_GUARD).is_err()
+            {
+                return;
+            }
+        }
+        drop(release); // No extra socket owner when reporting a completed connection.
+        let commands = serve(&mut reader, plan);
         // Closed before it is reported, so the report means the connection is gone.
         drop(reader);
         let _ = report.send(Event::Served {
@@ -214,8 +232,8 @@ fn run(
     });
 }
 
-/// Answer RESP commands until the client closes or sends QUIT.
-fn serve(reader: &mut BufReader<Box<dyn Transport>>) -> Vec<String> {
+/// Answer RESP commands until disconnect, QUIT or the selected reply loss.
+fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> {
     let mut commands = Vec::new();
     while let Some(name) = read_command(reader) {
         let reply: &[u8] = match name.as_str() {
@@ -225,7 +243,11 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>) -> Vec<String> {
             _ => b"+OK\r\n",
         };
         let quit = name == "QUIT";
+        let lose_reply = matches!(plan, Plan::LoseSetReply) && name == "SET";
         commands.push(name);
+        if lose_reply {
+            break;
+        }
         if reader.get_mut().write_all(reply).is_err() || quit {
             break;
         }

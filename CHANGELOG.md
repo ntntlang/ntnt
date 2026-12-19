@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep job-state reconnects on the Redis or Valkey store originally opened, even when a caller holds a copy of the store handle.
 - Bound [Redis and Valkey sign-in storage](docs/release-notes/unreleased.md#redis-and-valkey-sign-in-deadlines) through the last byte of each command reply.
 - Require [Redis and Valkey sign-in storage confirmation](docs/release-notes/unreleased.md#redis-and-valkey-auth-storage) when configured.
 - [Bound Redis and Valkey auth startup](docs/release-notes/unreleased.md#redis-and-valkey-auth-startup) through connection setup, the health check and each legacy cleanup command.

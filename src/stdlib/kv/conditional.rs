@@ -264,12 +264,8 @@ pub(super) fn redis_call_raw<T>(
     let Some(Value::Int(id)) = map.get("_kv_store_id") else {
         return Err(StorageFailure::Other);
     };
-    let shared = REDIS_KV_REGISTRY
-        .lock()
-        .map_err(|_| StorageFailure::Other)?
-        .get(&(*id as u64))
-        .map(|entry| Arc::clone(&entry.store))
-        .ok_or(StorageFailure::Other)?;
+    let id = *id as u64;
+    let shared = registered_redis_kv(id).map_err(|_| StorageFailure::Other)?;
     let mut store = lock_redis_store(&shared)?;
     if store.reconnecting {
         return Err(StorageFailure::Connection);
@@ -290,33 +286,30 @@ pub(super) fn redis_call_raw<T>(
         let _ = store.conn.set_write_timeout(None);
     }
     if broken {
-        // The connector's deadline covers TCP, TLS and setup, so it always
-        // finishes and a later call can try again. One pending connector keeps
-        // retries/cancellation responsive without blocking this mutex or
-        // accumulating threads during a blackhole.
-        if let Value::Map(m) = handle {
-            if let Some(Value::String(url)) = m.get("_url") {
-                let url = url.clone();
-                let shared = Arc::clone(&shared);
-                store.reconnecting = true;
-                if std::thread::Builder::new()
-                    .name("ntnt-redis-reconnect".into())
-                    .spawn(move || {
-                        // The same scheme mapping and TLS verification as open().
-                        let result = crate::stdlib::redis_tls::client(&url)
-                            .and_then(|c| crate::stdlib::redis_tls::connection(&c, timeout));
-                        if let Ok(mut store) = shared.lock() {
-                            if let Ok(conn) = result {
-                                store.conn = conn;
-                            }
-                            store.reconnecting = false;
-                        }
-                    })
-                    .is_err()
-                {
-                    store.reconnecting = false;
+        // Only the connector travels with the background task, never the failed
+        // command. Mark it pending under the store lock before starting I/O.
+        let client = Arc::clone(&store.client);
+        store.reconnecting = true;
+        if std::thread::Builder::new()
+            .name("ntnt-redis-reconnect".into())
+            .spawn(move || {
+                let result = crate::stdlib::redis_tls::connection(&client, timeout);
+                // IDs are never reused. Reacquire after I/O so a stalled connect
+                // cannot keep the old store alive or recreate a closed handle.
+                let Ok(shared) = registered_redis_kv(id) else {
+                    return;
+                };
+                let mut store = shared
+                    .lock()
+                    .expect("Redis KV lock poisoned during reconnect");
+                if let Ok(conn) = result {
+                    store.conn = conn;
                 }
-            }
+                store.reconnecting = false;
+            })
+            .is_err()
+        {
+            store.reconnecting = false;
         }
     }
     result.map_err(|error| StorageFailure::from_redis(&error))
@@ -625,50 +618,6 @@ pub(crate) fn check_redis_acl_abort(handle: &Value) {
         .unwrap();
 }
 
-#[cfg(test)]
-pub(crate) fn check_stalled_reconnect(handle: &Value) {
-    use crate::stdlib::redis_test_server::{self, Event, Plan};
-    let server = redis_test_server::start(vec![Plan::StallSetup], None);
-    let store = get_redis_kv(handle).unwrap();
-    redis::cmd("QUIT")
-        .query::<String>(&mut store.lock().unwrap().conn)
-        .unwrap();
-    let Value::Map(mut fake) = handle.clone() else {
-        panic!()
-    };
-    fake.insert(
-        "_url".into(),
-        Value::String(format!("redis://127.0.0.1:{}/15", server.port)),
-    );
-    let fake = Value::Map(fake);
-    timing::gated_io(|| {
-        assert!(read(&fake, "anything").is_err());
-        let pending = server.next();
-        let Event::Stalled {
-            connection: 0,
-            first: b'*',
-            release,
-        } = pending
-        else {
-            panic!("expected stalled reconnect: {pending:?}");
-        };
-        // The server cannot respond until after all callers return. Require the
-        // pending-connector path, not another failed command on a broken socket.
-        assert!(store.try_lock().unwrap().reconnecting);
-        for _ in 0..10 {
-            assert!(read(&fake, "anything").is_err());
-            assert_eq!(
-                redis_call_raw::<()>(&fake, |_| panic!("used a reconnecting store")),
-                Err(StorageFailure::Connection)
-            );
-        }
-        assert!(store.try_lock().unwrap().reconnecting);
-        release.close();
-        assert!(matches!(server.next(), Event::Released { connection: 0 }));
-        wait_for_reconnect(&fake);
-    });
-}
-
 /// Release only the caller's reservation, never one acquired after its TTL.
 pub(crate) fn release(handle: &Value, key: &str, owner: &str) -> Result<bool> {
     match get_backend_type(handle)? {
@@ -695,6 +644,103 @@ mod tests {
 
     fn ping(handle: &Value) -> std::result::Result<String, StorageFailure> {
         redis_call_raw(handle, |conn| redis::cmd("PING").query::<String>(conn))
+    }
+
+    fn served(server: &stand_in::StandIn, expected: usize) -> Vec<String> {
+        let event = server.next();
+        let Event::Served {
+            connection,
+            commands,
+        } = event
+        else {
+            panic!("expected connection {expected} to close, got {event:?}")
+        };
+        assert_eq!(connection, expected);
+        commands
+    }
+
+    #[test]
+    fn reconnect_uses_the_registered_database_without_replaying_the_write() {
+        use redis::ConnectionLike;
+        for omit_url in [false, true] {
+            let server = stand_in::start(vec![Plan::LoseSetReply, Plan::Serve], None);
+            let worker = open_owned_kv(
+                &format!("valkey://127.0.0.1:{}/7", server.port),
+                stand_in::HANG_GUARD,
+            )
+            .unwrap();
+            let mut alias = worker.value().clone();
+            let Value::Map(fields) = &mut alias else {
+                unreachable!()
+            };
+            if omit_url {
+                fields.remove("_url");
+            } else {
+                fields.insert(
+                    "_url".into(),
+                    Value::String(format!("valkey://127.0.0.1:{}/0", server.port)),
+                );
+            }
+            timing::gated_io(|| {
+                let result = redis_call(&alias, |conn| conn.set::<_, _, ()>("key", "once"));
+                assert!(result.unwrap_err().to_string().contains("(connection)"));
+                let commands = served(&server, 0);
+                assert_eq!(commands.iter().filter(|name| *name == "SET").count(), 1);
+                wait_for_reconnect(worker.value());
+                assert_eq!(ping(worker.value()), Ok("PONG".into()));
+                let store = get_redis_kv(worker.value()).unwrap();
+                assert_eq!(store.lock().unwrap().conn.get_db(), 7);
+            });
+            drop(worker);
+            let commands = served(&server, 1);
+            assert!(commands.iter().any(|name| name == "SELECT"));
+            assert!(!commands.iter().any(|name| name == "SET"));
+        }
+    }
+
+    #[test]
+    fn a_pending_reconnect_does_not_keep_a_closed_store_alive() {
+        let server = stand_in::start(vec![Plan::Serve, Plan::PauseSetup, Plan::Serve], None);
+        let url = format!("redis://127.0.0.1:{}/0", server.port);
+        let handle = open_public_kv(&url).unwrap();
+        let original = Arc::downgrade(&get_redis_kv(&handle).unwrap());
+        timing::gated_io(|| {
+            redis_call_raw(&handle, |conn| redis::cmd("QUIT").query::<()>(conn)).unwrap();
+            // Observe the close before triggering recovery. Otherwise the two
+            // server threads can report close and paused setup in either order.
+            assert!(served(&server, 0).iter().any(|name| name == "QUIT"));
+            assert_eq!(ping(&handle), Err(StorageFailure::Connection));
+            let Event::Paused {
+                connection: 1,
+                resume,
+            } = server.next()
+            else {
+                panic!()
+            };
+            for _ in 0..10 {
+                assert!(read(&handle, "key").is_err());
+                assert_eq!(
+                    redis_call_raw::<()>(&handle, |_| panic!("used a reconnecting store")),
+                    Err(StorageFailure::Connection)
+                );
+            }
+            assert!(original.upgrade().unwrap().try_lock().unwrap().reconnecting);
+            assert_eq!(close_public_kv(&handle), Ok(true));
+            assert!(
+                original.upgrade().is_none(),
+                "the connector retained the closed store"
+            );
+            let replacement = open_scoped_kv(&url).unwrap();
+            resume.send(()).unwrap();
+            let commands = served(&server, 1);
+            assert!(commands.iter().any(|name| name == "CLIENT"));
+            assert!(get_redis_kv(&handle).is_err());
+            assert_eq!(ping(replacement.value()), Ok("PONG".into()));
+            drop(replacement);
+            // Connection 2 must belong to the independent open, not another
+            // connector racing the held one.
+            assert!(served(&server, 2).iter().any(|name| name == "PING"));
+        });
     }
 
     #[test]
