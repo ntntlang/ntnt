@@ -1417,11 +1417,11 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // get fresh budgets. TLS shares one budget and uses the first TCP peer.
     // A rejection or partial setup response involving AUTH, HELLO or SELECT
     // stops the attempt, even if another address is available.
-    // Each command or pipeline gets 10 seconds through the last reply byte,
-    // not 10 seconds per byte or per command in a pipeline. A timeout raises
-    // a runtime error and closes the socket. The next operation can reconnect
-    // on the same handle. A timed-out write may already have committed.
-    // This does not bound an entire multi-command call or a shared-handle wait.
+    // The connection budget does not limit later commands or pipelines.
+    // A stalled peer can block the caller and others sharing this handle.
+    // On connection loss the client discards the socket without resending
+    // the command. A later operation can reconnect on the same handle.
+    // Check the outcome before retrying a write: it may have committed.
     // @param url Connection string: file path for SQLite, redis://, rediss://, valkey:// or valkeys:// URL for Redis/Valkey
     // @returns Result containing the KV store handle or an error message
     // @example open("cache.db") ~ "Open SQLite KV store"
@@ -1492,7 +1492,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // Run a callback with a temporary store. Return its value or propagate its
     // error unchanged. The store closes when the call returns or unwinds;
     // escaped copies are then invalid. Do not return the handle for later use.
-    // Redis and Valkey use the same connection and command deadlines as open().
+    // As with open(), Redis and Valkey bound connection setup, not later commands.
     // @param url A SQLite path, :memory:, or Redis/Valkey URL as for open().
     // @param callback Function accepting one KV store handle.
     // @returns The callback result, without an extra Result wrapper.

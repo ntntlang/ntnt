@@ -53,7 +53,7 @@ impl Connection {
     }
 
     // Pass the typed pipeline to redis-rs, which knows how to frame MULTI/EXEC,
-    // check queued errors and filter ignored replies. One budget covers it all.
+    // check queued errors and filter ignored replies in a single exchange.
     pub(crate) fn pipeline<T: redis::FromRedisValue + Send>(
         &mut self,
         pipeline: &redis::Pipeline,

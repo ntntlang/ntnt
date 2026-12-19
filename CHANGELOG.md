@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Bound [public Redis and Valkey KV commands and pipelines](docs/release-notes/unreleased.md#redis-and-valkey-kv-deadlines) through the final reply. A later operation can reconnect without replaying an uncertain write.
+- Bound [public Redis and Valkey KV connection setup](docs/release-notes/unreleased.md#redis-and-valkey-kv-deadlines) without imposing that deadline on later commands. A new operation can reconnect after a lost reply.
 - Keep job-state reconnects on the Redis or Valkey store originally opened, even when a caller holds a copy of the store handle.
 - Bound [Redis and Valkey sign-in storage](docs/release-notes/unreleased.md#redis-and-valkey-sign-in-deadlines) through the last byte of each command reply.
 - Require [Redis and Valkey sign-in storage confirmation](docs/release-notes/unreleased.md#redis-and-valkey-auth-storage) when configured.
