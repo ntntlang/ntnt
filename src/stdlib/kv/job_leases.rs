@@ -2659,12 +2659,12 @@ mod tests {
                 }
             }
         });
-        let Value::Map(mut handle) = open_kv(proxy_url.as_str()).unwrap() else {
-            panic!()
-        };
-        // A lost ACK reconnects directly rather than needing another proxy fault.
-        handle.insert("_url".into(), Value::String(url.into()));
-        (Value::Map(handle), thread)
+        // Intercept only the first socket. Reconnection belongs to the actual
+        // store, so a lost ACK must not send the next lookup to a spent proxy.
+        let handle = open_kv(url).unwrap();
+        let proxied = RedisKV::new(proxy_url.as_str()).unwrap();
+        get_redis_kv(&handle).unwrap().lock().unwrap().conn = proxied.conn;
+        (handle, thread)
     }
     fn redis_fixture() -> (String, Value) {
         // These disposable-DB contracts run serially. A fresh database must

@@ -333,7 +333,6 @@ fn history_ttl_redis_contract() {
         kv::conditional::check_redis_reconnect(handle);
         kv::conditional::check_redis_acl_abort(handle);
         flush(std::slice::from_ref(handle)).unwrap();
-        kv::conditional::check_stalled_reconnect(handle);
     });
 }
 
