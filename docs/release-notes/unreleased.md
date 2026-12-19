@@ -1,5 +1,11 @@
 # Unreleased
 
+## Explicit job timeouts
+
+**Changed retry behavior.** A persistent worker used to treat a job reaching its configured `timeout` as an ordinary failure, even if the body had already succeeded. It now records `outcome_unknown` with reason `job_timeout`, without running `on_failure`, retrying or settling a batch member. Monitor `job.outcome_unknown` and [verify effects before resolution](../AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt). An unresolved member keeps its batch open. Legacy split-counter members remain inspection-only.
+
+Upgrade workers together. The stored positive limit still counts seconds and is checked after `perform` returns. There is no new timer or default limit. This does not interrupt blocked I/O, time the failure handler or change how ordinary operation errors are retried.
+
 ## Redis and Valkey KV deadlines
 
 For `std/kv` stores opened with `open()` or `with_store()`, the 10-second connection budget now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. This is a setup limit, not a command limit. As in 0.6.10, an established public KV command or pipeline can wait indefinitely, including after reconnect.

@@ -523,7 +523,7 @@ fn text<'a>(data: &'a HashMap<String, Value>, key: &str) -> Option<&'a str> {
 fn set_text(data: &mut HashMap<String, Value>, key: &str, value: &str) {
     data.insert(key.into(), Value::String(value.into()));
 }
-fn millis() -> i64 {
+pub(crate) fn millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
@@ -1577,6 +1577,19 @@ fn transition(
     };
     let next_status = text(&data, "status");
     if require_lease {
+        // Unlike an operator revocation, a worker reporting uncertainty must
+        // still own this exact execution. A claim alone never ran the body.
+        if next_status == Some("outcome_unknown")
+            && (status != Some("active")
+                || text(old, "execution_phase") != Some("executing")
+                || lease.phase != "executing"
+                || text(old, "worker_id") != Some(lease.owner.as_str())
+                || text(&data, "worker_id") != Some(lease.owner.as_str())
+                || text(&data, "claim_token") != expected_token
+                || text(&data, "execution_phase") != Some("outcome_unknown"))
+        {
+            return Ok(false);
+        }
         if lease.deadline_ms <= store.now()? || !store.authorized(id, &lease.token)? {
             return Ok(false);
         }

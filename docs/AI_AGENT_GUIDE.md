@@ -3225,7 +3225,7 @@ job SendEmail on emails (retry: 5, backoff: "exponential") {
 **Syntax:** `job Name on queue_name (options) { perform(params) { body } on_failure(params) { body } }`
 
 - `on queue_name` — assigns the job to a named queue (optional, defaults to `"default"`)
-- `on_failure` block is optional — called on each failure with error message and attempt count
+- `on_failure` is optional. An ordinary failure invokes it with the error message and attempt number after the worker confirms ownership. An explicit job timeout skips it. A later force-stop or lease loss cannot undo a handler that already ran.
 
 ### Job Options
 
@@ -3233,12 +3233,21 @@ job SendEmail on emails (retry: 5, backoff: "exponential") {
 |--------|------|---------|-------------|
 | `retry` | Int | 3 | Max retry attempts before marking dead |
 | `backoff` | String | `"exponential"` | `"exponential"`, `"linear"`, or `"constant"` |
-| `timeout` | Int | none | Seconds — post-execution elapsed check |
+| `timeout` | Int | none | Positive seconds, checked after `perform` returns. Reaching the limit leaves the attempt `outcome_unknown`. |
 | `priority` | String or Int | `"normal"` (50) | `"critical"` (5), `"high"` (25), `"normal"` (50), `"low"` (85), or raw 0-99 |
 | `rate` | String | none | Rate limit: `"100/minute"`, `"5/second"`, `"1000/hour"` |
 | `concurrency` | Int | none | Max simultaneous instances of this job type, held by execution leases (see [Durable Claims](#durable-claims-and-crash-recovery)) |
 | `unique` | Int | none | Dedup window in seconds (SHA-256 hash of type + args) |
 | `expires` | Int | none | Seconds — job skipped if older than this when claimed |
+
+There is no default job runtime limit. A persistent worker checks the stored
+`timeout` **after** the body finishes, even if it returns successfully. It does
+not interrupt a blocked call. At or beyond the limit, the worker records
+`outcome_unknown` with reason `job_timeout` instead of calling `on_failure`,
+retrying or declaring the job dead. This also applies with `retry: 0`. The
+attempt does not count as a saved failure or settle a batch member. Check the
+external effect before [resolving the attempt](#resolving-an-uncertain-attempt).
+An error from an individual operation is not itself a job timeout.
 
 ```ntnt
 // Full example with all options
@@ -3536,7 +3545,7 @@ print(stringify(page))
   has records that could not be classified. Do not infer a clean queue.
 - `sampled_at_ms` is the page's initial store clock sample. Each job and lease
   are read together, not the entire page. `source: stored` means NTNT recorded
-  `outcome_unknown` after lease loss or force-stop. `source: projected` means
+  `outcome_unknown` after lease loss, force-stop or a job timeout. `source: projected` means
   a claimed or active record has no lease, or a legacy force-cancellation
   retained an executing or unknown phase (`legacy_force_cancel`).
   `stored_status` preserves the original state, including `cancelled`.
@@ -3546,9 +3555,10 @@ print(stringify(page))
   `recorded_failures` counts saved failures since the last manual retry, not
   all executions. `manual_retries`, `created_at_ms` and `last_failed_at_ms`
   report retained facts, not a reconstructed history. Missing fields are null.
-  `unknown_since_ms` is the recovery or force-stop time, not the time of the
-  external effect. `age_ms` is null when that time is absent or ahead of the
-  sample. Force-stop uses the operator's clock. Timestamps are Unix milliseconds.
+  `unknown_since_ms` records when uncertainty was observed, not when the
+  external effect occurred. `job_timeout` uses the worker's clock and force-stop
+  uses the operator's clock. `age_ms` is null when that time is absent or ahead
+  of the sample. Timestamps are Unix milliseconds.
 - `next_action: verify_external_effects` means check the downstream system.
   `can_replay` is always false. When `can_resolve` is true, `observation_id`
   identifies the exact stored job snapshot, even without an attempt token.
@@ -3962,7 +3972,8 @@ Jobs follow this state machine:
 Pending   → Active → Completed
 Scheduled → Active → Completed
                  ├→ Retrying (retries left, waiting for backoff) → Active (retry)
-                 └→ Dead (retries exhausted)
+                 ├→ Dead (retries exhausted)
+                 └→ Outcome unknown (job timeout, lease loss or force-stop)
 ```
 - `pending` — ready to run immediately
 - `scheduled` — enqueued for the future (`enqueue_at`/`enqueue_in`)
@@ -3986,6 +3997,7 @@ Workers emit structured JSON events to stderr:
 {"event":"job.started","job_id":"abc","type":"SendEmail","queue":"emails","attempt":1,"timestamp":"..."}
 {"event":"job.completed","job_id":"abc","type":"SendEmail","timestamp":"..."}
 {"event":"job.failed","job_id":"abc","type":"SendEmail","error":"...","attempt":1,"will_retry":true,"timestamp":"..."}
+{"event":"job.outcome_unknown","job_id":"xyz","type":"SendEmail","attempt":1,"reason":"job_timeout","will_retry":false,"timestamp":"..."}
 ```
 
 Custom event handling via `on_job_event(handler)` is planned for a future release.

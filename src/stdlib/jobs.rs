@@ -2896,29 +2896,53 @@ fn run_worker(
 
         let exec_result = execute_in_worker(&mut interp, &def, &payload);
 
-        // Check job timeout (non-negative values only; >= for boundary correctness)
-        let timed_out = if let Some(Value::Int(timeout_secs)) = job_data.get("timeout") {
-            let timeout = (*timeout_secs).max(0) as u64;
-            timeout > 0 && start.elapsed().as_secs() >= timeout
-        } else {
-            false
-        };
-
-        // Timeout always wins — whether the job succeeded or errored, a timeout
-        // is the root cause and should be the reported failure reason.
-        let exec_result = if timed_out {
-            Err(format!(
-                "Job timed out after {}s",
-                start.elapsed().as_secs()
-            ))
-        } else {
-            exec_result
-        };
-
+        let body_elapsed = start.elapsed();
+        #[cfg(test)]
+        let body_elapsed = persistence_tests::body_elapsed(body_elapsed);
         band_stats
             .active
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if _lease_scope.cancel.is_cancelled() {
+            continue;
+        }
+
+        // An explicit timeout is checked after perform returns. Even a late
+        // success can have committed effects. Decide before authorizing any
+        // handler, retry or terminal accounting; never infer this from text.
+        if matches!(job_data.get("timeout"), Some(Value::Int(limit))
+            if *limit > 0 && body_elapsed.as_secs() >= *limit as u64)
+        {
+            for field in ["status", "execution_phase"] {
+                job_data.insert(field.into(), Value::String("outcome_unknown".into()));
+            }
+            job_data.insert(
+                "recovery_reason".into(),
+                Value::String("job_timeout".into()),
+            );
+            job_data.insert(
+                "recovered_at_ms".into(),
+                Value::Int(kv::job_leases::millis()),
+            );
+            // The claim's original deadline need not match the last renewal.
+            job_data.remove("lease_expires_at_ms");
+            if persist_job(
+                &kv_handle,
+                &data_key,
+                &mut expected,
+                &job_data,
+                &mut _lease_scope,
+            ) {
+                emit_job_event(
+                    "job.outcome_unknown",
+                    &[
+                        ("job_id", Value::String(job_id.clone())),
+                        ("type", Value::String(job_type.clone())),
+                        ("attempt", Value::Int(attempts + 1)),
+                        ("reason", Value::String("job_timeout".into())),
+                        ("will_retry", Value::Bool(false)),
+                    ],
+                );
+            }
             continue;
         }
 
@@ -4547,7 +4571,9 @@ pub fn init() -> HashMap<String, Value> {
     // Advanced lease_seconds accepts integers 10..86400; renewal uses one-third
     // of the duration capped at 30 seconds. Configure before starting workers.
     // Expired unstarted claims recover automatically; authorized executions
-    // become outcome_unknown with no TTL or automatic replay. A job's
+    // become outcome_unknown with no TTL or automatic replay. A positive job
+    // timeout is checked after perform returns, not an interrupt. Reaching it
+    // also leaves the attempt unknown, without on_failure. A job's
     // concurrency slot lasts as long as its lease, so a crashed worker's slot
     // frees when that lease expires. Upgrade workers together; old active
     // or claimed jobs without leases are shown as outcome_unknown.
@@ -4875,6 +4901,8 @@ pub fn init() -> HashMap<String, Value> {
     // Inspect one page of unresolved jobs or a single unresolved attempt.
     //
     // Read only. Uses the configured queue or an existing default store, not test capture.
+    // A job_timeout means perform returned at or beyond its configured limit;
+    // unknown_since_ms records when the worker observed the overrun.
     // Inspect reason and next_action. For supported cases, pass observation_id (not
     // attempt_id) to resolve_job only after independently verifying external effects.
     // No payload, raw error or claim token. Follow next_cursor until null even on
@@ -4905,7 +4933,9 @@ pub fn init() -> HashMap<String, Value> {
     // attempts, and timestamps. Claimed/active records include worker_id,
     // claim_token, execution_phase and lease_expires_at_ms. Expired executing
     // leases become outcome_unknown, never automatically retried or expired as
-    // history. Legacy active records without leases are shown as outcome_unknown.
+    // history. An explicit job timeout also produces outcome_unknown with
+    // recovery_reason job_timeout and the worker's recovered_at_ms timestamp.
+    // Legacy active records without leases are shown as outcome_unknown.
     // A resolved attempt has resolved_at_ms and status completed or
     // resolved_non_success. Its audit receipt is separate (job_resolution).
     // Returns an error if the job ID is not found.

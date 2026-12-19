@@ -601,6 +601,14 @@ fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
         "recovery_reason":"operator_force_stop", "force_stopped_at":"00000000001234000000",
         "attempts":2,"batch_id":"group", "worker_id":"slot-1"}),
     );
+    job(
+        db,
+        "overrun",
+        serde_json::json!({
+            "status":"outcome_unknown", "claim_token":"late", "execution_phase":"outcome_unknown",
+            "recovery_reason":"job_timeout", "recovered_at_ms":4567, "attempts":0
+        }),
+    );
     job(db, "legacy", serde_json::json!({"status":"active"}));
     job(
         db,
@@ -633,8 +641,10 @@ fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
     assert_eq!(page["unreadable"], 3);
     assert_eq!(page["next_cursor"], serde_json::Value::Null);
     let items = page["items"].as_array().unwrap();
-    assert_eq!(items.len(), 3);
+    assert_eq!(items.len(), 4);
     let item = |id: &str| items.iter().find(|v| v["id"] == id).unwrap();
+    assert_eq!(item("overrun")["reason"], "job_timeout");
+    assert_eq!(item("overrun")["unknown_since_ms"], 4567);
     let stopped = item("stopped");
     assert_eq!(stopped["source"], "stored");
     assert_eq!(stopped["reason"], "operator_force_stop");

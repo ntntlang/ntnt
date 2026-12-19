@@ -306,6 +306,38 @@ fn expired_child_stops_even_when_backend_cannot_renew() {
 }
 
 #[test]
+fn worker_unknown_requires_the_same_live_execution() {
+    let h = kv::open_kv(":memory:").unwrap();
+    let c = seed(&h);
+    let prepare = |prior: &kv::conditional::Snapshot, mut data: HashMap<String, Value>| {
+        data.insert("status".into(), Value::String("outcome_unknown".into()));
+        data.insert(
+            "execution_phase".into(),
+            Value::String("outcome_unknown".into()),
+        );
+        history::Prepared::new(&h, PRIMARY, Some(prior.clone()), data).unwrap()
+    };
+    let unstarted = prepare(&c.snapshot, c.data.clone());
+    assert!(!retrying("unstarted", || unstarted.apply_owned(&h)));
+    let mut active = c.data;
+    active.insert("status".into(), Value::String("active".into()));
+    active.insert("execution_phase".into(), Value::String("executing".into()));
+    let start = history::Prepared::new(&h, PRIMARY, Some(c.snapshot), active.clone()).unwrap();
+    assert!(retrying("activate", || start.apply_owned(&h)));
+    for field in ["worker_id", "claim_token"] {
+        let mut changed = active.clone();
+        changed.insert(field.into(), Value::String("different".into()));
+        let other = prepare(&start.next, changed);
+        assert!(!retrying("other attempt", || other.apply_owned(&h)));
+    }
+    let late = prepare(&start.next, active);
+    kv::set_sqlite_test_time(&h, 112);
+    assert!(!retrying("expired", || late.apply_owned(&h)));
+    assert_eq!(recover_fixture(&h).unknown, 1);
+    assert!(!retrying("recovered", || late.apply_owned(&h)));
+}
+
+#[test]
 fn legacy_active_is_visible_as_unknown_and_not_retryable() {
     // retry_job_by_id and job_status_counts read the global JOB_RUNTIME
     // handle; hold the shared lock so parallel runtime tests cannot replace

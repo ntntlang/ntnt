@@ -2535,6 +2535,12 @@ fn run_jobs_inspect_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> 
         );
     }
     if status == "outcome_unknown" {
+        if let Some(Value::Int(ms)) = job_data.get("recovered_at_ms") {
+            print_job_field(
+                "Unknown Since",
+                &format_ns_timestamp(&format!("{}", i128::from(*ms) * 1_000_000)),
+            );
+        }
         print_job_field(
             "Action",
             "Verify external effects; use jobs reconciliation before jobs resolve. Automatic retry is disabled.",
