@@ -1088,31 +1088,6 @@ fn prepare_request_aware_manual_session(req: &Value, mut session: Session) -> Se
     session
 }
 
-fn persist_manual_session_record(req: &Value, mut session: Session) -> Result<()> {
-    if let Some(existing_session_id) = get_session_id_from_request(req) {
-        if let Some(existing_session) = get_session_by_id(&existing_session_id) {
-            if existing_session_id != session.id {
-                if existing_session.user_id == session.user_id
-                    && session.data_json == "{}"
-                    && existing_session.data_json != "{}"
-                {
-                    session.data_json = existing_session.data_json.clone();
-                }
-                migrate_session(&existing_session_id, &session)
-                    .map_err(IntentError::runtime_error)?;
-            } else {
-                store_session(session);
-            }
-        } else {
-            store_session(session);
-        }
-    } else {
-        store_session(session);
-    }
-
-    Ok(())
-}
-
 fn persist_request_aware_manual_session(
     response: &Value,
     req: &Value,
@@ -1124,7 +1099,7 @@ fn persist_request_aware_manual_session(
     let cookie = build_signed_session_cookie(config, &session.id, options)
         .map_err(IntentError::type_error)?;
     let response = add_set_cookie_header(response, &cookie).map_err(IntentError::type_error)?;
-    persist_manual_session_record(req, session)?;
+    sessions::persist_for_request(req, session).map_err(IntentError::runtime_error)?;
     Ok(response)
 }
 
@@ -2152,7 +2127,7 @@ pub fn init() -> HashMap<String, Value> {
                 let response =
                     add_set_cookie_header(&args[0], &cookie).map_err(IntentError::type_error)?;
 
-                store_auth_challenge(challenge);
+                storage::try_store_auth_challenge(&challenge).map_err(IntentError::runtime_error)?;
                 Ok(response)
             },
         },
@@ -2319,7 +2294,7 @@ pub fn init() -> HashMap<String, Value> {
                     ));
                 }
 
-                persist_manual_session_record(&args[1], session)?;
+                sessions::persist_for_request(&args[1], session).map_err(IntentError::runtime_error)?;
                 Ok(response)
             },
         },
@@ -3311,6 +3286,10 @@ pub fn init() -> HashMap<String, Value> {
     // as live auth does. Ordinary plaintext addresses get separate budgets.
     // Each startup PING, SCAN and DEL gets its own 10 seconds.
     // Later auth operations still bound individual connection waits only.
+    // With Redis or Valkey, session creation, staged challenges, OAuth
+    // state and exchange records require store confirmation. A miss or
+    // failed operation does not switch to process memory. After an
+    // unconfirmed sign-in, start a new sign-in when the store is available.
     // Built-in presets: "consumer", "admin", "internal", "strict".
     // Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions,
     // refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure,
@@ -3565,18 +3544,21 @@ pub fn init() -> HashMap<String, Value> {
                     None
                 };
 
-                // Store OAuth state for validation
-                store_oauth_state(
-                    &state,
-                    &provider.name,
-                    &redirect_uri,
-                    nonce.as_deref(),
-                    pkce_verifier.as_deref(),
-                    false,
-                    None,
-                    None,
-                    None,
-                );
+                if let Err(error) = storage::persist_oauth_state(OAuthState {
+                    state: state.clone(),
+                    nonce: nonce.clone(),
+                    pkce_verifier,
+                    provider: provider.name.clone(),
+                    redirect_url: redirect_uri.clone(),
+                    remember_me: false,
+                    device_name: None,
+                    user_agent_hash: None,
+                    last_ip_hash: None,
+                    return_to: None,
+                    created_at: chrono::Utc::now().timestamp(),
+                }) {
+                    return Ok(make_err(Value::String(error)));
+                }
 
                 // Generate the authorization URL
                 let auth_url = generate_auth_url(
@@ -3658,10 +3640,10 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
-                // Validate state (CSRF protection) - consume_oauth_state retrieves and deletes
-                let oauth_state = match consume_oauth_state(&state) {
-                    Some(s) => s,
-                    None => {
+                let oauth_state = match storage::try_consume_oauth_state(&state) {
+                    Err(error) => return Ok(make_err(Value::String(error))),
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
                         return Ok(make_err(Value::String(
                             "Invalid or expired state parameter (CSRF check failed)".to_string(),
                         )))
@@ -3804,7 +3786,9 @@ pub fn init() -> HashMap<String, Value> {
                 // Store session
                 let session_id = session.id.clone();
                 let user_id = session.user_id.clone();
-                store_session(session);
+                if let Err(error) = sessions::try_store_session(&session) {
+                    return Ok(make_err(Value::String(error)));
+                }
 
                 let cookie = build_signed_session_cookie(&config, &session_id, None)
                     .map_err(IntentError::type_error)?;
@@ -5810,7 +5794,9 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
 
 #[cfg(test)]
 mod tests {
+    mod redis_authority;
     mod return_to_flows;
+    use super::storage::active_auth_storage_backend as backend;
 
     use super::storage::{
         cleanup_expired_oauth_state_records, cleanup_expired_rate_limit_records,
@@ -6622,9 +6608,9 @@ mod tests {
             created_at: now,
             expires_at: now + 300,
         };
-        store_session_record(&session)
+        store_session_record(backend(), &session)
             .unwrap_or_else(|e| panic!("{} session store should succeed: {}", label, e));
-        let stored_session = get_session_record(&session.id)
+        let stored_session = get_session_record(backend(), &session.id)
             .unwrap_or_else(|e| panic!("{} session lookup should succeed: {}", label, e))
             .unwrap_or_else(|| panic!("{} session should exist", label));
         assert_eq!(stored_session.id, session.id);
@@ -6651,7 +6637,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("{} session token update should succeed: {}", label, e));
         extend_session_record_expiry(&session.id, now + 600)
             .unwrap_or_else(|e| panic!("{} session expiry extension should succeed: {}", label, e));
-        let updated_session = get_session_record(&session.id)
+        let updated_session = get_session_record(backend(), &session.id)
             .unwrap_or_else(|e| panic!("{} updated session lookup should succeed: {}", label, e))
             .unwrap_or_else(|| panic!("{} updated session should exist", label));
         assert_eq!(updated_session.data_json, r#"{"role":"admin"}"#);
@@ -6691,10 +6677,10 @@ mod tests {
             created_at: now - 30,
             expires_at: now - 5,
         };
-        store_session_record(&refreshable_session).unwrap_or_else(|e| {
+        store_session_record(backend(), &refreshable_session).unwrap_or_else(|e| {
             panic!("{} refreshable session store should succeed: {}", label, e)
         });
-        let refreshable = get_refreshable_session_record(&refreshable_session.id, 3600)
+        let refreshable = get_refreshable_session_record(backend(), &refreshable_session.id, 3600)
             .unwrap_or_else(|e| panic!("{} refreshable lookup should succeed: {}", label, e));
         match store_kind {
             SessionStore::Memory => {
@@ -6719,12 +6705,12 @@ mod tests {
             csrf_token: format!("csrf-{}-rotated", label),
             ..updated_session.clone()
         };
-        migrate_session_record(&session.id, &rotated_session)
-            .unwrap_or_else(|e| panic!("{} session migration should succeed: {}", label, e));
-        assert!(get_session_record(&session.id)
+        migrate_session_record(backend(), &session.id, &rotated_session)
+            .unwrap_or_else(|e| panic!("{} session migration should succeed: {:?}", label, e));
+        assert!(get_session_record(backend(), &session.id)
             .unwrap_or_else(|e| panic!("{} old session lookup should succeed: {}", label, e))
             .is_none());
-        let rotated_lookup = get_session_record(&rotated_session.id)
+        let rotated_lookup = get_session_record(backend(), &rotated_session.id)
             .unwrap_or_else(|e| panic!("{} rotated session lookup should succeed: {}", label, e))
             .unwrap_or_else(|| panic!("{} rotated session should exist", label));
         assert_eq!(rotated_lookup.csrf_token, format!("csrf-{}-rotated", label));
@@ -6756,7 +6742,7 @@ mod tests {
         );
         delete_session_record(&rotated_session.id)
             .unwrap_or_else(|e| panic!("{} session delete should succeed: {}", label, e));
-        assert!(get_session_record(&rotated_session.id)
+        assert!(get_session_record(backend(), &rotated_session.id)
             .unwrap_or_else(|e| panic!("{} deleted session lookup should succeed: {}", label, e))
             .is_none());
 
@@ -6976,9 +6962,9 @@ mod tests {
             return_to: Some(format!("/reports/{label}?view=history&tag=a&tag=b&q=a%20b")),
             created_at: now,
         };
-        store_oauth_state_record(&oauth_state)
+        store_oauth_state_record(backend(), &oauth_state)
             .unwrap_or_else(|e| panic!("{} oauth state store should succeed: {}", label, e));
-        let consumed_oauth_state = consume_oauth_state_record(&oauth_state.state)
+        let consumed_oauth_state = consume_oauth_state_record(backend(), &oauth_state.state)
             .unwrap_or_else(|e| panic!("{} oauth state consume should succeed: {}", label, e))
             .unwrap_or_else(|| panic!("{} oauth state should exist", label));
         assert_eq!(consumed_oauth_state.state, oauth_state.state);
@@ -7010,7 +6996,7 @@ mod tests {
             Some(format!("ip-{}-oauth", label).as_str())
         );
         assert!(
-            consume_oauth_state_record(&oauth_state.state)
+            consume_oauth_state_record(backend(), &oauth_state.state)
                 .unwrap_or_else(|e| panic!(
                     "{} oauth state second consume should succeed: {}",
                     label, e
@@ -7032,7 +7018,7 @@ mod tests {
             return_to: Some(format!("/reports/{label}-expired")),
             created_at: now - OAUTH_STATE_TTL - 100,
         };
-        store_oauth_state_record(&expired_oauth_state).unwrap_or_else(|e| {
+        store_oauth_state_record(backend(), &expired_oauth_state).unwrap_or_else(|e| {
             panic!("{} expired oauth state store should succeed: {}", label, e)
         });
         let cleaned_oauth_states = cleanup_expired_oauth_state_records(now - OAUTH_STATE_TTL)
@@ -7045,7 +7031,7 @@ mod tests {
                     label
                 );
                 assert!(
-                    consume_oauth_state_record(&expired_oauth_state.state)
+                    consume_oauth_state_record(backend(), &expired_oauth_state.state)
                         .unwrap_or_else(|e| panic!(
                             "{} expired oauth state consume should succeed: {}",
                             label, e
@@ -7062,7 +7048,7 @@ mod tests {
                     label
                 );
                 assert!(
-                    consume_oauth_state_record(&expired_oauth_state.state)
+                    consume_oauth_state_record(backend(), &expired_oauth_state.state)
                         .unwrap_or_else(|e| panic!(
                             "{} expired oauth state consume after cleanup should succeed: {}",
                             label, e
@@ -7074,11 +7060,15 @@ mod tests {
             }
         }
 
-        store_exchange_token_record(&format!("exchange-{}-active", label), &session.id)
-            .unwrap_or_else(|e| panic!("{} exchange token store should succeed: {}", label, e));
+        store_exchange_token_record(
+            backend(),
+            &format!("exchange-{}-active", label),
+            &session.id,
+        )
+        .unwrap_or_else(|e| panic!("{} exchange token store should succeed: {}", label, e));
         let active_exchange_token = format!("exchange-{}-active", label);
         assert_eq!(
-            consume_exchange_token_record(&active_exchange_token)
+            consume_exchange_token_record(backend(), &active_exchange_token)
                 .unwrap_or_else(|e| panic!(
                     "{} exchange token consume should succeed: {}",
                     label, e
@@ -7087,7 +7077,7 @@ mod tests {
             Some(session.id.as_str())
         );
         assert!(
-            consume_exchange_token_record(&active_exchange_token)
+            consume_exchange_token_record(backend(), &active_exchange_token)
                 .unwrap_or_else(|e| panic!(
                     "{} exchange token second consume should succeed: {}",
                     label, e
@@ -7107,17 +7097,17 @@ mod tests {
             created_at: now,
             expires_at: now + 60,
         };
-        store_auth_challenge_record(&challenge)
+        store_auth_challenge_record(backend(), &challenge)
             .unwrap_or_else(|e| panic!("{} auth challenge store should succeed: {}", label, e));
         assert_eq!(
-            get_auth_challenge_record(&challenge.id)
+            get_auth_challenge_record(backend(), &challenge.id)
                 .unwrap_or_else(|e| panic!("{} auth challenge lookup should succeed: {}", label, e))
                 .unwrap_or_else(|| panic!("{} auth challenge should exist", label))
                 .id,
             challenge.id
         );
         assert_eq!(
-            consume_auth_challenge_record(&challenge.id)
+            consume_auth_challenge_record(backend(), &challenge.id)
                 .unwrap_or_else(|e| panic!(
                     "{} auth challenge consume should succeed: {}",
                     label, e
@@ -7127,7 +7117,7 @@ mod tests {
             challenge.id
         );
         assert!(
-            consume_auth_challenge_record(&challenge.id)
+            consume_auth_challenge_record(backend(), &challenge.id)
                 .unwrap_or_else(|e| panic!(
                     "{} auth challenge second consume should succeed: {}",
                     label, e
@@ -7954,10 +7944,14 @@ mod tests {
         *SQLITE_CONN.lock().unwrap() = None;
 
         assert_eq!(
-            consume_exchange_token("exchange-memory-fallback-active").as_deref(),
+            consume_exchange_token("exchange-memory-fallback-active")
+                .unwrap()
+                .as_deref(),
             Some("session-fallback-active")
         );
-        assert!(consume_exchange_token("exchange-memory-fallback-active").is_none());
+        assert!(consume_exchange_token("exchange-memory-fallback-active")
+            .unwrap()
+            .is_none());
 
         reset_auth_test_state();
         init_test_auth(SessionStore::Sqlite(":memory:".to_string()));
@@ -7970,7 +7964,9 @@ mod tests {
         );
         *SQLITE_CONN.lock().unwrap() = None;
 
-        assert!(consume_exchange_token("exchange-memory-fallback-expired").is_none());
+        assert!(consume_exchange_token("exchange-memory-fallback-expired")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -8986,25 +8982,28 @@ mod tests {
                 "reset token hashes belong in reset-token storage, not metadata"
             );
 
-            store_session_record(&Session {
-                id: "reset-default-keeps-session".to_string(),
-                user_id: stored_identity.id.clone(),
-                provider: "local".to_string(),
-                email: Some("reset@example.com".to_string()),
-                name: None,
-                picture: None,
-                raw_json: "{}".to_string(),
-                data_json: "{}".to_string(),
-                csrf_token: "csrf-reset-default-keeps-session".to_string(),
-                access_token: None,
-                refresh_token: None,
-                token_expires_at: None,
-                device_name: None,
-                user_agent_hash: None,
-                last_ip_hash: None,
-                created_at: chrono::Utc::now().timestamp(),
-                expires_at: chrono::Utc::now().timestamp() + 300,
-            })
+            store_session_record(
+                backend(),
+                &Session {
+                    id: "reset-default-keeps-session".to_string(),
+                    user_id: stored_identity.id.clone(),
+                    provider: "local".to_string(),
+                    email: Some("reset@example.com".to_string()),
+                    name: None,
+                    picture: None,
+                    raw_json: "{}".to_string(),
+                    data_json: "{}".to_string(),
+                    csrf_token: "csrf-reset-default-keeps-session".to_string(),
+                    access_token: None,
+                    refresh_token: None,
+                    token_expires_at: None,
+                    device_name: None,
+                    user_agent_hash: None,
+                    last_ip_hash: None,
+                    created_at: chrono::Utc::now().timestamp(),
+                    expires_at: chrono::Utc::now().timestamp() + 300,
+                },
+            )
             .unwrap();
             let consumed = result_ok_map(
                 consume_password_reset(&[
@@ -9015,7 +9014,7 @@ mod tests {
             );
             assert_eq!(map_int(&consumed, "revoked_sessions"), 0);
             assert!(
-                get_session_record("reset-default-keeps-session")
+                get_session_record(backend(), "reset-default-keeps-session")
                     .unwrap()
                     .is_some(),
                 "password reset must keep existing sessions unless explicitly asked to revoke"
@@ -9091,25 +9090,28 @@ mod tests {
                 issue_password_reset(&[Value::String("reset@example.com".to_string())]).unwrap(),
             );
             let revoke_token = map_string(&revoke_issued, "token");
-            store_session_record(&Session {
-                id: "reset-option-revokes-session".to_string(),
-                user_id: stored_identity.id.clone(),
-                provider: "local".to_string(),
-                email: Some("reset@example.com".to_string()),
-                name: None,
-                picture: None,
-                raw_json: "{}".to_string(),
-                data_json: "{}".to_string(),
-                csrf_token: "csrf-reset-option-revokes-session".to_string(),
-                access_token: None,
-                refresh_token: None,
-                token_expires_at: None,
-                device_name: None,
-                user_agent_hash: None,
-                last_ip_hash: None,
-                created_at: chrono::Utc::now().timestamp(),
-                expires_at: chrono::Utc::now().timestamp() + 300,
-            })
+            store_session_record(
+                backend(),
+                &Session {
+                    id: "reset-option-revokes-session".to_string(),
+                    user_id: stored_identity.id.clone(),
+                    provider: "local".to_string(),
+                    email: Some("reset@example.com".to_string()),
+                    name: None,
+                    picture: None,
+                    raw_json: "{}".to_string(),
+                    data_json: "{}".to_string(),
+                    csrf_token: "csrf-reset-option-revokes-session".to_string(),
+                    access_token: None,
+                    refresh_token: None,
+                    token_expires_at: None,
+                    device_name: None,
+                    user_agent_hash: None,
+                    last_ip_hash: None,
+                    created_at: chrono::Utc::now().timestamp(),
+                    expires_at: chrono::Utc::now().timestamp() + 300,
+                },
+            )
             .unwrap();
             let consumed_with_revoke = result_ok_map(
                 consume_password_reset(&[
@@ -9124,7 +9126,7 @@ mod tests {
             );
             assert_eq!(map_int(&consumed_with_revoke, "revoked_sessions"), 1);
             assert!(
-                get_session_record("reset-option-revokes-session")
+                get_session_record(backend(), "reset-option-revokes-session")
                     .unwrap()
                     .is_none(),
                 "explicit revoke_sessions option should revoke existing sessions"
@@ -9934,7 +9936,7 @@ mod tests {
         let lookup = in_background(|| {
             crate::stdlib::redis_tls::with_default_connect_timeout(
                 std::time::Duration::from_secs(1),
-                || get_auth_challenge_record("stalled"),
+                || get_auth_challenge_record(backend(), "stalled"),
             )
         });
         let event = server.next();
@@ -9981,7 +9983,7 @@ mod tests {
         // Only the release below ends this connect: its deadline is ten hang guards.
         let stalled = in_background(|| {
             crate::stdlib::redis_tls::with_default_connect_timeout(10 * HANG_GUARD, || {
-                get_auth_challenge_record("stalled")
+                get_auth_challenge_record(backend(), "stalled")
             })
         });
         let Event::Stalled {
@@ -9993,7 +9995,7 @@ mod tests {
             panic!("the first operation's connect did not reach the stand-in");
         };
         // Another operation completes while that connect is still stalled.
-        let other = in_background(|| get_auth_challenge_record("other"));
+        let other = in_background(|| get_auth_challenge_record(backend(), "other"));
         let found = other
             .recv_timeout(HANG_GUARD)
             .expect("an auth-store operation waited for another operation's stalled connect");
@@ -11562,9 +11564,9 @@ mod tests {
             created_at: now,
             expires_at: now + 300,
         };
-        store_session_record(&session).expect("sqlite session store should succeed");
+        store_session_record(backend(), &session).expect("sqlite session store should succeed");
         assert_eq!(
-            get_session_record(&session.id)
+            get_session_record(backend(), &session.id)
                 .expect("sqlite session lookup should succeed")
                 .expect("sqlite session should exist")
                 .id,
@@ -11587,7 +11589,7 @@ mod tests {
         .expect("sqlite session token update should succeed");
         extend_session_record_expiry(&session.id, now + 600)
             .expect("sqlite session expiry extension should succeed");
-        let updated_session = get_session_record(&session.id)
+        let updated_session = get_session_record(backend(), &session.id)
             .expect("sqlite updated session lookup should succeed")
             .expect("sqlite updated session should exist");
         assert_eq!(updated_session.data_json, r#"{"role":"admin"}"#);
@@ -11621,10 +11623,10 @@ mod tests {
             created_at: now - 30,
             expires_at: now - 5,
         };
-        store_session_record(&refreshable_session)
+        store_session_record(backend(), &refreshable_session)
             .expect("sqlite refreshable session store should succeed");
         assert_eq!(
-            get_refreshable_session_record(&refreshable_session.id, 3600)
+            get_refreshable_session_record(backend(), &refreshable_session.id, 3600)
                 .expect("sqlite refreshable lookup should succeed")
                 .expect("sqlite refreshable session should exist")
                 .id,
@@ -11636,13 +11638,13 @@ mod tests {
             csrf_token: "csrf-sqlite-rotated".to_string(),
             ..updated_session.clone()
         };
-        migrate_session_record(&session.id, &rotated_session)
+        migrate_session_record(backend(), &session.id, &rotated_session)
             .expect("sqlite session migration should succeed");
-        assert!(get_session_record(&session.id)
+        assert!(get_session_record(backend(), &session.id)
             .expect("sqlite old session lookup should succeed")
             .is_none());
         assert_eq!(
-            get_session_record(&rotated_session.id)
+            get_session_record(backend(), &rotated_session.id)
                 .expect("sqlite rotated session lookup should succeed")
                 .expect("sqlite rotated session should exist")
                 .csrf_token,
@@ -11673,7 +11675,7 @@ mod tests {
         assert_eq!(remaining_sessions.len(), 1);
         assert_eq!(remaining_sessions[0].id, rotated_session.id);
         delete_session_record(&rotated_session.id).expect("sqlite session delete should succeed");
-        assert!(get_session_record(&rotated_session.id)
+        assert!(get_session_record(backend(), &rotated_session.id)
             .expect("sqlite deleted session lookup should succeed")
             .is_none());
 
@@ -11690,9 +11692,10 @@ mod tests {
             return_to: None,
             created_at: now,
         };
-        store_oauth_state_record(&oauth_state).expect("sqlite oauth state store should succeed");
+        store_oauth_state_record(backend(), &oauth_state)
+            .expect("sqlite oauth state store should succeed");
         assert_eq!(
-            super::storage::consume_oauth_state_record(&oauth_state.state)
+            super::storage::consume_oauth_state_record(backend(), &oauth_state.state)
                 .expect("sqlite oauth state consume should succeed")
                 .expect("sqlite oauth state should exist")
                 .state,
@@ -11711,7 +11714,7 @@ mod tests {
             return_to: None,
             created_at: now - 700,
         };
-        store_oauth_state_record(&expired_oauth_state)
+        store_oauth_state_record(backend(), &expired_oauth_state)
             .expect("expired sqlite oauth state store should succeed");
         assert_eq!(
             cleanup_expired_oauth_state_records(now - 600)
@@ -11719,10 +11722,10 @@ mod tests {
             1
         );
 
-        store_exchange_token_record("exchange-sqlite-active", &session.id)
+        store_exchange_token_record(backend(), "exchange-sqlite-active", &session.id)
             .expect("sqlite exchange token store should succeed");
         assert_eq!(
-            super::storage::consume_exchange_token_record("exchange-sqlite-active")
+            super::storage::consume_exchange_token_record(backend(), "exchange-sqlite-active")
                 .expect("sqlite exchange token consume should succeed")
                 .as_deref(),
             Some(session.id.as_str())
@@ -11758,17 +11761,17 @@ mod tests {
             created_at: now,
             expires_at: now + 60,
         };
-        store_auth_challenge_record(&challenge)
+        store_auth_challenge_record(backend(), &challenge)
             .expect("sqlite auth challenge store should succeed");
         assert_eq!(
-            get_auth_challenge_record(&challenge.id)
+            get_auth_challenge_record(backend(), &challenge.id)
                 .expect("sqlite auth challenge lookup should succeed")
                 .expect("sqlite auth challenge should exist")
                 .id,
             challenge.id
         );
         assert_eq!(
-            super::storage::consume_auth_challenge_record(&challenge.id)
+            super::storage::consume_auth_challenge_record(backend(), &challenge.id)
                 .expect("sqlite auth challenge consume should succeed")
                 .expect("sqlite auth challenge should exist")
                 .id,
@@ -12870,7 +12873,7 @@ mod tests {
             created_at: now,
             expires_at: now + 300,
         };
-        store_session_record(&session).expect("session store should succeed");
+        store_session_record(backend(), &session).expect("session store should succeed");
 
         let config = get_auth_config().expect("auth config should be initialized");
         let cookie = build_signed_session_cookie(&config, &session.id, None)
@@ -14203,7 +14206,7 @@ response.status
             created_at: now,
             expires_at: now + 600,
         };
-        store_session_record(&session).expect("session should store");
+        store_session_record(backend(), &session).expect("session should store");
 
         update_session_record_tokens(
             &session.id,
@@ -14219,7 +14222,7 @@ response.status
         )
         .expect("token update should succeed");
 
-        let updated = get_session_record(&session.id)
+        let updated = get_session_record(backend(), &session.id)
             .expect("lookup should succeed")
             .expect("session should exist");
         assert_eq!(updated.access_token.as_deref(), Some("access-new"));

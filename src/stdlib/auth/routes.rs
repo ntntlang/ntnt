@@ -216,6 +216,18 @@ pub(super) fn auth_route_collision_warnings(config: &AuthConfig) -> Vec<String> 
     warnings
 }
 
+fn store_unavailable() -> Value {
+    let mut response = json_response(
+        Value::Map(HashMap::from([(
+            "error".into(),
+            Value::String("auth_store_unavailable".into()),
+        )])),
+        503,
+    );
+    set_response_header(&mut response, "Cache-Control", "no-store");
+    response
+}
+
 pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
     let req = &args[0];
 
@@ -284,7 +296,7 @@ pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
     );
 
     // Keep this attempt's destination off the provider URL, alongside PKCE.
-    storage::persist_oauth_state(OAuthState {
+    if storage::persist_oauth_state(OAuthState {
         state: state.clone(),
         provider: provider.name.clone(),
         redirect_url: redirect_uri.clone(),
@@ -296,7 +308,11 @@ pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
         last_ip_hash: request_ip_hash(req),
         return_to: requested_destination(&config, req),
         created_at: chrono::Utc::now().timestamp(),
-    });
+    })
+    .is_err()
+    {
+        return Ok(store_unavailable());
+    }
 
     let mut provider_for_url = provider.clone();
     if config.store_tokens
@@ -471,18 +487,19 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     }
 
     if let Some(exchange_token) = query("exchange") {
+        let exchanged = match consume_exchange_token(exchange_token) {
+            Ok(value) => value,
+            Err(_) => return Ok(store_unavailable()),
+        };
         if code.is_some() {
-            let _ = consume_exchange_token(exchange_token);
             eprintln!(
                 "[auth] Ignoring exchange token — OAuth code also present (crafted request?)"
             );
-        } else if let Some(session_id) = consume_exchange_token(exchange_token) {
-            if get_session_by_id(&session_id).is_some() {
-                eprintln!(
-                    "[auth] Session exchange token consumed for session {}...",
-                    &session_id[..8]
-                );
-
+        } else if let Some(session_id) = exchanged {
+            let Ok((session, _)) = sessions::try_session_for_request(&session_id) else {
+                return Ok(store_unavailable());
+            };
+            if session.is_some() {
                 let cookie = build_signed_session_cookie(&config, &session_id, None)
                     .map_err(IntentError::runtime_error)?;
 
@@ -504,8 +521,14 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
         }
     }
 
-    let (Some(oauth_state), Some(code)) = (query("state").and_then(consume_oauth_state), code)
-    else {
+    let state = match query("state")
+        .map(storage::try_consume_oauth_state)
+        .transpose()
+    {
+        Ok(state) => state.flatten(),
+        Err(_) => return Ok(store_unavailable()),
+    };
+    let (Some(oauth_state), Some(code)) = (state, code) else {
         eprintln!("[auth] Invalid callback - missing code or state");
         return Ok(redirect_response(&config.failure_url, None));
     };
@@ -592,34 +615,21 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     session.device_name = oauth_state.device_name.clone();
     session.user_agent_hash = oauth_state.user_agent_hash.clone();
     session.last_ip_hash = oauth_state.last_ip_hash.clone();
-    if let Some(existing_session_id) = get_session_id_from_request(req) {
-        if let Some(existing_session) = get_session_by_id(&existing_session_id) {
-            if existing_session_id != session.id {
-                if existing_session.user_id == session.user_id
-                    && session.data_json == "{}"
-                    && existing_session.data_json != "{}"
-                {
-                    session.data_json = existing_session.data_json.clone();
-                }
-                migrate_session(&existing_session_id, &session).map_err(|error| {
-                    IntentError::runtime_error(format!(
-                        "[auth] Failed to rotate session after OAuth callback: {}",
-                        error
-                    ))
-                })?;
-            } else {
-                store_session(session.clone());
-            }
-        } else {
-            store_session(session.clone());
-        }
-    } else {
-        store_session(session.clone());
-    }
     let session_id = session.id.clone();
+    match sessions::persist_for_request(req, session) {
+        Ok(()) => {}
+        Err(storage::SessionWriteError::Unavailable) => return Ok(store_unavailable()),
+        Err(storage::SessionWriteError::Rotation(reason)) => {
+            return Err(IntentError::runtime_error(format!(
+                "[auth] Failed to rotate session after OAuth callback: {reason}"
+            )));
+        }
+    }
 
     let exchange_token = generate_session_id();
-    store_exchange_token(&exchange_token, &session_id);
+    if store_exchange_token(&exchange_token, &session_id).is_err() {
+        return Ok(store_unavailable());
+    }
 
     let safe_provider = encode_url_path_segment(&provider_name);
     let callback_url = exchange_url(
