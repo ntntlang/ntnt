@@ -1,5 +1,11 @@
 # Unreleased
 
+## Public KV interruptions in jobs
+
+Persistent workers now stop automatic replay when `perform` fails after a public Redis/Valkey setup timeout, lost reply or interrupted legacy cleanup. This includes a lost read after an earlier write. A handled interruption followed by a normal body return remains under application control. An error raised by deferred cleanup after an interruption also leaves the attempt unknown.
+
+Check `status: outcome_unknown` and the [specific reason](../AI_AGENT_GUIDE.md#public-kv-interruptions). An `on_failure_` reason means the handler also needs inspection. A handler panic or KV interruption there blocks repetition of both blocks. Upgrade workers together and verify external effects before resolving a batch member. No new timeout or storage migration.
+
 ## Explicit job timeouts
 
 **Changed retry behavior.** A persistent worker used to treat a job reaching its configured `timeout` as an ordinary failure, even if the body had already succeeded. It now records `outcome_unknown` with reason `job_timeout`, without running `on_failure`, retrying or settling a batch member. Monitor `job.outcome_unknown` and [verify effects before resolution](../AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt). An unresolved member keeps its batch open. Legacy split-counter members remain inspection-only.
@@ -12,7 +18,7 @@ For `std/kv` stores opened with `open()` or `with_store()`, the 10-second connec
 
 For multi-address plaintext hosts, check each endpoint before upgrading. A partial reply during setup that includes login, protocol negotiation or database selection now stops the attempt rather than risk hiding a refusal. A partial reply to metadata-only setup (RESP2 without a password on database 0) still permits failover on transport loss or timeout.
 
-Test connection setup before upgrading: separate waits that each fit in 10 seconds may now exceed the combined budget. On connection loss, the client discards the socket without resending a command. A later call can reconnect. A write may already have committed; an unhandled error can still trigger a retry of the entire job. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
+Test connection setup before upgrading: separate waits that each fit in 10 seconds may now exceed the combined budget. On connection loss, the client discards the socket without resending a command. A later call can reconnect. A write may already have committed; check its outcome before repeating it. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
 
 ## Redis and Valkey auth storage
 

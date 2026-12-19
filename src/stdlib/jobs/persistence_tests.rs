@@ -58,6 +58,25 @@ fn fault_case(target: &str, competing_cancel: bool) {
 }
 
 fn run_case(target: &str, competing_cancel: bool, body_elapsed: Option<Duration>, fails: bool) {
+    run_fixture(target, competing_cancel, body_elapsed, fails, None);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LostReply {
+    Rethrow,
+    Handler,
+    Deferred,
+    DeferredRethrow,
+    Handled,
+}
+
+fn run_fixture(
+    target: &str,
+    competing_cancel: bool,
+    body_elapsed: Option<Duration>,
+    fails: bool,
+    loss: Option<LostReply>,
+) {
     let interrupted = target == "interrupted";
     let target = if interrupted { "active" } else { target };
     let _guard = tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -70,8 +89,39 @@ fn run_case(target: &str, competing_cancel: bool, body_elapsed: Option<Duration>
     let effects_path = dir.path().join("effects.db");
     let effects = kv::open_scoped_kv(effects_path.to_str().unwrap()).unwrap();
     let path_literal = serde_json::to_string(effects_path.to_str().unwrap()).unwrap();
-    let body = if fails { "1 / 0" } else { "1" };
-    let retries = if target == "retrying" || (body_elapsed.is_some() && !fails) {
+    use crate::stdlib::redis_test_server::{start, Event, Plan};
+    let server = loss.map(|_| start(vec![Plan::LoseSetReply], None));
+    let helper = server
+        .as_ref()
+        .map(|server| {
+            format!(
+                r#"
+import {{ set, close }} from "std/kv"
+fn lose() {{
+    let store = unwrap(open("redis://127.0.0.1:{}/0"))
+    defer close(store)
+    unwrap(set(store, "private-key", 1))
+}}
+"#,
+                server.port
+            )
+        })
+        .unwrap_or_default();
+    let body = match loss {
+        Some(LostReply::Rethrow) => "let r = try { lose() }\n unwrap(Err(\"different message\"))",
+        Some(LostReply::Handler) => "1 / 0",
+        Some(LostReply::Deferred) => "defer lose()\n 1",
+        Some(LostReply::DeferredRethrow) => "let r = try { lose() }\n defer unwrap(r)\n 1",
+        Some(LostReply::Handled) => "let r = try { lose() }\n return r",
+        None if fails => "1 / 0",
+        None => "1",
+    };
+    let handler = if loss == Some(LostReply::Handler) {
+        "lose()"
+    } else {
+        ""
+    };
+    let retries = if target == "retrying" || loss.is_some() || (body_elapsed.is_some() && !fails) {
         2
     } else {
         0
@@ -84,11 +134,13 @@ fn run_case(target: &str, competing_cancel: bool, body_elapsed: Option<Duration>
     let source = format!(
         r#"
 import {{ open, incr }} from "std/kv"
+{helper}
 let db=unwrap(open({path_literal}))
 job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{timeout}) {{
  perform() {{ unwrap(incr(db,"runs"))
  {body} }}
- on_failure(error,attempt) {{ unwrap(incr(db,"failures")) }}
+ on_failure(error,attempt) {{ unwrap(incr(db,"failures"))
+ {handler} }}
 }}
 "#
     );
@@ -141,7 +193,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
     // Real backend rejection: every matching state write fails until unblocked.
     // Catch the actual post-body decision, even if a regression sends it
     // down the ordinary failure path. Don't block the competing operator.
-    let condition = if body_elapsed.is_some() {
+    let condition = if body_elapsed.is_some() || loss.is_some() {
         "json_extract(NEW.value,'$.status') IN ('completed','dead','retrying','outcome_unknown')
          AND json_extract(NEW.value,'$.recovery_reason') IS NOT 'operator_force_stop'"
             .to_owned()
@@ -163,17 +215,21 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
             body_elapsed,
         }));
         CURRENT_CANCEL_TOKEN.with(|c| *c.borrow_mut() = Some(stop));
-        worker_loop(
-            info,
-            BandConfig {
-                name: "fault".into(),
-                min_priority: 0,
-                max_priority: 99,
-                concurrency: 1,
-                poll_interval_ms: 10,
-            },
-            None,
-        );
+        // Setup isn't the fault under test. Its only limit should be the
+        // fixture watchdog, not the shorter production setup deadline.
+        crate::stdlib::redis_tls::with_default_connect_timeout(HANG_GUARD, || {
+            worker_loop(
+                info,
+                BandConfig {
+                    name: "fault".into(),
+                    min_priority: 0,
+                    max_priority: 99,
+                    concurrency: 1,
+                    poll_interval_ms: 10,
+                },
+                None,
+            )
+        });
         done.send(()).unwrap();
     });
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -220,6 +276,12 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
         .recv_timeout(HANG_GUARD)
         .expect("worker did not finish the attempt");
     worker.join().unwrap();
+    if let Some(server) = server {
+        let Event::Served { commands, .. } = server.next() else {
+            panic!("no SET")
+        };
+        assert_eq!(commands.last().map(String::as_str), Some("SET"));
+    }
     outcome.unwrap();
     let final_status = if interrupted {
         assert!(matches!(kv::kv_get(&handle,&pending).unwrap(),Value::String(s) if s==id));
@@ -239,6 +301,10 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
     if target == "outcome_unknown" {
         let reason = if competing_cancel {
             "operator_force_stop"
+        } else if loss == Some(LostReply::Handler) {
+            "on_failure_kv_reply_lost"
+        } else if loss.is_some() && body_elapsed.is_none() {
+            "kv_reply_lost"
         } else {
             "job_timeout"
         };
@@ -301,7 +367,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
     };
     assert_eq!(
         failures,
-        if matches!(target, "dead" | "retrying") {
+        if matches!(target, "dead" | "retrying") || loss == Some(LostReply::Handler) {
             1
         } else {
             0
@@ -309,6 +375,62 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
         "storage retries must not replay on_failure"
     );
     JOB_RUNTIME.reset();
+}
+
+#[test]
+fn lost_reply_rethrow_skips_handler_and_retries_only_persistence() {
+    run_fixture(
+        "outcome_unknown",
+        false,
+        None,
+        false,
+        Some(LostReply::Rethrow),
+    );
+}
+
+#[test]
+fn lost_reply_reraised_in_defer_is_still_unknown() {
+    run_fixture(
+        "outcome_unknown",
+        false,
+        None,
+        false,
+        Some(LostReply::DeferredRethrow),
+    );
+}
+
+#[test]
+fn job_timeout_takes_precedence_over_lost_reply() {
+    run_fixture(
+        "outcome_unknown",
+        false,
+        Some(Duration::from_secs(1)),
+        false,
+        Some(LostReply::Rethrow),
+    );
+}
+
+#[test]
+fn lost_reply_in_handler_prevents_whole_job_retry() {
+    run_fixture(
+        "outcome_unknown",
+        false,
+        None,
+        false,
+        Some(LostReply::Handler),
+    );
+}
+
+#[test]
+fn lost_reply_in_defer_is_not_an_explicitly_handled_return() {
+    run_fixture(
+        "outcome_unknown",
+        false,
+        None,
+        false,
+        Some(LostReply::Deferred),
+    );
+    run_fixture("completed", false, None, false, Some(LostReply::Handled));
 }
 
 #[test]

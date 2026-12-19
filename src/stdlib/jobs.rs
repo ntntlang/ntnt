@@ -61,6 +61,9 @@ mod import_origin_tests;
 #[cfg(test)]
 mod lease_tests;
 mod leases;
+pub(crate) mod outcome;
+#[cfg(test)]
+mod outcome_tests;
 #[cfg(test)]
 mod persistence_tests;
 mod reconciliation;
@@ -1557,16 +1560,16 @@ fn execute_in_worker(
 ///
 /// Binds `error` (String) and `attempt` (Int) to the on_failure params
 /// (first and second respectively, falling back to those names if the param
-/// list is shorter).  Errors are silently discarded — on_failure is
-/// fire-and-forget.
+/// list is shorter). Ordinary handler errors are best effort. Report a panic
+/// so the worker will not automatically repeat the handler's effects.
 fn execute_on_failure_in_worker(
     interp: &mut crate::interpreter::Interpreter,
     def: &JobDefinition,
     error: &str,
     attempt: i64,
-) {
+) -> bool {
     let Some((params, body)) = def.on_failure.as_ref() else {
-        return;
+        return false;
     };
 
     // Snapshot before scope manipulation — depth-safe restore on panic
@@ -1603,6 +1606,7 @@ fn execute_on_failure_in_worker(
         interp.reset_call_depth();
         interp.clear_contract_state();
     }
+    panic_result.is_err()
 }
 
 fn reject_secret_job_payload(payload: &Value) -> Result<()> {
@@ -2894,7 +2898,8 @@ fn run_worker(
         CURRENT_BATCH_ID.with(|c| *c.borrow_mut() = batch_id_for_context);
         let _batch_guard = BatchIdGuard;
 
-        let exec_result = execute_in_worker(&mut interp, &def, &payload);
+        let (exec_result, mut unknown) =
+            outcome::perform(|| execute_in_worker(&mut interp, &def, &payload));
 
         let body_elapsed = start.elapsed();
         #[cfg(test)]
@@ -2912,13 +2917,56 @@ fn run_worker(
         if matches!(job_data.get("timeout"), Some(Value::Int(limit))
             if *limit > 0 && body_elapsed.as_secs() >= *limit as u64)
         {
+            unknown = Some("job_timeout");
+        }
+
+        // A force-stop may already be resolved or cleared. An unreadable
+        // record must not authorize another external effect, but the worker
+        // can still try persisting its result under the usual commit guards.
+        if unknown.is_none() {
+            if let (Err(error), Some(_)) = (&exec_result, &def.on_failure) {
+                let Some(active) = expected.as_ref() else {
+                    continue;
+                };
+                match retry_worker_contention(
+                    || sleep_cancellable(WORKER_CONTENTION_RETRY),
+                    || {
+                        kv::job_leases::authorize_failure_handler(
+                            &kv_handle,
+                            &job_id,
+                            &claim_token,
+                            active,
+                        )
+                    },
+                ) {
+                    Ok(true) => {
+                        if _lease_scope.cancel.is_cancelled() {
+                            continue;
+                        }
+                        unknown = outcome::handler(|| {
+                            execute_on_failure_in_worker(&mut interp, &def, error, attempts + 1)
+                        });
+                    }
+                    Ok(false) => continue,
+                    Err(error) => {
+                        eprintln!("[ntnt] job '{job_id}': skipping on_failure; cannot confirm ownership: {error}");
+                    }
+                }
+            } else if let Ok(fresh) = kv::conditional::read(&kv_handle, &data_key) {
+                if fresh != expected {
+                    continue;
+                }
+            }
+        }
+
+        if _lease_scope.cancel.is_cancelled() {
+            continue;
+        }
+        if let Some(reason) = unknown {
             for field in ["status", "execution_phase"] {
                 job_data.insert(field.into(), Value::String("outcome_unknown".into()));
             }
-            job_data.insert(
-                "recovery_reason".into(),
-                Value::String("job_timeout".into()),
-            );
+            job_data.insert("recovery_reason".into(), Value::String(reason.into()));
             job_data.insert(
                 "recovered_at_ms".into(),
                 Value::Int(kv::job_leases::millis()),
@@ -2938,47 +2986,13 @@ fn run_worker(
                         ("job_id", Value::String(job_id.clone())),
                         ("type", Value::String(job_type.clone())),
                         ("attempt", Value::Int(attempts + 1)),
-                        ("reason", Value::String("job_timeout".into())),
+                        ("reason", Value::String(reason.into())),
                         ("will_retry", Value::Bool(false)),
                     ],
                 );
             }
             continue;
         }
-
-        // A force-stop may already be resolved or cleared. An unreadable
-        // record must not authorize another external effect, but the worker
-        // can still try persisting its result under the usual commit guards.
-        let run_handler = if exec_result.is_err() && def.on_failure.is_some() {
-            let Some(active) = expected.as_ref() else {
-                continue;
-            };
-            match retry_worker_contention(
-                || sleep_cancellable(WORKER_CONTENTION_RETRY),
-                || {
-                    kv::job_leases::authorize_failure_handler(
-                        &kv_handle,
-                        &job_id,
-                        &claim_token,
-                        active,
-                    )
-                },
-            ) {
-                Ok(true) => true,
-                Ok(false) => continue,
-                Err(error) => {
-                    eprintln!("[ntnt] job '{job_id}': skipping on_failure; cannot confirm ownership: {error}");
-                    false
-                }
-            }
-        } else {
-            if let Ok(fresh) = kv::conditional::read(&kv_handle, &data_key) {
-                if fresh != expected {
-                    continue;
-                }
-            }
-            false
-        };
 
         // Record elapsed time for band stats
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -3041,17 +3055,6 @@ fn run_worker(
                 job_data.insert("failed_at".to_string(), Value::String(fail_ts));
                 job_data.insert("error".to_string(), Value::String(err_msg.clone()));
                 job_data.insert("attempts".to_string(), Value::Int(new_attempts));
-
-                // Do not start handler side effects after confirmed lease loss.
-                if _lease_scope.cancel.is_cancelled() {
-                    continue;
-                }
-                if run_handler {
-                    execute_on_failure_in_worker(&mut interp, &def, &err_msg, new_attempts);
-                }
-                if _lease_scope.cancel.is_cancelled() {
-                    continue;
-                }
 
                 if new_attempts < retry_limit {
                     // Re-enqueue with backoff
@@ -4573,8 +4576,9 @@ pub fn init() -> HashMap<String, Value> {
     // Expired unstarted claims recover automatically; authorized executions
     // become outcome_unknown with no TTL or automatic replay. A positive job
     // timeout is checked after perform returns, not an interrupt. Reaching it
-    // also leaves the attempt unknown, without on_failure. A job's
-    // concurrency slot lasts as long as its lease, so a crashed worker's slot
+    // also leaves the attempt unknown, without on_failure. Interrupted public
+    // Redis/Valkey operations can also block retries (see job_reconciliation).
+    // A concurrency slot lasts as long as its lease, so a crashed worker's slot
     // frees when that lease expires. Upgrade workers together; old active
     // or claimed jobs without leases are shown as outcome_unknown.
     // Keep queue changes out of top-level setup: worker, job CLI and hot reload
@@ -4901,8 +4905,11 @@ pub fn init() -> HashMap<String, Value> {
     // Inspect one page of unresolved jobs or a single unresolved attempt.
     //
     // Read only. Uses the configured queue or an existing default store, not test capture.
-    // A job_timeout means perform returned at or beyond its configured limit;
-    // unknown_since_ms records when the worker observed the overrun.
+    // job_timeout means perform reached its configured limit. Public Redis/Valkey
+    // reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted
+    // (primary confirmed). The on_failure_ prefix identifies the handler;
+    // on_failure_panic means the handler panicked. unknown_since_ms records
+    // when uncertainty was observed, not when the external effect occurred.
     // Inspect reason and next_action. For supported cases, pass observation_id (not
     // attempt_id) to resolve_job only after independently verifying external effects.
     // No payload, raw error or claim token. Follow next_cursor until null even on
@@ -4933,8 +4940,9 @@ pub fn init() -> HashMap<String, Value> {
     // attempts, and timestamps. Claimed/active records include worker_id,
     // claim_token, execution_phase and lease_expires_at_ms. Expired executing
     // leases become outcome_unknown, never automatically retried or expired as
-    // history. An explicit job timeout also produces outcome_unknown with
-    // recovery_reason job_timeout and the worker's recovered_at_ms timestamp.
+    // history. Worker-recorded uncertainty includes recovery_reason (such as
+    // job_timeout or kv_reply_lost) and recovered_at_ms. Check the reason and
+    // verify the effects of both perform and any failure handler before resolving.
     // Legacy active records without leases are shown as outcome_unknown.
     // A resolved attempt has resolved_at_ms and status completed or
     // resolved_non_success. Its audit receipt is separate (job_resolution).
@@ -7219,7 +7227,7 @@ pub(crate) mod tests {
     }
 
     /// Helper: parse ntnt source containing a job declaration and return the JobDefinition.
-    fn parse_job_def(src: &str) -> JobDefinition {
+    pub(super) fn parse_job_def(src: &str) -> JobDefinition {
         use crate::lexer::Lexer;
         use crate::parser::Parser;
         let tokens: Vec<_> = Lexer::new(src).collect();

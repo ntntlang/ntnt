@@ -6752,7 +6752,9 @@ impl Interpreter {
         }
         let unwinding = std::mem::take(&mut self.error_trace);
         for deferred_expr in pending.into_iter().rev() {
-            let _ = self.eval_expression(&deferred_expr);
+            if self.eval_expression(&deferred_expr).is_err() {
+                crate::stdlib::jobs::outcome::defer_failed();
+            }
         }
         self.error_trace = unwinding;
     }

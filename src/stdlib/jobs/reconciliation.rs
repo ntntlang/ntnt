@@ -207,11 +207,13 @@ pub(super) fn uncertainty(
                 Some("execution_lease_expired") => {
                     ("execution_lease_expired", number("recovered_at_ms"))
                 }
-                Some("job_timeout") => ("job_timeout", number("recovered_at_ms")),
                 Some("operator_force_stop") => {
                     ("operator_force_stop", millis(text("force_stopped_at")))
                 }
-                _ => ("unknown", None),
+                value => match value.and_then(super::outcome::known_reason) {
+                    Some(known) => (known, number("recovered_at_ms")),
+                    None => ("unknown", None),
+                },
             };
             ("stored", reason, at)
         }

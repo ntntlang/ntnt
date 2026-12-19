@@ -37,13 +37,19 @@ async fn check(exchange: Exchange) {
         TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
         let store = open_scoped_kv(&url).unwrap();
         let h = store.value();
-        let first = match exchange {
+        let (first, reason) = crate::stdlib::jobs::outcome::perform(|| match exchange {
             Exchange::Read | Exchange::Hint => kv_get(h, PRIMARY).map(|_| ()),
             Exchange::Write => kv_set_nx(h, "key", &Value::Int(1), None).map(|_| ()),
             Exchange::Transaction => kv_set(h, "jobs:pending:03:1:id", &Value::Int(1), None),
             Exchange::Cleanup => kv_del(h, PRIMARY).map(|_| ()),
             Exchange::SetCleanup => kv_set(h, PRIMARY, &Value::Int(1), None),
+        });
+        let expected = if matches!(exchange, Exchange::Cleanup | Exchange::SetCleanup) {
+            "kv_cleanup_interrupted"
+        } else {
+            "kv_reply_lost"
         };
+        assert_eq!(reason, Some(expected));
         done.send(first.map_err(|e| e.to_string())).unwrap();
         if gate.recv_timeout(HANG_GUARD).is_ok() {
             if matches!(exchange, Exchange::Transaction) {
@@ -127,6 +133,35 @@ async fn check(exchange: Exchange) {
     }
     client.await.unwrap();
     closed(&mut next).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_setup_timeout_not_complete_rejection_blocks_worker_retry() {
+    controlled(async {
+        for timeout in [false, true] {
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/2", server.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || {
+                TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let (result, reason) = crate::stdlib::jobs::outcome::perform(|| RedisKV::new(&url));
+                TEST_RUNTIME.take();
+                assert!(result.is_err());
+                reason
+            });
+            let (mut peer, _) = server.accept().await.unwrap();
+            commands(&mut peer, &["SELECT", "CLIENT", "CLIENT"]).await;
+            if timeout {
+                advance(LIMIT).await;
+            } else {
+                peer.write_all(b"-ERR database rejected\r\n+OK\r\n+OK\r\n")
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(client.await.unwrap(), timeout.then_some("kv_setup_timeout"));
+            closed(&mut peer).await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

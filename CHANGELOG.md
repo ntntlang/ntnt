@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep [public KV interruptions](docs/release-notes/unreleased.md#public-kv-interruptions-in-jobs) in job bodies and failure handlers from triggering unsafe whole-job retries. Inspect the specific reason with `jobs reconciliation`.
 - Record [explicit job timeouts](docs/release-notes/unreleased.md#explicit-job-timeouts) as `outcome_unknown` instead of retrying potentially completed work or running its failure handler.
 - Bound [public Redis and Valkey KV connection setup](docs/release-notes/unreleased.md#redis-and-valkey-kv-deadlines) without imposing that deadline on later commands. A new operation can reconnect after a lost reply.
 - Keep job-state reconnects on the Redis or Valkey store originally opened, even when a caller holds a copy of the store handle.

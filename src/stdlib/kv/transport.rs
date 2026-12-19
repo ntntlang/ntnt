@@ -1,5 +1,6 @@
 //! The registry chooses the policy at open, never from a caller's handle.
 use super::*;
+use crate::stdlib::jobs::outcome::{interrupted, KvIssue};
 use crate::stdlib::{redis_setup, redis_tls};
 use redis::{ConnectionLike, RedisResult};
 use sha2::{Digest, Sha256};
@@ -23,8 +24,14 @@ pub(super) enum RedisSocket {
 
 impl RedisSocket {
     fn connect(url: &str) -> Result<redis_setup::Connection> {
-        redis_setup::Connection::connect_kv(url, redis_tls::default_connect_timeout())
-            .map_err(|e| IntentError::runtime_error(format!("Failed to connect to Redis: {e}")))
+        redis_setup::Connection::connect_kv(url, redis_tls::default_connect_timeout()).map_err(
+            |e| {
+                if matches!(e, redis_setup::ConnectError::Timeout(_)) {
+                    interrupted(KvIssue::SetupTimeout);
+                }
+                IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
+            },
+        )
     }
 
     pub(super) fn public(url: &str) -> Result<Self> {
@@ -69,6 +76,7 @@ impl RedisSocket {
     pub(super) fn cleanup_hint(&mut self, key: &str, operation: &str) -> Result<()> {
         if let Err(e) = self.del::<_, i32>(format!("{key}:__type")) {
             if self.interrupted(&e) {
+                interrupted(KvIssue::CleanupInterrupted);
                 return Err(IntentError::runtime_error(format!(
                     "Redis {operation} (key_sha256={}): primary reply confirmed; legacy type cleanup failed: {e}", key_tag(key)
                 )));
@@ -81,10 +89,18 @@ impl RedisSocket {
         &mut self,
         pipe: &redis::Pipeline,
     ) -> RedisResult<T> {
-        match self {
+        let result = match self {
             Self::Public { connection, .. } => connection.pipeline(pipe),
             Self::Job { socket, .. } => pipe.query(socket.as_mut()),
+        };
+        self.observe(result)
+    }
+
+    fn observe<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
+        if result.as_ref().is_err_and(|e| self.interrupted(e)) {
+            interrupted(KvIssue::ReplyLost);
         }
+        result
     }
 
     fn inner(&mut self) -> &mut dyn ConnectionLike {
@@ -97,7 +113,8 @@ impl RedisSocket {
 
 impl ConnectionLike for RedisSocket {
     fn req_command(&mut self, cmd: &redis::Cmd) -> RedisResult<redis::Value> {
-        self.inner().req_command(cmd)
+        let result = self.inner().req_command(cmd);
+        self.observe(result)
     }
     fn req_packed_command(&mut self, cmd: &[u8]) -> RedisResult<redis::Value> {
         self.inner().req_packed_command(cmd)
