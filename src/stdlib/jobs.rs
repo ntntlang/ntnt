@@ -3676,6 +3676,12 @@ impl Drop for StagedWorkers {
 type WorkerSet = HashMap<String, Vec<Arc<CancelToken>>>;
 pub(crate) type Membership = std::sync::OnceLock<WorkerSet>;
 pub(crate) type PoolId = Option<std::sync::Weak<Membership>>;
+
+pub(crate) struct ScaleOrigin<'a> {
+    pub(crate) pool: &'a PoolId,
+    pub(crate) cancel: &'a AtomicBool,
+}
+
 // Mutated with the pool locks, inside the control publication/retirement guard.
 static CURRENT_POOL: Mutex<PoolId> = Mutex::new(None);
 
@@ -4529,7 +4535,7 @@ pub(crate) fn scale_workers_impl(
 pub(crate) fn scale_workers_for_pool(
     band_name: &str,
     target_count: usize,
-    accepted: Option<&PoolId>,
+    accepted: Option<ScaleOrigin<'_>>,
 ) -> Result<Value> {
     scale_workers_with_spawn_and_liveness(
         band_name,
@@ -4565,7 +4571,7 @@ fn scale_workers_with_spawn_and_liveness(
         Option<std::sync::mpsc::Receiver<()>>,
     ) -> Result<(Value, Arc<CancelToken>)>,
     mut is_running: impl FnMut(u64) -> bool,
-    accepted: Option<&PoolId>,
+    accepted: Option<ScaleOrigin<'_>>,
 ) -> Result<Value> {
     let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
     // Hold the publication locks from configuration lookup through map update.
@@ -4585,11 +4591,28 @@ fn scale_workers_with_spawn_and_liveness(
         .active_queues
         .lock()
         .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    if accepted.is_some_and(|pool| !same_pool(pool, &current_pool())) {
+    if accepted
+        .as_ref()
+        .is_some_and(|origin| !same_pool(origin.pool, &current_pool()))
+    {
         return Err(IntentError::runtime_error(
             "worker pool changed before scaling",
         ));
     }
+    // The endpoint can stop while the same async pool is still current.
+    // Do not acquire the lifecycle lock here: publication takes it first.
+    let check_endpoint = || {
+        if accepted
+            .as_ref()
+            .is_some_and(|origin| origin.cancel.load(AtomicOrdering::Acquire))
+        {
+            return Err(IntentError::runtime_error(
+                "worker control endpoint stopped",
+            ));
+        }
+        Ok(())
+    };
+    check_endpoint()?;
     let band_config = active
         .iter()
         .find(|b| b.name == band_name)
@@ -4604,6 +4627,7 @@ fn scale_workers_with_spawn_and_liveness(
     let ids = task_ids_map.entry(band_name.to_string()).or_default();
     let arcs = cancel_map.entry(band_name.to_string()).or_default();
     prune_finished_workers(ids, arcs, &mut is_running);
+    check_endpoint()?;
     let current_count = arcs.len();
     let mut activations = Vec::new();
     if target_count > current_count {
@@ -4620,6 +4644,10 @@ fn scale_workers_with_spawn_and_liveness(
                 queues.clone(),
                 Some(activation),
             )?;
+            // Shutdown closes the endpoint before sweeping registered tasks.
+            // If that sweep could have missed this registration, drop every
+            // activation sender instead of publishing the staged workers.
+            check_endpoint()?;
             let Value::TaskHandle(id) = handle else {
                 return Err(IntentError::runtime_error(
                     "spawn_worker_task returned unexpected value type",
@@ -9592,7 +9620,10 @@ pub(crate) mod tests {
                 2,
                 |_, _, _, _| panic!("stale scale spawned a worker"),
                 |_| true,
-                Some(&old),
+                Some(ScaleOrigin {
+                    pool: &old,
+                    cancel: &AtomicBool::new(false),
+                }),
             );
             assert!(result.unwrap_err().to_string().contains("pool changed"));
             assert_eq!(
@@ -9601,6 +9632,51 @@ pub(crate) mod tests {
             );
             *CURRENT_POOL.lock().unwrap() = None;
         });
+    }
+
+    #[test]
+    fn stopped_endpoint_cannot_register_or_activate_late_workers() {
+        for stopped_before_scale in [true, false] {
+            with_temp_kv("stopped_endpoint", |_| {
+                let original = seed_scale_test_band();
+                let pool = Arc::new(Membership::new());
+                let id = Some(Arc::downgrade(&pool));
+                *CURRENT_POOL.lock().unwrap() = id.clone();
+                // Stopping a socket does not change the running async pool ID.
+                let stopped = AtomicBool::new(stopped_before_scale);
+                let mut staged = None;
+                let result = scale_workers_with_spawn_and_liveness(
+                    "scale_test",
+                    2,
+                    |_, _, _, activation| {
+                        staged = activation;
+                        stopped.store(true, AtomicOrdering::Release);
+                        Ok((Value::TaskHandle(888), Arc::new(CancelToken::new())))
+                    },
+                    |_| true,
+                    Some(ScaleOrigin {
+                        pool: &id,
+                        cancel: &stopped,
+                    }),
+                );
+                *CURRENT_POOL.lock().unwrap() = None;
+                assert_eq!(
+                    staged.is_none(),
+                    stopped_before_scale,
+                    "registered after stop"
+                );
+                if let Some(gate) = staged {
+                    assert!(gate.recv().is_err(), "activated after stop");
+                }
+                assert!(result.is_err());
+                assert_eq!(
+                    JOB_RUNTIME.band_worker_task_ids.lock().unwrap()["scale_test"],
+                    vec![777]
+                );
+                assert_eq!(JOB_RUNTIME.active_bands.lock().unwrap()[0].concurrency, 1);
+                assert!(!original.is_cancelled());
+            });
+        }
     }
 
     #[test]

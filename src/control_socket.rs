@@ -1,7 +1,7 @@
 //! Owner-locked Unix worker control endpoints. See docs/worker-control.md.
 //! Protocol: one newline-delimited JSON request and response per connection.
 
-use crate::stdlib::jobs::PoolId;
+use crate::stdlib::jobs::{PoolId, ScaleOrigin};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -812,7 +812,43 @@ impl Drop for SocketHandle {
 }
 
 #[cfg(unix)]
+struct AcceptGuard<'a>(&'a Arc<AtomicBool>);
+
+#[cfg(unix)]
+impl Drop for AcceptGuard<'_> {
+    fn drop(&mut self) {
+        // Normal teardown has already detached this endpoint. A terminal
+        // accept failure (or unwind) must not strand an unserviced listener
+        // and its sidecar lock. Never retire a successor at the same path.
+        if self.0.load(Ordering::Acquire) {
+            return;
+        }
+        let mut listeners = SOCKET_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if listeners
+            .active
+            .as_ref()
+            .is_some_and(|h| Arc::ptr_eq(&h.cancel, self.0))
+        {
+            listeners.retire_active();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn retry_accept(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, WouldBlock};
+    matches!(
+        error.kind(),
+        WouldBlock | ConnectionAborted | ConnectionReset
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+#[cfg(unix)]
 fn run_accept_loop(acceptor: Arc<Mutex<Option<Acceptor>>>, cancel: Arc<AtomicBool>) {
+    let _guard = AcceptGuard(&cancel);
     while !cancel.load(Ordering::Acquire) {
         let request = {
             let mut state = acceptor.lock().expect("acceptor lock");
@@ -833,9 +869,7 @@ fn run_accept_loop(acceptor: Arc<Mutex<Option<Acceptor>>>, cancel: Arc<AtomicBoo
         };
         match request {
             Ok((stream, pool)) => handle_connection(&stream, &cancel, pool),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(25))
-            }
+            Err(e) if retry_accept(&e) => std::thread::sleep(std::time::Duration::from_millis(25)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
             Err(e) => {
                 eprintln!("[ntnt] control socket accept: {e}");
@@ -890,7 +924,13 @@ fn handle_connection(mut stream: &UnixStream, cancel: &AtomicBool, pool: PoolId)
                     };
                     Some(slot)
                 };
-                dispatch(&command, Some(&pool))
+                dispatch(
+                    &command,
+                    Some(ScaleOrigin {
+                        pool: &pool,
+                        cancel,
+                    }),
+                )
             }
             Err(error) => error,
         }
@@ -962,7 +1002,7 @@ fn workers_only(cmd: &serde_json::Value) -> bool {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn dispatch(cmd: &serde_json::Value, pool: Option<&PoolId>) -> String {
+fn dispatch(cmd: &serde_json::Value, origin: Option<ScaleOrigin<'_>>) -> String {
     match cmd.get("cmd").and_then(|v| v.as_str()) {
         Some("status") if workers_only(cmd) => {
             let stats = crate::stdlib::jobs::worker_process_stats();
@@ -994,7 +1034,7 @@ fn dispatch(cmd: &serde_json::Value, pool: Option<&PoolId>) -> String {
                         .to_string()
                 }
             };
-            cmd_scale(&band, count, pool)
+            cmd_scale(&band, count, origin)
         }
         Some("pause") => match get_queue(cmd) {
             Ok(q) => cmd_queue_paused(&q, true),
@@ -1033,8 +1073,8 @@ fn cmd_status() -> String {
     }
 }
 
-fn cmd_scale(band: &str, count: usize, pool: Option<&PoolId>) -> String {
-    match crate::stdlib::jobs::scale_workers_for_pool(band, count, pool) {
+fn cmd_scale(band: &str, count: usize, origin: Option<ScaleOrigin<'_>>) -> String {
+    match crate::stdlib::jobs::scale_workers_for_pool(band, count, origin) {
         Ok(_) => serde_json::json!({ "ok": true, "band": band, "count": count }).to_string(),
         Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
     }
@@ -1337,6 +1377,57 @@ mod ownership_tests {
     }
 
     static LISTENER_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn temporary_accept_pressure_does_not_retire_the_listener() {
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ECONNABORTED,
+        ] {
+            assert!(retry_accept(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!retry_accept(&std::io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_accept_error_releases_owned_endpoint() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let d = directory();
+        let path = d.path().join("exit.sock");
+        let options = ControlOptions {
+            control_socket: Some(path.clone()),
+            worker_group: None,
+        };
+        start_control_socket(&options).unwrap().commit();
+        let thread = {
+            let mut listeners = SOCKET_HANDLE.lock().unwrap();
+            let handle = listeners.active.as_mut().unwrap();
+            let mut state = handle.acceptor.lock().unwrap();
+            // A connected stream cannot accept (EINVAL). Shutting down an
+            // empty nonblocking listener alone can still yield WouldBlock.
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let invalid = UnixListener::from(std::os::fd::OwnedFd::from(stream));
+            assert_eq!(
+                invalid.accept().unwrap_err().raw_os_error(),
+                Some(libc::EINVAL)
+            );
+            state.as_mut().unwrap().listener = invalid;
+            handle.thread.take().unwrap()
+        };
+        thread.join().unwrap();
+        let cleaned = !path.exists();
+        let restart = start_control_socket(&options);
+        stop_control_socket();
+        assert!(cleaned, "dead acceptor retained its endpoint");
+        assert!(restart.is_ok(), "dead acceptor retained its sidecar lock");
+    }
 
     #[test]
     fn shutdown_before_first_lock_invalidates_waiter() {
