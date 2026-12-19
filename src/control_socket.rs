@@ -457,9 +457,7 @@ impl Startup {
     /// Shutdown that invalidates this reservation returns `Interrupted`.
     pub fn try_commit(self) -> std::io::Result<()> {
         self.publication()?
-            .prepare(crate::stdlib::jobs::current_pool())?
-            .release(|| {});
-        Ok(())
+            .commit(crate::stdlib::jobs::current_pool(), || {})
     }
 
     /// Compatibility entry point. Hosts that require a live endpoint must
@@ -486,33 +484,39 @@ impl Drop for Startup {
 pub(crate) struct Publication<'a>(std::sync::MutexGuard<'a, Listeners>);
 
 impl Publication<'_> {
-    // Recheck at the actual switch: a live accept loop can start exiting
-    // while a pool starter waits on the worker maps. Do not displace a valid
-    // listener if the staged one is already lost.
-    pub(crate) fn prepare(mut self, pool: PoolId) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        if let Some(handle) = self.0.staged.as_ref().or(self.0.active.as_ref()) {
-            handle.publish(pool)?;
-        }
+    // Keep acceptance closed from final validation through old endpoint
+    // revocation, the map switch and worker activation. The accept loop
+    // releases this mutex before reading commands or acquiring pool locks.
+    pub(crate) fn commit(mut self, pool: PoolId, publish: impl FnOnce()) -> std::io::Result<()> {
         #[cfg(not(unix))]
         drop(pool);
         #[cfg(unix)]
-        if let Some(new) = self.0.staged.take() {
-            self.0.active = Some(new);
+        {
+            let target = self
+                .0
+                .staged
+                .as_ref()
+                .or(self.0.active.as_ref())
+                .ok_or_else(|| std::io::Error::other("missing worker control endpoint"))?;
+            let acceptor = target.acceptor.clone();
+            let mut state = acceptor.lock().expect("acceptor lock");
+            if !target.live() {
+                return Err(std::io::Error::other(
+                    "worker control endpoint changed during startup",
+                ));
+            }
+            let listener = state.as_mut().expect("owned listener");
+            if let Some(new) = self.0.staged.take() {
+                self.0.active = Some(new);
+            }
+            publish();
+            listener.pool = Some(pool);
         }
+        #[cfg(not(unix))]
+        publish();
         self.0.pending = None;
-        Ok(self)
-    }
-
-    #[cfg(all(test, unix))]
-    fn commit(self, pool: PoolId, release: impl FnOnce()) {
-        self.prepare(pool).unwrap().release(release);
-    }
-
-    // Stop cannot interleave between publication and release.
-    pub(crate) fn release(self, release: impl FnOnce()) {
         AVAILABLE.notify_all();
-        release();
+        Ok(())
     }
 }
 
@@ -676,17 +680,6 @@ struct SocketHandle {
 
 #[cfg(unix)]
 impl SocketHandle {
-    fn publish(&self, pool: PoolId) -> std::io::Result<()> {
-        let mut acceptor = self.acceptor.lock().expect("acceptor lock");
-        if !self.live() {
-            return Err(std::io::Error::other(
-                "worker control endpoint changed during startup",
-            ));
-        }
-        acceptor.as_mut().expect("owned listener").pool = Some(pool);
-        Ok(())
-    }
-
     fn live(&self) -> bool {
         !self.cancel.load(Ordering::Acquire)
             && self.owns_path()
@@ -1431,6 +1424,38 @@ mod ownership_tests {
     static LISTENER_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn successor_cannot_accept_during_the_worker_map_switch() {
+        let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = directory();
+        let opts = |name: &str| ControlOptions {
+            control_socket: Some(dir.path().join(name)),
+            worker_group: None,
+        };
+        start_control_socket(&opts("a.sock"))
+            .unwrap()
+            .try_commit()
+            .unwrap();
+        let next = start_control_socket(&opts("b.sock")).unwrap();
+        let (old, target) = {
+            let listeners = SOCKET_HANDLE.lock().unwrap();
+            (
+                listeners.active.as_ref().unwrap().cancel.clone(),
+                listeners.staged.as_ref().unwrap().acceptor.clone(),
+            )
+        };
+        let mut fenced = false;
+        next.publication()
+            .unwrap()
+            .commit(None, || {
+                fenced = old.load(Ordering::Acquire) && target.try_lock().is_err();
+            })
+            .unwrap();
+        let enabled = target.lock().unwrap().as_ref().unwrap().pool.is_some();
+        stop_control_socket();
+        assert!(fenced && enabled, "acceptance overlapped the pool switch");
+    }
+
+    #[test]
     fn checked_commit_reports_failed_restage_and_preserves_replacement() {
         let _serial = LISTENER_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = directory();
@@ -1548,7 +1573,7 @@ mod ownership_tests {
                 worker_group: None,
             };
             let old = start_control_socket(&options(&first)).unwrap();
-            old.publication().unwrap().commit(None, || {});
+            old.publication().unwrap().commit(None, || {}).unwrap();
             let new = start_control_socket(&options(&path)).unwrap();
             let mut queued = UnixStream::connect(&first).unwrap();
             queued.set_read_timeout(Some(HANG_GUARD)).unwrap();
@@ -1560,7 +1585,7 @@ mod ownership_tests {
                 other => panic!("old request survived handoff: {other:?}"),
             }
             assert_eq!(first.exists(), first == path);
-            new.publication().unwrap().commit(None, || {});
+            new.publication().unwrap().commit(None, || {}).unwrap();
             retire_pool(|| false);
             assert!(path.exists());
             retire_pool(|| true);
@@ -1652,7 +1677,7 @@ mod ownership_tests {
             worker_group: None,
         };
         let old = start_control_socket(&options).unwrap();
-        old.publication().unwrap().commit(None, || {});
+        old.publication().unwrap().commit(None, || {}).unwrap();
         let next = start_control_socket(&options).unwrap();
         let mut blocked = UnixStream::connect(&path).unwrap();
         blocked.set_read_timeout(Some(HANG_GUARD)).unwrap();
@@ -1682,7 +1707,7 @@ mod ownership_tests {
         let retirement_owns_publication = SOCKET_HANDLE.try_lock().is_err();
         let (done, published) = mpsc::channel();
         let replacement = std::thread::spawn(move || {
-            next.publication().unwrap().commit(None, || {});
+            next.publication().unwrap().commit(None, || {}).unwrap();
             done.send(()).ok();
         });
         allow.send(()).unwrap();

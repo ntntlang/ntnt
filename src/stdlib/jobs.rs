@@ -3913,32 +3913,27 @@ fn start_worker_pool(
     }
     let displaced = Arc::new(Membership::new());
     let identity = Some(Arc::downgrade(&displaced));
-    let publication = publication
-        .prepare(identity.clone())
+    publication
+        .commit(identity.clone(), || {
+            let mut current = CURRENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let old_workers = std::mem::replace(&mut *cancel_arcs, staged_arcs);
+            if let Some(previous) = current.as_ref().and_then(std::sync::Weak::upgrade) {
+                previous.get_or_init(|| old_workers);
+            }
+            *current = identity;
+            *task_ids = staged_ids;
+            *active_bands = bands;
+            *active_queues = queues;
+            drop(current);
+            drop(active_queues);
+            drop(active_bands);
+            drop(cancel_arcs);
+            drop(task_ids);
+            for start in starts {
+                let _ = start.send(());
+            }
+        })
         .map_err(|e| IntentError::runtime_error(e.to_string()))?;
-    {
-        let mut current = CURRENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let old_workers = std::mem::replace(&mut *cancel_arcs, staged_arcs);
-        if let Some(previous) = current.as_ref().and_then(std::sync::Weak::upgrade) {
-            previous.get_or_init(|| old_workers);
-        }
-        *current = identity.clone();
-    }
-    *task_ids = staged_ids;
-    *active_bands = bands;
-    *active_queues = queues;
-    drop(active_queues);
-    drop(active_bands);
-    drop(cancel_arcs);
-    drop(task_ids);
-
-    // Keep the lifecycle guard through the switch of control authority and
-    // opening the gates. No socket command holds this guard during dispatch.
-    publication.release(|| {
-        for start in starts {
-            let _ = start.send(());
-        }
-    });
     staged.0.clear();
     Ok(Some(StartedPool { handles, displaced }))
 }
