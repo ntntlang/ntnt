@@ -6,6 +6,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::advance;
 
+const PRIMARY: &str = "private-fixture-key";
+
 async fn accept(server: &TcpListener) -> TcpStream {
     let (mut peer, _) = server.accept().await.unwrap();
     commands(&mut peer, &["CLIENT", "CLIENT"]).await;
@@ -36,11 +38,11 @@ async fn check(exchange: Exchange) {
         let store = open_scoped_kv(&url).unwrap();
         let h = store.value();
         let first = match exchange {
-            Exchange::Read | Exchange::Hint => kv_get(h, "key").map(|_| ()),
+            Exchange::Read | Exchange::Hint => kv_get(h, PRIMARY).map(|_| ()),
             Exchange::Write => kv_set_nx(h, "key", &Value::Int(1), None).map(|_| ()),
             Exchange::Transaction => kv_set(h, "jobs:pending:03:1:id", &Value::Int(1), None),
-            Exchange::Cleanup => kv_del(h, "key").map(|_| ()),
-            Exchange::SetCleanup => kv_set(h, "key", &Value::Int(1), None),
+            Exchange::Cleanup => kv_del(h, PRIMARY).map(|_| ()),
+            Exchange::SetCleanup => kv_set(h, PRIMARY, &Value::Int(1), None),
         };
         done.send(first.map_err(|e| e.to_string())).unwrap();
         if gate.recv_timeout(HANG_GUARD).is_ok() {
@@ -102,6 +104,14 @@ async fn check(exchange: Exchange) {
     }
     let error = result.await.unwrap().unwrap_err();
     assert!(error.contains("timed out"), "{exchange:?}: {error}");
+    if matches!(
+        exchange,
+        Exchange::Hint | Exchange::Cleanup | Exchange::SetCleanup
+    ) {
+        use sha2::{Digest, Sha256};
+        let tag = hex::encode(&Sha256::digest(PRIMARY.as_bytes())[..8]);
+        assert!(error.contains(&format!("key_sha256={tag}")) && !error.contains(PRIMARY));
+    }
     if matches!(exchange, Exchange::Cleanup | Exchange::SetCleanup) {
         assert!(error.contains("primary reply confirmed"), "{error}");
     }

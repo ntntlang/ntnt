@@ -826,8 +826,8 @@ impl RedisKV {
         let serialized = serialize_value_envelope(value)?;
         self.conn.begin()?;
 
-        let type_key = format!("{}:__type", key);
         if job_leases::is_pending_key(key) {
+            let type_key = format!("{key}:__type");
             job_leases::check_ready_index_type(&mut self.conn)
                 .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?;
             let mut tx = redis::pipe();
@@ -851,7 +851,7 @@ impl RedisKV {
                     .set::<_, _, ()>(key, &serialized)
                     .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?,
             }
-            self.conn.cleanup_hint(&type_key, "set")?;
+            self.conn.cleanup_hint(key, "set")?;
         }
 
         Ok(())
@@ -920,8 +920,8 @@ impl RedisKV {
     /// Delete a key
     pub fn del(&mut self, key: &str) -> Result<bool> {
         self.conn.begin()?;
-        let type_key = format!("{}:__type", key);
         if job_leases::is_pending_key(key) {
+            let type_key = format!("{key}:__type");
             job_leases::check_ready_index_type(&mut self.conn)
                 .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
             let mut tx = redis::pipe();
@@ -937,7 +937,7 @@ impl RedisKV {
             .conn
             .del(key)
             .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
-        self.conn.cleanup_hint(&type_key, "del")?;
+        self.conn.cleanup_hint(key, "del")?;
         Ok(deleted > 0)
     }
 
@@ -1415,6 +1415,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // Redis and Valkey include host trust, lookup, TCP, TLS and setup in a
     // 10-second connection budget. Additional ordinary plaintext addresses
     // get fresh budgets. TLS shares one budget and uses the first TCP peer.
+    // A rejection or partial setup response involving AUTH, HELLO or SELECT
+    // stops the attempt, even if another address is available.
     // Each command or pipeline gets 10 seconds through the last reply byte,
     // not 10 seconds per byte or per command in a pipeline. A timeout raises
     // a runtime error and closes the socket. The next operation can reconnect

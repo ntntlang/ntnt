@@ -242,8 +242,9 @@ fn connect_each_with<C>(
     }))
 }
 
-/// Default setup budget. The synchronous connector bounds individual waits;
-/// `redis_setup` bounds the whole attempt and each subsequent exchange.
+/// The synchronous connector bounds individual waits. `redis_setup` bounds
+/// each ordinary plaintext address attempt (TLS and scoped IPv6 share a
+/// budget), then gives each command or pipeline its own exchange deadline.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The deadline for connections whose caller sets none: [`CONNECT_TIMEOUT`],

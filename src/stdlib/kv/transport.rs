@@ -2,6 +2,13 @@
 use super::*;
 use crate::stdlib::{redis_setup, redis_tls};
 use redis::{ConnectionLike, RedisResult};
+use sha2::{Digest, Sha256};
+
+// Keys may contain private identifiers. Tag the primary key consistently
+// for both side operations without putting its contents in diagnostics.
+fn key_tag(key: &str) -> String {
+    hex::encode(&Sha256::digest(key.as_bytes())[..8])
+}
 
 pub(super) enum RedisSocket {
     Public {
@@ -16,7 +23,7 @@ pub(super) enum RedisSocket {
 
 impl RedisSocket {
     fn connect(url: &str) -> Result<redis_setup::Connection> {
-        redis_setup::Connection::connect(url, redis_tls::default_connect_timeout())
+        redis_setup::Connection::connect_kv(url, redis_tls::default_connect_timeout())
             .map_err(|e| IntentError::runtime_error(format!("Failed to connect to Redis: {e}")))
     }
 
@@ -52,17 +59,18 @@ impl RedisSocket {
     pub(super) fn legacy_hint(&mut self, key: &str) -> Result<Option<String>> {
         match self.get(format!("{key}:__type")) {
             Err(e) if self.interrupted(&e) => Err(IntentError::runtime_error(format!(
-                "Redis get: legacy type lookup failed: {e}"
+                "Redis get (key_sha256={}): legacy type lookup failed: {e}",
+                key_tag(key)
             ))),
             result => Ok(result.unwrap_or(None)),
         }
     }
 
     pub(super) fn cleanup_hint(&mut self, key: &str, operation: &str) -> Result<()> {
-        if let Err(e) = self.del::<_, i32>(key) {
+        if let Err(e) = self.del::<_, i32>(format!("{key}:__type")) {
             if self.interrupted(&e) {
                 return Err(IntentError::runtime_error(format!(
-                    "Redis {operation}: primary reply confirmed; legacy type cleanup failed: {e}"
+                    "Redis {operation} (key_sha256={}): primary reply confirmed; legacy type cleanup failed: {e}", key_tag(key)
                 )));
             }
         }

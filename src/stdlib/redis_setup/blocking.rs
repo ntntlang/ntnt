@@ -48,6 +48,10 @@ impl Connection {
         drive(Session::connect(url, limit))?.map(Self)
     }
 
+    pub(crate) fn connect_kv(url: &str, limit: Duration) -> Result<Self, String> {
+        drive(Session::connect_for(url, limit, super::Purpose::PublicKv))?.map(Self)
+    }
+
     // Pass the typed pipeline to redis-rs, which knows how to frame MULTI/EXEC,
     // check queued errors and filter ignored replies. One budget covers it all.
     pub(crate) fn pipeline<T: redis::FromRedisValue + Send>(

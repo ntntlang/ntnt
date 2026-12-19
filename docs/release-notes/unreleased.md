@@ -4,7 +4,9 @@
 
 For `std/kv` stores opened with `open()` or `with_store()`, the 10-second connection budget now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. Each command or pipeline gets a separate 10 seconds through the final reply, even when bytes keep arriving.
 
-Check backend latency before upgrading. A timeout raises a runtime error and closes the socket. The next call can reconnect; NTNT never resends the timed-out command. A write may already have committed. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
+For multi-address plaintext hosts, check each endpoint before upgrading. A partial reply during setup that includes login, protocol negotiation or database selection now stops the attempt rather than risk hiding a refusal. A partial reply to metadata-only setup (RESP2 without a password on database 0) still permits failover on transport loss or timeout.
+
+Check backend latency before upgrading. A command timeout raises a runtime error and closes the socket. The next call can reconnect; NTNT never resends the timed-out command. A write may already have committed. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
 
 ## Redis and Valkey auth storage
 

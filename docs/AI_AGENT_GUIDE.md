@@ -1953,7 +1953,7 @@ Each startup `PING`, `SCAN` page and legacy cleanup `DEL` has its own 10 seconds
 
 **Live sign-in storage** uses the same setup policy for individual session lookups (including refresh lookup), session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
 
-**Public `std/kv` stores** opened by `open()` or `with_store()` use the same setup budgets. Each command or pipeline gets 10 seconds through the final reply. [KV recovery](#redis-and-valkey-deadlines) explains how to handle an uncertain result.
+**Public `std/kv` stores** opened by `open()` or `with_store()` use the same setup budgets. On ordinary plaintext connections, a transport failure can advance to the next address even after a partial reply if setup consists only of optional client metadata (RESP2, no password, database 0). A rejected or partially answered setup involving `AUTH`, `HELLO` or `SELECT` stops the attempt. Each command or pipeline gets 10 seconds through the final reply. [KV recovery](#redis-and-valkey-deadlines) explains how to handle an uncertain result.
 
 These are not deadlines for an entire request. Session listing (`user_sessions`), refresh writes, revocation, cleanup, local identity storage and job stores retain their previous timeout policy. During setup, the timeout applies to individual socket waits, not the entire attempt. The default is 10 seconds; workers use shorter budgets. For these connections each plaintext address gets a fresh TCP budget, but TLS addresses share one. DNS and slowly arriving bytes can still delay these callers (#410).
 
@@ -2922,7 +2922,7 @@ Values are automatically serialized — maps and arrays are stored as JSON.
 
 A timeout raises a runtime error. Use `try` to catch it. NTNT closes that socket and does not resend the operation. The next independent call on the same open handle can reconnect. A write, including a counter increment, may have committed even if the reply was lost. Check the stored result before deciding what to do next.
 
-For legacy records, a timed-out type lookup is an error, not a string or a missing value. If a `set` or `del` error says `primary reply confirmed`, the primary command replied and the separate legacy type cleanup was interrupted. Do not repeat the primary write just to retry cleanup. SQLite and the internal job store do not use these new deadlines.
+For legacy records, a timed-out type lookup is an error, not a string or a missing value. If a `set` or `del` error says `primary reply confirmed`, the primary command replied and the separate legacy type cleanup was interrupted. Do not repeat the primary write just to retry cleanup. These errors identify the primary key by `key_sha256` (the first 16 hex digits of its UTF-8 SHA-256 digest), not its raw text. SQLite and the internal job store do not use these new deadlines.
 
 ### Store lifetime
 
