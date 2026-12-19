@@ -9282,7 +9282,7 @@ enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
 
 Enqueue a background job for processing, or buffer a job into an open batch.
 
-Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total) in memory, returning Ok(Unit), not a job ID. Seal also checks the size of the encoded records before publishing anything.
+Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. A persistent parent failing after an unconfirmed publication preserves the candidate ID for job_reconciliation instead of automatically retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total) in memory, returning Ok(Unit), not a job ID. Seal also checks the size of the encoded records before publishing anything.
 
 **Parameters:**
 
@@ -9341,7 +9341,7 @@ enqueue_batch(job_name: String, args: Array<Map>) -> Result<Array<String>, Strin
 
 Enqueue multiple jobs of the same type in one call.
 
-Validates the job, all argument maps and unique payloads before writing. Returns one ID per item. In persistent queues, a repeated unique item returns the prior ID while its window is live. Testing mode captures every item with a fresh ID. Note: if a KV error occurs mid-batch, earlier jobs are already enqueued (no rollback). This matches the behavior of calling enqueue() in a loop.
+Validates the job, all argument maps and unique payloads before writing. Returns one ID per item. In persistent queues, a repeated unique item returns the prior ID while its window is live. Testing mode captures every item with a fresh ID. A later failure cannot roll back earlier children. A failing persistent parent that created a prefix records child_admission_partial rather than retrying. Inspect the failed item and earlier IDs with job_reconciliation.
 
 **Parameters:**
 
@@ -9431,7 +9431,7 @@ job_reconciliation(opts?: Map) -> Result<Map, String>
 
 Inspect one page of unresolved jobs or a single unresolved attempt.
 
-Read only. Uses the configured queue or an existing default store, not test capture. job_timeout means perform reached its configured limit. Public Redis/Valkey reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted (primary confirmed). The on_failure_ prefix identifies the handler; on_failure_panic means the handler panicked. unknown_since_ms records when uncertainty was observed, not when the external effect occurred. Inspect reason and next_action. For supported cases, pass observation_id (not attempt_id) to resolve_job only after independently verifying external effects. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
+Read only. Uses the configured queue or an existing default store, not test capture. job_timeout means perform reached its configured limit. Public Redis/Valkey reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted (primary confirmed). The on_failure_ prefix identifies the handler; on_failure_panic means the handler panicked. unknown_since_ms records when uncertainty was observed, not when the external effect occurred. child_admissions, when present, lists unconfirmed candidate_id or batch_id and partial bulk results (failed_index, created_ids). A final truncated record means incomplete evidence. Check the children independently. Inspect reason and next_action. For supported cases, pass observation_id (not attempt_id) to resolve_job only after independently verifying external effects. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
 
 **Parameters:**
 
@@ -9493,7 +9493,7 @@ job_status(job_id: String) -> Result<Map, String>
 
 Get the current status and data for a job by its ID.
 
-Returns the full job data map including status, type, queue, payload, attempts, and timestamps. Claimed/active records include worker_id, claim_token, execution_phase and lease_expires_at_ms. Expired executing leases become outcome_unknown, never automatically retried or expired as history. Worker-recorded uncertainty includes recovery_reason (such as job_timeout or kv_reply_lost) and recovered_at_ms. Check the reason and verify the effects of both perform and any failure handler before resolving. Legacy active records without leases are shown as outcome_unknown. A resolved attempt has resolved_at_ms and status completed or resolved_non_success. Its audit receipt is separate (job_resolution). Returns an error if the job ID is not found.
+Returns the full job data map including status, type, queue, payload, attempts, and timestamps. Claimed/active records include worker_id, claim_token, execution_phase and lease_expires_at_ms. Expired executing leases become outcome_unknown, never automatically retried or expired as history. Worker-recorded uncertainty includes recovery_reason (such as job_timeout or kv_reply_lost) and recovered_at_ms. Check the reason and verify the effects of both perform and any failure handler before resolving. Inspect child_admissions for failed child publications when present. Legacy active records without leases are shown as outcome_unknown. A resolved attempt has resolved_at_ms and status completed or resolved_non_success. Its audit receipt is separate (job_resolution). Returns an error if the job ID is not found.
 
 **Parameters:**
 

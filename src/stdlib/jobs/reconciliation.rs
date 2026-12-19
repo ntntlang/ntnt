@@ -321,7 +321,7 @@ fn project(
             observation = None;
         }
     }
-    Ok(Some(json!({
+    let mut row = json!({
         "id": id,
         "type": text("type"),
         "queue": text("queue"),
@@ -342,5 +342,18 @@ fn project(
         "observation_id": observation,
         "can_resolve": observation.is_some(),
         "can_replay": false,
-    })))
+    });
+    // Pre-upgrade job options could occupy this name, but were always
+    // scalars. Do not mistake one for evidence or hide an unrelated attempt.
+    if let Some(raw @ Value::Array(_)) = data.get("child_admissions") {
+        row["child_admissions"] =
+            super::outcome::projection(raw, reason, text("claim_token")).ok_or(UNREADABLE)?;
+    } else if reason
+        .strip_prefix("on_failure_")
+        .unwrap_or(reason)
+        .starts_with("child_")
+    {
+        return Err(UNREADABLE);
+    }
+    Ok(Some(row))
 }

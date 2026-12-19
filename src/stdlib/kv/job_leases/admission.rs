@@ -51,41 +51,12 @@ pub(crate) fn admit(
         }
         Ok(Admission::Created)
     };
-    let outcome = match get_backend_type(handle)? {
-        KVBackend::SQLite => {
-            let db = get_sqlite_kv(handle)?;
-            let mut db = db.lock().map_err(conditional::error)?;
-            let clock = db.clock;
-            let tx = db
-                .conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(conditional::error)?;
-            let outcome = decide(&mut Store::sql(&tx, clock)).map_err(conditional::error)?;
-            tx.commit().map_err(conditional::error)?;
-            outcome
-        }
-        KVBackend::Redis => {
-            let mut uncertain = false;
-            let result = conditional::redis_call(handle, |conn| {
-                let mut store = Store::redis(conn);
-                let decision = decide(&mut store)?;
-                if let Err(error) = store.commit() {
-                    uncertain = matches!(decision, Admission::Created)
-                        && matches!(
-                            error.kind(),
-                            redis::ErrorKind::IoError | redis::ErrorKind::ParseError
-                        );
-                    return Err(error);
-                }
-                Ok(decision)
-            });
-            if uncertain {
-                return confirm(handle, id, unique.map(|(name, _)| name));
-            }
-            result?
-        }
-    };
-    match outcome {
+    let mut uncertain = false;
+    let outcome = guarded_write(handle, decide, &mut uncertain);
+    if uncertain {
+        return confirm(handle, id, unique.map(|(name, _)| name));
+    }
+    match outcome? {
         Admission::Created => Ok(None),
         Admission::Duplicate(prior) => Ok(Some(prior)),
         Admission::Unconfirmed => Err(IntentError::runtime_error(format!(
@@ -171,6 +142,10 @@ pub(super) fn confirm(
     {
         return Ok(None);
     }
+    // Only an attempted publication with no read-only proof reaches here.
+    // A prefetch error, a rejected write or a lost duplicate fence did not
+    // create this candidate. Do not infer uncertainty from their errors.
+    crate::stdlib::jobs::outcome::unconfirmed(id);
     Err(IntentError::runtime_error(format!(
         "job admission unconfirmed for {id}; inspect before retrying"
     )))

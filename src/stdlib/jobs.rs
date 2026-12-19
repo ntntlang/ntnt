@@ -263,6 +263,7 @@ impl JobDefinition {
                         | "execution_phase"
                         | "lease_expires_at_ms"
                         | "recovery_reason"
+                        | "child_admissions"
                         | "recovered_at_ms"
                         | "created_at"
                         | "scheduled_at"
@@ -646,6 +647,8 @@ pub static JOB_RUNTIME: LazyLock<JobRuntime> = LazyLock::new(JobRuntime::new);
 enum EnqueueResult {
     /// A new job was created and written to KV.
     Created(String),
+    /// In-memory test capture is not durable publication.
+    Captured(String),
     /// A dedup collision occurred — the returned ID is the existing job.
     Deduplicated(String),
 }
@@ -1050,7 +1053,7 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
     );
 
     match result {
-        Ok(EnqueueResult::Created(job_id)) => Ok(job_id),
+        Ok(EnqueueResult::Created(job_id) | EnqueueResult::Captured(job_id)) => Ok(job_id),
         Ok(EnqueueResult::Deduplicated(existing_id)) => {
             // Dedup collision (shouldn't happen after pre-check, but defensive).
             rollback_batch_counters(&kv_handle, &counter_prefix);
@@ -1636,14 +1639,16 @@ fn valid_unique_payload(value: &Value) -> bool {
     }
 }
 
-/// Convert an `EnqueueResult` to the `Value::ok(Value::String(job_id))` format
-/// expected by ntnt stdlib callers.
-fn enqueue_result_to_value(result: EnqueueResult) -> Value {
-    match result {
-        EnqueueResult::Created(id) | EnqueueResult::Deduplicated(id) => {
-            Value::ok(Value::String(id))
+impl EnqueueResult {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Created(id) | Self::Captured(id) | Self::Deduplicated(id) => Value::String(id),
         }
     }
+}
+
+fn enqueue_result_to_value(result: EnqueueResult) -> Value {
+    Value::ok(result.into_value())
 }
 
 /// Core implementation shared by `enqueue()`, `enqueue_at()`, and `enqueue_in()`.
@@ -1957,7 +1962,7 @@ fn enqueue_internal_with_def(
                 queue: job_def.queue.clone(),
                 payload_json,
             });
-            return Ok(EnqueueResult::Created(job_id));
+            return Ok(EnqueueResult::Captured(job_id));
         }
     }
 
@@ -2898,7 +2903,7 @@ fn run_worker(
         CURRENT_BATCH_ID.with(|c| *c.borrow_mut() = batch_id_for_context);
         let _batch_guard = BatchIdGuard;
 
-        let (exec_result, mut unknown) =
+        let (exec_result, mut decision) =
             outcome::perform(|| execute_in_worker(&mut interp, &def, &payload));
 
         let body_elapsed = start.elapsed();
@@ -2917,13 +2922,13 @@ fn run_worker(
         if matches!(job_data.get("timeout"), Some(Value::Int(limit))
             if *limit > 0 && body_elapsed.as_secs() >= *limit as u64)
         {
-            unknown = Some("job_timeout");
+            decision.reason = Some("job_timeout");
         }
 
         // A force-stop may already be resolved or cleared. An unreadable
         // record must not authorize another external effect, but the worker
         // can still try persisting its result under the usual commit guards.
-        if unknown.is_none() {
+        if decision.reason.is_none() {
             if let (Err(error), Some(_)) = (&exec_result, &def.on_failure) {
                 let Some(active) = expected.as_ref() else {
                     continue;
@@ -2943,7 +2948,7 @@ fn run_worker(
                         if _lease_scope.cancel.is_cancelled() {
                             continue;
                         }
-                        unknown = outcome::handler(|| {
+                        decision = outcome::handler(|| {
                             execute_on_failure_in_worker(&mut interp, &def, error, attempts + 1)
                         });
                     }
@@ -2962,7 +2967,8 @@ fn run_worker(
         if _lease_scope.cancel.is_cancelled() {
             continue;
         }
-        if let Some(reason) = unknown {
+        if let Some(reason) = decision.reason {
+            decision.attach(&mut job_data);
             for field in ["status", "execution_phase"] {
                 job_data.insert(field.into(), Value::String("outcome_unknown".into()));
             }
@@ -4693,6 +4699,8 @@ pub fn init() -> HashMap<String, Value> {
     // ID without extending its window, even after completed history expires.
     // Use positive integer seconds for unique and JSON data for its payload.
     // On unconfirmed admission inspect the job and its effects before retrying.
+    // A persistent parent failing after an unconfirmed publication preserves
+    // the candidate ID for job_reconciliation instead of automatically retrying.
     // Testing mode captures each call with a fresh ID and no uniqueness reservation.
     // Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total)
     // in memory, returning Ok(Unit), not a job ID. Seal also checks the
@@ -4910,6 +4918,9 @@ pub fn init() -> HashMap<String, Value> {
     // (primary confirmed). The on_failure_ prefix identifies the handler;
     // on_failure_panic means the handler panicked. unknown_since_ms records
     // when uncertainty was observed, not when the external effect occurred.
+    // child_admissions, when present, lists unconfirmed candidate_id or batch_id
+    // and partial bulk results (failed_index, created_ids). A final truncated
+    // record means incomplete evidence. Check the children independently.
     // Inspect reason and next_action. For supported cases, pass observation_id (not
     // attempt_id) to resolve_job only after independently verifying external effects.
     // No payload, raw error or claim token. Follow next_cursor until null even on
@@ -4943,6 +4954,7 @@ pub fn init() -> HashMap<String, Value> {
     // history. Worker-recorded uncertainty includes recovery_reason (such as
     // job_timeout or kv_reply_lost) and recovered_at_ms. Check the reason and
     // verify the effects of both perform and any failure handler before resolving.
+    // Inspect child_admissions for failed child publications when present.
     // Legacy active records without leases are shown as outcome_unknown.
     // A resolved attempt has resolved_at_ms and status completed or
     // resolved_non_success. Its audit receipt is separate (job_resolution).
@@ -5984,8 +5996,9 @@ pub fn init() -> HashMap<String, Value> {
     // Returns one ID per item. In persistent queues, a repeated unique item
     // returns the prior ID while its window is live. Testing mode captures
     // every item with a fresh ID.
-    // Note: if a KV error occurs mid-batch, earlier jobs are already enqueued
-    // (no rollback). This matches the behavior of calling enqueue() in a loop.
+    // A later failure cannot roll back earlier children. A failing persistent
+    // parent that created a prefix records child_admission_partial rather than
+    // retrying. Inspect the failed item and earlier IDs with job_reconciliation.
     // @param job_name The registered job name (e.g., "SendEmail")
     // @param args Array of payload maps — one job created per element
     // @returns Result containing array of job IDs, or error
@@ -6040,7 +6053,7 @@ pub fn init() -> HashMap<String, Value> {
                 }
 
                 // Guard against pathological batch sizes — each item is a KV write
-                const MAX_BATCH_SIZE: usize = 10_000;
+                use outcome::MAX_BATCH_SIZE;
                 if items.len() > MAX_BATCH_SIZE {
                     return Err(IntentError::runtime_error(format!(
                         "enqueue_batch() batch size {} exceeds maximum of {}",
@@ -6072,16 +6085,24 @@ pub fn init() -> HashMap<String, Value> {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos();
-                let mut ids = Vec::with_capacity(items.len());
+                let mut accepted = Vec::with_capacity(items.len());
                 for (i, item) in items.into_iter().enumerate() {
                     let ts = format!("{:020}", base_nanos + i as u128);
-                    let result = enqueue_internal_with_def(&job_def, &job_name, item, &ts, None, None, None)
-                        .map_err(|e| IntentError::runtime_error(format!("enqueue_batch: item {i} failed: {e}")))?;
-                    let (EnqueueResult::Created(id) | EnqueueResult::Deduplicated(id)) = result;
-                    ids.push(Value::String(id));
+                    match enqueue_internal_with_def(&job_def, &job_name, item, &ts, None, None, None) {
+                        Ok(result) => accepted.push(result),
+                        Err(e) => {
+                            // A duplicate also returns an ID, but did not publish
+                            // a new child. Keep only creations from this call.
+                            let created = accepted.into_iter().filter_map(|result| match result {
+                                EnqueueResult::Created(id) => Some(id),
+                                EnqueueResult::Captured(_) | EnqueueResult::Deduplicated(_) => None,
+                            }).collect();
+                            outcome::partial(i, created);
+                            return Err(IntentError::runtime_error(format!("enqueue_batch: item {i} failed: {e}")));
+                        }
+                    }
                 }
-
-                Ok(Value::ok(Value::array(ids)))
+                Ok(Value::ok(Value::array(accepted.into_iter().map(EnqueueResult::into_value).collect())))
             },
         },
     );
