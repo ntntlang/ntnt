@@ -186,11 +186,16 @@ fn plaintext_addresses(
         Ok(addresses) => addresses,
         Err(error) => return Some(Err(error)),
     };
-    let pinnable = |address: &SocketAddr| match address {
+    pinnable(&addresses).then_some(Ok(addresses))
+}
+
+/// A scoped IPv6 address loses its interface if converted to an IP string.
+/// Startup must use the driver's address selection rule in this case too.
+pub(super) fn pinnable(addresses: &[SocketAddr]) -> bool {
+    addresses.iter().all(|address| match address {
         SocketAddr::V4(_) => true,
         SocketAddr::V6(v6) => v6.scope_id() == 0,
-    };
-    addresses.iter().all(pinnable).then_some(Ok(addresses))
+    })
 }
 
 /// Connect to each address in turn, each with the whole `timeout`, keeping the

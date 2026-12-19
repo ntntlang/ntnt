@@ -2,7 +2,7 @@
 
 ## Redis and Valkey auth startup
 
-`enable_auth()` now gives each address 10 seconds for connection setup, including TLS and login. Host trust and DNS use the first attempt’s budget. Each `PING`, `SCAN` page and legacy cleanup `DEL` gets a separate 10 seconds, even if the server sends its reply a byte at a time.
+`enable_auth()` now counts host trust, DNS, TCP, TLS and login against a 10-second connection budget. TLS shares that budget across addresses and uses the first TCP peer, matching live auth. Ordinary plaintext connections get a fresh budget for each additional address. Each `PING`, `SCAN` page and legacy cleanup `DEL` gets a separate 10 seconds, even if the server sends its reply a byte at a time.
 
 If initialization times out, fix the connection before starting again. NTNT does not retry a command or switch to in-memory storage. A deletion may already have taken effect; a new startup scans for remaining legacy keys. This change does not set command deadlines for live sessions, KV operations or job workers.
 

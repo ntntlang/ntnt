@@ -66,41 +66,82 @@ async fn a_late_lookup_cannot_dial_even_the_second_address() {
     .await;
 }
 
+fn tls_pair() -> (tokio_rustls::TlsAcceptor, Tls) {
+    let (config, ca) = tls_identity();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca).unwrap();
+    tls_trust::ensure_default_rustls_provider();
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from("redis.test").unwrap();
+    (
+        tokio_rustls::TlsAcceptor::from(config),
+        (TlsConnector::from(Arc::new(tls)), name),
+    )
+}
+
 #[tokio::test(start_paused = true)]
-async fn lookup_tls_and_setup_share_a_deadline_then_fail_over_with_the_same_name() {
+async fn tls_startup_cannot_skip_a_tcp_peer_that_live_auth_will_choose() {
     controlled(async {
-        let (config, ca) = tls_identity();
-        let accept = tokio_rustls::TlsAcceptor::from(config);
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca).unwrap();
-        tls_trust::ensure_default_rustls_provider();
-        let tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        for stall_handshake in [true, false] {
+            let (accept, tls) = tls_pair();
+            let a = listener().await;
+            let b = listener().await;
+            let addresses = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+            let task = tokio::spawn(async move {
+                let prepare = async {
+                    advance(3 * SECOND).await;
+                    Ok((addresses, Some(tls)))
+                };
+                Session::open(LIMIT, prepare, &RedisConnectionInfo::default()).await
+            });
+            let (mut first, _) = a.accept().await.unwrap();
+            advance(4 * SECOND).await;
+            if stall_handshake {
+                assert_eq!(first.read_u8().await.unwrap(), 0x16);
+                advance(3 * SECOND).await;
+                let mut hello = Vec::new();
+                first.read_to_end(&mut hello).await.unwrap();
+                assert!(!hello.is_empty());
+            } else {
+                let mut slow = accept.accept(first).await.unwrap();
+                assert_eq!(slow.get_ref().1.server_name(), Some("redis.test"));
+                commands(&mut slow, &["CLIENT", "CLIENT"]).await;
+                slow.write_all(b"+OK\r\n+O").await.unwrap();
+                advance(3 * SECOND).await;
+                closed(&mut slow).await;
+            }
+            tokio::select! {
+                _ = b.accept() => panic!("startup tried an address live TLS auth cannot reach"),
+                result = task => assert!(result.unwrap().err().unwrap().contains("timed out")),
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plaintext_failover_and_the_next_command_get_fresh_budgets() {
+    controlled(async {
         let a = listener().await;
         let b = listener().await;
         let addresses = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
         let task = tokio::spawn(async move {
-            let prepare = async {
-                advance(3 * SECOND).await;
-                let name = ServerName::try_from("redis.test").unwrap();
-                Ok((addresses, Some((TlsConnector::from(Arc::new(tls)), name))))
-            };
-            Session::open(LIMIT, prepare, &RedisConnectionInfo::default()).await
+            Session::open(
+                LIMIT,
+                async { Ok((addresses, None)) },
+                &RedisConnectionInfo::default(),
+            )
+            .await
         });
-        let (first, _) = a.accept().await.unwrap();
-        advance(4 * SECOND).await;
-        let mut slow = accept.accept(first).await.unwrap();
-        assert_eq!(slow.get_ref().1.server_name(), Some("redis.test"));
-        commands(&mut slow, &["CLIENT", "CLIENT"]).await;
-        slow.write_all(b"+OK\r\n+O").await.unwrap();
-        advance(3 * SECOND).await;
-        let (second, _) = b.accept().await.unwrap();
-        closed(&mut slow).await;
-        advance(LIMIT - SECOND).await;
-        let mut healthy = accept.accept(second).await.unwrap();
-        assert_eq!(healthy.get_ref().1.server_name(), Some("redis.test"));
+        let (mut stalled, _) = a.accept().await.unwrap();
+        commands(&mut stalled, &["CLIENT", "CLIENT"]).await;
+        advance(LIMIT).await;
+        let (mut healthy, _) = b.accept().await.unwrap();
+        closed(&mut stalled).await;
         commands(&mut healthy, &["CLIENT", "CLIENT"]).await;
+        advance(LIMIT - SECOND).await;
         healthy.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
         let mut session = task.await.unwrap().unwrap();
         let client = async { session.query::<String>(&redis::cmd("PING")).await.unwrap() };
@@ -110,6 +151,46 @@ async fn lookup_tls_and_setup_share_a_deadline_then_fail_over_with_the_same_name
             healthy.write_all(b"+PONG\r\n").await.unwrap();
         };
         assert_eq!(tokio::join!(client, server).0, "PONG");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_refusal_reports_the_peer_and_allows_tls_to_try_the_next_address() {
+    controlled(async {
+        // Keep the port reserved, with no listener. Another test cannot take it.
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        let address = sock.local_addr().unwrap().as_socket().unwrap();
+        let label = "fixture-user";
+        let url = format!("redis://{label}@{address}/3");
+        let error = Session::connect(&url, LIMIT).await.err().unwrap();
+        assert!(
+            error.contains(&address.to_string()) && error.contains("ConnectionRefused"),
+            "{error}"
+        );
+        assert!(!error.contains(label) && !error.contains("redis://"));
+
+        let (accept, tls) = tls_pair();
+        let server = listener().await;
+        let addresses = vec![address, server.local_addr().unwrap()];
+        let task = tokio::spawn(async move {
+            Session::open(
+                LIMIT,
+                async { Ok((addresses, Some(tls))) },
+                &RedisConnectionInfo::default(),
+            )
+            .await
+        });
+        let (stream, _) = server.accept().await.unwrap();
+        let mut peer = accept.accept(stream).await.unwrap();
+        assert_eq!(peer.get_ref().1.server_name(), Some("redis.test"));
+        commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+        peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        drop(task.await.unwrap().unwrap());
+        closed(&mut peer).await;
     })
     .await;
 }

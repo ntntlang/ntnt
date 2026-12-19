@@ -98,7 +98,9 @@ async fn prepare(
                 (host.as_str(), port)
                     .to_socket_addrs()
                     .map(Iterator::collect)
-                    .map_err(|_| "Redis host lookup failed".to_string())
+                    .map_err(|error| {
+                        format!("Redis lookup for {host}:{port} failed ({:?})", error.kind())
+                    })
             })
             .await?
         }
@@ -108,7 +110,7 @@ async fn prepare(
 
 #[derive(Debug)]
 enum Failure {
-    Transport,
+    Transport(String),
     Timeout,
     Stop(String),
 }
@@ -135,39 +137,32 @@ async fn setup(
         }
     });
     let result = until(end, MultiplexedConnection::new(info, stream)).await;
-    let ambiguous = answered.load(Ordering::Relaxed)
-        && (info.password.is_some()
-            || info.db != 0
-            || info.protocol == redis::ProtocolVersion::RESP3);
+    let ambiguous = answered.load(Ordering::Relaxed);
     match result {
         Some(Ok((client, driver))) => Ok(Socket {
             client,
             driver: Box::pin(driver),
         }),
-        Some(Err(e)) if e.kind() == redis::ErrorKind::IoError && !ambiguous => {
-            Err(Failure::Transport)
-        }
+        Some(Err(e)) if e.kind() == redis::ErrorKind::IoError && !ambiguous => Err(
+            Failure::Transport("Redis connection lost during setup".into()),
+        ),
         Some(Err(e)) => Err(Failure::Stop(format!(
             "Redis setup rejected or incomplete ({:?})",
             e.kind()
         ))),
         None if ambiguous => Err(Failure::Stop(
-            "Redis setup timed out with an incomplete login or database response".into(),
+            "Redis setup timed out with an incomplete reply".into(),
         )),
         None => Err(Failure::Timeout),
     }
 }
 
-async fn attempt(
-    address: SocketAddr,
+async fn finish_connection(
+    stream: TcpStream,
     tls: Option<&Tls>,
     info: &RedisConnectionInfo,
     end: Instant,
 ) -> Result<Socket, Failure> {
-    let stream = until(end, TcpStream::connect(address))
-        .await
-        .ok_or(Failure::Timeout)?
-        .map_err(|_| Failure::Transport)?;
     if let Some((connector, name)) = tls {
         // Pin only the TCP endpoint. SNI and verification always use the URL.
         let stream = until(end, connector.connect(name.clone(), stream))
@@ -182,7 +177,7 @@ async fn attempt(
                         "Redis TLS handshake rejected".into()
                     })
                 } else {
-                    Failure::Transport
+                    Failure::Transport(format!("Redis TLS handshake failed ({:?})", e.kind()))
                 }
             })?;
         setup(stream, info, end).await
@@ -219,23 +214,45 @@ impl Session {
             )
         };
         let (addresses, tls) = until(first, prepare).await.ok_or_else(timeout)??;
+        // Match the live connector. It can pin ordinary plaintext addresses
+        // independently. For TLS (and scoped IPv6) it shares the budget and
+        // commits to the first TCP peer. Skipping that peer after a handshake
+        // stall would certify a store the live client cannot reach.
+        let independent = tls.is_none() && redis_tls::pinnable(&addresses);
         let mut last = "Redis host has no addresses".to_string();
         for (index, addr) in addresses.into_iter().enumerate() {
-            let end = if index == 0 {
-                first
-            } else {
+            let end = if independent && index > 0 {
                 Instant::now() + limit
+            } else {
+                first
             };
-            match attempt(addr, tls.as_ref(), info, end).await {
+            let stream = match until(end, TcpStream::connect(addr)).await {
+                Some(Ok(stream)) => stream,
+                Some(Err(e)) => {
+                    last = format!("Redis TCP connect to {addr} failed ({:?})", e.kind());
+                    continue;
+                }
+                None => {
+                    last = format!("{} at {addr}", timeout());
+                    if !independent {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            match finish_connection(stream, tls.as_ref(), info, end).await {
                 Ok(socket) => {
                     return Ok(Self {
                         socket: Some(socket),
                         limit,
                     })
                 }
-                Err(Failure::Stop(reason)) => return Err(reason),
-                Err(Failure::Transport) => last = "Redis connection failed".to_string(),
-                Err(Failure::Timeout) => last = timeout(),
+                Err(Failure::Stop(reason)) => return Err(format!("{reason} at {addr}")),
+                Err(Failure::Transport(reason)) => last = format!("{reason} at {addr}"),
+                Err(Failure::Timeout) => last = format!("{} at {addr}", timeout()),
+            }
+            if !independent {
+                break;
             }
         }
         Err(last)

@@ -3306,9 +3306,10 @@ pub fn init() -> HashMap<String, Value> {
     // honored; without it, verify-full unless every host is local). rediss:// and
     // valkeys:// use TLS verified against the host CA store; redis:// and
     // valkey:// are plaintext. TLS never falls back to plaintext. During
-    // enable_auth(), Redis and Valkey get 10 seconds per address for TCP,
-    // TLS and setup combined. Host trust and DNS count against the first
-    // attempt. Each startup PING, SCAN and DEL gets its own 10 seconds.
+    // enable_auth(), Redis and Valkey bound lookup and setup together.
+    // TLS shares 10 seconds across addresses and uses the first TCP peer,
+    // as live auth does. Ordinary plaintext addresses get separate budgets.
+    // Each startup PING, SCAN and DEL gets its own 10 seconds.
     // Later auth operations still bound individual connection waits only.
     // Built-in presets: "consumer", "admin", "internal", "strict".
     // Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions,
