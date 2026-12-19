@@ -37,7 +37,7 @@ async fn check(exchange: Exchange) {
         TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
         let store = open_scoped_kv(&url).unwrap();
         let h = store.value();
-        let (first, reason) = crate::stdlib::jobs::outcome::perform(|| match exchange {
+        let (first, decision) = crate::stdlib::jobs::outcome::perform(|| match exchange {
             Exchange::Read | Exchange::Hint => kv_get(h, PRIMARY).map(|_| ()),
             Exchange::Write => kv_set_nx(h, "key", &Value::Int(1), None).map(|_| ()),
             Exchange::Transaction => kv_set(h, "jobs:pending:03:1:id", &Value::Int(1), None),
@@ -49,7 +49,7 @@ async fn check(exchange: Exchange) {
         } else {
             "kv_reply_lost"
         };
-        assert_eq!(reason, Some(expected));
+        assert_eq!(decision.reason, Some(expected));
         done.send(first.map_err(|e| e.to_string())).unwrap();
         if gate.recv_timeout(HANG_GUARD).is_ok() {
             if matches!(exchange, Exchange::Transaction) {
@@ -143,10 +143,11 @@ async fn only_setup_timeout_not_complete_rejection_blocks_worker_retry() {
             let url = format!("redis://{}/2", server.local_addr().unwrap());
             let client = tokio::task::spawn_blocking(move || {
                 TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
-                let (result, reason) = crate::stdlib::jobs::outcome::perform(|| RedisKV::new(&url));
+                let (result, decision) =
+                    crate::stdlib::jobs::outcome::perform(|| RedisKV::new(&url));
                 TEST_RUNTIME.take();
                 assert!(result.is_err());
-                reason
+                decision.reason
             });
             let (mut peer, _) = server.accept().await.unwrap();
             commands(&mut peer, &["SELECT", "CLIENT", "CLIENT"]).await;

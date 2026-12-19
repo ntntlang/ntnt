@@ -261,15 +261,21 @@ fn redis_lost_seal_reply_never_republishes_consumed_readiness() {
         })),
     );
     let mut uncertain = false;
-    let result = gated_io(|| {
-        batch::seal(
-            &proxy,
-            &id,
-            &summary(&h, &id, 1),
-            std::slice::from_ref(&job),
-            &mut uncertain,
-        )
+    let (result, decision) = crate::stdlib::jobs::outcome::perform(|| {
+        gated_io(|| {
+            batch::seal(
+                &proxy,
+                &id,
+                &summary(&h, &id, 1),
+                std::slice::from_ref(&job),
+                &mut uncertain,
+            )
+        })
     });
+    assert_eq!(
+        decision.reason,
+        result.is_err().then_some("child_seal_unconfirmed")
+    );
     assert_eq!(thread.join().unwrap(), COMMITTED);
     assert!(uncertain);
     if let Err(e) = result {
@@ -277,6 +283,36 @@ fn redis_lost_seal_reply_never_republishes_consumed_readiness() {
     }
     assert!(matches!(kv_get(&h, &job.pending).unwrap(), Value::Unit));
     check(&h, &id, 0, 1);
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_unconfirmed_child_seal_retains_original_batch_id() {
+    let (url, h) = redis_fixture();
+    let id = uuid::Uuid::new_v4().to_string();
+    let key = format!("jobs:batch:{id}");
+    let other = url.clone();
+    let (proxy, thread) = exec_proxy(
+        &url,
+        ExecFault::LoseAckAfter(Box::new(move || {
+            // Simulate cleanup of an empty seal before the original read-only check.
+            let direct = open_kv(&other).unwrap();
+            assert!(kv_del(&direct, &key).unwrap());
+        })),
+    );
+    let mut uncertain = false;
+    let (result, decision) = crate::stdlib::jobs::outcome::perform(|| {
+        gated_io(|| batch::seal(&proxy, &id, &summary(&h, &id, 0), &[], &mut uncertain))
+    });
+    assert_eq!(thread.join().unwrap(), COMMITTED);
+    assert!(uncertain && result.is_err());
+    assert_eq!(decision.reason, Some("child_seal_unconfirmed"));
+    let mut record = HashMap::new();
+    decision.attach(&mut record);
+    assert_eq!(
+        value_to_json(&record["child_admissions"]),
+        serde_json::json!([{"kind":"seal_unconfirmed", "batch_id": id}])
+    );
 }
 
 #[test]
@@ -293,9 +329,10 @@ fn redis_duplicate_fence_failure_does_not_report_a_phantom_candidate() {
     batch::add(&h, &id, &won).unwrap();
     let lost = candidate();
     let (proxy, thread) = exec_proxy(&url, ExecFault::LoseAck);
-    let error = gated_io(|| batch::add(&proxy, &id, &lost))
-        .unwrap_err()
-        .to_string();
+    let (result, decision) =
+        crate::stdlib::jobs::outcome::perform(|| gated_io(|| batch::add(&proxy, &id, &lost)));
+    assert_eq!(decision.reason, None);
+    let error = result.unwrap_err().to_string();
     assert_eq!(thread.join().unwrap(), COMMITTED);
     assert!(!error.contains(&lost.id), "{error}");
     assert_eq!(batch::add(&h, &id, &lost).unwrap(), Some(won.id));

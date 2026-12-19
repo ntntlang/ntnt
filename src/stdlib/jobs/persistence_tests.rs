@@ -62,20 +62,25 @@ fn run_case(target: &str, competing_cancel: bool, body_elapsed: Option<Duration>
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum LostReply {
+enum Fault {
     Rethrow,
     Handler,
     Deferred,
     DeferredRethrow,
     Handled,
+    Partial,
+    PartialHandler,
+    RejectFirst,
 }
+
+const BULK: &str = r#"unwrap(enqueue_batch("Child", [map { "n": 1 }, map { "n": 2 }]))"#;
 
 fn run_fixture(
     target: &str,
     competing_cancel: bool,
     body_elapsed: Option<Duration>,
     fails: bool,
-    loss: Option<LostReply>,
+    loss: Option<Fault>,
 ) {
     let interrupted = target == "interrupted";
     let target = if interrupted { "active" } else { target };
@@ -90,7 +95,13 @@ fn run_fixture(
     let effects = kv::open_scoped_kv(effects_path.to_str().unwrap()).unwrap();
     let path_literal = serde_json::to_string(effects_path.to_str().unwrap()).unwrap();
     use crate::stdlib::redis_test_server::{start, Event, Plan};
-    let server = loss.map(|_| start(vec![Plan::LoseSetReply], None));
+    let bulk = matches!(
+        loss,
+        Some(Fault::Partial | Fault::PartialHandler | Fault::RejectFirst)
+    );
+    let server = loss
+        .filter(|_| !bulk)
+        .map(|_| start(vec![Plan::LoseSetReply], None));
     let helper = server
         .as_ref()
         .map(|server| {
@@ -108,18 +119,19 @@ fn lose() {{
         })
         .unwrap_or_default();
     let body = match loss {
-        Some(LostReply::Rethrow) => "let r = try { lose() }\n unwrap(Err(\"different message\"))",
-        Some(LostReply::Handler) => "1 / 0",
-        Some(LostReply::Deferred) => "defer lose()\n 1",
-        Some(LostReply::DeferredRethrow) => "let r = try { lose() }\n defer unwrap(r)\n 1",
-        Some(LostReply::Handled) => "let r = try { lose() }\n return r",
+        Some(Fault::Rethrow) => "let r = try { lose() }\n unwrap(Err(\"different message\"))",
+        Some(Fault::Handler | Fault::PartialHandler) => "1 / 0",
+        Some(Fault::Partial | Fault::RejectFirst) => BULK,
+        Some(Fault::Deferred) => "defer lose()\n 1",
+        Some(Fault::DeferredRethrow) => "let r = try { lose() }\n defer unwrap(r)\n 1",
+        Some(Fault::Handled) => "let r = try { lose() }\n return r",
         None if fails => "1 / 0",
         None => "1",
     };
-    let handler = if loss == Some(LostReply::Handler) {
-        "lose()"
-    } else {
-        ""
+    let handler = match loss {
+        Some(Fault::Handler) => "lose()",
+        Some(Fault::PartialHandler) => BULK,
+        _ => "",
     };
     let retries = if target == "retrying" || loss.is_some() || (body_elapsed.is_some() && !fails) {
         2
@@ -135,6 +147,8 @@ fn lose() {{
         r#"
 import {{ open, incr }} from "std/kv"
 {helper}
+import {{ enqueue_batch }} from "std/jobs"
+job Child on other {{ perform(n) {{ 1 }} }}
 let db=unwrap(open({path_literal}))
 job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{timeout}) {{
  perform() {{ unwrap(incr(db,"runs"))
@@ -190,6 +204,21 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
     }
     history::save(&handle, &key, record).unwrap();
     let observer = rusqlite::Connection::open(&path).unwrap();
+    if bulk {
+        let reject = if loss == Some(Fault::RejectFirst) {
+            1
+        } else {
+            2
+        };
+        observer
+            .execute_batch(&format!(
+                "CREATE TRIGGER stop_child BEFORE INSERT ON _kv
+            WHEN NEW.key GLOB 'jobs:data:*' AND json_extract(NEW.value,'$.type')='Child'
+            AND json_extract(NEW.value,'$.payload.n')={reject}
+            BEGIN SELECT RAISE(ABORT,'child rejected'); END"
+            ))
+            .unwrap();
+    }
     // Real backend rejection: every matching state write fails until unblocked.
     // Catch the actual post-body decision, even if a regression sends it
     // down the ordinary failure path. Don't block the competing operator.
@@ -301,7 +330,11 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
     if target == "outcome_unknown" {
         let reason = if competing_cancel {
             "operator_force_stop"
-        } else if loss == Some(LostReply::Handler) {
+        } else if loss == Some(Fault::Partial) {
+            "child_admission_partial"
+        } else if loss == Some(Fault::PartialHandler) {
+            "on_failure_child_admission_partial"
+        } else if loss == Some(Fault::Handler) {
             "on_failure_kv_reply_lost"
         } else if loss.is_some() && body_elapsed.is_none() {
             "kv_reply_lost"
@@ -311,6 +344,30 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
         let page = job_reconciliation(Some(&id), None, None).unwrap();
         let item = &page["items"][0];
         assert_eq!(item["reason"], reason);
+        if bulk {
+            let child: String = observer
+                .query_row(
+                    "SELECT json_extract(value,'$.id') FROM _kv
+                WHERE key GLOB 'jobs:data:*' AND json_extract(value,'$.type')='Child'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                kv::kv_list(&handle, Some("jobs:pending:")).unwrap().len(),
+                1
+            );
+            if competing_cancel {
+                assert!(item["child_admissions"].is_null());
+            } else {
+                assert_eq!(
+                    item["child_admissions"],
+                    serde_json::json!([
+                        {"kind":"partial", "failed_index":1, "created_ids":[child]}
+                    ])
+                );
+            }
+        }
         assert_eq!(item["recorded_failures"], 0);
         assert!(item["attempt_id"].is_string() && item["unknown_since_ms"].is_number());
         assert_eq!(item["can_replay"], false);
@@ -367,7 +424,9 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
     };
     assert_eq!(
         failures,
-        if matches!(target, "dead" | "retrying") || loss == Some(LostReply::Handler) {
+        if matches!(target, "dead" | "retrying")
+            || matches!(loss, Some(Fault::Handler | Fault::PartialHandler))
+        {
             1
         } else {
             0
@@ -378,14 +437,28 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
 }
 
 #[test]
-fn lost_reply_rethrow_skips_handler_and_retries_only_persistence() {
+fn child_prefix_survives_parent_persistence_failure_without_replay() {
+    run_fixture("outcome_unknown", false, None, false, Some(Fault::Partial));
+    run_fixture("outcome_unknown", true, None, false, Some(Fault::Partial));
+}
+#[test]
+fn child_prefix_in_handler_prevents_parent_retry() {
     run_fixture(
         "outcome_unknown",
         false,
         None,
         false,
-        Some(LostReply::Rethrow),
+        Some(Fault::PartialHandler),
     );
+}
+#[test]
+fn child_rejection_before_publication_preserves_parent_retry() {
+    run_fixture("retrying", false, None, false, Some(Fault::RejectFirst));
+}
+
+#[test]
+fn lost_reply_rethrow_skips_handler_and_retries_only_persistence() {
+    run_fixture("outcome_unknown", false, None, false, Some(Fault::Rethrow));
 }
 
 #[test]
@@ -395,7 +468,7 @@ fn lost_reply_reraised_in_defer_is_still_unknown() {
         false,
         None,
         false,
-        Some(LostReply::DeferredRethrow),
+        Some(Fault::DeferredRethrow),
     );
 }
 
@@ -406,31 +479,19 @@ fn job_timeout_takes_precedence_over_lost_reply() {
         false,
         Some(Duration::from_secs(1)),
         false,
-        Some(LostReply::Rethrow),
+        Some(Fault::Rethrow),
     );
 }
 
 #[test]
 fn lost_reply_in_handler_prevents_whole_job_retry() {
-    run_fixture(
-        "outcome_unknown",
-        false,
-        None,
-        false,
-        Some(LostReply::Handler),
-    );
+    run_fixture("outcome_unknown", false, None, false, Some(Fault::Handler));
 }
 
 #[test]
 fn lost_reply_in_defer_is_not_an_explicitly_handled_return() {
-    run_fixture(
-        "outcome_unknown",
-        false,
-        None,
-        false,
-        Some(LostReply::Deferred),
-    );
-    run_fixture("completed", false, None, false, Some(LostReply::Handled));
+    run_fixture("outcome_unknown", false, None, false, Some(Fault::Deferred));
+    run_fixture("completed", false, None, false, Some(Fault::Handled));
 }
 
 #[test]

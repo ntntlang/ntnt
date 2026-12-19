@@ -3225,7 +3225,7 @@ job SendEmail on emails (retry: 5, backoff: "exponential") {
 **Syntax:** `job Name on queue_name (options) { perform(params) { body } on_failure(params) { body } }`
 
 - `on queue_name` — assigns the job to a named queue (optional, defaults to `"default"`)
-- `on_failure` is optional. An ordinary failure invokes it with the error message and attempt number after the worker confirms ownership. An explicit job timeout or unresolved public KV interruption in `perform` skips it. A later force-stop or lease loss cannot undo a handler that already ran.
+- `on_failure` is optional. An ordinary failure invokes it with the error message and attempt number after the worker confirms ownership. An explicit job timeout, unresolved public KV interruption or uncertain child admission in a failing `perform` skips it. A later force-stop or lease loss cannot undo a handler that already ran.
 
 ### Job Options
 
@@ -3297,8 +3297,9 @@ without a recorded KV interruption. Verify both blocks. No new failed attempt is
 counted, no automatic replay occurs, and a tracked member remains outstanding.
 
 A complete server refusal or ordinary application error alone follows the existing
-failure policy. This is not a guarantee for arbitrary external I/O, child job
-admission, or work outside the synchronous invocation. No new deadline is imposed.
+failure policy. Child publication has [separate rules](#child-admission-in-a-persistent-job).
+This is not a guarantee for arbitrary external I/O or work outside the synchronous
+invocation. No new deadline is imposed.
 
 ### Job Contracts (requires/ensures)
 
@@ -3413,8 +3414,8 @@ can outlive the job's completed history. A new ID is not proof of execution.
 
 If the store loses the acknowledgement, NTNT checks the original job or receipt
 without submitting it again. On `admission unconfirmed`, inspect the candidate
-and downstream effects before deciding whether to retry. A failed parent job
-can itself be retried. Use a stable application key for non-repeatable effects.
+and downstream effects before deciding whether to retry. See [child admission](#child-admission-in-a-persistent-job)
+when the producer is itself a job. Use stable application keys for non-repeatable effects.
 
 Upgrade all queue writers together. New `unique` values in the store carry a
 `v1:` prefix, not part of the public job ID. Old reservations without a matching
@@ -3422,7 +3423,7 @@ ready or leased job are ambiguous; NTNT leaves the window intact and reports
 uncertainty. Before downgrading, stop writers and wait for tagged reservations
 to expire, even if job history is already gone. Do not strip or delete them.
 Job options cannot shadow queue fields such as `id`, `status`, `payload`,
-`pending_key`, `batch_id`, or internal names beginning with `_`. Use positive
+`pending_key`, `batch_id`, `child_admissions`, or names beginning with `_`. Use positive
 integer seconds for `unique` or omit it. For ordinary unique jobs, pass JSON
 data (finite numbers, strings, booleans, null, maps and arrays). Unwrap `Some`
 and `Result` explicitly; otherwise different values could hash as the same null.
@@ -3578,8 +3579,9 @@ print(stringify(page))
   has records that could not be classified. Do not infer a clean queue.
 - `sampled_at_ms` is the page's initial store clock sample. Each job and lease
   are read together, not the entire page. `source: stored` means NTNT recorded
-  `outcome_unknown` after lease loss, force-stop, a job timeout or a
-  [worker interruption](#public-kv-interruptions). `source: projected` means
+  `outcome_unknown` after lease loss, force-stop, a job timeout, a
+  [worker interruption](#public-kv-interruptions) or an [admission problem](#child-admission-in-a-persistent-job).
+  `source: projected` means
   a claimed or active record has no lease, or a legacy force-cancellation
   retained an executing or unknown phase (`legacy_force_cancel`).
   `stored_status` preserves the original state, including `cancelled`.
@@ -3901,6 +3903,45 @@ let ids = unwrap(enqueue_batch("SendEmail", [
 The job type, argument maps and unique payloads are checked before any writes.
 A storage failure can leave a committed prefix. Inspect the failing item index
 before resubmitting. Testing mode captures each item without deduplication.
+
+### Child admission in a persistent job
+
+A parent can fail after a child is already runnable. For example, if item 0 is
+published and item 1 fails, retrying the parent could create a second copy of
+item 0. The worker records `outcome_unknown` rather than automatically running
+`on_failure`, retrying or settling the parent. This includes `retry: 0`.
+
+`jobs reconciliation` and `job_reconciliation()` report a specific `reason`
+and, when recorded, a `child_admissions` array. `jobs inspect` and `job_status`
+also show the evidence. Verify the IDs in the queue and downstream system:
+
+- `child_admission_unconfirmed`: `kind: unconfirmed` and `candidate_id` identify
+  a possibly committed `enqueue`, `enqueue_in`, `enqueue_at`, bulk item or
+  current-format `enqueue_into`. Lookup did not prove the original admission.
+- `child_seal_unconfirmed`: `kind: seal_unconfirmed` and `batch_id` identify an
+  uncertain tracked seal. Check that batch instead of sealing a new buffer.
+- `child_admission_partial`: `kind: partial` includes the zero-based `failed_index`
+  and `created_ids` of new jobs already published in this `enqueue_batch`, in
+  input order. Prior duplicates are not new children. An unconfirmed failing
+  item can add its own candidate record alongside the partial result.
+
+A reason prefixed with `on_failure_` identifies the failure handler. An
+interrupted handler blocks replay of both blocks even if it catches the error.
+A deliberate normal `perform` return remains under application control. A
+rethrow or a failing `defer` after the interruption does not erase the evidence.
+The job's explicit timeout still takes precedence. Inspect the array even when
+`reason` names another interruption. A competing stop or lost lease can prevent
+the worker from saving these details. Their absence is not proof of no effects.
+
+Evidence is bounded to 10,000 IDs per invocation, enough for one maximum bulk
+call. A final `kind: truncated` means more observations did not fit. Leave the
+parent unresolved unless you can establish the outcome independently. Resolving
+the parent does not cancel, replay or resolve its children.
+
+A failed prefetch or rejected first insert, a duplicate-only prefix and an
+in-memory capture alone do not trigger this protection. Separate successful
+submissions followed by an unrelated application failure can still be repeated.
+Use application idempotency. Old split-counter batch adds are not covered.
 
 ### Job Batches
 

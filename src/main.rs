@@ -2535,6 +2535,9 @@ fn run_jobs_inspect_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> 
         );
     }
     if status == "outcome_unknown" {
+        if let Some(admissions @ Value::Array(_)) = job_data.get("child_admissions") {
+            print_job_field("Child Admissions", &jobs_pretty_value(admissions, 2));
+        }
         if let Some(Value::Int(ms)) = job_data.get("recovered_at_ms") {
             print_job_field(
                 "Unknown Since",

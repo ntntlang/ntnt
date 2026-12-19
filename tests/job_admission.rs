@@ -109,7 +109,7 @@ fn sqlite_rejected_publication_leaves_no_reservation() {
 #[test]
 fn job_options_cannot_replace_queue_fields() {
     let tmp = tempfile::tempdir().unwrap();
-    for field in ["id", "force_stopped_at"] {
+    for field in ["id", "force_stopped_at", "child_admissions"] {
         let src = format!(r#"job Bad on default ({field}: "other") {{ perform() {{ 1 }} }}"#);
         let err = rejected(run(tmp.path(), "jobs.db", &src));
         assert!(err.contains("reserved") && err.contains(field), "{err}");

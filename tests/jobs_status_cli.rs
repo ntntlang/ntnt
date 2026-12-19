@@ -598,6 +598,7 @@ fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
         "stopped",
         serde_json::json!({"status":"outcome_unknown", "claim_token":CANARY,
         "execution_phase":"outcome_unknown", "error":CANARY, "dedup_key":CANARY,
+        "child_admissions": CANARY, // pre-upgrade scalar option, not worker evidence
         "recovery_reason":"operator_force_stop", "force_stopped_at":"00000000001234000000",
         "attempts":2,"batch_id":"group", "worker_id":"slot-1"}),
     );
@@ -608,6 +609,21 @@ fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
             "status":"outcome_unknown", "claim_token":"late", "execution_phase":"outcome_unknown",
             "recovery_reason":"job_timeout", "recovered_at_ms":4567, "attempts":0
         }),
+    );
+    let child = uuid::Uuid::new_v4().to_string();
+    let evidence = serde_json::json!([{"kind":"unconfirmed", "candidate_id":child}]);
+    job(
+        db,
+        "parent",
+        serde_json::json!({"status":"outcome_unknown", "claim_token":"parent-attempt",
+        "execution_phase":"outcome_unknown", "recovery_reason":"child_admission_unconfirmed",
+        "child_admissions":evidence, "recovered_at_ms":4568}),
+    );
+    job(
+        db,
+        "bad-evidence",
+        serde_json::json!({"status":"outcome_unknown", "recovery_reason":"child_admission_unconfirmed",
+        "child_admissions":[{"kind":"unconfirmed", "candidate_id":CANARY}]}),
     );
     job(db, "legacy", serde_json::json!({"status":"active"}));
     job(
@@ -638,16 +654,19 @@ fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
     let before = rows(db);
     let mut page = reconciliation(&store.app, &[]);
     assert_eq!(page["schema_version"], 1);
-    assert_eq!(page["unreadable"], 3);
+    assert_eq!(page["unreadable"], 4);
     assert_eq!(page["next_cursor"], serde_json::Value::Null);
     let items = page["items"].as_array().unwrap();
-    assert_eq!(items.len(), 4);
+    assert_eq!(items.len(), 5);
     let item = |id: &str| items.iter().find(|v| v["id"] == id).unwrap();
+    assert_eq!(item("parent")["reason"], "child_admission_unconfirmed");
+    assert_eq!(item("parent")["child_admissions"], evidence);
     assert_eq!(item("overrun")["reason"], "job_timeout");
     assert_eq!(item("overrun")["unknown_since_ms"], 4567);
     let stopped = item("stopped");
     assert_eq!(stopped["source"], "stored");
     assert_eq!(stopped["reason"], "operator_force_stop");
+    assert!(stopped.get("child_admissions").is_none());
     assert_eq!(stopped["unknown_since_ms"], 1234);
     assert_eq!(
         stopped["age_ms"].as_i64().unwrap(),
@@ -713,6 +732,44 @@ print(stringify(unwrap(job_reconciliation())))
     }
     assert_eq!(native, page);
     assert_eq!(rows(db), before);
+}
+
+#[test]
+fn child_evidence_must_match_reason_and_never_expose_the_claim_token() {
+    let store = store();
+    status(&store.app);
+    let child = uuid::Uuid::new_v4().to_string();
+    let token = uuid::Uuid::new_v4().to_string();
+    for (id, reason, record) in [
+        (
+            "wrong-kind",
+            "on_failure_child_seal_unconfirmed",
+            serde_json::json!({"kind":"partial","failed_index":1,"created_ids":[child]}),
+        ),
+        (
+            "token",
+            "child_admission_unconfirmed",
+            serde_json::json!({"kind":"unconfirmed","candidate_id":token}),
+        ),
+        (
+            "nested-token",
+            "child_admission_partial",
+            serde_json::json!({"kind":"partial","failed_index":2,"created_ids":[child,token]}),
+        ),
+    ] {
+        job(
+            &store.db,
+            id,
+            serde_json::json!({"status":"outcome_unknown","claim_token":token,"recovery_reason":reason,"child_admissions":[record]}),
+        );
+    }
+    let page = reconciliation(&store.app, &[]);
+    assert!(
+        !page.to_string().contains(&token),
+        "a claim token was projected"
+    );
+    assert_eq!(page["unreadable"], 3);
+    assert!(page["items"].as_array().unwrap().is_empty());
 }
 
 #[test]

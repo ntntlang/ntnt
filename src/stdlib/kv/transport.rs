@@ -1,6 +1,6 @@
 //! The registry chooses the policy at open, never from a caller's handle.
 use super::*;
-use crate::stdlib::jobs::outcome::{interrupted, KvIssue};
+use crate::stdlib::jobs::outcome::{interrupted, Issue};
 use crate::stdlib::{redis_setup, redis_tls};
 use redis::{ConnectionLike, RedisResult};
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ impl RedisSocket {
         redis_setup::Connection::connect_kv(url, redis_tls::default_connect_timeout()).map_err(
             |e| {
                 if matches!(e, redis_setup::ConnectError::Timeout(_)) {
-                    interrupted(KvIssue::SetupTimeout);
+                    interrupted(Issue::SetupTimeout);
                 }
                 IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
             },
@@ -76,7 +76,7 @@ impl RedisSocket {
     pub(super) fn cleanup_hint(&mut self, key: &str, operation: &str) -> Result<()> {
         if let Err(e) = self.del::<_, i32>(format!("{key}:__type")) {
             if self.interrupted(&e) {
-                interrupted(KvIssue::CleanupInterrupted);
+                interrupted(Issue::CleanupInterrupted);
                 return Err(IntentError::runtime_error(format!(
                     "Redis {operation} (key_sha256={}): primary reply confirmed; legacy type cleanup failed: {e}", key_tag(key)
                 )));
@@ -98,7 +98,7 @@ impl RedisSocket {
 
     fn observe<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
         if result.as_ref().is_err_and(|e| self.interrupted(e)) {
-            interrupted(KvIssue::ReplyLost);
+            interrupted(Issue::ReplyLost);
         }
         result
     }

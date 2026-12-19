@@ -82,6 +82,7 @@ pub(crate) fn seal(
         {
             return Ok(());
         }
+        crate::stdlib::jobs::outcome::seal_unconfirmed(id);
         return Err(IntentError::runtime_error(format!(
             "batch seal unconfirmed for {id}; inspect before retrying"
         )));

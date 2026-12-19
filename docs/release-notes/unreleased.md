@@ -68,6 +68,15 @@ On Unix, `ntnt workers status --json` reports each worker process separately. Ch
 
 ## Job admission
 
+**Parent retry policy.** If a persistent job fails after an unconfirmed child
+publication or a bulk call fails after creating children, the worker preserves
+`outcome_unknown` instead of replaying the parent. This covers unconfirmed
+current-format tracked adds and seals, not legacy split-counter writes. Read
+[child admission evidence](../AI_AGENT_GUIDE.md#child-admission-in-a-persistent-job)
+before resolving. Check both blocks for an `on_failure_` reason. Upgrade workers
+and readers together: older workers can still retry and older readers may not
+show the evidence. The `child_admissions` job option is now reserved.
+
 `enqueue`, `enqueue_in`, `enqueue_at` and each `enqueue_batch` item now publish the job, its ready entry and any uniqueness reservation together. A failed insert no longer leaves a reservation that makes the next submission appear successful. A duplicate returns the prior ID without extending its window. A lost response is not retried as a fresh submission. If admission is unconfirmed, inspect the job and effects before retrying. Bulk calls validate arguments first but can commit a prefix on storage failure. Tracked batches use the separate rules below.
 
 **Upgrade producers, workers and queue tools together.** New uniqueness reservations store a tagged owner (`v1:<id>`). A legacy reservation without matching ready or leased work yields an unconfirmed result until expiry. Before a downgrade, stop new writes and wait for all live tagged `jobs:unique:*` values to expire; history cleanup does not remove them. Older binaries can return the tag as part of a job ID and miss the matching release. Don't delete reservations to force rollback. Use NTNT as the sole writer of the queue keys; custom triggers that change queue rows bypass the protocol.

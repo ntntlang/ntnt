@@ -634,17 +634,7 @@ fn guarded_write<T>(
         KVBackend::Redis => conditional::redis_call(handle, |conn| {
             let mut store = Store::redis(conn);
             let result = plan(&mut store)?;
-            let publishes = !store.writes.is_empty();
-            if let Err(e) = store.commit() {
-                // A duplicate only fences its read. A lost fence response
-                // cannot have published the unused candidate ID.
-                *uncertain = publishes
-                    && matches!(
-                        e.kind(),
-                        redis::ErrorKind::IoError | redis::ErrorKind::ParseError
-                    );
-                return Err(e);
-            }
+            store.commit_tracking(uncertain)?;
             Ok(result)
         }),
     }
@@ -952,13 +942,18 @@ impl<'a> Store<'a> {
         }
     }
     fn commit(&mut self) -> R<()> {
+        self.commit_tracking(&mut false)
+    }
+
+    fn commit_tracking(&mut self, uncertain: &mut bool) -> R<()> {
         let Some(conn) = self.redis.as_deref_mut() else {
             return Ok(());
         };
         if self.writes.is_empty() && !self.fence {
             return Ok(());
         }
-        let mut commit = COMMIT.prepare_invoke();
+        let mut commit = redis::cmd("EVALSHA");
+        commit.arg(COMMIT.get_hash()).arg(0); // all parameters are ARGV
         commit.arg(self.guards.len());
         for key in &self.guards {
             match self.cache.get(key).cloned().flatten() {
@@ -984,7 +979,25 @@ impl<'a> Store<'a> {
                 commit.arg(arg);
             }
         }
-        if commit.invoke::<i64>(conn)? != 1 {
+        // Script::invoke also reports transport errors from SCRIPT LOAD.
+        // Only an executing EVALSHA can publish. Retry solely after a
+        // definitive NOSCRIPT, never after losing an execution reply.
+        let result = match commit.query::<i64>(conn) {
+            Err(e) if e.kind() == redis::ErrorKind::NoScriptError => {
+                COMMIT.prepare_invoke().load(conn)?;
+                commit.query::<i64>(conn)
+            }
+            other => other,
+        };
+        // A duplicate's read-only fence cannot publish its unused candidate.
+        *uncertain = !self.writes.is_empty()
+            && result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    redis::ErrorKind::IoError | redis::ErrorKind::ParseError
+                )
+            });
+        if result? != 1 {
             return Err(redis::RedisError::from((
                 redis::ErrorKind::ResponseError,
                 "job state transaction conflicted; retry",
@@ -2526,6 +2539,7 @@ mod tests {
         Pass,
         ExpireAuthorization { key: String, deadline: i64 },
         LoseAck,
+        LoseScriptLoad,
         AtQueueRead(Vec<u8>, Box<dyn FnOnce() + Send>),
         Compete(Box<dyn FnOnce() + Send>),
         LoseAckAfter(Box<dyn FnOnce() + Send>),
@@ -2604,6 +2618,21 @@ mod tests {
                 let is_exec = request
                     .windows(commit_prefix.len())
                     .any(|window| window == commit_prefix.as_slice());
+                if is_exec && matches!(fault, ExecFault::LoseScriptLoad) {
+                    // Get a real NOSCRIPT without flushing other databases' script cache.
+                    let miss = redis::cmd("EVALSHA")
+                        .arg("absent")
+                        .arg(0)
+                        .get_packed_command();
+                    upstream.write_all(&miss).unwrap();
+                    let reply = resp_frame(&mut responses).unwrap();
+                    assert!(reply.starts_with(b"-NOSCRIPT"));
+                    client.write_all(&reply).unwrap();
+                    let load = resp_frame(&mut requests).unwrap();
+                    assert!(load.starts_with(b"*3\r\n$6\r\nSCRIPT\r\n$4\r\nLOAD\r\n"));
+                    upstream.write_all(&load).unwrap();
+                    return resp_frame(&mut responses).unwrap(); // Drop LOAD's reply, not EVALSHA's.
+                }
                 if is_exec {
                     if let ExecFault::ExpireAuthorization { key, deadline } = &fault {
                         // EVALSHA has already been assembled using the live token.
@@ -3838,6 +3867,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+    fn redis_lost_script_load_is_not_a_child_commit() {
+        let (url, h) = redis_fixture();
+        let (proxy, thread) = exec_proxy(&url, ExecFault::LoseScriptLoad);
+        let id = uuid::Uuid::new_v4().to_string();
+        let (result, decision) = crate::stdlib::jobs::outcome::perform(|| {
+            submit_unique(&proxy, &id, "jobs:unique:load")
+        });
+        assert_eq!(
+            thread.join().unwrap(),
+            format!("$40\r\n{}\r\n", COMMIT.get_hash()).as_bytes()
+        );
+        assert!(result.is_err());
+        assert_eq!(decision.reason, None);
+        assert!(kv_list(&h, Some("jobs:")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_unconfirmed_child_publication_blocks_replay() {
+        use crate::stdlib::jobs::outcome::perform;
+        let h = open_kv(":memory:").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (result, decision) = perform(|| admission::confirm(&h, &id, None));
+        assert!(result.is_err());
+        assert_eq!(decision.reason, Some("child_admission_unconfirmed"));
+        // Even if a later unrelated error occurs, confirmed proof alone
+        // must not be classified as an interrupted publication.
+        kv_set(&h, "receipt", &Value::String(format!("v1:{id}")), None).unwrap();
+        let (_, decision) = perform(|| {
+            admission::confirm(&h, &id, Some("receipt")).unwrap();
+            Err::<(), _>("unrelated")
+        });
+        assert_eq!(decision.reason, None);
+    }
+
+    #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_admission_lost_ack_checks_only_the_original_candidate() {
         for stage in ["ready", "claimed", "only receipt", "gone", "replaced"] {
@@ -3865,8 +3930,13 @@ mod tests {
                 }
             }));
             let (proxy, thread) = exec_proxy(&url, fault);
-            let result = submit_unique(&proxy, &id, key);
+            let (result, decision) =
+                crate::stdlib::jobs::outcome::perform(|| submit_unique(&proxy, &id, key));
             assert_eq!(thread.join().unwrap(), COMMITTED);
+            assert_eq!(
+                decision.reason,
+                result.is_err().then_some("child_admission_unconfirmed")
+            );
             let provable = !matches!(stage, "gone" | "replaced");
             // The first read may precede reconnect. Once connected, proof
             // depends on the original candidate alone, never its successor.
