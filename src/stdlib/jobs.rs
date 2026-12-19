@@ -1078,13 +1078,8 @@ fn update_batch_on_terminal(
     // --- Callback conditions ---
     // on_death:    new_dead==1 means this worker caused the 0→1 transition.
     // on_complete: new_pending==0 means this worker brought pending to zero.
-    // on_success:  succeeded==total is race-free — if every job succeeded,
-    //              there's no room for dead/cancelled. Avoids the TOCTOU race
-    //              of reading dead/cancelled as separate non-atomic KV gets.
     let mut fire_death = terminal_type == "dead" && new_dead == 1;
     let mut fire_complete = new_pending == 0 && !pending_underflow;
-    let mut fire_success =
-        fire_complete && terminal_type == "succeeded" && new_succeeded == total_jobs;
 
     // Only the worker that sets this flag proceeds with callbacks.
     // Legacy additions check both this flag and the pending count, which
@@ -1103,24 +1098,14 @@ fn update_batch_on_terminal(
             // update metadata so batch_status() shows correct state.
             fire_complete = false;
             fire_death = false;
-            fire_success = false;
         }
         we_closed
     } else {
         false
     };
-    // --- Callback firing: enqueue FIRST, then set fired flags ---
-    // This ordering is safe because:
-    //   - fire_batch_callback checks if jobs:data:<cb_id> exists → skip if present (idempotent enqueue)
-    //   - kv_set_nx on fired flags → only first writer wins (idempotent flag)
-    // If we crash after enqueue but before flag-set, the next worker retries:
-    //   - enqueue sees existing job data → skip (no duplicate)
-    //   - kv_set_nx wins → flag set, self-healed
-    // If enqueue fails, fired flag is never set → next worker retries the whole thing.
-    // Result: reliable exactly-once delivery with automatic retry.
-
-    // Build a metadata snapshot for callback payloads.
-    let meta_snapshot = if fire_death || fire_complete || fire_success {
+    // Unlike versioned batches, legacy batches write internal callback
+    // records separately from the summary and fired flags.
+    let meta_snapshot = if fire_death || fire_complete {
         match kv::kv_get(kv_handle, &meta_key) {
             Ok(Value::Map(m)) => Some(m),
             _ => None,
@@ -1154,6 +1139,21 @@ fn update_batch_on_terminal(
         );
         did_fire_complete = try_fire_batch_callback(&batch_id, "on_complete", &meta_snapshot);
     }
+    // An add can commit and finish between seeding total and decrementing
+    // pending. Only the closing worker can now sample a stable membership.
+    // A failed read is not proof of success; don't use the earlier total.
+    let fire_success = did_close
+        && terminal_type == "succeeded"
+        && {
+            match kv::kv_get(kv_handle, &format!("{counter_prefix}:total")) {
+                Ok(Value::Int(total)) => new_succeeded == total,
+                Ok(Value::String(raw)) => raw.parse::<i64>().ok() == Some(new_succeeded),
+                _ => {
+                    eprintln!("[ntnt] batch '{batch_id}': cannot verify total at closure; skipping success notification");
+                    false
+                }
+            }
+        };
     if fire_success {
         emit_job_event(
             "batch.succeeded",

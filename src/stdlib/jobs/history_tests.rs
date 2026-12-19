@@ -56,6 +56,50 @@ fn assert_ttl(handle: &Value, key: &str, expected: Option<i64>) {
     }
 }
 
+#[test]
+fn legacy_success_uses_the_total_when_additions_have_closed() {
+    for other in ["dead", "succeeded"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("jobs.db");
+        with_store(path.to_str().unwrap(), |h| {
+            let meta = build_batch_meta("old", "old", "0", "sealed", 1, 1);
+            kv::kv_set(h, "jobs:batch:old", &Value::Map(meta), None).unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            // A second member joined and finished between the earlier total
+            // read and the final decrement. Pending is back at one, total is two.
+            db.execute_batch(&format!(
+                "INSERT INTO _kv(key,value,type) VALUES
+                ('jobs:batch:old:counter:pending','1','int'),
+                ('jobs:batch:old:counter:total','1','int');
+                CREATE TRIGGER finish_other BEFORE UPDATE OF value ON _kv
+                WHEN OLD.key='jobs:batch:old:counter:pending' AND NEW.value='0'
+                BEGIN
+                  UPDATE _kv SET value='2' WHERE key='jobs:batch:old:counter:total';
+                  UPDATE _kv SET value='1' WHERE key='jobs:batch:old:counter:{other}';
+                END;"
+            ))
+            .unwrap();
+            let mut job = data("first", "completed");
+            job.insert("batch_id".into(), Value::String("old".into()));
+            update_batch_on_terminal(h, &job, "first", "succeeded").unwrap();
+            assert!(matches!(
+                kv::kv_get(h, "jobs:batch:old:counter:total").unwrap(),
+                Value::Int(2)
+            ));
+            assert!(matches!(
+                kv::kv_get(h, "jobs:data:cb-old-on_complete").unwrap(),
+                Value::Map(_)
+            ));
+            let success = kv::kv_get(h, "jobs:data:cb-old-on_success").unwrap();
+            assert_eq!(
+                matches!(success, Value::Map(_)),
+                other == "succeeded",
+                "{other}"
+            );
+        });
+    }
+}
+
 fn conditional_contract(handle: &Value) {
     use history::Prepared;
     use kv::conditional::read;

@@ -171,7 +171,10 @@ fn legacy_add_publishes_counters_and_reservation_with_the_job() {
     db.execute("DELETE FROM _kv WHERE key GLOB 'jobs:pending:*'", [])
         .unwrap();
     let err = rejected(produce(dir, "jobs.db"));
-    assert!(err.contains("unconfirmed"), "{err}");
+    assert!(
+        err.contains("unconfirmed") && err.contains(&id) && err.contains("jobs:unique:Member:"),
+        "{err}"
+    );
     assert_eq!(counters(), ("2".into(), 4102444800, Some("4".into())));
     assert_eq!(count(&db, "unique"), 1);
     assert_eq!(owner(), id);
@@ -185,6 +188,32 @@ fn legacy_add_publishes_counters_and_reservation_with_the_job() {
     assert_eq!(count(&db, "unique"), 1);
     assert_eq!(owner(), id);
     assert_eq!(count(&db, "pending"), 0);
+}
+
+#[test]
+fn legacy_add_identifies_bad_counters_without_publishing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    success(run(dir, "jobs.db", ""));
+    let db = rusqlite::Connection::open(dir.join("jobs.db")).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO _kv(key,value,type) VALUES
+        ('jobs:batch:old','{"id":"old","status":"sealed","total":1}', 'map'),
+        ('jobs:batch:old:counter:pending','1','int'),
+        ('jobs:batch:old:counter:total','1','int');"#,
+    )
+    .unwrap();
+    for suffix in ["pending", "total"] {
+        let key = format!("jobs:batch:old:counter:{suffix}");
+        db.execute("UPDATE _kv SET value='invalid' WHERE key=?", [&key])
+            .unwrap();
+        let err = rejected(run(dir, "jobs.db", LEGACY_ADD));
+        assert!(err.contains(&key), "{err}");
+        db.execute("UPDATE _kv SET value='1' WHERE key=?", [&key])
+            .unwrap();
+        assert_eq!(count(&db, "data"), 0);
+        assert_eq!(count(&db, "unique"), 0);
+    }
 }
 
 #[test]

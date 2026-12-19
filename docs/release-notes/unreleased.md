@@ -66,7 +66,7 @@ Move job options that collide with internal fields such as `id`, `status`, `payl
 
 `enqueue_into()` now updates the old pending and total counters in the same transaction as the job, ready entries and optional uniqueness reservation. A failed check no longer needs a second connection to undo counter increments. Existing counter expirations, unversioned job records and bare reservation IDs are preserved. No migration is required.
 
-Drain old batches before upgrading. Missing or exhausted pending counts, inconsistent counters and unverifiable reservations can now block additions. After a lost commit reply, inspect the reported candidate ID before retrying. The reservation alone is not proof. The old completion and notification steps are still separate. On Redis and Valkey, the producer needs the normal guarded job permissions, including read access to the previous job, ready entry and lease for duplicate checks, and permission to update the batch counters from the commit script.
+Drain old batches before upgrading. Missing or exhausted pending counts, inconsistent counters and unverifiable reservations can now block additions. After a lost commit reply, inspect the reported candidate ID before retrying. The reservation alone is not proof. The legacy closing worker rechecks total before reporting success so an intervening add counts. The old completion and notification steps are still separate. On Redis and Valkey, the producer needs the normal guarded job permissions, including read access to the previous job, ready entry and lease for duplicate checks, and permission to update the batch counters from the commit script.
 
 ## Tracked batches
 

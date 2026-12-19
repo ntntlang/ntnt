@@ -3,17 +3,14 @@
 //! keys and bare owner IDs; do not convert old members or infer outcomes.
 use super::*;
 
-fn counter(row: &Snapshot) -> R<i64> {
+fn counter(row: &Snapshot) -> Option<i64> {
     let n = match row.value() {
         Value::Int(n) => n,
         // Redis counters may predate the typed envelope.
-        Value::String(raw) if row.redis => raw.parse().map_err(err)?,
-        _ => return Err(err(())),
+        Value::String(raw) if row.redis => raw.parse().ok()?,
+        _ => return None,
     };
-    if n < 0 {
-        return Err(err(()));
-    }
-    Ok(n)
+    (n >= 0).then_some(n)
 }
 
 // The caller has read the counter in this transaction. Do not replace
@@ -23,8 +20,9 @@ fn increment(store: &mut Store<'_>, key: &str, old: i64) -> R<()> {
     if let Some(db) = store.sql {
         if db
             .execute(
-                "UPDATE _kv SET value=? WHERE key=? AND type='int'",
-                params![next.to_string(), key],
+                "UPDATE _kv SET value=? WHERE key=? AND type='int'
+                 AND (expires_at IS NULL OR expires_at>?)",
+                params![next.to_string(), key, store.expiry_clock.now()],
             )
             .map_err(err)?
             != 1
@@ -55,7 +53,7 @@ fn reserved(
     store: &mut Store<'_>,
     id: &str,
     name: &str,
-    row: Snapshot,
+    row: &Snapshot,
     member: &Member,
 ) -> R<Reservation> {
     let Value::String(owner) = row.value() else {
@@ -112,10 +110,10 @@ pub(crate) fn add_legacy(handle: &Value, id: &str, member: &Member) -> Result<Op
         |store| {
             store.prefetch(&keys, false)?;
             let Some(Value::Map(meta)) = store.read(&key)?.map(|s| s.value()) else {
-                return Ok(Err("batch not found"));
+                return Ok(Err("batch not found".to_owned()));
             };
             if meta.contains_key(VERSION) || text(&meta, "id") != Some(id) {
-                return Ok(Err("batch identity or format changed"));
+                return Ok(Err("batch identity or format changed".to_owned()));
             }
             if !matches!(text(&meta, "status"), Some("sealed" | "sealing"))
                 || !matches!(
@@ -123,41 +121,53 @@ pub(crate) fn add_legacy(handle: &Value, id: &str, member: &Member) -> Result<Op
                     None | Some(Value::Bool(false))
                 )
             {
-                return Ok(Err("batch is complete or closing"));
+                return Ok(Err("batch is complete or closing".to_owned()));
             }
             // The last finisher decrements pending before setting closed. Never
             // reopen that gap, or reconstruct membership from stale metadata.
             let Some(row) = store.read(&pending)? else {
-                return Ok(Err("batch pending count unavailable"));
+                return Ok(Err(format!("missing counter {pending}")));
             };
-            let outstanding = counter(&row)?;
+            let Some(outstanding) = counter(&row) else {
+                return Ok(Err(format!("invalid counter {pending}")));
+            };
             if outstanding == 0 {
-                return Ok(Err("batch is closing"));
+                return Ok(Err("batch is closing".to_owned()));
             }
             if let Some((name, ttl)) = &member.unique {
                 if !(1..=i64::MAX / 2000).contains(ttl) {
                     return Err(err(()));
                 }
                 if let Some(row) = store.read(name)? {
-                    match reserved(store, id, name, row, member)? {
+                    match reserved(store, id, name, &row, member)? {
                         Reservation::Released => (),
                         Reservation::Existing(prior) => {
                             store.fence = true;
                             return Ok(Ok(Some(prior)));
                         }
                         Reservation::Unconfirmed => {
-                            return Ok(Err("prior batch admission unconfirmed"))
+                            let owner = uuid::Uuid::parse_str(&row.raw)
+                                .ok()
+                                .filter(|uuid| uuid.to_string() == row.raw)
+                                .map(|uuid| format!(", owner {uuid}"))
+                                .unwrap_or_default();
+                            return Ok(Err(format!(
+                                "prior batch admission unconfirmed for {name}{owner}"
+                            )));
                         }
                     }
                 }
             }
             let prior_total = store.read(&total)?;
-            let admitted = match &prior_total {
-                Some(row) => counter(row)?,
-                None => count(&meta, "total")?, // Batches sealed before counter:total existed.
+            // Batches sealed before counter:total existed use metadata.
+            let Some(admitted) = (match &prior_total {
+                Some(row) => counter(row),
+                None => count(&meta, "total").ok(),
+            }) else {
+                return Ok(Err(format!("invalid counter {total}")));
             };
             if outstanding > admitted {
-                return Ok(Err("batch counters inconsistent"));
+                return Ok(Err(format!("inconsistent counters {pending} and {total}")));
             }
             increment(store, &pending, outstanding)?;
             if prior_total.is_some() {
@@ -180,4 +190,19 @@ pub(crate) fn add_legacy(handle: &Value, id: &str, member: &Member) -> Result<Op
         return admission::confirm(handle, &member.id, None);
     }
     result?.map_err(|why| IntentError::runtime_error(format!("{why}: {id}")))
+}
+
+#[test]
+fn sqlite_legacy_increment_rechecks_the_counter_expiry() {
+    let kv = SQLiteKV::new(":memory:").unwrap();
+    kv.conn
+        .execute("INSERT INTO _kv VALUES ('pending','1','int',10)", [])
+        .unwrap();
+    let mut store = Store::sql(&kv.conn, ExpiryClock { fixed: Some(9) });
+    let row = store.read("pending").unwrap().unwrap();
+    let old = counter(&row).unwrap();
+    store.expiry_clock.fixed = Some(10);
+    assert!(increment(&mut store, "pending", old).is_err());
+    store.expiry_clock.fixed = Some(9);
+    assert_eq!(store.read("pending").unwrap(), Some(row));
 }
