@@ -58,7 +58,7 @@ async fn a_late_lookup_cannot_dial_even_the_second_address() {
         let info = RedisConnectionInfo::default();
         tokio::select! {
             _ = server.accept() => panic!("started a connection after lookup expired"),
-            result = Session::open(LIMIT, prepare, &info) => {
+            result = Session::open(LIMIT, prepare, &info, Purpose::Auth) => {
                 assert!(result.err().unwrap().contains("timed out"));
             }
         }
@@ -94,7 +94,13 @@ async fn tls_startup_cannot_skip_a_tcp_peer_that_live_auth_will_choose() {
                     advance(3 * SECOND).await;
                     Ok((addresses, Some(tls)))
                 };
-                Session::open(LIMIT, prepare, &RedisConnectionInfo::default()).await
+                Session::open(
+                    LIMIT,
+                    prepare,
+                    &RedisConnectionInfo::default(),
+                    Purpose::Auth,
+                )
+                .await
             });
             let (mut first, _) = a.accept().await.unwrap();
             advance(4 * SECOND).await;
@@ -132,6 +138,7 @@ async fn plaintext_failover_and_the_next_command_get_fresh_budgets() {
                 LIMIT,
                 async { Ok((addresses, None)) },
                 &RedisConnectionInfo::default(),
+                Purpose::Auth,
             )
             .await
         });
@@ -156,6 +163,84 @@ async fn plaintext_failover_and_the_next_command_get_fresh_budgets() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn kv_can_move_past_partial_client_metadata_but_not_a_database_reply() {
+    controlled(async {
+        for db in [0, 3] {
+            let a = listener().await;
+            let b = listener().await;
+            let addresses = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+            let mut task = tokio::spawn(async move {
+                let info = RedisConnectionInfo {
+                    db,
+                    ..Default::default()
+                };
+                Session::open(
+                    LIMIT,
+                    async { Ok((addresses, None)) },
+                    &info,
+                    Purpose::PublicKv,
+                )
+                .await
+            });
+            let (mut peer, _) = a.accept().await.unwrap();
+            // These setup commands share one pipeline and decoder.
+            if db != 0 {
+                commands(&mut peer, &["SELECT", "CLIENT", "CLIENT"]).await;
+            } else {
+                commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            }
+            peer.write_all(b"+O").await.unwrap();
+            peer.shutdown().await.unwrap();
+            let (mut healthy, _) = tokio::select! {
+                result = &mut task => {
+                    let reason = result.unwrap().err().unwrap();
+                    assert_ne!(db, 0, "stopped on optional metadata: {reason}");
+                    assert!(reason.contains("incomplete"));
+                    continue;
+                }
+                next = b.accept() => next.unwrap(),
+            };
+            assert_eq!(db, 0, "retried an ambiguous database choice");
+            commands(&mut healthy, &["CLIENT", "CLIENT"]).await;
+            advance(LIMIT - SECOND).await;
+            healthy.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+            drop(task.await.unwrap().unwrap());
+            closed(&mut healthy).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_partial_client_metadata_can_time_out_as_a_transport_failure() {
+    controlled(async {
+        for (purpose, retry) in [(Purpose::PublicKv, true), (Purpose::Auth, false)] {
+            let (io, mut peer) = tokio::io::duplex(1);
+            let task = tokio::spawn(async move {
+                setup(
+                    io,
+                    &RedisConnectionInfo::default(),
+                    Instant::now() + LIMIT,
+                    purpose,
+                )
+                .await
+            });
+            commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            // A capacity of one proves the driver read part of a reply before expiry.
+            peer.write_all(b"+OK\r\n+O").await.unwrap();
+            advance(LIMIT).await;
+            let failure = task.await.unwrap().err().unwrap();
+            if retry {
+                assert!(matches!(failure, Failure::Timeout));
+            } else {
+                assert!(matches!(failure, Failure::Stop(_)));
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn tcp_refusal_reports_the_peer_and_allows_tls_to_try_the_next_address() {
     controlled(async {
         // A bound non-listening port need not refuse a connection on all
@@ -168,6 +253,7 @@ async fn tcp_refusal_reports_the_peer_and_allows_tls_to_try_the_next_address() {
             LIMIT,
             async { Ok((vec![address], None)) },
             &info.redis,
+            Purpose::Auth,
             |_| std::future::ready(Err(refused())),
         )
         .await
@@ -188,6 +274,7 @@ async fn tcp_refusal_reports_the_peer_and_allows_tls_to_try_the_next_address() {
                 LIMIT,
                 async { Ok((vec![address, healthy], Some(tls))) },
                 &RedisConnectionInfo::default(),
+                Purpose::Auth,
                 |addr| {
                     attempts.push(addr);
                     async move {
@@ -228,7 +315,7 @@ async fn a_rejected_database_does_not_try_another_address_or_echo_server_text() 
                 db: 3,
                 ..Default::default()
             };
-            Session::open(LIMIT, async { Ok((addresses, None)) }, &db).await
+            Session::open(LIMIT, async { Ok((addresses, None)) }, &db, Purpose::Auth).await
         });
         let (mut peer, _) = a.accept().await.unwrap();
         commands(&mut peer, &["SELECT", "CLIENT", "CLIENT"]).await;
@@ -248,20 +335,22 @@ async fn a_rejected_database_does_not_try_another_address_or_echo_server_text() 
 
 #[tokio::test(start_paused = true)]
 async fn a_login_rejection_is_final_even_when_the_peer_closes() {
-    let (io, mut peer) = tokio::io::duplex(1024);
-    let info = RedisConnectionInfo {
-        password: Some("fixture".into()),
-        ..Default::default()
-    };
-    let connect = setup(io, &info, Instant::now() + LIMIT);
-    let respond = async move {
-        commands(&mut peer, &["AUTH", "CLIENT", "CLIENT"]).await;
-        peer.write_all(b"-WRONGPASS refused\r\n+OK\r\n+OK\r\n")
-            .await
-            .unwrap();
-    };
-    let (result, _) = tokio::join!(connect, respond);
-    assert!(matches!(result, Err(Failure::Stop(_))));
+    for purpose in [Purpose::Auth, Purpose::PublicKv] {
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let info = RedisConnectionInfo {
+            password: Some("fixture".into()),
+            ..Default::default()
+        };
+        let connect = setup(io, &info, Instant::now() + LIMIT, purpose);
+        let respond = async move {
+            commands(&mut peer, &["AUTH", "CLIENT", "CLIENT"]).await;
+            peer.write_all(b"-WRONGPASS refused\r\n+OK\r\n+OK\r\n")
+                .await
+                .unwrap();
+        };
+        let (result, _) = tokio::join!(connect, respond);
+        assert!(matches!(result, Err(Failure::Stop(_))));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -271,9 +360,14 @@ async fn preserve_a_complete_final_reply_when_the_driver_also_observes_eof() {
     for complete in [false, true] {
         let (io, mut peer) = tokio::io::duplex(1024);
         let client = async {
-            let socket = setup(io, &RedisConnectionInfo::default(), Instant::now() + LIMIT)
-                .await
-                .unwrap();
+            let socket = setup(
+                io,
+                &RedisConnectionInfo::default(),
+                Instant::now() + LIMIT,
+                Purpose::Auth,
+            )
+            .await
+            .unwrap();
             let mut session = Session {
                 socket: Some(socket),
                 limit: LIMIT,
@@ -307,9 +401,14 @@ async fn trickled_reply_and_blocked_write_retire_the_driver_at_the_original_dead
             // took the previous byte. A long request cannot fit if we stop reading.
             let (io, mut peer) = tokio::io::duplex(1);
             let op = tokio::spawn(async move {
-                let socket = setup(io, &RedisConnectionInfo::default(), Instant::now() + LIMIT)
-                    .await
-                    .unwrap();
+                let socket = setup(
+                    io,
+                    &RedisConnectionInfo::default(),
+                    Instant::now() + LIMIT,
+                    Purpose::Auth,
+                )
+                .await
+                .unwrap();
                 let mut session = Session {
                     socket: Some(socket),
                     limit: LIMIT,

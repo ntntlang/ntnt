@@ -12,7 +12,10 @@
 //! ```
 
 pub(crate) mod conditional;
+#[cfg(test)]
+mod deadline_tests;
 pub(crate) mod job_leases;
+mod transport;
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
@@ -22,6 +25,7 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use transport::RedisSocket;
 
 // Language handles are copyable maps. An integer ID alone must not authorize
 // closing another store, especially an internal job worker's connection.
@@ -179,10 +183,7 @@ pub(crate) fn set_sqlite_test_time(handle: &Value, now: i64) {
 
 /// Wrapper for Redis connection
 pub struct RedisKV {
-    // Keep the configured host, TLS policy and database, not a resolved IP.
-    // A reconnect can resolve the host again without consulting a handle copy.
-    client: Arc<redis::Client>,
-    conn: redis::Connection,
+    conn: RedisSocket,
     // At most one pending reconnect per store; a stalled AUTH/SELECT handshake
     // must not block workers or spawn another connector on every retry.
     reconnecting: bool,
@@ -252,23 +253,23 @@ fn serialize_value_envelope(value: &Value) -> Result<String> {
 /// Deserialize a Redis value using envelope format, with backward compatibility.
 /// Detects envelope `{"__ntnt_t":...,"v":...}` or falls back to legacy `__type` hint.
 fn deserialize_value_envelope(data: &str, legacy_type_hint: Option<&str>) -> Value {
-    // Try envelope format first
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
-        if let Some(obj) = parsed.as_object() {
-            if let (Some(serde_json::Value::String(t)), Some(v)) =
-                (obj.get("__ntnt_t"), obj.get("v"))
-            {
-                return match t.as_str() {
-                    "int" => v.as_i64().map(Value::Int).unwrap_or(Value::Unit),
-                    "float" => v.as_f64().map(Value::Float).unwrap_or(Value::Unit),
-                    "bool" => v.as_bool().map(Value::Bool).unwrap_or(Value::Unit),
-                    "array" | "map" => json_to_value(v.clone()),
-                    _ => Value::String(data.to_string()),
-                };
-            }
-        }
-    }
+    decode_envelope(data).unwrap_or_else(|| decode_legacy(data, legacy_type_hint))
+}
 
+fn decode_envelope(data: &str) -> Option<Value> {
+    let parsed = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    let t = parsed.get("__ntnt_t")?.as_str()?;
+    let v = parsed.get("v")?;
+    Some(match t {
+        "int" => v.as_i64().map(Value::Int).unwrap_or(Value::Unit),
+        "float" => v.as_f64().map(Value::Float).unwrap_or(Value::Unit),
+        "bool" => v.as_bool().map(Value::Bool).unwrap_or(Value::Unit),
+        "array" | "map" => json_to_value(v.clone()),
+        _ => Value::String(data.to_string()),
+    })
+}
+
+fn decode_legacy(data: &str, legacy_type_hint: Option<&str>) -> Value {
     // Fall back to legacy format (separate __type key)
     match legacy_type_hint {
         Some(hint) => deserialize_value(data, hint),
@@ -761,15 +762,18 @@ impl SQLiteKV {
 impl RedisKV {
     /// Create a new Redis/Valkey connection within the default connect deadline.
     pub fn new(url: &str) -> Result<Self> {
-        Self::connect(url, crate::stdlib::redis_tls::default_connect_timeout())
+        Ok(Self {
+            conn: RedisSocket::public(url)?,
+            reconnecting: false,
+        })
     }
 
-    /// Create a connection that must be ready (TCP, TLS and setup) within `timeout`.
-    pub(crate) fn new_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
-        Self::connect(url, timeout)
+    fn job_store(url: &str) -> Result<Self> {
+        Self::job_store_with_timeout(url, crate::stdlib::redis_tls::default_connect_timeout())
     }
 
-    fn connect(url: &str, timeout: std::time::Duration) -> Result<Self> {
+    /// Job workers supply their own setup budget and own reconnects.
+    fn job_store_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
         // valkey:// and valkeys:// map to the redis crate's redis:// and rediss://;
         // TLS URLs verify the server against the host CA store.
         let client = crate::stdlib::redis_tls::client(url).map_err(|e| {
@@ -781,14 +785,17 @@ impl RedisKV {
         })?;
 
         Ok(RedisKV {
-            client: Arc::new(client),
-            conn,
+            conn: RedisSocket::Job {
+                client: Arc::new(client),
+                socket: Box::new(conn),
+            },
             reconnecting: false,
         })
     }
 
     /// Get a value by key
     pub fn get(&mut self, key: &str) -> Result<Option<Value>> {
+        self.conn.begin()?;
         let value: Option<String> = self
             .conn
             .get(key)
@@ -796,13 +803,13 @@ impl RedisKV {
 
         match value {
             Some(data) => {
-                // Try envelope format first, fall back to legacy __type key
-                let type_key = format!("{}:__type", key);
-                let legacy_hint: Option<String> = self.conn.get(&type_key).ok();
-                Ok(Some(deserialize_value_envelope(
-                    &data,
-                    legacy_hint.as_deref(),
-                )))
+                if let Some(value) = decode_envelope(&data) {
+                    return Ok(Some(value));
+                }
+                // An interrupted hint lookup is not evidence that a legacy
+                // integer or map was a plain string.
+                let hint = self.conn.legacy_hint(key)?;
+                Ok(Some(decode_legacy(&data, hint.as_deref())))
             }
             None => Ok(None),
         }
@@ -817,9 +824,10 @@ impl RedisKV {
 
         // Use envelope format — single key, no __type sibling
         let serialized = serialize_value_envelope(value)?;
+        self.conn.begin()?;
 
-        let type_key = format!("{}:__type", key);
         if job_leases::is_pending_key(key) {
+            let type_key = format!("{key}:__type");
             job_leases::check_ready_index_type(&mut self.conn)
                 .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?;
             let mut tx = redis::pipe();
@@ -829,7 +837,8 @@ impl RedisKV {
             }
             tx.ignore().del(&type_key).ignore();
             job_leases::add_ready(&mut tx, key);
-            tx.query::<()>(&mut self.conn)
+            self.conn
+                .pipeline::<()>(&tx)
                 .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?;
         } else {
             match ttl_seconds {
@@ -842,7 +851,7 @@ impl RedisKV {
                     .set::<_, _, ()>(key, &serialized)
                     .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?,
             }
-            let _: std::result::Result<i32, _> = self.conn.del(&type_key);
+            self.conn.cleanup_hint(key, "set")?;
         }
 
         Ok(())
@@ -854,6 +863,7 @@ impl RedisKV {
     /// Returns `Ok(true)` if set, `Ok(false)` if the key already existed.
     pub fn set_nx(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<bool> {
         let serialized = serialize_value_envelope(value)?;
+        self.conn.begin()?;
 
         let result: Option<String> = if job_leases::is_pending_key(key) {
             let inserted: i32 = redis::Script::new(
@@ -909,15 +919,17 @@ impl RedisKV {
 
     /// Delete a key
     pub fn del(&mut self, key: &str) -> Result<bool> {
-        let type_key = format!("{}:__type", key);
+        self.conn.begin()?;
         if job_leases::is_pending_key(key) {
+            let type_key = format!("{key}:__type");
             job_leases::check_ready_index_type(&mut self.conn)
                 .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
             let mut tx = redis::pipe();
             tx.atomic().del(key).del(&type_key);
             job_leases::remove_ready(&mut tx, key);
-            let deleted: Vec<i32> = tx
-                .query(&mut self.conn)
+            let deleted: Vec<i32> = self
+                .conn
+                .pipeline(&tx)
                 .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
             return Ok(deleted.first().copied().unwrap_or_default() > 0);
         }
@@ -925,12 +937,13 @@ impl RedisKV {
             .conn
             .del(key)
             .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
-        let _: i32 = self.conn.del(&type_key).unwrap_or(0);
+        self.conn.cleanup_hint(key, "del")?;
         Ok(deleted > 0)
     }
 
     /// Check if a key exists
     pub fn has(&mut self, key: &str) -> Result<bool> {
+        self.conn.begin()?;
         let exists: bool = self
             .conn
             .exists(key)
@@ -940,6 +953,7 @@ impl RedisKV {
 
     /// List keys with optional prefix (uses SCAN instead of KEYS to avoid blocking Redis)
     pub fn list(&mut self, prefix: Option<&str>) -> Result<Vec<String>> {
+        self.conn.begin()?;
         let pattern = match prefix {
             Some(p) => format!("{}*", p),
             None => "*".to_string(),
@@ -981,6 +995,7 @@ impl RedisKV {
 
     /// Set TTL on existing key
     pub fn expire(&mut self, key: &str, seconds: i64) -> Result<bool> {
+        self.conn.begin()?;
         let success: bool = self
             .conn
             .expire(key, seconds)
@@ -991,6 +1006,7 @@ impl RedisKV {
 
     /// Get remaining TTL in seconds
     pub fn ttl(&mut self, key: &str) -> Result<Option<i64>> {
+        self.conn.begin()?;
         let ttl: i64 = self
             .conn
             .ttl(key)
@@ -1005,6 +1021,7 @@ impl RedisKV {
 
     /// Delete all keys (FLUSHDB)
     pub fn flush(&mut self) -> Result<()> {
+        self.conn.begin()?;
         redis::cmd("FLUSHDB")
             .query::<()>(&mut self.conn)
             .map_err(|e| IntentError::runtime_error(format!("Redis flush error: {}", e)))?;
@@ -1027,6 +1044,7 @@ impl RedisKV {
         ceiling: Option<&str>,
     ) -> Result<Option<(String, Value)>> {
         let result: redis::Value = if prefix.starts_with("jobs:pending:") {
+            self.conn.begin()?;
             job_leases::ensure_ready_index(&mut self.conn)
                 .map_err(|e| IntentError::runtime_error(format!("Redis claim error: {e}")))?;
             let prefix_ceiling = format!("{prefix}~");
@@ -1153,6 +1171,7 @@ impl RedisKV {
 
     /// Atomically increment an integer value. Creates key if missing; preserves existing TTL.
     pub fn incr(&mut self, key: &str, amount: i64) -> Result<i64> {
+        self.conn.begin()?;
         // Atomic GET + parse + SET in one round-trip via Lua.
         // Handles both envelope format {"__ntnt_t":"int","v":N} and plain integer strings.
         let lua_script = r#"
@@ -1393,9 +1412,16 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // (SSL_CERT_FILE / SSL_CERT_DIR select a private CA) and be valid for the
     // URL's host name. There is no unverified mode (#insecure is rejected) and
     // no plaintext fallback. Trust is read once per process.
-    // Connecting waits at most 10 seconds for each answer from the server (the
-    // TCP connect, the TLS handshake and the setup commands), so a server that
-    // stops answering makes open() fail with a timeout instead of hanging.
+    // Redis and Valkey include host trust, lookup, TCP, TLS and setup in a
+    // 10-second connection budget. Additional ordinary plaintext addresses
+    // get fresh budgets. TLS shares one budget and uses the first TCP peer.
+    // A rejection or partial setup response involving AUTH, HELLO or SELECT
+    // stops the attempt, even if another address is available.
+    // Each command or pipeline gets 10 seconds through the last reply byte,
+    // not 10 seconds per byte or per command in a pipeline. A timeout raises
+    // a runtime error and closes the socket. The next operation can reconnect
+    // on the same handle. A timed-out write may already have committed.
+    // This does not bound an entire multi-command call or a shared-handle wait.
     // @param url Connection string: file path for SQLite, redis://, rediss://, valkey:// or valkeys:// URL for Redis/Valkey
     // @returns Result containing the KV store handle or an error message
     // @example open("cache.db") ~ "Open SQLite KV store"
@@ -1466,6 +1492,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // Run a callback with a temporary store. Return its value or propagate its
     // error unchanged. The store closes when the call returns or unwinds;
     // escaped copies are then invalid. Do not return the handle for later use.
+    // Redis and Valkey use the same connection and command deadlines as open().
     // @param url A SQLite path, :memory:, or Redis/Valkey URL as for open().
     // @param callback Function accepting one KV store handle.
     // @returns The callback result, without an extra Result wrapper.
@@ -2508,13 +2535,13 @@ pub(crate) fn open_scoped_kv(url: &str) -> Result<OwnedKvHandle> {
 }
 
 fn open_public_kv(url: &str) -> Result<Value> {
-    open_store(url, Some(rand::random()), SQLiteKV::new)
+    open_store(url, Some(rand::random()), RedisKV::new, SQLiteKV::new)
 }
 
 /// A cold inspection must not create an empty queue, install schema or
 /// enlist SQLite in TTL maintenance. Drop the scoped reader after use.
 pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
-    let handle = open_store(url, Some(rand::random()), |url| {
+    let handle = open_store(url, Some(rand::random()), RedisKV::job_store, |url| {
         use rusqlite::OpenFlags;
         let path = url.strip_prefix("sqlite:").unwrap_or(url);
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -2556,7 +2583,7 @@ fn close_public_kv(handle: &Value) -> std::result::Result<bool, &'static str> {
 
 /// Internal job handles use the `sqlite:` prefix and cannot be closed by app code.
 pub fn open_kv(url: &str) -> Result<Value> {
-    open_store(url, None, |url| {
+    open_store(url, None, RedisKV::job_store, |url| {
         SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))
     })
 }
@@ -2564,11 +2591,12 @@ pub fn open_kv(url: &str) -> Result<Value> {
 fn open_store(
     url: &str,
     close_key: Option<u128>,
+    redis: impl FnOnce(&str) -> Result<RedisKV>,
     sqlite: impl FnOnce(&str) -> Result<SQLiteKV>,
 ) -> Result<Value> {
     let id = next_id()?;
     let backend = if crate::stdlib::redis_tls::is_redis_url(url) {
-        register(&REDIS_KV_REGISTRY, id, RedisKV::new(url)?, close_key);
+        register(&REDIS_KV_REGISTRY, id, redis(url)?, close_key);
         crate::stdlib::redis_tls::backend_name(url)
     } else {
         register(&SQLITE_KV_REGISTRY, id, sqlite(url)?, close_key);
@@ -2593,7 +2621,7 @@ pub(crate) fn open_owned_kv(url: &str, timeout: std::time::Duration) -> Result<O
         ));
     }
     let id = next_id()?;
-    let kv = RedisKV::new_with_timeout(url, timeout)?;
+    let kv = RedisKV::job_store_with_timeout(url, timeout)?;
     register(&REDIS_KV_REGISTRY, id, kv, None);
     let backend_name = crate::stdlib::redis_tls::backend_name(url);
     let mut map = HashMap::new();
@@ -3077,20 +3105,9 @@ mod tests {
         let server = redis_test_server::start(vec![Plan::Serve, Plan::Serve], None);
         let url = format!("valkey://127.0.0.1:{}/0", server.port);
         let store = open_public_kv(&url).unwrap();
-        let bounded_connection = |handle: &Value| {
-            let shared = get_redis_kv(handle).unwrap();
-            let timeout = Some(Duration::from_secs(30));
-            {
-                let store = shared.lock().unwrap();
-                store.conn.set_read_timeout(timeout).unwrap();
-                store.conn.set_write_timeout(timeout).unwrap();
-            }
-            shared
-        };
-        let old = bounded_connection(&store);
+        let old = get_redis_kv(&store).unwrap();
         assert_eq!(close_public_kv(&store), Ok(true));
         let replacement = open_public_kv(&url).unwrap();
-        drop(bounded_connection(&replacement));
         assert_eq!(close_public_kv(&store), Ok(false));
         assert!(kv_get(&store, "stale").is_err());
         // A call already holding the connection can finish even after replacement.

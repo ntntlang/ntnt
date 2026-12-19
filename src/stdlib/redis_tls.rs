@@ -5,8 +5,8 @@
 //! (the trust NTNT's other TLS clients use, including `SSL_CERT_FILE` and
 //! `SSL_CERT_DIR`) and the certificate must be valid for the URL's host name.
 //! There is no unverified mode, and a TLS URL never falls back to plaintext.
-//! The synchronous driver bounds individual waits (see [`connection`]). Auth
-//! startup and checked sign-in operations use `redis_setup` for whole exchanges.
+//! The synchronous driver bounds individual waits (see [`connection`]). Public
+//! KV, auth startup and checked sign-in paths use `redis_setup` for whole exchanges.
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
@@ -242,12 +242,9 @@ fn connect_each_with<C>(
     }))
 }
 
-/// The connect deadline (see [`connection`]) for callers that set none of
-/// their own: `std/kv` `open`, the job store and ordinary auth operations. Each
-/// step of a connection waits one round trip: a few milliseconds inside a
-/// region, a few hundred milliseconds across continents. So 10 seconds fails
-/// only a server that has stopped answering, while bounding how long a request
-/// that needs the auth store waits for one.
+/// The synchronous connector bounds individual waits. `redis_setup` bounds
+/// each ordinary plaintext address attempt (TLS and scoped IPv6 share a
+/// budget), then gives each command or pipeline its own exchange deadline.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The deadline for connections whose caller sets none: [`CONNECT_TIMEOUT`],

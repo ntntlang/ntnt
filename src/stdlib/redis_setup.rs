@@ -117,6 +117,12 @@ async fn prepare(
     Ok((addresses, tls))
 }
 
+#[derive(Clone, Copy)]
+enum Purpose {
+    Auth,
+    PublicKv,
+}
+
 #[derive(Debug)]
 enum Failure {
     Transport(String),
@@ -133,6 +139,7 @@ async fn setup(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     info: &RedisConnectionInfo,
     end: Instant,
+    purpose: Purpose,
 ) -> Result<Socket, Failure> {
     // redis 0.29 pipelines login, SELECT and CLIENT SETINFO. If the peer
     // closes after rejecting login, driver EOF can win over the queued error.
@@ -146,7 +153,16 @@ async fn setup(
         }
     });
     let result = until(end, MultiplexedConnection::new(info, stream)).await;
-    let ambiguous = answered.load(Ordering::Relaxed);
+    // With redis 0.29, default RESP2 without AUTH or SELECT sends only
+    // optional CLIENT SETINFO commands. Losing part of that exchange cannot
+    // mask a refused login or database, so public KV can still fail over.
+    // Keep the auth store's stricter policy and never infer success from
+    // partial replies to HELLO, AUTH or SELECT.
+    let metadata_only = matches!(purpose, Purpose::PublicKv)
+        && info.protocol == redis::ProtocolVersion::RESP2
+        && info.password.is_none()
+        && info.db == 0;
+    let ambiguous = !metadata_only && answered.load(Ordering::Relaxed);
     match result {
         Some(Ok((client, driver))) => Ok(Socket {
             client,
@@ -171,6 +187,7 @@ async fn finish_connection(
     tls: Option<&Tls>,
     info: &RedisConnectionInfo,
     end: Instant,
+    purpose: Purpose,
 ) -> Result<Socket, Failure> {
     if let Some((connector, name)) = tls {
         // Pin only the TCP endpoint. SNI and verification always use the URL.
@@ -189,9 +206,9 @@ async fn finish_connection(
                     Failure::Transport(format!("Redis TLS handshake failed ({:?})", e.kind()))
                 }
             })?;
-        setup(stream, info, end).await
+        setup(stream, info, end, purpose).await
     } else {
-        setup(stream, info, end).await
+        setup(stream, info, end, purpose).await
     }
 }
 
@@ -202,27 +219,33 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) async fn connect(url: &str, limit: Duration) -> Result<Self, String> {
+        Self::connect_for(url, limit, Purpose::Auth).await
+    }
+
+    async fn connect_for(url: &str, limit: Duration, purpose: Purpose) -> Result<Self, String> {
         let info = redis_tls::connection_info(url)?;
         let (host, port, secure) = match info.addr {
             ConnectionAddr::Tcp(host, port) => (host, port, false),
             ConnectionAddr::TcpTls { host, port, .. } => (host, port, true),
             _ => return Err("Expected a Redis or Valkey TCP URL".into()),
         };
-        Self::open(limit, prepare(host, port, secure), &info.redis).await
+        Self::open(limit, prepare(host, port, secure), &info.redis, purpose).await
     }
 
     async fn open(
         limit: Duration,
         prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), String>>,
         info: &RedisConnectionInfo,
+        purpose: Purpose,
     ) -> Result<Self, String> {
-        Self::open_with(limit, prepare, info, TcpStream::connect).await
+        Self::open_with(limit, prepare, info, purpose, TcpStream::connect).await
     }
 
     async fn open_with<F: Future<Output = std::io::Result<TcpStream>>>(
         limit: Duration,
         prepare: impl Future<Output = Result<(Vec<SocketAddr>, Option<Tls>), String>>,
         info: &RedisConnectionInfo,
+        purpose: Purpose,
         mut dial: impl FnMut(SocketAddr) -> F,
     ) -> Result<Self, String> {
         let first = Instant::now() + limit;
@@ -258,7 +281,7 @@ impl Session {
                     continue;
                 }
             };
-            match finish_connection(stream, tls.as_ref(), info, end).await {
+            match finish_connection(stream, tls.as_ref(), info, end, purpose).await {
                 Ok(socket) => {
                     return Ok(Self {
                         socket: Some(socket),
@@ -299,6 +322,14 @@ impl Session {
     // original response to distinguish NOSCRIPT or unsupported GETDEL from
     // an incomplete exchange, which must never trigger a second command.
     async fn request(&mut self, cmd: &redis::Cmd) -> redis::RedisResult<redis::Value> {
+        self.exchange(async |client| client.send_packed_command(cmd).await)
+            .await
+    }
+
+    async fn exchange<T>(
+        &mut self,
+        send: impl AsyncFnOnce(&mut MultiplexedConnection) -> redis::RedisResult<T>,
+    ) -> redis::RedisResult<T> {
         // Poll the driver in this future. Dropping just a multiplexed request
         // leaves the driver reading late replies. On cancellation, failure or
         // timeout, dropping the local Socket also drops the driver and stream.
@@ -306,7 +337,7 @@ impl Session {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "Redis connection closed")
         })?;
         let (reply, closed) = until(Instant::now() + self.limit, async {
-            let query = socket.client.send_packed_command(cmd);
+            let query = send(&mut socket.client);
             tokio::pin!(query);
             tokio::select! {
                 result = &mut query => (result, false),
