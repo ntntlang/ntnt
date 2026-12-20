@@ -3869,7 +3869,7 @@ job WeeklyDigest on notifications (priority: "low") {
 }
 ```
 
-Scale workers per band at runtime (no restart needed):
+Set a target per band at runtime (no restart needed). Scale-up returns before new workers finish setup. Check worker stderr and the running count after initialization:
 ```ntnt
 import { scale_workers, worker_status } from "std/jobs"
 
@@ -4026,6 +4026,8 @@ work_jobs(map { "concurrency": 10 })  // blocks until Ctrl-C
 `ntnt worker` evaluates the source in Worker mode — `listen()`, `work_async()`, and `serve_static()` are automatically suppressed. See the [Deployment Guide](DEPLOYMENT_GUIDE.md) for full Docker Compose examples with web + worker + Redis + PostgreSQL.
 
 ### Queue Configuration
+
+Configure the queue before starting workers. Each job worker, including one added by `scale_workers`, runs setup again to load the application's helpers. Its final store string, lease, retention and testing mode must agree with the configuration selected at startup or scale-up. A mismatch fails that worker's initialization. This pass does not reconfigure the host or clear test captures. Keep other top-level code safe to run more than once.
 
 ```ntnt
 import { configure_queue } from "std/jobs"

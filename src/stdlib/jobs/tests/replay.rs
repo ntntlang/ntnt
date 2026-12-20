@@ -1,0 +1,390 @@
+use super::*;
+use crate::system_fixture::HANG_GUARD;
+use std::sync::mpsc;
+
+fn configure(store: &str, lease: i64) -> Value {
+    get_fn(&init(), "configure_queue")(&[Value::Map(HashMap::from([
+        ("store".into(), Value::String(store.into())),
+        ("lease_seconds".into(), Value::Int(lease)),
+        (
+            "retention".into(),
+            Value::Map(HashMap::from([(
+                "completed_days".into(),
+                Value::Int(lease),
+            )])),
+        ),
+    ]))])
+    .unwrap();
+    JOB_RUNTIME.get_or_init_kv().unwrap()
+}
+
+#[test]
+fn late_replay_cannot_redirect_host_enqueues() {
+    with_clean_runtime(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("app.tnt");
+        std::fs::write(&src, r#"import { configure_queue } from "std/jobs"
+            unwrap(configure_queue(map { "store": "sqlite::memory:", "lease_seconds": 12, "retention": map {"completed_days": 12} }))
+            job ReplayOnly on other { perform() { 1 } }"#).unwrap();
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        JOB_RUNTIME
+            .register_job(test_job_def("Proof", "other"))
+            .unwrap();
+        let a = configure("sqlite::memory:", 12);
+        let module = init();
+        let first = enqueue_job(&module, "Proof", HashMap::new());
+        let (go, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let (task, _) = spawn_worker_task(
+            Setup::capture().unwrap(),
+            default_bands().remove(0),
+            None,
+            Some(wait),
+            Some(tx),
+        )
+        .unwrap();
+        let Value::TaskHandle(id) = task else {
+            unreachable!()
+        };
+        let b = configure(dir.path().join("current.db").to_str().unwrap(), 48);
+        let second = enqueue_job(&module, "Proof", HashMap::new());
+        go.send(()).unwrap();
+        // The worker has evaluated the old source, but never receives permission to claim.
+        drop(rx.recv_timeout(HANG_GUARD).unwrap().unwrap());
+        let limit = std::time::Instant::now() + HANG_GUARD;
+        while RUNTIME.task_is_running(id) {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        let third = enqueue_job(&module, "Proof", HashMap::new());
+        for (handle, id) in [(&a, first), (&b, second), (&b, third)] {
+            let Value::Map(data) = kv::kv_get(handle, &format!("jobs:data:{id}")).unwrap() else {
+                panic!("enqueue landed in the wrong store")
+            };
+            assert!(matches!(data.get("attempts"), Some(Value::Int(0))));
+        }
+        assert_eq!(JOB_RUNTIME.lease_policy.read().unwrap().duration_ms, 48_000);
+        assert_eq!(
+            JOB_RUNTIME.history_retention.read().unwrap().completed_secs,
+            Some(48 * 86400)
+        );
+        assert!(JOB_RUNTIME.get_job("ReplayOnly").unwrap().is_none());
+    });
+}
+
+#[test]
+fn replay_testing_helpers_do_not_observe_or_drain_host_captures() {
+    with_temp_kv("replay_capture", |_| {
+        let module = init();
+        activate_testing_mode(&module);
+        JOB_RUNTIME
+            .register_job(test_job_def("Captured", "other"))
+            .unwrap();
+        enqueue_job(&module, "Captured", HashMap::new());
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("testing.tnt");
+        std::fs::write(&src, r#"import { configure_queue, drain_jobs, clear_jobs, assert_not_enqueued } from "std/jobs"
+            unwrap(configure_queue(map { "mode": "testing" }))
+            unwrap(assert_not_enqueued("Captured"))
+            assert(unwrap(drain_jobs()) == 0)
+            unwrap(clear_jobs())"#).unwrap();
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        Setup::capture().unwrap().evaluate().unwrap();
+        get_fn(&module, "assert_enqueued")(&[Value::String("Captured".into())]).unwrap();
+    });
+}
+
+#[test]
+fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
+    with_temp_kv("replay_settings", |original| {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("options.tnt");
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        let host = Setup::capture().unwrap();
+        JOB_RUNTIME
+            .register_job(test_job_def("Marker", "other"))
+            .unwrap();
+        enqueue_job(&init(), "Marker", HashMap::new());
+        let target = dir.path().join("not-selected.db");
+        let url = serde_json::to_string(&target).unwrap();
+        let select = format!(
+            r#"import {{ configure_queue, jobs_status }} from "std/jobs"
+            unwrap(configure_queue(map {{ "store": {url} }}))
+            assert(unwrap(jobs_status())["counts"]["total"] == 0)"#
+        );
+        std::fs::write(
+            &src,
+            format!(
+                r#"{select}
+            unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
+            assert(unwrap(jobs_status())["counts"]["total"] == 1)"#
+            ),
+        )
+        .unwrap();
+        host.evaluate().unwrap();
+        for opts in [
+            format!(r#""store": {url}"#),
+            r#""store": "sqlite::memory:", "lease_seconds": 12"#.to_owned(),
+            r#""store": "sqlite::memory:", "retention": map {"completed_days": 7}"#.to_owned(),
+            r#""mode": "testing""#.to_owned(),
+        ] {
+            std::fs::write(
+                &src,
+                format!(
+                    r#"import {{ configure_queue }} from "std/jobs"
+                unwrap(configure_queue(map {{ {opts} }}))"#
+                ),
+            )
+            .unwrap();
+            let error = host
+                .evaluate()
+                .err()
+                .expect("divergence must fail")
+                .to_string();
+            assert!(
+                error.contains("options.tnt")
+                    && error.contains("differs from the host")
+                    && !error.contains("not-selected"),
+                "{error}"
+            );
+        }
+        // A failed configuration must remain catchable, not a successful
+        // selection that first reports a mismatch after setup has returned.
+        let missing = serde_json::to_string(&dir.path().join("missing").join("jobs.db")).unwrap();
+        std::fs::write(
+            &src,
+            format!(
+                r#"import {{ configure_queue }} from "std/jobs"
+            fn select_store() {{
+                let cfg = configure_queue(map {{ "store": {missing} }}) otherwise {{
+                    return configure_queue(map {{ "store": "sqlite::memory:" }})
+                }}
+                return Err("unexpected success")
+            }}
+            unwrap(select_store())"#
+            ),
+        )
+        .unwrap();
+        host.evaluate().unwrap();
+        assert_eq!(
+            extract_kv_handle_info(original).unwrap().store_id,
+            Setup::capture().unwrap().store.store_id
+        );
+        assert!(JOB_RUNTIME.test_queue.lock().unwrap().is_none());
+    });
+}
+
+#[test]
+fn imported_declarations_wait_for_admission_and_host_definitions_win() {
+    with_temp_kv("replay_declarations", |original| {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("app.tnt");
+        let imported = dir.path().join("helper.tnt");
+        std::fs::write(
+            &imported,
+            r#"import { configure_queue } from "std/jobs"
+            let select = configure_queue
+            unwrap(select(map {"store": "sqlite::memory:"}))
+            job Imported on mail { perform() { 1 } }
+            job Duplicate on ignored { perform() {} }
+            export fn loaded() { true }"#,
+        )
+        .unwrap();
+        let source = r#"import { loaded } from "./helper.tnt"
+            assert(loaded())
+            job Local on work { perform() { 2 } }"#;
+        std::fs::write(&src, source).unwrap();
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        let setup = Setup::capture().unwrap();
+        let (_, pending) = setup.evaluate().unwrap();
+        assert!(JOB_RUNTIME.get_job("Imported").unwrap().is_none());
+        JOB_RUNTIME
+            .register_job(test_job_def("Duplicate", "host"))
+            .unwrap();
+        setup
+            .additions(pending)
+            .unwrap()
+            .unwrap()
+            .publish()
+            .unwrap();
+        for (name, queue) in [
+            ("Imported", "mail"),
+            ("Local", "work"),
+            ("Duplicate", "host"),
+        ] {
+            assert_eq!(JOB_RUNTIME.get_job(name).unwrap().unwrap().queue, queue);
+        }
+        assert_eq!(
+            extract_kv_handle_info(original).unwrap().store_id,
+            Setup::capture().unwrap().store.store_id
+        );
+        std::fs::write(
+            &src,
+            r#"job Dropped on work { perform() { 1 } }
+            import { configure_queue } from "std/jobs"
+            unwrap(configure_queue(map { "lease_seconds": 1 }))"#,
+        )
+        .unwrap();
+        assert!(setup
+            .evaluate()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("lease_seconds"));
+        assert!(JOB_RUNTIME.get_job("Dropped").unwrap().is_none());
+        std::fs::write(
+            &src,
+            r#"import { configure_queue } from "std/jobs"
+            unwrap(configure_queue(map { "store": "redis://localhost:bad-port" }))
+            unwrap(configure_queue(map { "store": "sqlite::memory:" }))"#,
+        )
+        .unwrap();
+        assert!(setup
+            .evaluate()
+            .err()
+            .expect("malformed intermediate selector")
+            .to_string()
+            .contains("Invalid Redis URL"));
+        assert!(!bootstrap::active());
+    });
+}
+
+#[test]
+fn scaled_replay_uses_its_captured_entry_and_cannot_install_stale_declarations() {
+    with_clean_runtime(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("app.tnt");
+        let mark = dir.path().join("replayed");
+        std::fs::write(&src, format!(r#"import {{ write_file }} from "std/fs"
+            import {{ configure_queue }} from "std/jobs"
+            unwrap(configure_queue(map {{ "store": "sqlite::memory:", "lease_seconds": 12, "retention": map {{"completed_days": 12}} }}))
+            job Stale on other {{ perform() {{ 1 }} }}
+            unwrap(write_file({}, "old"))"#,serde_json::to_string(&mark).unwrap())).unwrap();
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        configure("sqlite::memory:", 12);
+        let (send, recv) = mpsc::channel();
+        let (task, _cancel) = spawn_worker_task(
+            Setup::capture().unwrap(),
+            default_bands().remove(0),
+            None,
+            Some(recv),
+            None,
+        )
+        .unwrap();
+        let Value::TaskHandle(id) = task else {
+            unreachable!()
+        };
+        let b = configure(dir.path().join("new.db").to_str().unwrap(), 48);
+        JOB_RUNTIME.set_source_file("replacement.tnt".into());
+        send.send(()).unwrap();
+        let limit = std::time::Instant::now() + HANG_GUARD;
+        while RUNTIME.task_is_running(id) {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        assert_eq!(std::fs::read_to_string(mark).unwrap(), "old");
+        let current = Setup::capture().unwrap();
+        assert_eq!(
+            current.store.store_id,
+            extract_kv_handle_info(&b).unwrap().store_id
+        );
+        assert_eq!(current.lease.duration_ms, 48_000);
+        assert_eq!(
+            JOB_RUNTIME.get_source_file().as_deref(),
+            Some("replacement.tnt")
+        );
+        assert!(JOB_RUNTIME.get_job("Stale").unwrap().is_none());
+    });
+}
+
+#[test]
+fn replay_worker_status_never_replaces_the_host_pause_cache() {
+    with_temp_kv("replay_pause_cache", |_| {
+        pause_queue_impl("host").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pause.tnt");
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        let alt = dir.path().join("private.db");
+        let store = kv::open_scoped_job_store(alt.to_str().unwrap()).unwrap();
+        kv::kv_set(
+            store.value(),
+            "jobs:paused:private",
+            &Value::String("1".into()),
+            None,
+        )
+        .unwrap();
+        let setup = Setup::capture().unwrap();
+        let select = format!(
+            r#"import {{ configure_queue, worker_status }} from "std/jobs"
+            unwrap(configure_queue(map {{ "store": {} }}))
+            assert(worker_status()["paused_queues"][0] == "private")"#,
+            serde_json::to_string(&alt).unwrap()
+        );
+        std::fs::write(&src, &select).unwrap();
+        assert!(setup
+            .evaluate()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("differs from the host"));
+        // Inspect the fallback directly: a successful host refresh would hide the leak.
+        assert_eq!(read_paused_cache(&JOB_RUNTIME.paused_queues), ["host"]);
+        std::fs::write(
+            &src,
+            format!(
+                r#"{select}
+            unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))"#
+            ),
+        )
+        .unwrap();
+        setup.evaluate().unwrap();
+        assert_eq!(read_paused_cache(&JOB_RUNTIME.paused_queues), ["host"]);
+    });
+}
+
+#[test]
+fn only_a_current_scaled_worker_can_publish_new_jobs() {
+    for keep in [false, true] {
+        with_temp_kv("scaled_membership", |_| {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("scale.tnt");
+            std::fs::write(&src, "job Added on other { perform() { 1 } }").unwrap();
+            JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+            let band = default_bands().remove(0);
+            let name = band.name.clone();
+            let (go, gate) = mpsc::channel();
+            let (task, token) = spawn_worker_task(
+                Setup::capture().unwrap(),
+                band,
+                Some(vec![]),
+                Some(gate),
+                None,
+            )
+            .unwrap();
+            let Value::TaskHandle(id) = task else {
+                unreachable!()
+            };
+            {
+                let mut members = JOB_RUNTIME.band_worker_task_ids.lock().unwrap();
+                members.insert(name.clone(), vec![id]);
+                if !keep {
+                    members.remove(&name);
+                }
+            }
+            go.send(()).unwrap();
+            // Publication and terminal task state are both stable. Wait for
+            // either outcome before cancelling, so cancellation cannot mask it.
+            let limit = std::time::Instant::now() + HANG_GUARD;
+            while RUNTIME.task_is_running(id) && JOB_RUNTIME.get_job("Added").unwrap().is_none() {
+                assert!(std::time::Instant::now() < limit);
+                std::thread::yield_now();
+            }
+            token.cancel();
+            while RUNTIME.task_is_running(id) {
+                assert!(std::time::Instant::now() < limit);
+                std::thread::yield_now();
+            }
+            assert_eq!(JOB_RUNTIME.get_job("Added").unwrap().is_some(), keep);
+        });
+    }
+}

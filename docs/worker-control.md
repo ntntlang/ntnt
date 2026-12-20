@@ -38,8 +38,13 @@ directory: the group endpoint `<hash>.sock`, then `<hash>.1.sock`,
 slot is reclaimed by the next process that starts.
 
 `ntnt workers` commands for a group reach every live process in it. Commands
-apply **per process**: `ntnt workers scale normal 4` gives each process four
-normal-band workers. `status` prints one table per process when there is more
+apply **per process**: `ntnt workers scale normal 4` sets a target of four
+normal-band workers in each process. Success confirms the target, not that
+new workers finished initialization. A starting task counts as running; a
+failed one drops out. Check worker stderr and `status` after setup. Correct
+any initialization errors before requesting the target again.
+
+`status` prints one table per process when there is more
 than one. `pause` and `resume` change shared queue state, so the result is the
 same whichever process receives them. Slots whose process has exited are
 skipped. If any live process returns an error, the command fails and names that

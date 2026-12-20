@@ -2,7 +2,7 @@
 //! No job-history index, eviction queue, sweep or persisted policy is needed.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct HistoryRetention {
     pub completed_secs: Option<i64>,
     pub failed_secs: Option<i64>,

@@ -94,8 +94,7 @@ pub fn job_reconciliation(
     if job_id.is_some_and(|s| s.is_empty() || s.ends_with(":__type")) || queue == Some("") {
         return Err("invalid reconciliation job_id or queue");
     }
-    if JOB_RUNTIME
-        .test_queue
+    if bootstrap::test_queue()
         .lock()
         .map_err(|_| UNAVAILABLE)?
         .is_some()
@@ -109,7 +108,9 @@ pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> Que
     // Application code may already have an open store (including an
     // in-memory queue). Do not initialize a writable default on a cold read.
     let cold;
-    let handle = if let Some(reader) = cli_reader(None) {
+    let handle = if let Some(handle) = bootstrap::handle() {
+        handle
+    } else if let Some(reader) = cli_reader(None) {
         reader.map_err(|_| UNAVAILABLE)?
     } else {
         let configured = JOB_RUNTIME

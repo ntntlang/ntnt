@@ -2583,7 +2583,20 @@ fn close_public_kv(handle: &Value) -> std::result::Result<bool, &'static str> {
 
 /// Internal job handles use the `sqlite:` prefix and cannot be closed by app code.
 pub fn open_kv(url: &str) -> Result<Value> {
-    open_store(url, None, RedisKV::job_store, |url| {
+    open_job_store(url, None)
+}
+
+/// A temporary selection during worker setup uses job-store semantics but
+/// must not leave a connection registered after replay returns or unwinds.
+pub(crate) fn open_scoped_job_store(url: &str) -> Result<OwnedKvHandle> {
+    Ok(OwnedKvHandle {
+        handle: open_job_store(url, Some(rand::random()))?,
+        owner: Owner::Scope,
+    })
+}
+
+fn open_job_store(url: &str, close_key: Option<u128>) -> Result<Value> {
+    open_store(url, close_key, RedisKV::job_store, |url| {
         SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))
     })
 }

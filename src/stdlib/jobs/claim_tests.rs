@@ -56,7 +56,7 @@ fn worker(role: &str) {
     // The replacement starts at the exact expiry of the original claim.
     kv::set_sqlite_test_time(&handle, if first { 100 } else { 110 });
     if first {
-        drop(create_job_interpreter().unwrap());
+        drop(create_job_interpreter(JOB_RUNTIME.get_source_file().as_deref()).unwrap());
         let created = enqueue_internal(
             "Once",
             Value::Map(HashMap::new()),

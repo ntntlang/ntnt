@@ -51,6 +51,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 mod batch;
+mod bootstrap;
+use bootstrap::Setup;
 #[cfg(test)]
 mod claim_tests;
 mod history;
@@ -305,7 +307,7 @@ struct TestQueue {
 }
 
 /// Serializable KV handle info (Send + Sync safe, no Rc).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct KvHandleInfo {
     backend: String,
     url: String,
@@ -365,7 +367,7 @@ pub struct JobRuntime {
     history_retention: RwLock<HistoryRetention>,
     lease_policy: RwLock<leases::Policy>,
     /// Test queue: when Some, enqueue() collects here instead of writing to KV.
-    test_queue: Mutex<Option<TestQueue>>,
+    test_queue: Arc<Mutex<Option<TestQueue>>>,
     /// Per-band stats: map from band name to atomic counters.
     pub band_stats: RwLock<HashMap<String, Arc<BandStats>>>,
     /// Running worker task IDs per band (for scale_workers).
@@ -421,7 +423,7 @@ impl JobRuntime {
             kv_url: Mutex::new(DEFAULT_STORE.to_string()),
             history_retention: RwLock::new(HistoryRetention::default()),
             lease_policy: RwLock::new(leases::Policy::default()),
-            test_queue: Mutex::new(None),
+            test_queue: Arc::new(Mutex::new(None)),
             band_stats: RwLock::new(HashMap::new()),
             band_worker_task_ids: Mutex::new(HashMap::new()),
             active_bands: Mutex::new(Vec::new()),
@@ -469,6 +471,9 @@ impl JobRuntime {
     /// worker threads re-execute the .tnt file and hit job declarations again.
     pub fn register_job(&self, def: JobDefinition) -> Result<()> {
         def.validate_options()?;
+        if bootstrap::active() {
+            return bootstrap::stage(def);
+        }
         let mut registry = self.job_registry.write().map_err(|e| {
             IntentError::runtime_error(format!("Job registry lock poisoned: {}", e))
         })?;
@@ -504,6 +509,9 @@ impl JobRuntime {
     /// Panics if the mutex is poisoned — this indicates a prior panic in a
     /// critical path and the runtime is in an unrecoverable state.
     pub fn set_source_file(&self, path: String) {
+        if bootstrap::active() {
+            return;
+        }
         let mut sf = self
             .source_file
             .lock()
@@ -539,6 +547,9 @@ impl JobRuntime {
     /// open_kv(), and end up with different store_ids (especially fatal with
     /// sqlite::memory: where each open creates a separate in-memory DB).
     pub fn get_or_init_kv(&self) -> Result<Value> {
+        if let Some(handle) = bootstrap::handle() {
+            return Ok(handle);
+        }
         if let Some(reader) = reconciliation::cli_reader(None) {
             return reader;
         }
@@ -1462,8 +1473,8 @@ fn calculate_backoff(strategy: &str, attempt: i64, base_secs: i64) -> i64 {
 /// application context, which is sufficient for simple test jobs.
 ///
 /// Return replay errors to the pool starter, not just to a detached task.
-fn create_job_interpreter() -> Result<crate::interpreter::Interpreter> {
-    let Some(source_path) = JOB_RUNTIME.get_source_file() else {
+fn create_job_interpreter(entry: Option<&str>) -> Result<crate::interpreter::Interpreter> {
+    let Some(source_path) = entry else {
         // No source file set — return a bare interpreter (sufficient for tests).
         // In production this means work_async() was called before any job declarations,
         // so there's nothing useful for the worker to execute anyway.
@@ -1476,15 +1487,15 @@ fn create_job_interpreter() -> Result<crate::interpreter::Interpreter> {
             "job worker initialization failed for '{source_path}': {error}"
         ))
     };
-    let source = crate::source::SourceFile::read(&source_path).map_err(|e| failed(&e))?;
+    let source = crate::source::SourceFile::read(source_path).map_err(|e| failed(&e))?;
     let ast = source.parse().map_err(|e| failed(&e))?;
 
     let mut interp = crate::interpreter::Interpreter::new();
     // Bootstrap in Worker mode (not Job) so that work_async()/work_jobs()/scale_workers()
     // are no-ops during source evaluation — prevents recursive worker spawning.
     interp.set_execution_mode(crate::interpreter::ExecutionMode::Worker);
-    interp.set_current_file(&source_path);
-    interp.set_main_source_file(&source_path);
+    interp.set_current_file(source_path);
+    interp.set_main_source_file(source_path);
     interp.eval_source(&ast).map_err(|e| failed(&e))?;
     interp.set_execution_mode(crate::interpreter::ExecutionMode::Job);
     Ok(interp)
@@ -2245,7 +2256,9 @@ fn retry_worker_resource<T>(
 
 #[cfg(test)]
 fn worker_loop(kv_info: KvHandleInfo, band: BandConfig, queues: Option<Vec<String>>) {
-    run_worker(kv_info, band, queues, create_job_interpreter().unwrap());
+    let interp = create_job_interpreter(JOB_RUNTIME.get_source_file().as_deref()).unwrap();
+    let policy = *JOB_RUNTIME.lease_policy.read().unwrap();
+    run_worker(kv_info, band, queues, interp, policy);
 }
 
 fn run_worker(
@@ -2253,6 +2266,7 @@ fn run_worker(
     band: BandConfig,
     queues: Option<Vec<String>>,
     mut interp: crate::interpreter::Interpreter,
+    policy: leases::Policy,
 ) {
     // Redis/Valkey workers own one bounded-lifetime connection per slot. The
     // control-plane handle remains shared, but no worker data-plane traffic is
@@ -2288,10 +2302,6 @@ fn run_worker(
     let poll_duration = std::time::Duration::from_millis(band.poll_interval_ms);
     let band_stats = JOB_RUNTIME.get_or_create_band_stats(&band.name);
 
-    let policy = *JOB_RUNTIME
-        .lease_policy
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
     let mut keeper = match leases::Keeper::new(worker_kv_info) {
         Ok(keeper) => keeper,
         Err(error) => {
@@ -3561,9 +3571,9 @@ fn parse_bands_and_queues(args: &[Value]) -> Result<(Vec<BandConfig>, Option<Vec
     ))
 }
 
-// Each initialized interpreter stays on its own thread. The pool receives
-// only the gate that lets it begin claiming after publication.
-type StartupReport = std::result::Result<std::sync::mpsc::Sender<()>, String>;
+// Interpreters stay on their own threads. Only the starter may adopt new
+// declarations, after every initializer has reported success.
+type StartupReport = std::result::Result<(std::sync::mpsc::Sender<()>, Vec<JobDefinition>), String>;
 
 /// Spawn a single worker task registered with the ConcurrencyRuntime.
 ///
@@ -3571,15 +3581,12 @@ type StartupReport = std::result::Result<std::sync::mpsc::Sender<()>, String>;
 /// cancellation flag for this worker, stored in `JOB_RUNTIME.band_cancel_arcs`
 /// so `scale_workers` can cancel excess threads without going through RUNTIME.
 fn spawn_worker_task(
-    kv_handle: Value,
+    setup: Setup,
     band: BandConfig,
     queues: Option<Vec<String>>,
     activation: Option<std::sync::mpsc::Receiver<()>>,
     startup: Option<std::sync::mpsc::Sender<StartupReport>>,
 ) -> Result<(Value, Arc<CancelToken>)> {
-    // Extract serializable KvHandleInfo — Value is not Send due to Rc internals.
-    let kv_info = extract_kv_handle_info(&kv_handle)?;
-
     RUNTIME.try_reap_expired_tasks();
     check_task_limit()?;
 
@@ -3598,6 +3605,7 @@ fn spawn_worker_task(
             CURRENT_CANCEL_TOKEN.with(|cell| {
                 *cell.borrow_mut() = Some(cancelled);
             });
+            let scaled = startup.is_none();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // A partial spawn must not evaluate application code.
                 if let Some(activation) = activation {
@@ -3606,28 +3614,48 @@ fn spawn_worker_task(
                     }
                 }
                 RUNTIME.mark_task_started(task_id);
-                let interp = match create_job_interpreter() {
+                let (interp, definitions) = match setup.evaluate() {
                     Ok(interp) => interp,
                     Err(error) => {
                         if let Some(tx) = startup {
                             let _ = tx.send(Err(error.to_string()));
-                        } else {
-                            eprintln!("[ntnt] {error}");
                         }
                         return Err(error);
                     }
                 };
                 if let Some(tx) = startup {
                     let (start, published) = std::sync::mpsc::channel();
-                    let reported = tx.send(Ok(start));
+                    let reported = tx.send(Ok((start, definitions)));
                     drop(tx);
                     if reported.is_err() || published.recv().is_err() {
                         return Ok(Value::Unit);
                     }
+                } else if let Some(additions) = setup.additions(definitions)? {
+                    // Scale-up publishes membership before replay. A displaced
+                    // or scaled-down task must not install late declarations.
+                    let ids = JOB_RUNTIME
+                        .band_worker_task_ids
+                        .lock()
+                        .map_err(|_| IntentError::runtime_error("worker registry lock poisoned"))?;
+                    if is_current_task_cancelled()
+                        || !ids
+                            .get(&band.name)
+                            .is_some_and(|ids| ids.contains(&task_id))
+                    {
+                        return Ok(Value::Unit);
+                    }
+                    additions.publish()?;
                 }
-                run_worker(kv_info, band, queues, interp);
+                run_worker(setup.store, band, queues, interp, setup.lease);
                 Ok(Value::Unit)
             }));
+            // Scaling returns before replay and has no startup receiver. Report
+            // both replay and registration errors after releasing all guards.
+            if let (true, Ok(Err(error))) = (scaled, &result) {
+                use std::io::Write as _;
+                // A closed diagnostic stream must not prevent task finalization.
+                let _ = writeln!(std::io::stderr(), "[ntnt] {error}");
+            }
             finalize_task(task_id, result, &arcs.inner, &arcs.completed_notify);
         })
         .map_err(|e| IntentError::runtime_error(format!("Failed to spawn worker thread: {e}")))?;
@@ -3640,7 +3668,7 @@ fn spawn_worker_task(
 /// once. Errors leave the old pool untouched; dropping the channels prevents
 /// every partially spawned worker from ever entering its consuming loop.
 fn start_worker_pool(
-    kv_handle: Value,
+    setup: Setup,
     bands: Vec<BandConfig>,
     queues: Option<Vec<String>>,
     control: crate::control_socket::Startup,
@@ -3657,7 +3685,7 @@ fn start_worker_pool(
         for _ in 0..band.concurrency {
             let (activate, activation) = std::sync::mpsc::channel();
             let (handle, cancel_arc) = spawn_worker_task(
-                kv_handle.clone(),
+                setup.clone(),
                 band.clone(),
                 queues.clone(),
                 Some(activation),
@@ -3682,13 +3710,17 @@ fn start_worker_pool(
         let _ = activate.send(());
     }
     let mut starts = Vec::with_capacity(handles.len());
+    let mut definitions = Vec::new();
     for _ in &handles {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let report = reports
             .recv_timeout(remaining)
             .unwrap_or_else(|error| Err(format!("job worker initialization failed: {error}")));
         match report {
-            Ok(start) => starts.push(start),
+            Ok((start, jobs)) => {
+                starts.push(start);
+                definitions.extend(jobs);
+            }
             Err(error) => {
                 for arc in &all_cancel_arcs {
                     arc.cancel();
@@ -3698,6 +3730,7 @@ fn start_worker_pool(
         }
     }
 
+    let additions = setup.additions(definitions)?;
     // Same lock order as scaling. Do not allow a scaler to read an old band or
     // queue filter and subsequently apply it to the newly published task maps.
     let mut task_ids = JOB_RUNTIME
@@ -3717,6 +3750,9 @@ fn start_worker_pool(
         .lock()
         .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
+    if let Some(additions) = additions {
+        additions.publish()?;
+    }
     *task_ids = staged_ids;
     *cancel_arcs = staged_arcs;
     *active_bands = bands;
@@ -4235,11 +4271,16 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
         .unwrap_or(0);
 
     let mut result = worker_process_stats();
-    if let Ok(kv) = JOB_RUNTIME.get_or_init_kv() {
-        refresh_paused_cache(&kv);
-    }
-    let paused_queue_names: Vec<Value> =
-        read_paused_cache().into_iter().map(Value::String).collect();
+    let kv = JOB_RUNTIME.get_or_init_kv();
+    let paused = bootstrap::with_pause_cache(|cache| {
+        if let Ok(refreshed) = kv.and_then(|kv| paused_queues(&kv)) {
+            if let Ok(mut cached) = cache.write() {
+                *cached = refreshed;
+            }
+        }
+        read_paused_cache(cache)
+    });
+    let paused_queue_names: Vec<Value> = paused.into_iter().map(Value::String).collect();
 
     result.insert("pending".to_string(), Value::Int(pending_count));
     result.insert(
@@ -4347,8 +4388,8 @@ pub(crate) fn scale_workers_impl(
     band_name: &str,
     target_count: usize,
 ) -> crate::error::Result<Value> {
-    scale_workers_with_spawn(band_name, target_count, |kv, band, queues, gate| {
-        spawn_worker_task(kv, band, queues, gate, None)
+    scale_workers_with_spawn(band_name, target_count, |setup, band, queues, gate| {
+        spawn_worker_task(setup, band, queues, gate, None)
     })
 }
 
@@ -4371,7 +4412,7 @@ fn scale_workers_with_spawn(
     band_name: &str,
     target_count: usize,
     spawn: impl FnMut(
-        Value,
+        Setup,
         BandConfig,
         Option<Vec<String>>,
         Option<std::sync::mpsc::Receiver<()>>,
@@ -4386,14 +4427,14 @@ fn scale_workers_with_spawn_and_liveness(
     band_name: &str,
     target_count: usize,
     mut spawn: impl FnMut(
-        Value,
+        Setup,
         BandConfig,
         Option<Vec<String>>,
         Option<std::sync::mpsc::Receiver<()>>,
     ) -> Result<(Value, Arc<CancelToken>)>,
     mut is_running: impl FnMut(u64) -> bool,
 ) -> Result<Value> {
-    let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
+    let setup = Setup::capture()?;
     // Hold the publication locks from configuration lookup through map update.
     let mut task_ids_map = JOB_RUNTIME
         .band_worker_task_ids
@@ -4436,7 +4477,7 @@ fn scale_workers_with_spawn_and_liveness(
         for _ in current_count..target_count {
             let (activate, activation) = std::sync::mpsc::channel();
             let (handle, cancel_arc) = spawn(
-                kv_handle.clone(),
+                setup.clone(),
                 band_config.clone(),
                 queues.clone(),
                 Some(activation),
@@ -4519,23 +4560,17 @@ pub(crate) fn resume_queue_impl(queue_name: &str) -> crate::error::Result<Value>
     set_queue_paused(queue_name, false)
 }
 
-fn refresh_paused_cache(kv_handle: &Value) {
-    if let Ok(keys) = kv::kv_list(kv_handle, Some("jobs:paused:")) {
-        let refreshed = keys
-            .iter()
-            .filter_map(|k| k.strip_prefix("jobs:paused:"))
-            .map(str::to_string)
-            .collect();
-        if let Ok(mut paused) = JOB_RUNTIME.paused_queues.write() {
-            *paused = refreshed;
-        }
-    }
+fn paused_queues(kv_handle: &Value) -> Result<HashSet<String>> {
+    Ok(kv::kv_list(kv_handle, Some("jobs:paused:"))?
+        .iter()
+        .filter_map(|k| k.strip_prefix("jobs:paused:"))
+        .map(str::to_string)
+        .collect())
 }
 
 /// Read the cached paused queue names (sorted).
-fn read_paused_cache() -> Vec<String> {
-    JOB_RUNTIME
-        .paused_queues
+fn read_paused_cache(cache: &RwLock<HashSet<String>>) -> Vec<String> {
+    cache
         .read()
         .map(|p| {
             let mut names: Vec<String> = p.iter().cloned().collect();
@@ -4579,6 +4614,9 @@ pub fn init() -> HashMap<String, Value> {
     // Durable execution leases default to 300 seconds, renewed every 30 seconds.
     // Advanced lease_seconds accepts integers 10..86400; renewal uses one-third
     // of the duration capped at 30 seconds. Configure before starting workers.
+    // When a job worker reloads the entry file, its final store string, lease,
+    // retention and testing mode must match the setup selected at startup or
+    // scale-up. A mismatch fails initialization without reconfiguring the host.
     // Expired unstarted claims recover automatically; authorized executions
     // become outcome_unknown with no TTL or automatic replay. A positive job
     // timeout is checked after perform returns, not an interrupt. Reaching it
@@ -4627,6 +4665,9 @@ pub fn init() -> HashMap<String, Value> {
                 // Check for testing mode
                 if let Some(Value::String(mode)) = opts.get("mode") {
                     if mode == "testing" {
+                        if bootstrap::configure_testing() {
+                            return Ok(Value::ok(Value::Unit));
+                        }
                         if reconciliation::in_cli() {
                             return Err(IntentError::runtime_error("Reconciliation requires a persistent queue, not testing mode"));
                         }
@@ -4659,13 +4700,15 @@ pub fn init() -> HashMap<String, Value> {
                     ));
                 }
 
+                if let Some(result) = bootstrap::configure(&store_url, retention, lease_policy) {
+                    return result;
+                }
                 if let Some(reader) = reconciliation::cli_reader(Some(&store_url)) {
                     reader?;
                     return Ok(Value::ok(Value::Unit));
                 }
 
-                // Worker bootstrap re-evaluates configuration. Reuse the same
-                // store instead of registering another connection per worker.
+                // Only the primary pass selects the process store.
                 let mut info = JOB_RUNTIME.kv_handle_info.lock()
                     .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
                 let next = match info.as_ref() {
@@ -5241,8 +5284,8 @@ pub fn init() -> HashMap<String, Value> {
                 let options = control_options(args)?;
                 let control = crate::control_socket::start_control_socket(&options)
                     .map_err(|e| IntentError::runtime_error(e.to_string()))?;
-                let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
-                let (handles, _) = start_worker_pool(kv_handle, bands, queues, control)?;
+                let setup = Setup::capture()?;
+                let (handles, _) = start_worker_pool(setup, bands, queues, control)?;
                 Ok(Value::array(handles))
             },
         },
@@ -5280,7 +5323,7 @@ pub fn init() -> HashMap<String, Value> {
                 let options = control_options(args)?;
                 let control = crate::control_socket::start_control_socket(&options)
                     .map_err(|e| IntentError::runtime_error(e.to_string()))?;
-                let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
+                let setup = Setup::capture()?;
 
                 // Set up Ctrl-C handler — sets a shared shutdown flag
                 let shutdown = Arc::new(AtomicBool::new(false));
@@ -5294,7 +5337,7 @@ pub fn init() -> HashMap<String, Value> {
                     })?;
                 }
 
-                let (_, all_cancel_arcs) = start_worker_pool(kv_handle, bands, queues, control)?;
+                let (_, all_cancel_arcs) = start_worker_pool(setup, bands, queues, control)?;
 
                 // Block until Ctrl-C, then cooperatively cancel ALL workers
                 // (including any spawned later via scale_workers)
@@ -5333,9 +5376,9 @@ pub fn init() -> HashMap<String, Value> {
     // @signature scale_workers(band_name: String, count: Int) -> Result<Unit, String>
     // Scale the number of worker threads for a named band up or down.
     //
-    // Adds workers (up to count) or cancels excess workers cooperatively.
-    // Only takes effect after work_async() has been called to initialise
-    // the band pool. Returns Err if the band name is not found.
+    // Accepts a target count. New workers initialize asynchronously and can
+    // fail setup after this call succeeds. Excess workers cancel cooperatively.
+    // The band must exist in a pool started by work_async() or work_jobs().
     // @param band_name The band to scale (e.g. "critical", "high", "normal", "low")
     // @param count Target number of concurrent workers for this band (>= 1)
     // @returns Ok(Unit) on success, Err(String) if band not found or count < 1
@@ -5572,9 +5615,8 @@ pub fn init() -> HashMap<String, Value> {
                     None
                 };
 
-                let tq = JOB_RUNTIME
-                    .test_queue
-                    .lock()
+                let captures = bootstrap::test_queue();
+                let tq = captures.lock()
                     .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
                 let queue = match tq.as_ref() {
@@ -5666,9 +5708,8 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
-                let tq = JOB_RUNTIME
-                    .test_queue
-                    .lock()
+                let captures = bootstrap::test_queue();
+                let tq = captures.lock()
                     .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
                 let queue = match tq.as_ref() {
@@ -5720,9 +5761,8 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |_args| {
                 let jobs: Vec<EnqueuedJob> = {
-                    let mut tq = JOB_RUNTIME
-                        .test_queue
-                        .lock()
+                    let captures = bootstrap::test_queue();
+                    let mut tq = captures.lock()
                         .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
                     match tq.as_mut() {
                         Some(q) => std::mem::take(&mut q.jobs),
@@ -5805,9 +5845,8 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 0,
             requires: None,
             func: |_args| {
-                let mut tq = JOB_RUNTIME
-                    .test_queue
-                    .lock()
+                let captures = bootstrap::test_queue();
+                let mut tq = captures.lock()
                     .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
                 match tq.as_mut() {
                     Some(q) => {
@@ -6514,6 +6553,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) mod batch_boundary;
+    mod replay;
     mod selection;
 
     /// Serialize tests that use the global JOB_RUNTIME.

@@ -795,7 +795,8 @@ enum WorkersCommands {
     ///
     /// Connects to the resolved Unix control socket and dynamically adjusts the number of worker
     /// threads for the named band.  Workers are added or cooperatively
-    /// cancelled without restarting the process.
+    /// cancelled without restarting the process. Success confirms the target, not
+    /// completion of worker initialization.
     ///
     /// Examples:
     ///   ntnt workers scale low 4
@@ -2110,11 +2111,11 @@ fn run_workers_scale(
     let processes = workers_ok(workers_socket_call(dir, control, &payload)?)?.len();
     if processes > 1 {
         println!(
-            "✓ {}: scaled to {} workers in each of {} processes",
+            "✓ {}: set target to {} workers in each of {} processes",
             band, count, processes
         );
     } else {
-        println!("✓ {}: scaled to {} workers", band, count);
+        println!("✓ {}: set target to {} workers", band, count);
     }
     Ok(())
 }
