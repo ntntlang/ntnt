@@ -166,10 +166,19 @@ device and inode, so a replaced file or socket survives shutdown. Failed
 reconfiguration retains the previous in-process listener. Server connection IO
 has a five-second total deadline and checks cancellation; a trickling client
 cannot extend that deadline indefinitely. Requests remain limited to 64 KiB.
-Runtime shutdown signals pending job starts before it waits for the control
-socket. A cancelled start discards its own staged listener and cannot publish
-workers, even if their source evaluation finishes later. This does not stop
-arbitrary blocking I/O or change the ten-second initial replay limit.
+
+Initial job workers wait for every member of the starting pool to load the
+application. This wait has no fixed deadline. If setup hangs, interrupt the
+CLI or cancel the task that requested the start. A cancelled start releases
+its reservation and cannot publish workers, even if their setup finishes later.
+Cancellation cannot interrupt arbitrary application I/O.
+
+Rust hosts should call `ntnt::stdlib::shutdown_runtimes()` to signal pending
+starts before waiting for the control socket. Calling `stop_control_socket()`
+alone waits for the Unix startup reservation and does not cancel the start.
+A blocked panic hook can delay a worker’s failure report. A control command
+blocked on storage or diagnostic output can delay listener shutdown.
+
 Clients wait for connection completion within a ten-second deadline, including
 temporary backlog saturation. In-progress connections use readiness polling and
 `SO_ERROR`; a backlog refusal retries only connection establishment, never a

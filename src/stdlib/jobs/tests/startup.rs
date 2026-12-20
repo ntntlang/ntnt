@@ -244,7 +244,73 @@ fn shutdown_covers_queued_callers_and_allows_later_starts() {
 }
 
 #[test]
+fn source_less_start_does_not_need_the_callers_stderr_lock() {
+    if isolated() {
+        return;
+    }
+    with_temp_kv("bare", |_| {
+        let dir = directory();
+        assert!(JOB_RUNTIME.get_source_file().is_none());
+        // The embedding application can hold stderr until startup returns.
+        // A worker cannot acquire that lock before reporting readiness.
+        let result = {
+            let _stderr = std::io::stderr().lock();
+            get_fn(&init(), "work_async")(&[opts(dir.path(), 1)])
+        };
+        let Value::Array(handles) = result.unwrap() else {
+            panic!()
+        };
+        assert_eq!(handles.len(), 1);
+        assert!(matches!(handles[0], Value::TaskHandle(_)));
+        JOB_RUNTIME.band_cancel_arcs.lock().unwrap()["normal"][0].cancel();
+        super::ownership::wait_stopped();
+        crate::control_socket::stop_control_socket();
+    });
+}
+
+#[test]
+fn a_wake_without_a_report_is_not_an_initialization_failure() {
+    if isolated() {
+        return;
+    }
+    with_clean_runtime(|| {
+        let signal = AtomicBool::new(false);
+        let attempt = Attempt::begin(&signal).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (start, gate) = mpsc::channel();
+        // Keep the channel open but empty until the starter observes a wake.
+        // Only then can the initializer report success.
+        ON_WAKE.set(Some(Box::new(move || {
+            tx.send(Ok(Some((start, Vec::new())))).unwrap();
+        })));
+        let (activate, _) = attempt.next(&rx).unwrap().unwrap();
+        activate.send(()).unwrap();
+        gate.try_recv().unwrap();
+    });
+}
+
+#[test]
+fn lost_startup_channel_fails_instead_of_waiting_again() {
+    if isolated() {
+        return;
+    }
+    with_clean_runtime(|| {
+        let signal = AtomicBool::new(false);
+        let attempt = Attempt::begin(&signal).unwrap();
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let error = attempt.next(&rx).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("job worker initialization failed"));
+    });
+}
+
+#[test]
 fn stopped_replay_wait_does_not_join_the_silent_worker() {
+    if isolated() {
+        return;
+    }
     with_clean_runtime(|| {
         let signal = AtomicBool::new(false);
         let mut attempt = Attempt::begin(&signal).unwrap();
@@ -252,14 +318,11 @@ fn stopped_replay_wait_does_not_join_the_silent_worker() {
         attempt.workers.push(token.clone());
         let (tx, rx) = mpsc::channel();
         token.cancel();
-        assert!(attempt
-            .next(&rx, std::time::Instant::now() + HANG_GUARD)
-            .unwrap()
-            .is_none());
+        assert!(attempt.next(&rx).unwrap().is_none());
         // A genuine failure already reported is not masked by later cancellation.
         tx.send(Err("real setup failure".into())).unwrap();
         assert!(attempt
-            .next(&rx, std::time::Instant::now() + HANG_GUARD)
+            .next(&rx)
             .unwrap_err()
             .to_string()
             .contains("real setup failure"));
@@ -344,6 +407,9 @@ fn queued_listener_wait_observes_cancellation_before_first_start_returns() {
 
 #[test]
 fn failure_queued_after_wake_but_before_stop_is_not_lost() {
+    if isolated() {
+        return;
+    }
     with_clean_runtime(|| {
         let signal = Arc::new(AtomicBool::new(false));
         let attempt = Attempt::begin(&signal).unwrap();
@@ -355,9 +421,7 @@ fn failure_queued_after_wake_but_before_stop_is_not_lost() {
             tx.send(Err("queued failure".into())).unwrap();
             stop.store(true, AtomicOrdering::Release);
         })));
-        let error = attempt
-            .next(&rx, std::time::Instant::now() + HANG_GUARD)
-            .unwrap_err();
+        let error = attempt.next(&rx).unwrap_err();
         assert!(error.to_string().contains("queued failure"));
     });
 }

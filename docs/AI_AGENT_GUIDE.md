@@ -3685,9 +3685,12 @@ still executes application code. During CLI, worker and hot-reload setup,
 `cancel_job`, `retry_job`, `resolve_job`, `delete_jobs`, `pause_queue` and `resume_queue` raise a
 bootstrap error, even through an alias. Move these calls into an explicit script,
 request handler or job body. This guard does not sandbox other I/O. Normal
-`ntnt run` setup still runs once before a worker pool is requested. `work_async`
-and `work_jobs` require every initial worker to finish source replay within a
-shared 10-second window; no worker can claim work before they all succeed.
+`ntnt run` setup still runs once before a worker pool is requested. `ntnt worker`,
+`work_async()` and `work_jobs()` wait for every initial worker to load the source
+before any can claim a job. `work_async()` returns handles only after setup.
+There is no fixed deadline for this wait. If an initializer never returns, the
+start can remain pending until cancellation, shutdown or another worker’s failure.
+Keep blocking work out of top-level setup.
 
 ```ntnt
 import { job_status, cancel_job, retry_job, list_jobs, delete_jobs } from "std/jobs"
