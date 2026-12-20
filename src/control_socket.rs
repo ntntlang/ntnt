@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// Explicit options take precedence over NTNT_CONTROL_SOCKET / NTNT_WORKER_GROUP.
 #[derive(Clone, Debug, Default)]
@@ -15,6 +15,8 @@ pub struct ControlOptions {
 }
 
 thread_local! {
+    #[cfg(all(test, unix))]
+    pub(crate) static BEFORE_JOIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static SOURCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -386,47 +388,64 @@ pub fn validate_client_endpoint(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// Competing starts and host shutdown serialize through START. A retiring
+// pool needs only LIVE, which is never held across store setup or replay.
 #[cfg(unix)]
-static SOCKET_HANDLE: LazyLock<Mutex<Option<SocketHandle>>> = LazyLock::new(|| Mutex::new(None));
+static START: Mutex<()> = Mutex::new(());
+#[cfg(unix)]
+static LIVE: Mutex<Option<Published>> = Mutex::new(None);
 
-/// A staged listener: dropping on startup failure preserves the previous listener.
+#[cfg(unix)]
+struct Published {
+    owner: std::sync::Weak<crate::stdlib::jobs::Pool>,
+    socket: Arc<SocketHandle>,
+}
+
+#[cfg(unix)]
+enum Reservation {
+    Bound(SocketHandle),
+    // Keep the listener, its inode and its sidecar lock together even if
+    // the previous pool retires before this start commits or rolls back.
+    Reused(Arc<SocketHandle>),
+}
+
+/// A staged listener. Dropping it does not disturb a still-live owner.
 /// Commit only after all workers have been started successfully.
 pub struct Startup {
-    // Drop the uncommitted listener (including inode cleanup) before a
-    // waiting shutdown can acquire the guard and exit the process.
+    // Release the reservation before letting another start or shutdown in.
     #[cfg(unix)]
-    new: Option<SocketHandle>,
+    reservation: Reservation,
     #[cfg(unix)]
-    guard: std::sync::MutexGuard<'static, Option<SocketHandle>>,
+    _start: std::sync::MutexGuard<'static, ()>,
 }
 impl Startup {
-    /// Reusing the same listener still transfers it to the new pool. The
-    /// startup guard serializes this handoff with conditional cleanup.
     pub(crate) fn commit_pool(self, pool: &std::sync::Arc<crate::stdlib::jobs::Pool>) {
         #[cfg(unix)]
-        {
-            let mut startup = self;
-            let handle = startup
-                .new
-                .as_mut()
-                .or(startup.guard.as_mut())
-                .expect("prepared listener");
-            handle.owner = Arc::downgrade(pool);
-            startup.commit();
-        }
+        self.publish(Some(pool));
         #[cfg(not(unix))]
         let _ = pool;
     }
 
     pub fn commit(self) {
         #[cfg(unix)]
-        {
-            let mut startup = self;
-            if let Some(new) = startup.new.take() {
-                new.ready.store(true, Ordering::Release);
-                *startup.guard = Some(new);
-            }
-        }
+        self.publish(None);
+    }
+
+    #[cfg(unix)]
+    fn publish(self, pool: Option<&Arc<crate::stdlib::jobs::Pool>>) {
+        let socket = match self.reservation {
+            Reservation::Bound(handle) => Arc::new(handle),
+            // A listener-only recommit never takes ownership from a pool
+            // or brings back a listener whose owner has retired.
+            Reservation::Reused(_) if pool.is_none() => return,
+            Reservation::Reused(socket) => socket,
+        };
+        let mut live = LIVE.lock().expect("listener mutex poisoned");
+        socket.ready.store(true, Ordering::Release);
+        *live = Some(Published {
+            owner: pool.map(Arc::downgrade).unwrap_or_default(),
+            socket,
+        });
     }
 }
 
@@ -460,16 +479,26 @@ pub(crate) fn start_unless_stopped(
             .map(Ok)
             .unwrap_or_else(std::env::current_dir)?;
         let base = resolve(&context, options)?;
-        let Some(guard) = crate::stdlib::jobs::lock_for_start(&SOCKET_HANDLE, &stopped)
+        let Some(start) = crate::stdlib::jobs::lock_for_start(&START, &stopped)
+            .map_err(|_| endpoint_error(&base, "startup mutex poisoned"))?
+        else {
+            return Ok(None);
+        };
+        let Some(live) = crate::stdlib::jobs::lock_for_start(&LIVE, &stopped)
             .map_err(|_| endpoint_error(&base, "listener mutex poisoned"))?
         else {
             return Ok(None);
         };
-        if guard.as_ref().is_some_and(|h| {
-            h.endpoint == base && h.owns_path() && !h.thread.as_ref().unwrap().is_finished()
-        }) {
-            return Ok(Some(Startup { guard, new: None }));
+        if let Some(current) = live.as_ref() {
+            let h = &current.socket;
+            if h.endpoint == base && h.owns_path() && !h.thread.as_ref().unwrap().is_finished() {
+                return Ok(Some(Startup {
+                    reservation: Reservation::Reused(h.clone()),
+                    _start: start,
+                }));
+            }
         }
+        drop(live);
         let slots = if explicit_path(options) {
             1
         } else {
@@ -491,8 +520,8 @@ pub(crate) fn start_unless_stopped(
                 Ok(mut new) => {
                     new.endpoint = base.clone();
                     return Ok(Some(Startup {
-                        guard,
-                        new: Some(new),
+                        reservation: Reservation::Bound(new),
+                        _start: start,
                     }));
                 }
                 // Another live process owns this slot: try the next one.
@@ -509,15 +538,17 @@ pub(crate) fn start_unless_stopped(
 /// Stop accepting, join the listener, remove only its inode, then release the lock.
 pub fn stop_control_socket() {
     #[cfg(unix)]
-    if let Ok(mut guard) = SOCKET_HANDLE.lock() {
-        *guard = None;
+    {
+        // Global stop also waits for any uncommitted reservation to drop.
+        let _start = START.lock().unwrap_or_else(|e| e.into_inner());
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
 /// A blocking worker owns only its publication, unlike host shutdown.
 pub(crate) fn stop_pool_socket(pool: &std::sync::Arc<crate::stdlib::jobs::Pool>) {
     #[cfg(unix)]
-    if let Ok(mut guard) = SOCKET_HANDLE.lock() {
+    if let Ok(mut guard) = LIVE.lock() {
         if guard
             .as_ref()
             .is_some_and(|handle| handle.owner.ptr_eq(&Arc::downgrade(pool)))
@@ -531,7 +562,6 @@ pub(crate) fn stop_pool_socket(pool: &std::sync::Arc<crate::stdlib::jobs::Pool>)
 
 #[cfg(unix)]
 struct SocketHandle {
-    owner: std::sync::Weak<crate::stdlib::jobs::Pool>,
     ready: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     path: PathBuf,
@@ -618,7 +648,6 @@ impl SocketHandle {
         let listener = UnixListener::bind(path)?;
         let m = std::fs::symlink_metadata(path)?;
         let mut handle = Self {
-            owner: std::sync::Weak::new(),
             ready: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             path: path.to_path_buf(),
@@ -654,6 +683,10 @@ impl Drop for SocketHandle {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            #[cfg(test)]
+            if let Some(check) = BEFORE_JOIN.take() {
+                check();
+            }
             let _ = thread.join();
         }
         if self.owns_path() {

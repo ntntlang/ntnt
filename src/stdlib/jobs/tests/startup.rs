@@ -7,7 +7,7 @@ use std::sync::mpsc;
 type ReplayGate = Box<dyn FnOnce() + Send>;
 type Decision = Box<dyn FnOnce(&[Arc<CancelToken>])>;
 thread_local! {
-    static REPLAY: RefCell<Vec<ReplayGate>> = const { RefCell::new(Vec::new()) };
+    pub(super) static REPLAY: RefCell<Vec<ReplayGate>> = const { RefCell::new(Vec::new()) };
     static DECISION: RefCell<Option<Decision>> = const { RefCell::new(None) };
     pub(in crate::stdlib::jobs) static ON_CONTENTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     pub(in crate::stdlib::jobs) static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -279,7 +279,7 @@ fn runtime_shutdown_precedes_listener_cleanup() {
             let dir = directory();
             let (tx, rx) = mpsc::channel();
             REPLAY.set(vec![Box::new(move || {
-                // Shutdown cannot take the listener guard until the starter
+                // Shutdown cannot take the startup guard until the starter
                 // abandons this initializer. The report cannot arrive first.
                 crate::stdlib::shutdown_runtimes();
                 tx.send(is_current_task_cancelled()).unwrap();
@@ -306,15 +306,39 @@ fn queued_listener_wait_observes_cancellation_before_first_start_returns() {
     if isolated() {
         return;
     }
-    with_clean_runtime(|| {
-        let dir = directory();
-        let options = control_options(&[opts(dir.path(), 1)]).unwrap();
-        let _first = crate::control_socket::start_control_socket(&options).unwrap();
-        let ready = std::cell::Cell::new(false);
-        let second =
-            crate::control_socket::start_unless_stopped(&options, || ready.replace(true)).unwrap();
-        assert!(second.is_none());
-        assert!(dir.path().join("staged.sock").exists());
+    with_temp_kv("queued", |_| {
+        for shutdown in [false, true] {
+            let first = directory();
+            let queued = directory();
+            let result = start_workers(&[opts(first.path(), 1)], &AtomicBool::new(false), || {
+                // The second attempt must queue even on a different path.
+                // Stop it only after it has contended on the first start.
+                let signal = Arc::new(AtomicBool::new(false));
+                let stop = signal.clone();
+                ON_CONTENTION.set(Some(Box::new(move || {
+                    if shutdown {
+                        drop(begin_shutdown());
+                    } else {
+                        stop.store(true, AtomicOrdering::Release);
+                    }
+                })));
+                let second = start_async_workers(&[opts(queued.path(), 1)], &signal).unwrap();
+                assert!(second.is_none());
+                assert!(!queued.path().join("staged.sock").exists());
+                assert!(first.path().join("staged.sock").exists());
+                Ok(())
+            })
+            .unwrap();
+            if shutdown {
+                assert!(result.is_none());
+            } else {
+                let (_, owner) = result.expect("local stop cancelled the earlier start");
+                owner.cancel().unwrap();
+                crate::control_socket::stop_pool_socket(&owner);
+            }
+            assert!(!first.path().join("staged.sock").exists());
+            super::ownership::wait_stopped();
+        }
     });
 }
 

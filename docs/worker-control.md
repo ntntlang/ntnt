@@ -38,8 +38,15 @@ If there is no replacement, scaling cannot restart the retired pool.
 
 Cancellation is cooperative. Without a replacement, status keeps reporting
 the last pool's bands and live counts as workers finish, but the pool can no
-longer scale. A new pool replaces that view. A pending start can still delay
-listener cleanup.
+longer scale. A new pool replaces that view.
+
+An earlier caller can finish while its replacement is still evaluating the
+entry file. Starts still run one at a time. On a different path the old
+listener closes independently. On the same path the pending start keeps
+the existing listener and its lock. A status response does not mean the new
+workers are ready. If that start fails after the earlier pool retires, the
+listener closes rather than bringing the retired pool back. A control command
+already running against the store can still delay listener shutdown.
 
 `work_async()` returns handles for the initial workers only. `scale_workers()`
 does not return handles for added workers. After replacement, those workers

@@ -3654,7 +3654,7 @@ fn start_workers(
         on_bound()?;
         start_worker_pool(attempt, setup, bands, queues, control)
     })();
-    // The startup scope has released the listener. Returning even an error
+    // The startup scope has released its reservation. Returning even an error
     // to the script could run application code while `ntnt run` is exiting.
     if run_is_exiting() {
         loop {
@@ -3782,12 +3782,15 @@ type StartedPool = (Vec<Value>, Arc<Pool>);
 /// No replay until every initial thread exists, no claims until publication.
 /// Dropping the gates on failure leaves the previous pool untouched.
 fn start_worker_pool(
-    mut attempt: startup::Attempt<'_>,
+    attempt: startup::Attempt<'_>,
     setup: Setup,
     bands: Vec<BandConfig>,
     queues: Option<Vec<String>>,
     control: crate::control_socket::Startup,
 ) -> Result<Option<StartedPool>> {
+    // Locals drop before parameters. On rollback, signal staged workers
+    // before releasing `control`: it may join a listener blocked in dispatch.
+    let mut attempt = attempt;
     let (report, reports) = std::sync::mpsc::channel();
     let mut handles = Vec::new();
     let mut staged_ids = HashMap::new();
@@ -5410,7 +5413,8 @@ pub fn init() -> HashMap<String, Value> {
     // the call raises the failure. A blocked initializer may keep its task slot
     // until it returns. After startup, cancelling the caller signals only this
     // pool's workers, including those added by scaling. An already-published
-    // replacement keeps its workers and control socket.
+    // replacement keeps its workers and control socket. Cleanup does not wait
+    // for another pool to finish replaying the entry file.
     // @param opts Optional configuration map:
     //   - "poll_interval": poll interval in milliseconds (default 1000)
     //   - "queues": only claim matching queues; omit for all, [] for none
