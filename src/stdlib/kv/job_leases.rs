@@ -3775,7 +3775,16 @@ mod tests {
                 ("pending_key".into(), Value::String(ready.clone())),
             ])),
         )?;
-        gated_io(|| admit(handle, id, &ready, &next, Some((key, 315360000))))
+        gated_io(|| {
+            admit(
+                handle,
+                id,
+                &ready,
+                &next,
+                Some((key, 315360000)),
+                &mut false,
+            )
+        })
     }
 
     #[test]

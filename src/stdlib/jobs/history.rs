@@ -194,6 +194,7 @@ impl Prepared {
         handle: &Value,
         id: &str,
         unique: Option<(&str, i64)>,
+        uncertain: &mut bool,
     ) -> Result<Option<String>> {
         let pending = self
             .pending
@@ -205,7 +206,7 @@ impl Prepared {
                     self.key
                 ))
             })?;
-        kv::job_leases::admit(handle, id, pending, &self.next, unique)
+        kv::job_leases::admit(handle, id, pending, &self.next, unique, uncertain)
             .map_err(|e| IntentError::runtime_error(format!("enqueue candidate {id}: {e}")))
     }
 

@@ -62,8 +62,7 @@ fn worker(role: &str) {
             Value::Map(HashMap::new()),
             &timestamp_key(),
             None,
-            None,
-            Some("once"),
+            EnqueueTarget::Callback("once"),
         )
         .unwrap();
         assert!(matches!(created, EnqueueResult::Created(id) if id == "once"));

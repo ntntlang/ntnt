@@ -1,6 +1,50 @@
 use super::*;
 use batch::Member;
 
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_legacy_member_lost_reply_keeps_its_counts_and_candidate() {
+    let (url, h) = redis_fixture();
+    let id = uuid::Uuid::new_v4().to_string();
+    let meta = Value::Map(HashMap::from([
+        ("id".into(), Value::String(id.clone())),
+        ("status".into(), Value::String("sealed".into())),
+        ("total".into(), Value::Int(1)),
+    ]));
+    kv_set(&h, &format!("jobs:batch:{id}"), &meta, None).unwrap();
+    let cp = format!("jobs:batch:{id}:counter");
+    kv_set(&h, &format!("{cp}:pending"), &Value::Int(1), None).unwrap();
+    let other = url.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    let (proxy, thread) = exec_proxy(
+        &url,
+        ExecFault::LoseAckAfter(Box::new(move || {
+            let direct = open_kv(&other).unwrap();
+            let keys = kv_list(&direct, Some("jobs:data:")).unwrap();
+            assert_eq!(keys.len(), 1);
+            let candidate = keys[0].strip_prefix("jobs:data:").unwrap().to_string();
+            // Model history disappearing before the read-only confirmation. Even
+            // an immediate reconnect must not turn absence into a rejected write.
+            assert!(kv_del(&direct, &keys[0]).unwrap());
+            send.send(candidate).unwrap();
+        })),
+    );
+    let (result, decision) = crate::stdlib::jobs::outcome::perform(|| {
+        gated_io(|| crate::stdlib::jobs::tests::batch_boundary::legacy_add(&proxy, &id))
+    });
+    assert_eq!(thread.join().unwrap(), COMMITTED);
+    let candidate = receive.try_recv().unwrap();
+    assert_eq!(decision.reason, Some("child_admission_unconfirmed"));
+    assert!(result.unwrap_err().to_string().contains(&candidate));
+    for name in ["pending", "total"] {
+        assert!(matches!(
+            kv_get(&h, &format!("{cp}:{name}")).unwrap(),
+            Value::Int(2)
+        ));
+    }
+    assert_eq!(kv_list(&h, Some("jobs:pending:")).unwrap().len(), 1);
+}
+
 pub(super) fn member(h: &Value, bid: &str) -> Member {
     let id = uuid::Uuid::new_v4().to_string();
     let pending = format!("jobs:pending:05:00000000000000000000:{id}");

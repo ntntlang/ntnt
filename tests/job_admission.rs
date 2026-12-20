@@ -106,6 +106,109 @@ fn sqlite_rejected_publication_leaves_no_reservation() {
     }
 }
 
+const LEGACY_ADD: &str = r#"import { enqueue_into } from "std/jobs"
+print(unwrap(enqueue_into("old", "Member", map { "n": 2 })))"#;
+
+#[test]
+fn legacy_add_requires_a_seed_and_a_confirmed_reservation() {
+    for (key, fault) in [
+        ("jobs:batch:old:counter:total", "RAISE(ABORT,'no seed')"),
+        ("jobs:batch:old:counter:total", "RAISE(IGNORE)"),
+        ("jobs:unique:*", "RAISE(ABORT,'no owner')"),
+        ("jobs:unique:*", "RAISE(IGNORE)"),
+        ("jobs:unique:*", "RAISE(FAIL,'lost reply')"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        success(run(dir.path(), "jobs.db", ""));
+        let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+        let when = if fault.starts_with("RAISE(FAIL,") {
+            "AFTER"
+        } else {
+            "BEFORE"
+        };
+        db.execute_batch(&format!(
+            r#"
+            INSERT INTO _kv(key,value,type) VALUES
+              ('jobs:batch:old','{{"id":"old","status":"sealed","total":3}}','map'),
+              ('jobs:batch:old:counter:pending','1','int');
+            CREATE TRIGGER reject {when} INSERT ON _kv WHEN NEW.key GLOB '{key}'
+              BEGIN SELECT {fault}; END;
+        "#
+        ))
+        .unwrap();
+        rejected(run(dir.path(), "jobs.db", LEGACY_ADD));
+        for k in ["data", "pending", "unique"] {
+            assert_eq!(count(&db, k), 0, "{key}: {fault}: {k}");
+        }
+        let counter = |name: &str| {
+            db.query_row(
+                "SELECT value FROM _kv WHERE key='jobs:batch:old:counter:'||?",
+                [name],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(counter("pending"), "1");
+        db.execute_batch("DROP TRIGGER reject").unwrap();
+        let created = success(produce(dir.path(), "jobs.db"));
+        assert_eq!(success(produce(dir.path(), "jobs.db")), created);
+        assert_eq!(counter("pending"), "2");
+        assert_eq!(counter("total"), "4");
+        let owner: String = db
+            .query_row(
+                "SELECT value FROM _kv WHERE key GLOB 'jobs:unique:*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, created);
+    }
+}
+
+#[test]
+fn legacy_second_collision_returns_the_published_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    success(run(dir.path(), "jobs.db", ""));
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO _kv(key,value,type) VALUES
+       ('jobs:batch:old','{"id":"old","status":"sealed","total":1}','map'),
+       ('jobs:batch:old:counter:pending','1','int');"#,
+    )
+    .unwrap();
+    let original = success(run(dir.path(), "jobs.db", LEGACY_ADD));
+    // First NX loses but its owner has vanished at lookup. At the second NX
+    // an independently published winner is visible, with both ready and data.
+    db.execute_batch(
+        "CREATE TABLE winner AS SELECT * FROM _kv WHERE key GLOB 'jobs:unique:*';
+        DELETE FROM _kv WHERE key GLOB 'jobs:unique:*';
+        CREATE TABLE attempts(n); CREATE TRIGGER compete BEFORE INSERT ON _kv
+        WHEN NEW.key GLOB 'jobs:unique:*' AND NEW.value != (SELECT value FROM winner)
+        BEGIN INSERT INTO attempts VALUES(1);
+        INSERT INTO _kv SELECT * FROM winner WHERE (SELECT count(*) FROM attempts)=2;
+        SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert_eq!(success(produce(dir.path(), "jobs.db")), original);
+    assert_eq!(count(&db, "data"), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    for name in ["pending", "total"] {
+        assert_eq!(
+            db.query_row(
+                "SELECT value FROM _kv WHERE key='jobs:batch:old:counter:'||?",
+                [name],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "2"
+        );
+    }
+}
+
 #[test]
 fn job_options_cannot_replace_queue_fields() {
     let tmp = tempfile::tempdir().unwrap();

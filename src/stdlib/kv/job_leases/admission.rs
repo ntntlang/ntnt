@@ -16,6 +16,7 @@ pub(crate) fn admit(
     pending: &str,
     next: &Snapshot,
     unique: Option<(&str, i64)>,
+    uncertain: &mut bool,
 ) -> Result<Option<String>> {
     // Redis scales EX to milliseconds and adds server time. Leave room for
     // that addition: a script error after its first write cannot roll back.
@@ -51,9 +52,8 @@ pub(crate) fn admit(
         }
         Ok(Admission::Created)
     };
-    let mut uncertain = false;
-    let outcome = guarded_write(handle, decide, &mut uncertain);
-    if uncertain {
+    let outcome = guarded_write(handle, decide, uncertain);
+    if *uncertain {
         return confirm(handle, id, unique.map(|(name, _)| name));
     }
     match outcome? {
