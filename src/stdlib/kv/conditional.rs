@@ -57,7 +57,7 @@ pub(super) enum StorageFailure {
 impl StorageFailure {
     pub(super) fn from_redis(error: &redis::RedisError) -> Self {
         let message = error.to_string().to_ascii_uppercase();
-        if error.is_io_error() {
+        if transport::lost_stream(error) {
             Self::Connection
         } else if message.contains("READY_INDEX_BUSY") {
             Self::MigrationBusy
@@ -265,61 +265,26 @@ pub(super) fn redis_call_raw<T>(
     handle: &Value,
     call: impl FnOnce(&mut RedisSocket) -> redis::RedisResult<T>,
 ) -> std::result::Result<T, StorageFailure> {
-    let Value::Map(map) = handle else {
-        return Err(StorageFailure::Other);
-    };
-    let Some(Value::Int(id)) = map.get("_kv_store_id") else {
-        return Err(StorageFailure::Other);
-    };
-    let id = *id as u64;
-    let shared = registered_redis_kv(id).map_err(|_| StorageFailure::Other)?;
+    let shared = get_redis_kv(handle).map_err(|_| StorageFailure::Other)?;
     let mut store = lock_redis_store(&shared)?;
-    if store.reconnecting {
-        return Err(StorageFailure::Connection);
-    }
-    let timeout = job_socket_wait();
-    let RedisSocket::Job { socket, .. } = &store.conn else {
-        return Err(StorageFailure::Other);
-    };
+    let socket = store.conn.begin_job()?;
+    let timeout = Some(job_socket_wait());
     let result = socket
-        .set_read_timeout(Some(timeout))
-        .and_then(|_| socket.set_write_timeout(Some(timeout)))
+        .set_read_timeout(timeout)
+        .and_then(|_| socket.set_write_timeout(timeout))
         .and_then(|_| call(&mut store.conn));
-    let RedisSocket::Job { socket, client } = &store.conn else {
-        return Err(StorageFailure::Other);
-    };
-    let broken = result.as_ref().is_err_and(|e| e.is_io_error());
-    if !broken {
-        // Job state commits are single scripts: no MULTI or WATCH state can
-        // outlive a failed call on this connection.
-        let _ = socket.set_read_timeout(None);
-        let _ = socket.set_write_timeout(None);
-    }
-    if broken {
-        // Only the connector travels with the background task, never the failed
-        // command. Mark it pending under the store lock before starting I/O.
-        let client = Arc::clone(client);
-        store.reconnecting = true;
-        if std::thread::Builder::new()
-            .name("ntnt-redis-reconnect".into())
-            .spawn(move || {
-                let result = crate::stdlib::redis_tls::connection(&client, timeout);
-                // IDs are never reused. Reacquire after I/O so a stalled connect
-                // cannot keep the old store alive or recreate a closed handle.
-                let Ok(shared) = registered_redis_kv(id) else {
-                    return;
-                };
-                let mut store = shared
-                    .lock()
-                    .expect("Redis KV lock poisoned during reconnect");
-                if let (Ok(conn), RedisSocket::Job { socket, .. }) = (result, &mut store.conn) {
-                    **socket = conn;
-                }
-                store.reconnecting = false;
-            })
-            .is_err()
+    // The command itself may already have retired the socket. A failure
+    // restoring the ordinary wait policy must not undo a confirmed result.
+    if let RedisSocket::Job {
+        state: transport::JobState::Ready(socket),
+        ..
+    } = &store.conn
+    {
+        if result.as_ref().is_err_and(transport::lost_stream)
+            || socket.set_read_timeout(None).is_err()
+            || socket.set_write_timeout(None).is_err()
         {
-            store.reconnecting = false;
+            store.conn.reconnect();
         }
     }
     result.map_err(|error| StorageFailure::from_redis(&error))
@@ -494,7 +459,7 @@ pub(crate) fn write(
 pub(super) fn wait_for_reconnect(handle: &Value) {
     let shared = get_redis_kv(handle).unwrap();
     let deadline = std::time::Instant::now() + crate::system_fixture::HANG_GUARD;
-    while shared.lock().unwrap().reconnecting {
+    while shared.lock().unwrap().conn.reconnecting() {
         assert!(
             std::time::Instant::now() < deadline,
             "reconnect did not finish"
@@ -718,6 +683,148 @@ mod tests {
         assert_eq!(contention_label(&blocked.unwrap_err()), Some("local_busy"));
     }
 
+    // Model a timeout without relying on a real deadline. The original peer
+    // stays responsive, so any accidental reuse would actually succeed.
+    fn interrupt_live_store(
+        handle: &Value,
+        server: &stand_in::StandIn,
+    ) -> std::sync::mpsc::Sender<()> {
+        assert_eq!(
+            redis_call_raw::<()>(handle, |_| {
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            }),
+            Err(StorageFailure::Connection)
+        );
+        // Setup cannot finish until the gate opens. A still-live old stream
+        // would return nil here, even if the connector has not run yet.
+        assert!(kv_get(handle, "key").is_err(), "read used abandoned stream");
+        // The two peers can report in either order. The old connection must
+        // close even before the replacement is allowed to finish setup.
+        let mut resume = None;
+        let mut closed = false;
+        for _ in 0..2 {
+            match server.next() {
+                Event::Paused {
+                    connection: 1,
+                    resume: gate,
+                } => resume = Some(gate),
+                Event::Served {
+                    connection: 0,
+                    commands,
+                } => {
+                    assert!(!commands
+                        .iter()
+                        .any(|name| matches!(name.as_str(), "GET" | "SET" | "PING")));
+                    closed = true;
+                }
+                e => panic!("unexpected event: {e:?}"),
+            }
+        }
+        assert!(closed);
+        resume.unwrap()
+    }
+
+    #[test]
+    fn ordinary_job_calls_cannot_use_a_socket_during_reconnect() {
+        let server = stand_in::start(vec![Plan::Serve, Plan::PauseSetup], None);
+        let worker = open_job_reader(&format!("redis://127.0.0.1:{}/7", server.port)).unwrap();
+        let h = worker.value();
+        timing::gated_io(|| {
+            let resume = interrupt_live_store(h, &server);
+            assert!(kv_get(h, "key").is_err());
+            assert!(kv_set(h, "key", &Value::Int(1), None).is_err());
+            assert_eq!(ping(h), Err(StorageFailure::Connection));
+            resume.send(()).unwrap();
+            wait_for_reconnect(h);
+            assert!(matches!(kv_get(h, "key").unwrap(), Value::Unit));
+            assert_eq!(ping(h), Ok("PONG".into()));
+        });
+    }
+
+    #[test]
+    fn failed_reconnect_cannot_restore_the_abandoned_job_socket() {
+        let server = stand_in::start(vec![Plan::Serve, Plan::PauseSetup, Plan::Serve], None);
+        let worker = open_job_reader(&format!("redis://127.0.0.1:{}/7", server.port)).unwrap();
+        let h = worker.value();
+        timing::gated_io(|| {
+            // Dropping the setup gate withholds the required SELECT reply.
+            drop(interrupt_live_store(h, &server));
+            wait_for_reconnect(h);
+            // An ordinary call can start the next attempt, but cannot use it.
+            assert!(kv_set(h, "offline", &Value::Int(1), None).is_err());
+            wait_for_reconnect(h);
+            assert_eq!(ping(h), Ok("PONG".into()));
+        });
+    }
+
+    #[test]
+    fn ordinary_job_write_loss_retires_without_repeating_it() {
+        for (key, plan) in [
+            ("key", Plan::LoseSetReply),
+            ("jobs:pending:03:1:id", Plan::LoseSetReply),
+            ("jobs:pending:03:1:id", Plan::RejectSetLoseExec),
+        ] {
+            let server = stand_in::start(vec![plan, Plan::Serve], None);
+            let worker = open_owned_kv(
+                &format!("valkey://127.0.0.1:{}/7", server.port),
+                stand_in::HANG_GUARD,
+            )
+            .unwrap();
+            let handle = worker.value();
+            timing::gated_io(|| {
+                let failure = kv_set(handle, key, &Value::Int(1), None).unwrap_err();
+                let original = served(&server, 0);
+                if matches!(plan, Plan::RejectSetLoseExec) {
+                    assert!(original.iter().any(|s| s == "EXEC"));
+                    assert!(failure.to_string().contains("queue rejected"), "{failure}");
+                }
+                assert_eq!(original.iter().filter(|s| *s == "SET").count(), 1);
+                assert_eq!(
+                    original.iter().any(|s| s == "MULTI"),
+                    job_leases::is_pending_key(key)
+                );
+                wait_for_reconnect(handle);
+                assert_eq!(ping(handle), Ok("PONG".into()));
+            });
+            drop(worker);
+            let commands = served(&server, 1);
+            assert!(commands.iter().any(|s| s == "SELECT"));
+            assert!(!commands
+                .iter()
+                .any(|s| matches!(s.as_str(), "SET" | "MULTI" | "ZADD" | "EXEC")));
+        }
+    }
+
+    #[test]
+    fn malformed_job_reply_is_not_a_reusable_server_error() {
+        for (plan, failure) in [
+            (Plan::RejectGet, StorageFailure::WrongType),
+            (Plan::MalformedGet, StorageFailure::Connection),
+        ] {
+            let server = stand_in::start(vec![plan, Plan::Serve], None);
+            let worker = open_job_reader(&format!("redis://127.0.0.1:{}/7", server.port)).unwrap();
+            let h = worker.value();
+            timing::gated_io(|| {
+                assert_eq!(
+                    redis_call_raw(h, |conn| conn.get::<_, Option<String>>("key")),
+                    Err(failure)
+                );
+                wait_for_reconnect(h);
+                assert_eq!(ping(h), Ok("PONG".into()));
+            });
+            // Keep the replacement open until we see the old peer close.
+            if matches!(plan, Plan::RejectGet) {
+                drop(worker);
+            }
+            let first = served(&server, 0);
+            assert_eq!(first.iter().filter(|s| *s == "GET").count(), 1);
+            assert_eq!(
+                first.iter().any(|s| s == "PING"),
+                matches!(plan, Plan::RejectGet)
+            );
+        }
+    }
+
     #[test]
     fn reconnect_uses_the_registered_database_without_replaying_the_write() {
         use redis::ConnectionLike;
@@ -784,7 +891,13 @@ mod tests {
                     Err(StorageFailure::Connection)
                 );
             }
-            assert!(original.upgrade().unwrap().try_lock().unwrap().reconnecting);
+            assert!(original
+                .upgrade()
+                .unwrap()
+                .try_lock()
+                .unwrap()
+                .conn
+                .reconnecting());
             drop(owner);
             assert!(
                 original.upgrade().is_none(),

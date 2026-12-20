@@ -2796,7 +2796,11 @@ mod tests {
         let proxied = crate::stdlib::redis_tls::connection(&client, HANG_GUARD).unwrap();
         let store = get_redis_kv(&handle).unwrap();
         let mut store = store.lock().unwrap();
-        let RedisSocket::Job { socket, .. } = &mut store.conn else {
+        let RedisSocket::Job {
+            state: transport::JobState::Ready(socket),
+            ..
+        } = &mut store.conn
+        else {
             unreachable!()
         };
         **socket = proxied;

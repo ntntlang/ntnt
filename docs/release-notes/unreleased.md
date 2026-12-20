@@ -74,7 +74,9 @@ If initialization times out, fix the connection before starting again. NTNT does
 
 ## Redis and Valkey job-store reconnects
 
-After an I/O error in a conditional job-state operation, the background connector uses the original store’s host, database and TLS settings. Only one reconnect runs per store. Closing the store during setup discards the late connection. Reconnecting does not resubmit the failed command: a write may already have committed. This does not change timeouts, retry rules or ordinary KV commands.
+A Redis or Valkey job store now drops a failed connection before starting a replacement, whether the failure came from an ordinary command or a conditional job-state operation. This covers I/O errors and malformed protocol replies. A failed atomic pipeline can also leave the stream unusable. The background connector uses the original store’s host, database and TLS settings. Only one reconnect runs per store. Closing the store during setup discards the late connection.
+
+Calls on the same handle fail during reconnection. If the connector fails, a later call can start another attempt but will not send its command. A new operation can use the replacement once it is ready. No command is replayed by the connector: a write may already have committed. This change adds no deadline and does not alter the separate public `std/kv` connection policy.
 
 ## Shared queue status
 

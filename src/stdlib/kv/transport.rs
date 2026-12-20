@@ -11,6 +11,21 @@ fn key_tag(key: &str) -> String {
     hex::encode(&Sha256::digest(key.as_bytes())[..8])
 }
 
+// Keep the failed stream out of both job access paths. The connector owns
+// no commands, and only a later operation can use its replacement.
+pub(super) enum JobState {
+    Ready(Box<redis::Connection>),
+    Connecting,
+    Offline,
+}
+
+pub(super) fn lost_stream(e: &redis::RedisError) -> bool {
+    matches!(
+        e.kind(),
+        redis::ErrorKind::IoError | redis::ErrorKind::ParseError
+    )
+}
+
 pub(super) enum RedisSocket {
     Public {
         url: String,
@@ -18,8 +33,9 @@ pub(super) enum RedisSocket {
     },
     Renewal(redis_setup::Connection),
     Job {
+        id: u64,
         client: Arc<redis::Client>,
-        socket: Box<redis::Connection>,
+        state: JobState,
     },
 }
 
@@ -45,23 +61,92 @@ impl RedisSocket {
     // Only a new KV operation may reconnect. Do not continue a partially
     // executed operation on a second socket, even for a legacy side key.
     pub(super) fn begin(&mut self) -> Result<()> {
-        if let Self::Public { url, connection } = self {
-            if !connection.is_open() {
-                *connection = Self::connect(url)?;
+        match self {
+            Self::Public { url, connection } => {
+                if !connection.is_open() {
+                    *connection = Self::connect(url)?;
+                }
+                Ok(())
+            }
+            Self::Renewal(_) => Ok(()),
+            Self::Job { .. } => self
+                .begin_job()
+                .map(|_| ())
+                .map_err(conditional::StorageFailure::intent),
+        }
+    }
+
+    pub(super) fn begin_job(
+        &mut self,
+    ) -> std::result::Result<&redis::Connection, conditional::StorageFailure> {
+        use conditional::StorageFailure;
+        match self {
+            Self::Public { .. } | Self::Renewal(_) => Err(StorageFailure::Other),
+            Self::Job {
+                state: JobState::Ready(socket),
+                ..
+            } => Ok(socket),
+            Self::Job { .. } => {
+                self.reconnect();
+                Err(StorageFailure::Connection)
             }
         }
-        Ok(())
+    }
+
+    // This transition and every command run under the same store lock. Retire
+    // the stream before spawning, even when no connector can be started.
+    pub(super) fn reconnect(&mut self) {
+        let Self::Job { id, client, state } = self else {
+            return;
+        };
+        if matches!(state, JobState::Connecting) {
+            return;
+        }
+        *state = JobState::Connecting;
+        let id = *id;
+        let client = Arc::clone(client);
+        let timeout = conditional::job_socket_wait();
+        if std::thread::Builder::new()
+            .name("ntnt-redis-reconnect".into())
+            .spawn(move || {
+                let result = redis_tls::connection(&client, timeout);
+                // IDs never repeat. Look up only after setup; the pending connector
+                // must neither retain nor recreate a closed store.
+                let Ok(shared) = registered_redis_kv(id) else {
+                    return;
+                };
+                let mut store = shared
+                    .lock()
+                    .expect("Redis KV lock poisoned during reconnect");
+                if let Self::Job { state, .. } = &mut store.conn {
+                    *state = match result {
+                        Ok(socket) => JobState::Ready(Box::new(socket)),
+                        Err(_) => JobState::Offline,
+                    };
+                }
+            })
+            .is_err()
+        {
+            *state = JobState::Offline;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reconnecting(&self) -> bool {
+        matches!(
+            self,
+            Self::Job {
+                state: JobState::Connecting,
+                ..
+            }
+        )
     }
 
     // Keep legacy hints best-effort on job stores and on definite server
     // errors. A lost reply on a public store must surface. Classify the reply,
     // not socket liveness: EOF can arrive with a complete server error.
     fn interrupted(&self, error: &redis::RedisError) -> bool {
-        matches!(self, Self::Public { .. })
-            && matches!(
-                error.kind(),
-                redis::ErrorKind::IoError | redis::ErrorKind::ParseError
-            )
+        matches!(self, Self::Public { .. }) && lost_stream(error)
     }
 
     pub(super) fn legacy_hint(&mut self, key: &str) -> Result<Option<String>> {
@@ -94,33 +179,42 @@ impl RedisSocket {
             Self::Public { connection, .. } | Self::Renewal(connection) => {
                 connection.pipeline(pipe)
             }
-            Self::Job { socket, .. } => pipe.query(socket.as_mut()),
+            Self::Job { .. } => return pipe.query(self),
         };
         self.observe(result)
     }
 
-    fn observe<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
-        if result.as_ref().is_err_and(|e| self.interrupted(e)) {
-            interrupted(Issue::ReplyLost);
+    fn observe<T>(&mut self, result: RedisResult<T>) -> RedisResult<T> {
+        if result.as_ref().is_err_and(lost_stream) {
+            match self {
+                Self::Public { .. } => interrupted(Issue::ReplyLost),
+                Self::Job { .. } => self.reconnect(),
+                Self::Renewal(_) => {}
+            }
         }
         result
     }
 
-    fn inner(&mut self) -> &mut dyn ConnectionLike {
+    fn inner(&mut self) -> RedisResult<&mut dyn ConnectionLike> {
         match self {
-            Self::Public { connection, .. } | Self::Renewal(connection) => connection,
-            Self::Job { socket, .. } => socket.as_mut(),
+            Self::Public { connection, .. } | Self::Renewal(connection) => Ok(connection),
+            Self::Job {
+                state: JobState::Ready(socket),
+                ..
+            } => Ok(socket.as_mut()),
+            Self::Job { .. } => Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into()),
         }
     }
 }
 
 impl ConnectionLike for RedisSocket {
     fn req_command(&mut self, cmd: &redis::Cmd) -> RedisResult<redis::Value> {
-        let result = self.inner().req_command(cmd);
+        let result = self.inner()?.req_command(cmd);
         self.observe(result)
     }
     fn req_packed_command(&mut self, cmd: &[u8]) -> RedisResult<redis::Value> {
-        self.inner().req_packed_command(cmd)
+        let result = self.inner()?.req_packed_command(cmd);
+        self.observe(result)
     }
     fn req_packed_commands(
         &mut self,
@@ -128,7 +222,14 @@ impl ConnectionLike for RedisSocket {
         offset: usize,
         count: usize,
     ) -> RedisResult<Vec<redis::Value>> {
-        self.inner().req_packed_commands(cmd, offset, count)
+        let result = self.inner()?.req_packed_commands(cmd, offset, count);
+        // redis-rs returns the first error in an atomic pipeline. A queueing
+        // rejection can hide a later failed read. Only reuse known-good streams.
+        if offset > 0 && result.is_err() {
+            self.reconnect();
+            return result;
+        }
+        self.observe(result)
     }
     fn supports_pipelining(&self) -> bool {
         matches!(self, Self::Job { .. })
@@ -136,16 +237,20 @@ impl ConnectionLike for RedisSocket {
     fn get_db(&self) -> i64 {
         match self {
             Self::Public { connection, .. } | Self::Renewal(connection) => connection.get_db(),
-            Self::Job { socket, .. } => socket.get_db(),
+            Self::Job { client, .. } => client.get_connection_info().redis.db,
         }
     }
     fn check_connection(&mut self) -> bool {
-        self.inner().check_connection()
+        redis::cmd("PING").query::<String>(self).is_ok()
     }
     fn is_open(&self) -> bool {
         match self {
             Self::Public { connection, .. } | Self::Renewal(connection) => connection.is_open(),
-            Self::Job { socket, .. } => socket.is_open(),
+            Self::Job {
+                state: JobState::Ready(socket),
+                ..
+            } => socket.is_open(),
+            Self::Job { .. } => false,
         }
     }
 }

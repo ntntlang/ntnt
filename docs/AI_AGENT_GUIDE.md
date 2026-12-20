@@ -3772,9 +3772,12 @@ together; direct KV mutations bypass these job-state safeguards.
 Death/cancellation/expiration retain their existing early-release semantics for
 their **own** uniqueness reservation, never a subsequent owner's reservation.
 Automatic expiry and explicit history deletion do not shorten uniqueness TTLs.
-Redis reconnect work is bounded to one pending connector per store,
-so even a stalled protocol handshake does not create a new connector thread
-on each retry.
+Redis and Valkey job stores discard the connection on an I/O failure or
+malformed protocol reply. Both ordinary and conditional operations on that
+handle fail while its single background connector is running. If setup fails,
+a later operation starts a fresh attempt and fails without sending its command.
+Only subsequent operations can use a successful replacement. A missing reply
+does not mean the write failed. Inspect durable state before deciding to retry.
 
 ### Durable Claims and Crash Recovery
 

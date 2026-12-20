@@ -11,7 +11,7 @@
 - Keep [public KV interruptions](docs/release-notes/unreleased.md#public-kv-interruptions-in-jobs) in job bodies and failure handlers from triggering unsafe whole-job retries. Inspect the specific reason with `jobs reconciliation`.
 - Record [explicit job timeouts](docs/release-notes/unreleased.md#explicit-job-timeouts) as `outcome_unknown` instead of retrying potentially completed work or running its failure handler.
 - Bound [public Redis and Valkey KV connection setup](docs/release-notes/unreleased.md#redis-and-valkey-kv-deadlines) without imposing that deadline on later commands. A new operation can reconnect after a lost reply.
-- Keep job-state reconnects on the Redis or Valkey store originally opened, even when a caller holds a copy of the store handle.
+- Retire broken [Redis and Valkey job-store connections](docs/release-notes/unreleased.md#redis-and-valkey-job-store-reconnects) before another call can use them. Reconnect to the original store without repeating the failed command.
 - Bound [Redis and Valkey sign-in storage](docs/release-notes/unreleased.md#redis-and-valkey-sign-in-deadlines) through the last byte of each command reply.
 - Require [Redis and Valkey sign-in storage confirmation](docs/release-notes/unreleased.md#redis-and-valkey-auth-storage) when configured.
 - [Bound Redis and Valkey auth startup](docs/release-notes/unreleased.md#redis-and-valkey-auth-startup) through connection setup, the health check and each legacy cleanup command.

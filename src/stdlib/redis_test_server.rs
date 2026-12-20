@@ -57,6 +57,11 @@ pub(crate) enum Plan {
     Serve,
     /// Record the first SET but close instead of acknowledging it.
     LoseSetReply,
+    /// A malformed frame is a transport failure; a complete error is not.
+    MalformedGet,
+    RejectGet,
+    /// Queueing error hides the subsequent loss of the EXEC reply in redis-rs.
+    RejectSetLoseExec,
     /// Hold the first setup reply until the test allows setup to succeed.
     PauseSetup,
     /// Read the client's first bytes (a TLS ClientHello) and never answer.
@@ -190,7 +195,15 @@ fn run(
         )),
     };
     let mut reader = BufReader::new(transport);
-    if matches!(plan, Plan::Serve | Plan::LoseSetReply | Plan::PauseSetup) {
+    if matches!(
+        plan,
+        Plan::Serve
+            | Plan::LoseSetReply
+            | Plan::PauseSetup
+            | Plan::MalformedGet
+            | Plan::RejectGet
+            | Plan::RejectSetLoseExec
+    ) {
         if let Plan::PauseSetup = plan {
             let (resume, gate) = mpsc::channel();
             if !matches!(reader.fill_buf(), Ok(bytes) if !bytes.is_empty())
@@ -238,12 +251,19 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
     while let Some(name) = read_command(reader) {
         let reply: &[u8] = match name.as_str() {
             "PING" => b"+PONG\r\n",
+            "TYPE" if matches!(plan, Plan::LoseSetReply | Plan::RejectSetLoseExec) => b"+none\r\n",
+            "SET" if matches!(plan, Plan::RejectSetLoseExec) => b"-ERR queue rejected\r\n",
+            "GET" if matches!(plan, Plan::MalformedGet) => b"?invalid\r\n",
+            "GET" if matches!(plan, Plan::RejectGet) => b"-WRONGTYPE expected a string\r\n",
             "GET" => b"$-1\r\n",
             "SCAN" => b"*2\r\n$1\r\n0\r\n*0\r\n",
             _ => b"+OK\r\n",
         };
         let quit = name == "QUIT";
-        let lose_reply = matches!(plan, Plan::LoseSetReply) && name == "SET";
+        let lose_reply = matches!(
+            (plan, name.as_str()),
+            (Plan::LoseSetReply, "SET") | (Plan::RejectSetLoseExec, "EXEC")
+        );
         commands.push(name);
         if lose_reply {
             break;
