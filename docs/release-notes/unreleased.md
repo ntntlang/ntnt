@@ -8,7 +8,7 @@
 2. Stop every old worker and CLI writer. Back up the store and retain its configuration and binary for inspection.
 3. Configure a fresh SQLite file or empty dedicated Redis/Valkey database. Move producers, workers and tools together. Do not copy `jobs:*` keys or manufacture a version marker. Verify a new job and a tracked batch before resuming traffic.
 
-The first writer installs a persistent `jobs:format` marker only in an empty job namespace. Redis and Valkey require `GET` and `PTTL` on the marker, `SCAN` on first use of an unmarked database and `SET` for initialization. Ordinary `std/kv` data is unchanged. Never mix queue versions.
+The first writer installs a persistent `jobs:format` marker only in an empty job namespace. Redis and Valkey require `GET` and `PTTL` on the marker, `SCAN` on first use of an unmarked database and `SET` for initialization. CLI inspection commands do not create a store or install the marker. For SQLite, initialize the store with a writer before inspecting it. Ordinary `std/kv` data is unchanged. Never mix queue versions.
 
 **Rollback:** stop new writers and account for work and effects since cutover. Use the old binary with its own snapshot, never with the new queue. Restoring a backup does not reverse external effects.
 

@@ -2233,21 +2233,31 @@ fn jobs_eval_config(path: &PathBuf) -> anyhow::Result<()> {
 
 /// Dispatch jobs subcommands
 fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
+    // Select the connection policy before evaluating the entry file. Only
+    // mutation commands may initialize a namespace or open a writable store.
+    match cmd {
+        JobsCommands::Resolve { .. }
+        | JobsCommands::Retry { .. }
+        | JobsCommands::Cancel { .. }
+        | JobsCommands::Clear { .. } => dispatch_jobs(cmd),
+        _ => ntnt::stdlib::jobs::with_reconciliation_config(|| dispatch_jobs(cmd)),
+    }
+}
+
+fn dispatch_jobs(cmd: JobsCommands) -> anyhow::Result<()> {
     match cmd {
         JobsCommands::Status { file, json: false } => run_jobs_status_command(&file),
         JobsCommands::Status { file, json: true } => {
-            ntnt::stdlib::jobs::with_reconciliation_config(|| {
-                jobs_eval_config(&file).map_err(|_| {
+            jobs_eval_config(&file).map_err(|_| {
                     anyhow::anyhow!(
                         "{}: job status unavailable; check the configuration file and store access. For an incompatible job store, use its original runtime and start 0.6.11 with a fresh queue",
                         file.display()
                     )
                 })?;
-                let report = ntnt::stdlib::jobs::jobs_status()
-                    .map_err(|message| anyhow::anyhow!("{}: {message}", file.display()))?;
-                println!("{report}");
-                Ok(())
-            })
+            let report = ntnt::stdlib::jobs::jobs_status()
+                .map_err(|message| anyhow::anyhow!("{}: {message}", file.display()))?;
+            println!("{report}");
+            Ok(())
         }
         JobsCommands::Resolve {
             file,
@@ -2267,20 +2277,18 @@ fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
             Ok(())
         }
         JobsCommands::Resolution { file, job_id } => {
-            ntnt::stdlib::jobs::with_reconciliation_config(|| {
-                jobs_load_kv(&file)?;
-                let receipt =
-                    ntnt::stdlib::jobs::job_resolution(&job_id).map_err(anyhow::Error::msg)?;
-                println!("{receipt}");
-                Ok(())
-            })
+            jobs_load_kv(&file)?;
+            let receipt =
+                ntnt::stdlib::jobs::job_resolution(&job_id).map_err(anyhow::Error::msg)?;
+            println!("{receipt}");
+            Ok(())
         }
         JobsCommands::Reconciliation {
             file,
             job_id,
             queue,
             cursor,
-        } => ntnt::stdlib::jobs::with_reconciliation_config(|| {
+        } => {
             jobs_load_kv(&file)?;
             let page = ntnt::stdlib::jobs::job_reconciliation(
                 job_id.as_deref(),
@@ -2290,7 +2298,7 @@ fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?;
             println!("{page}");
             Ok(())
-        }),
+        }
         JobsCommands::List {
             file,
             status,

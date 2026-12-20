@@ -3407,7 +3407,9 @@ The first writer initializes `jobs:format` only in an empty `jobs:` namespace.
 An incompatible store is rejected, not converted, cleared or replayed. Keep
 that namespace exclusively for NTNT. Redis/Valkey need `GET` and `PTTL` on the
 marker, `SCAN` to check an unmarked store, and `SET` for initialization. Cold
-read-only inspection never installs the marker. `std/kv` data outside the
+read-only inspection never installs the marker. CLI reads (including text
+status, list and batch detail) require an existing SQLite store; they do not
+create one. `std/kv` data outside the
 queue namespace does not need conversion.
 
 ### Enqueueing Jobs

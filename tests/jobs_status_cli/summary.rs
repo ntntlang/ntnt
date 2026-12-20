@@ -37,7 +37,7 @@ fn unknown() -> Value {
 #[test]
 fn shared_status_matches_native_and_distinguishes_claims_from_unknowns() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     put(&store.db, "jobs:data:old:__type", "map", "string");
     let empty = report(summary(&store.app));
     assert_eq!(empty["schema_version"], 1);
@@ -135,7 +135,7 @@ print(stringify(report))
 #[test]
 fn shared_status_does_not_invent_zero_or_hide_a_failed_index() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     let db = &store.db;
     job(db, "bad", json!({"status":CANARY}));
     job(db, "alias", json!({"id":"another","status":"dead"}));
@@ -195,7 +195,7 @@ fn default_status_rejects_old_queue_without_reporting_an_empty_store() {
 #[test]
 fn failed_configuration_cannot_fall_back_to_an_existing_default_queue() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     job(&store.db, "other", json!({"status":"pending"}));
     let before = rows(&store.db);
     for exit in ["return Err(err)", "return 0"] {
@@ -261,7 +261,7 @@ return Err("configuration incomplete")
 #[test]
 fn jobs_status_never_treats_filter_arguments_as_a_global_read() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     let script = store.app.with_file_name("filter.tnt");
     std::fs::write(
         &script,

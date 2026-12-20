@@ -134,6 +134,9 @@ fn direct_exit_commands_shutdown_started_processes() {
     let directory = private_fixture_dir("ntnt-process-direct-exit-");
     let source = directory.path().join("server.tnt");
     let store = directory.path().join("jobs.db");
+    // Inspection opens an existing database. Exercise the missing-job exit,
+    // not a setup failure before the inspection runs.
+    ntnt::stdlib::kv::SQLiteKV::new(store.to_str().unwrap()).unwrap();
     let code = format!(
         r#"
 import {{ run, start }} from "std/process"
