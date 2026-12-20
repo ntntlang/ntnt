@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 
 mod fallback;
 
+// The invoking stack is the sole owner. Its disappearance also wakes an
+// optional helper in network I/O, independently of the keeper loop.
+type Window = tokio::sync::watch::Sender<()>;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {
     pub duration_ms: i64,
@@ -42,7 +46,7 @@ struct Assignment {
     token: String,
     cancel: Arc<CancelToken>,
     policy: Policy,
-    window: Weak<()>,
+    window: Weak<Window>,
 }
 #[derive(Default)]
 struct State {
@@ -333,12 +337,14 @@ struct Invocation<'a> {
     scope: &'a Scope,
     // Only the invoking stack owns the strong reference. An old connector
     // cannot keep a window alive through unwind, detach or a new assignment.
-    window: Option<Arc<()>>,
+    window: Option<Arc<Window>>,
 }
 impl Drop for Invocation<'_> {
     fn drop(&mut self) {
         let (lock, wake) = &*self.scope.shared;
-        let _state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Synchronize with the condition wait, but never inspect poisoned
+        // state or panic a second time during unwinding.
+        let _state = lock.lock();
         self.window.take();
         wake.notify_one();
     }
@@ -348,9 +354,13 @@ impl Scope {
         if !self.shared_redis {
             return f();
         }
-        let window = Arc::new(());
+        let window = Arc::new(Window::new(()));
         {
-            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self
+                .shared
+                .0
+                .lock()
+                .expect("lease state poisoned before user invocation");
             if let Some(a) = state.assignment.as_mut().filter(|a| a.token == self.token) {
                 a.window = Arc::downgrade(&window);
             }

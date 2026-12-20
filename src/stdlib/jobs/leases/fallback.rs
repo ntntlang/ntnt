@@ -15,13 +15,19 @@ pub(super) struct Fallback {
 }
 
 struct Lane {
-    window: Weak<()>,
+    window: Weak<Window>,
     // Only the keeper owns this reference. On shared recovery, invalidate
     // work already in setup or prefetch as well as disconnecting the channel.
     _live: Arc<()>,
     request: mpsc::Sender<()>,
     reply: mpsc::Receiver<bool>,
     sent: Option<Instant>,
+}
+
+impl Drop for Fallback {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl Fallback {
@@ -32,7 +38,9 @@ impl Fallback {
     }
 
     pub(super) fn clear(&mut self) {
-        self.lane = None;
+        if let Some(window) = self.lane.take().and_then(|lane| lane.window.upgrade()) {
+            window.send_replace(());
+        }
     }
 
     pub(super) fn next_assignment(&mut self) {
@@ -45,6 +53,9 @@ impl Fallback {
         }
         self.attempted = true;
         let Ok(permit) = HELPERS.try_acquire() else {
+            return;
+        };
+        let Some(stop) = a.window.upgrade().map(|window| window.subscribe()) else {
             return;
         };
         let (request, work) = mpsc::channel();
@@ -69,7 +80,7 @@ impl Fallback {
                 if !live() {
                     return;
                 }
-                let Ok(mut socket) = kv::RedisKV::job_store_with_timeout(&url, setup) else {
+                let Some(mut socket) = kv::RedisKV::renewal_socket(&url, setup, wait, stop) else {
                     return;
                 };
                 while let Ok(()) = work.recv() {
@@ -78,7 +89,6 @@ impl Fallback {
                         &assignment.id,
                         &assignment.token,
                         assignment.policy.duration_ms,
-                        wait,
                         live,
                     ) else {
                         break;
@@ -155,10 +165,10 @@ mod tests {
 
     #[test]
     fn late_fallback_setup_cannot_follow_an_assignment() {
-        let server = server::start(vec![Plan::PauseSetup, Plan::Serve], None);
+        let server = server::start(vec![Plan::StallSetup, Plan::StallSetup], None);
         let url = format!("valkey://127.0.0.1:{}/7", server.port);
         let mut backup = Fallback::default();
-        let active = Arc::new(());
+        let active = Arc::new(Window::new(()));
         let mut assignment = Assignment {
             id: "old".into(),
             token: "old".into(),
@@ -168,9 +178,10 @@ mod tests {
         };
         kv::conditional::timing::gated_io(|| backup.start(&url, &assignment));
         backup.lane.as_ref().unwrap().request.send(()).unwrap();
-        let Event::Paused {
+        let Event::Stalled {
             connection: 0,
-            resume,
+            release: _first,
+            ..
         } = server.next()
         else {
             panic!()
@@ -178,23 +189,31 @@ mod tests {
         drop(active);
         assert!(backup.expired());
         backup.clear();
+        // Neither peer will ever send a reply. The old helper must give up
+        // its socket and permit without help from either the peer or a timer.
+        assert!(matches!(
+            server.next(),
+            Event::ClosedByClient { connection: 0 }
+        ));
+        backup.helper.take().unwrap().join().unwrap();
         backup.next_assignment();
-        let replacement = Arc::new(());
+        let replacement = Arc::new(Window::new(()));
         assignment.window = Arc::downgrade(&replacement);
-        backup.start(&url, &assignment);
-        assert!(backup.lane.is_none(), "overlapping connector");
-        resume.send(()).unwrap();
-        let Event::Served {
-            connection: 0,
-            commands,
+        kv::conditional::timing::gated_io(|| backup.start(&url, &assignment));
+        let Event::Stalled {
+            connection: 1,
+            release: _second,
+            ..
         } = server.next()
         else {
             panic!()
         };
-        assert!(commands.iter().any(|cmd| cmd == "SELECT"));
-        assert!(!commands
-            .iter()
-            .any(|cmd| matches!(cmd.as_str(), "GET" | "EVALSHA")));
-        assert!(backup.lane.is_none());
+        // Shared recovery can also retire setup before the invocation ends.
+        backup.clear();
+        assert!(matches!(
+            server.next(),
+            Event::ClosedByClient { connection: 1 }
+        ));
+        backup.helper.take().unwrap().join().unwrap();
     }
 }

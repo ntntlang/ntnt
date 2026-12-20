@@ -54,6 +54,37 @@ impl Connection {
             .map(Self)
     }
 
+    // Only the optional lease helper uses this path. Retiring its owner
+    // interrupts DNS/setup and an in-flight exchange, not just the next call.
+    // Native DNS can finish later under the resolver's own permit.
+    pub(crate) fn connect_renewal(
+        url: &str,
+        setup: Duration,
+        wait: Duration,
+        mut stop: tokio::sync::watch::Receiver<()>,
+    ) -> Option<Self> {
+        drive(async move {
+            let mut session = tokio::select! {
+                biased;
+                _ = stop.changed() => return None,
+                result = Session::connect_for(url, setup, super::Purpose::Renewal(wait)) => result.ok()?,
+            };
+            let super::Socket { client, driver } = session.socket.take()?;
+            // The driver owns the stream. Dropping it also finishes a pending
+            // query with a closed connection; no independent task survives.
+            let driver = Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => (),
+                    () = driver => (),
+                }
+            });
+            session.socket = Some(super::Socket { client, driver });
+            Some(Self(session))
+        })
+        .ok()?
+    }
+
     // Pass the typed pipeline to redis-rs, which knows how to frame MULTI/EXEC,
     // check queued errors and filter ignored replies in a single exchange.
     pub(crate) fn pipeline<T: redis::FromRedisValue + Send>(

@@ -772,8 +772,23 @@ impl RedisKV {
         Self::job_store_with_timeout(url, crate::stdlib::redis_tls::default_connect_timeout())
     }
 
+    // Temporary, never registered. It cannot reconnect or be shared with a producer.
+    pub(crate) fn renewal_socket(
+        url: &str,
+        setup: Duration,
+        wait: Duration,
+        stop: tokio::sync::watch::Receiver<()>,
+    ) -> Option<Self> {
+        let connection =
+            crate::stdlib::redis_setup::Connection::connect_renewal(url, setup, wait, stop)?;
+        Some(Self {
+            conn: RedisSocket::Renewal(connection),
+            reconnecting: false,
+        })
+    }
+
     /// Job workers supply their own setup budget and own reconnects.
-    pub(crate) fn job_store_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
+    fn job_store_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
         // valkey:// and valkeys:// map to the redis crate's redis:// and rediss://;
         // TLS URLs verify the server against the host CA store.
         let client = crate::stdlib::redis_tls::client(url).map_err(|e| {

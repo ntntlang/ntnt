@@ -1515,14 +1515,8 @@ pub(crate) fn renew_once(
     id: &str,
     token: &str,
     duration_ms: i64,
-    wait: Duration,
     live: impl Fn() -> bool,
 ) -> Option<bool> {
-    let RedisSocket::Job { socket, .. } = &private.conn else {
-        return None;
-    };
-    socket.set_read_timeout(Some(wait)).ok()?;
-    socket.set_write_timeout(Some(wait)).ok()?;
     if !live() {
         return None;
     }

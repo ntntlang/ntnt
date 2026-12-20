@@ -16,6 +16,7 @@ pub(super) enum RedisSocket {
         url: String,
         connection: redis_setup::Connection,
     },
+    Renewal(redis_setup::Connection),
     Job {
         client: Arc<redis::Client>,
         socket: Box<redis::Connection>,
@@ -90,7 +91,9 @@ impl RedisSocket {
         pipe: &redis::Pipeline,
     ) -> RedisResult<T> {
         let result = match self {
-            Self::Public { connection, .. } => connection.pipeline(pipe),
+            Self::Public { connection, .. } | Self::Renewal(connection) => {
+                connection.pipeline(pipe)
+            }
             Self::Job { socket, .. } => pipe.query(socket.as_mut()),
         };
         self.observe(result)
@@ -105,7 +108,7 @@ impl RedisSocket {
 
     fn inner(&mut self) -> &mut dyn ConnectionLike {
         match self {
-            Self::Public { connection, .. } => connection,
+            Self::Public { connection, .. } | Self::Renewal(connection) => connection,
             Self::Job { socket, .. } => socket.as_mut(),
         }
     }
@@ -132,7 +135,7 @@ impl ConnectionLike for RedisSocket {
     }
     fn get_db(&self) -> i64 {
         match self {
-            Self::Public { connection, .. } => connection.get_db(),
+            Self::Public { connection, .. } | Self::Renewal(connection) => connection.get_db(),
             Self::Job { socket, .. } => socket.get_db(),
         }
     }
@@ -141,7 +144,7 @@ impl ConnectionLike for RedisSocket {
     }
     fn is_open(&self) -> bool {
         match self {
-            Self::Public { connection, .. } => connection.is_open(),
+            Self::Public { connection, .. } | Self::Renewal(connection) => connection.is_open(),
             Self::Job { socket, .. } => socket.is_open(),
         }
     }

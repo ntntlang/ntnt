@@ -121,6 +121,7 @@ async fn prepare(
 enum Purpose {
     Auth,
     PublicKv,
+    Renewal(Duration),
 }
 
 #[derive(Debug)]
@@ -329,11 +330,12 @@ impl Session {
                 Ok(socket) => {
                     return Ok(Self {
                         socket: Some(socket),
-                        // Setup is bounded for both callers. A public KV command
+                        // Setup is bounded for all callers. A public KV command
                         // does not inherit that limit: a slow reply can otherwise
                         // turn a committed write into a retry of the entire job.
                         command_timeout: match purpose {
                             Purpose::Auth => Some(limit),
+                            Purpose::Renewal(wait) => Some(wait),
                             Purpose::PublicKv => None,
                         },
                     });
