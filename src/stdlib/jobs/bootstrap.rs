@@ -9,7 +9,7 @@ pub(super) struct Setup {
     pub(super) store: KvHandleInfo,
     pub(super) lease: leases::Policy,
     retention: HistoryRetention,
-    source: Option<String>,
+    pub(super) source: Option<String>,
     testing: bool,
 }
 
@@ -23,11 +23,17 @@ struct Selection {
 }
 
 impl Selection {
-    fn lock(initialize: bool) -> Result<Self> {
-        let mut store = JOB_RUNTIME
+    fn current_store() -> Result<MutexGuard<'static, Option<KvHandleInfo>>> {
+        JOB_RUNTIME
             .kv_handle_info
             .lock()
-            .map_err(|_| IntentError::runtime_error("job store lock poisoned"))?;
+            .map_err(|_| IntentError::runtime_error("job store lock poisoned"))
+    }
+
+    fn lock(
+        mut store: MutexGuard<'static, Option<KvHandleInfo>>,
+        initialize: bool,
+    ) -> Result<Self> {
         if initialize && store.is_none() {
             JOB_RUNTIME.init_locked(&mut store)?;
         }
@@ -68,7 +74,11 @@ impl Selection {
 
 impl Setup {
     pub(super) fn capture() -> Result<Self> {
-        Selection::lock(true)?.snapshot()
+        Self::capture_locked(Selection::current_store()?)
+    }
+
+    pub(super) fn capture_locked(store: MutexGuard<'static, Option<KvHandleInfo>>) -> Result<Self> {
+        Selection::lock(store, true)?.snapshot()
     }
 
     fn rejected(&self, reason: &str) -> IntentError {
@@ -112,14 +122,23 @@ impl Setup {
         if defs.is_empty() {
             return Ok(None);
         }
-        let selection = Selection::lock(false)?;
+        self.additions_locked(defs, Selection::current_store()?)
+            .map(Some)
+    }
+
+    pub(super) fn additions_locked(
+        &self,
+        defs: Vec<JobDefinition>,
+        store: MutexGuard<'static, Option<KvHandleInfo>>,
+    ) -> Result<Additions> {
+        let selection = Selection::lock(store, false)?;
         if &selection.snapshot()? != self {
             return Err(self.rejected("job worker setup changed before registration"));
         }
-        Ok(Some(Additions {
+        Ok(Additions {
             _selection: selection,
             defs,
-        }))
+        })
     }
 }
 

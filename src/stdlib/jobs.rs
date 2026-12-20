@@ -74,7 +74,7 @@ pub(crate) use reconciliation::begin_cli_configuration;
 pub use reconciliation::{job_reconciliation, with_reconciliation_config};
 pub use resolution::{job_resolution, resolve_job};
 mod startup;
-pub(crate) use startup::begin_shutdown;
+pub(crate) use startup::{begin_shutdown, lock_for_start};
 mod status;
 #[cfg(test)]
 mod status_tests;
@@ -3592,10 +3592,61 @@ fn parse_bands_and_queues(args: &[Value]) -> Result<(Vec<BandConfig>, Option<Vec
     ))
 }
 
-/// Shared with the multi-worker CLI so its existing Ctrl-C handler can stop
-/// an unpublished start. Only a published pool returns task handles.
+/// `ntnt worker` owns its signal handler before listener acquisition or
+/// store capture. Preserve the existing blocking and multi-worker shutdown
+/// paths after publication. The CLI supplies one band.
 #[doc(hidden)]
-pub fn start_async_workers(args: &[Value], signal: &AtomicBool) -> Result<Option<Vec<Value>>> {
+pub fn run_cli_workers(args: &[Value]) -> Result<()> {
+    init();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let signal = stopped.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    ctrlc::set_handler(move || {
+        signal.store(true, AtomicOrdering::Release);
+        let _ = tx.send(());
+    })
+    .map_err(|e| IntentError::runtime_error(format!("Failed to set Ctrl-C handler: {e}")))?;
+    if let Some((handles, workers)) = start_workers(args, &stopped, || Ok(()))? {
+        if handles.len() == 1 {
+            wait_for_blocking_pool(&stopped, workers);
+        } else {
+            let _ = rx.recv();
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_blocking_pool(shutdown: &AtomicBool, all_cancel_arcs: Vec<Arc<CancelToken>>) {
+    // Block until Ctrl-C, then cooperatively cancel ALL workers
+    // (including any spawned later via scale_workers)
+    loop {
+        if shutdown.load(AtomicOrdering::Acquire)
+            || crate::stdlib::concurrent::is_current_task_cancelled()
+        {
+            // Signal workers from JOB_RUNTIME (includes scaled workers)
+            if let Ok(ca) = JOB_RUNTIME.band_cancel_arcs.lock() {
+                for arcs in ca.values() {
+                    for arc in arcs {
+                        arc.cancel();
+                    }
+                }
+            }
+            // Also signal the initial arcs (belt and suspenders)
+            for arc in &all_cancel_arcs {
+                arc.cancel();
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // Wait briefly for workers to finish current jobs
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    crate::control_socket::stop_control_socket();
+}
+
+fn start_async_workers(args: &[Value], signal: &AtomicBool) -> Result<Option<Vec<Value>>> {
     Ok(start_workers(args, signal, || Ok(()))?.map(|(handles, _)| handles))
 }
 
@@ -3663,6 +3714,12 @@ fn spawn_worker_task(
                 *cell.borrow_mut() = Some(cancelled);
             });
             let scaled = startup.is_none();
+            let band_name = band.name.clone();
+            let entry = setup
+                .source
+                .as_deref()
+                .unwrap_or("<no entry file>")
+                .to_owned();
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
                     // A partial spawn must not evaluate application code.
@@ -3709,7 +3766,9 @@ fn spawn_worker_task(
             // a failed or panicking initializer even while that sibling is silent.
             if let Some(tx) = startup {
                 let report = match &result {
-                    Err(_) => Err("job worker initialization panicked".to_owned()),
+                    Err(_) => Err(format!(
+                        "job worker initialization panicked for '{entry}' in band '{band_name}'"
+                    )),
                     Ok(Err(error)) if !is_current_task_cancelled() => Err(error.to_string()),
                     _ => Ok(None),
                 };
@@ -3800,7 +3859,14 @@ fn start_worker_pool(
         return Ok(None);
     }
 
-    let additions = setup.additions(definitions)?;
+    let additions = if definitions.is_empty() {
+        None
+    } else {
+        let Some(store) = attempt.store()? else {
+            return Ok(None);
+        };
+        Some(setup.additions_locked(definitions, store)?)
+    };
     // Same lock order as scaling. Do not allow a scaler to read an old band or
     // queue filter and subsequently apply it to the newly published task maps.
     let mut task_ids = JOB_RUNTIME
@@ -5381,7 +5447,9 @@ pub fn init() -> HashMap<String, Value> {
     // The initial pool must finish source replay within 10 seconds. A replay
     // failure raises a startup error rather than waiting with no workers.
     // Cooperative cancellation before publication returns Unit without starting
-    // the pool. A blocked initializer may keep its task slot until it returns.
+    // the pool, unless an initializer failure is already queued. In that case
+    // the call raises the failure. A blocked initializer may keep its task slot
+    // until it returns.
     // @param opts Optional configuration map:
     //   - "poll_interval": poll interval in milliseconds (default 1000)
     //   - "queues": only claim matching queues; omit for all, [] for none
@@ -5416,33 +5484,7 @@ pub fn init() -> HashMap<String, Value> {
                     return Ok(Value::Unit);
                 };
 
-                // Block until Ctrl-C, then cooperatively cancel ALL workers
-                // (including any spawned later via scale_workers)
-                loop {
-                    if shutdown.load(AtomicOrdering::Acquire)
-                        || crate::stdlib::concurrent::is_current_task_cancelled()
-                    {
-                        // Signal workers from JOB_RUNTIME (includes scaled workers)
-                        if let Ok(ca) = JOB_RUNTIME.band_cancel_arcs.lock() {
-                            for arcs in ca.values() {
-                                for arc in arcs {
-                                    arc.cancel();
-                                }
-                            }
-                        }
-                        // Also signal the initial arcs (belt and suspenders)
-                        for arc in &all_cancel_arcs {
-                            arc.cancel();
-                        }
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-
-                // Wait briefly for workers to finish current jobs
-                std::thread::sleep(std::time::Duration::from_millis(500));
-
-                crate::control_socket::stop_control_socket();
+                wait_for_blocking_pool(&shutdown, all_cancel_arcs);
                 Ok(Value::Unit)
             },
         },

@@ -6,7 +6,7 @@ The application or `ntnt worker` selects the queue before starting workers. Each
 
 If setup selects several stores, intermediate calls still open those stores so reads and error handling work as before. The final settings must match those selected for that worker. A mismatch fails worker initialization rather than redirecting enqueues. Keep other top-level side effects out of the entry file: this change does not undo application I/O or change startup time limits.
 
-Initial workers cannot claim jobs until every initializer succeeds. Ctrl-C during this wait stops `ntnt worker` without turning the interruption into a timeout. In `ntnt run`, Ctrl-C exits with status 130. If a caller task is cancelled before the pool starts, `work_jobs()` returns Unit and `work_async()` raises a startup error without returning handles. An initializer that panics now reports failure even if a sibling is still blocked.
+Initial workers cannot claim jobs until every initializer succeeds. Ctrl-C during this wait stops `ntnt worker` without turning the interruption into a timeout. In `ntnt run`, Ctrl-C exits with status 130. If a caller task is cancelled before the pool starts, `work_jobs()` returns Unit unless an initializer failure is already queued, in which case it raises that failure. `work_async()` raises a startup error without returning handles. An initializer that panics now reports failure even if a sibling is still blocked.
 
 The ten-second limit on initial source replay remains. Cancellation closes the workers' permission to claim; it cannot interrupt arbitrary application I/O. A blocked initializer can keep a task slot until it returns. Already running pools and asynchronous scale-up retain their existing behavior.
 

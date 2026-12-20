@@ -4,6 +4,29 @@ use super::*;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+// Only for locks that may be held across I/O. Cancellation checks do not
+// impose a deadline on a legitimate store open or a competing startup.
+const WAKE: Duration = Duration::from_millis(50);
+pub(crate) fn lock_for_start<T>(
+    mutex: &Mutex<T>,
+    stopped: impl Fn() -> bool,
+) -> std::result::Result<Option<std::sync::MutexGuard<'_, T>>, ()> {
+    while !stopped() {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok((!stopped()).then_some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(f) = tests::startup::ON_CONTENTION.take() {
+                    f();
+                }
+                std::thread::sleep(WAKE);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
+        }
+    }
+    Ok(None)
+}
+
 // Runtime shutdown can race a caller waiting for the listener, before there
 // is any registered task to cancel. Keep that caller invalid after shutdown
 // returns, but permit a later embedded host to start again.
@@ -85,8 +108,17 @@ impl<'a> Attempt<'a> {
         if self.caller_stopped() {
             return Ok(None);
         }
-        let setup = Setup::capture()?;
-        Ok(Some((setup, control)))
+        let Some(store) = self.store()? else {
+            return Ok(None);
+        };
+        Ok(Some((Setup::capture_locked(store)?, control)))
+    }
+
+    pub(super) fn store(
+        &self,
+    ) -> Result<Option<std::sync::MutexGuard<'static, Option<KvHandleInfo>>>> {
+        lock_for_start(&JOB_RUNTIME.kv_handle_info, || self.stopped())
+            .map_err(|_| IntentError::runtime_error("job store lock poisoned"))
     }
 
     pub(super) fn next(
@@ -97,7 +129,6 @@ impl<'a> Attempt<'a> {
         loop {
             // Wake to observe independent cancellation tokens. A wakeup is
             // never a job deadline or a reason to fail a healthy worker.
-            const WAKE: Duration = Duration::from_millis(50);
             let remaining = deadline.saturating_duration_since(Instant::now());
             let report = reports.recv_timeout(remaining.min(WAKE));
             #[cfg(test)]

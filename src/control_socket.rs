@@ -442,23 +442,11 @@ pub(crate) fn start_unless_stopped(
             .map(Ok)
             .unwrap_or_else(std::env::current_dir)?;
         let base = resolve(&context, options)?;
-        let guard = loop {
-            if stopped() {
-                return Ok(None);
-            }
-            match SOCKET_HANDLE.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::thread::sleep(std::time::Duration::from_millis(50))
-                }
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(endpoint_error(&base, "listener mutex poisoned"))
-                }
-            }
-        };
-        if stopped() {
+        let Some(guard) = crate::stdlib::jobs::lock_for_start(&SOCKET_HANDLE, &stopped)
+            .map_err(|_| endpoint_error(&base, "listener mutex poisoned"))?
+        else {
             return Ok(None);
-        }
+        };
         if guard.as_ref().is_some_and(|h| {
             h.endpoint == base && h.owns_path() && !h.thread.as_ref().unwrap().is_finished()
         }) {
@@ -471,6 +459,9 @@ pub(crate) fn start_unless_stopped(
         };
         let mut last = None;
         for slot in 0..slots {
+            if stopped() {
+                return Ok(None);
+            }
             let path = instance_path(&base, slot);
             if std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).len() > 103 {
                 return Err(endpoint_error(

@@ -9,6 +9,7 @@ type Decision = Box<dyn FnOnce(&[Arc<CancelToken>])>;
 thread_local! {
     static REPLAY: RefCell<Vec<ReplayGate>> = const { RefCell::new(Vec::new()) };
     static DECISION: RefCell<Option<Decision>> = const { RefCell::new(None) };
+    pub(in crate::stdlib::jobs) static ON_CONTENTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     pub(in crate::stdlib::jobs) static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 pub(in crate::stdlib::jobs) fn take_replay_gate() -> Option<ReplayGate> {
@@ -18,6 +19,29 @@ pub(in crate::stdlib::jobs) fn before_decision(workers: &[Arc<CancelToken>]) {
     if let Some(f) = DECISION.take() {
         f(workers);
     }
+}
+
+// Re-execute tests that hold a worker, own a listener, or shut down the
+// runtime. The parent can still kill and reap a deadlocked starter.
+fn isolated() -> bool {
+    use crate::bounded_output::BoundedOutput;
+    const CHILD: &str = "NTNT_TEST_PENDING_START";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named Rust test");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .env_remove("NTNT_WORKER_GROUP")
+        .env_remove("NTNT_CONTROL_SOCKET")
+        .bounded_output();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{out:?}"
+    );
+    true
 }
 
 fn directory() -> tempfile::TempDir {
@@ -41,8 +65,31 @@ fn opts(dir: &std::path::Path, count: i64) -> Value {
 }
 fn no_publication(dir: &std::path::Path, original: &Arc<CancelToken>) {
     assert_eq!(
-        JOB_RUNTIME.band_worker_task_ids.lock().unwrap()["scale_test"],
-        [777]
+        *JOB_RUNTIME.band_worker_task_ids.lock().unwrap(),
+        HashMap::from([("scale_test".into(), vec![777])])
+    );
+    let tokens = JOB_RUNTIME.band_cancel_arcs.lock().unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens["scale_test"].len(), 1);
+    assert!(Arc::ptr_eq(&tokens["scale_test"][0], original));
+    drop(tokens);
+    let bands = JOB_RUNTIME.active_bands.lock().unwrap();
+    assert_eq!(bands.len(), 1);
+    let band = &bands[0];
+    assert_eq!(
+        (
+            band.name.as_str(),
+            band.min_priority,
+            band.max_priority,
+            band.concurrency,
+            band.poll_interval_ms
+        ),
+        ("scale_test", 0, 99, 1, 10)
+    );
+    drop(bands);
+    assert_eq!(
+        JOB_RUNTIME.active_queues.lock().unwrap().as_deref(),
+        Some(["original".to_owned()].as_slice())
     );
     assert!(!original.is_cancelled());
     assert!(!JOB_RUNTIME
@@ -58,6 +105,7 @@ fn no_publication(dir: &std::path::Path, original: &Arc<CancelToken>) {
 fn cancelled_async_caller_cannot_replace_the_current_pool() {
     with_temp_kv("cancel_caller", |_| {
         let original = seed_scale_test_band();
+        *JOB_RUNTIME.active_queues.lock().unwrap() = Some(vec!["original".to_owned()]);
         let dir = directory();
         let caller = Arc::new(CancelToken::new());
         caller.cancel();
@@ -77,6 +125,7 @@ fn stop_after_last_report_prevents_publication_including_declarations() {
     for cause in ["caller", "worker", "signal", "shutdown"] {
         with_temp_kv("last_report", |_| {
             let original = seed_scale_test_band();
+            *JOB_RUNTIME.active_queues.lock().unwrap() = Some(vec!["original".to_owned()]);
             let dir = directory();
             let file = dir.path().join("app.tnt");
             std::fs::write(&file, "job Late on default { perform() { 1 } }").unwrap();
@@ -108,6 +157,9 @@ fn stop_after_last_report_prevents_publication_including_declarations() {
 
 #[test]
 fn successful_start_transfers_workers_out_of_caller_cancellation() {
+    if isolated() {
+        return;
+    }
     with_temp_kv("after_publication", |_| {
         let dir = directory();
         let caller = Arc::new(CancelToken::new());
@@ -136,9 +188,14 @@ fn successful_start_transfers_workers_out_of_caller_cancellation() {
 
 #[test]
 fn initializer_panic_reaches_starter_despite_silent_sibling() {
+    if isolated() {
+        return;
+    }
     with_temp_kv("panic", |_| {
         let dir = directory();
         let original = seed_scale_test_band();
+        *JOB_RUNTIME.active_queues.lock().unwrap() = Some(vec!["original".to_owned()]);
+        JOB_RUNTIME.set_source_file(dir.path().join("panic.tnt").to_string_lossy().into_owned());
         let (held, entered) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let (done, late) = mpsc::channel();
@@ -158,7 +215,10 @@ fn initializer_panic_reaches_starter_despite_silent_sibling() {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("initialization panicked") && !err.contains("private fixture"),
+            err.contains("initialization panicked")
+                && err.contains("normal")
+                && err.contains("panic.tnt")
+                && !err.contains("private fixture"),
             "{err}"
         );
         no_publication(dir.path(), &original);
@@ -209,23 +269,7 @@ fn stopped_replay_wait_does_not_join_the_silent_worker() {
 // or leaving the process-wide host signal policy installed for another case.
 #[test]
 fn runtime_shutdown_precedes_listener_cleanup() {
-    const CHILD: &str = "NTNT_TEST_SHUTDOWN_DURING_REPLAY";
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "stdlib::jobs::tests::startup::runtime_shutdown_precedes_listener_cleanup",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env_remove("NTNT_WORKER_GROUP")
-            .env_remove("NTNT_CONTROL_SOCKET")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-            "{out:?}"
-        );
+    if isolated() {
         return;
     }
     use_host_shutdown_handler();
@@ -258,6 +302,9 @@ fn runtime_shutdown_precedes_listener_cleanup() {
 #[cfg(unix)]
 #[test]
 fn queued_listener_wait_observes_cancellation_before_first_start_returns() {
+    if isolated() {
+        return;
+    }
     with_clean_runtime(|| {
         let dir = directory();
         let options = control_options(&[opts(dir.path(), 1)]).unwrap();
@@ -287,5 +334,33 @@ fn failure_queued_after_wake_but_before_stop_is_not_lost() {
             .next(&rx, std::time::Instant::now() + HANG_GUARD)
             .unwrap_err();
         assert!(error.to_string().contains("queued failure"));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_while_host_is_configuring_does_not_wait_for_the_store_lock() {
+    if isolated() {
+        return;
+    }
+    with_temp_kv("store_wait", |_| {
+        let dir = directory();
+        let signal = Arc::new(AtomicBool::new(false));
+        let stop = signal.clone();
+        // A host configuration writer owns this lock across its store open.
+        // Stop only after the starter actually encounters contention. Hold it through rollback.
+        let store = JOB_RUNTIME.kv_handle_info.lock().unwrap();
+        let path = dir.path().join("staged.sock");
+        let marker = path.clone();
+        ON_CONTENTION.set(Some(Box::new(move || {
+            assert!(marker.exists());
+            stop.store(true, AtomicOrdering::Release);
+        })));
+        let cancelled = start_async_workers(&[opts(dir.path(), 1)], &signal)
+            .unwrap()
+            .is_none();
+        drop(store);
+        assert!(cancelled);
+        assert!(!path.exists());
     });
 }

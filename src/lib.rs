@@ -4,6 +4,9 @@
 //! first-class contracts, a static type system, and human-in-the-loop governance.
 
 pub mod ast;
+#[cfg(test)]
+#[path = "../tests/support/bounded_output.rs"]
+mod bounded_output;
 pub mod config;
 pub mod contracts;
 pub mod control_socket;

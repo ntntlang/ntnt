@@ -1767,44 +1767,12 @@ fn run_worker_command(
             ntnt::interpreter::Value::String(group),
         );
     }
-    let module = ntnt::stdlib::jobs::init();
-
-    // For multi-worker, use work_async + blocking wait
-    if concurrency > 1 {
-        opts.insert(
-            "concurrency".to_string(),
-            ntnt::interpreter::Value::Int(concurrency as i64),
-        );
-        // The same signal must reach both sides of publication.
-        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let signal = stopped.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        ctrlc::set_handler(move || {
-            signal.store(true, std::sync::atomic::Ordering::Release);
-            let _ = tx.send(());
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to set Ctrl-C handler: {}", e))?;
-
-        let started = ntnt::control_socket::with_source(Some(&canonical_path), || {
-            ntnt::stdlib::jobs::start_async_workers(
-                &[ntnt::interpreter::Value::Map(opts)],
-                &stopped,
-            )
-        })?;
-        if started.is_some() {
-            let _ = rx.recv();
-        }
-        ntnt::stdlib::shutdown_runtimes();
-        return Ok(());
-    }
-
-    // Single worker — use work_jobs (blocks until Ctrl-C)
-    let func = match module.get("work_jobs") {
-        Some(ntnt::interpreter::Value::NativeFunction { func, .. }) => *func,
-        _ => anyhow::bail!("work_jobs not found in std/jobs module"),
-    };
+    opts.insert(
+        "concurrency".to_string(),
+        ntnt::interpreter::Value::Int(concurrency as i64),
+    );
     ntnt::control_socket::with_source(Some(&canonical_path), || {
-        func(&[ntnt::interpreter::Value::Map(opts)])
+        ntnt::stdlib::jobs::run_cli_workers(&[ntnt::interpreter::Value::Map(opts)])
     })?;
     ntnt::stdlib::shutdown_runtimes();
     Ok(())
