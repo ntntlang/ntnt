@@ -63,7 +63,14 @@ fn cannot_claim_or_cancel_an_unversioned_member() {
         let cancel = cancel_job_by_id(job, false);
         assert!(cancel.is_err(), "unversioned member cancelled");
         let claim = kv::job_leases::claim(h, pending, pending, "worker", 60_000);
-        assert!(claim.is_err(), "unversioned member claim must fail");
+        let message = claim
+            .err()
+            .expect("unversioned member claim must fail")
+            .to_string();
+        assert!(
+            message.contains("unsupported batch member") && message.contains(job),
+            "{message}"
+        );
         assert!(matches!(kv::kv_get(h,pending).unwrap(),Value::String(value) if &value==job));
         assert!(kv::job_leases::get(h, job).unwrap().is_none());
         check_counts(&id, 1, 1);

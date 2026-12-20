@@ -3547,15 +3547,15 @@ complete report is **not** an atomic snapshot across jobs. Fetch it on demand,
 not in a hot request path. Reports exclude payloads, IDs, raw errors and
 receipts. Authorize access to aggregate counts before exposing them remotely.
 
-Use a trusted configuration-only CLI file with no stdout. JSON mode opens
-an existing SQLite queue read-only. Text mode keeps normal initialization.
+Use a trusted configuration-only CLI file with no stdout. Both text and JSON
+status open an existing SQLite queue read-only. Neither initializes a store.
 Native calls take no arguments and use the application's configured store,
 including ordinary expiry maintenance. A cold read needs an existing default
 store. Failed explicit configuration in the read-only CLI does not select the
 default queue. Redis/Valkey need `TIME`, `SCAN`, script support, job and lease
 reads with type hints and due-index reads. Allow the no-writes script on job
-and lease keys with `EVAL` or `EVAL_RO`, in addition to the normal server probe
-and recovery-index script. Status does not read audit receipts.
+and lease keys with `EVAL` or `EVAL_RO`, plus the recovery-index reads.
+CLI readers do not need the writer’s setup probe. Status does not read audit receipts.
 
 **Before upgrading a restricted Redis/Valkey reader**, use its actual role on
 an isolated queue containing a known job. Check the job's count with both

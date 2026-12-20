@@ -5,7 +5,7 @@ const MARKER: &str = "jobs:format";
 const FORMAT: &str = "ntnt-jobs-v1";
 pub(crate) const INCOMPATIBLE: &str = "incompatible job store: drain and back up the old queue with its original runtime (0.6.10 or earlier), then select a fresh store; do not copy job keys";
 
-pub(crate) fn incompatible() -> IntentError {
+fn incompatible() -> IntentError {
     IntentError::runtime_error(INCOMPATIBLE)
 }
 

@@ -94,6 +94,17 @@ pub(crate) fn current(meta: &Map) -> bool {
     matches!(meta.get(VERSION), Some(Value::Bool(true)))
 }
 
+// Keep identifying context outside the transaction's backend-error mapping.
+// Only print generated job IDs, not arbitrary bytes from a malformed record.
+pub(crate) fn unsupported_member(id: &str) -> IntentError {
+    match uuid::Uuid::parse_str(id) {
+        Ok(job) => IntentError::runtime_error(format!(
+            "unsupported batch member jobs:data:{job}; check the job store format"
+        )),
+        Err(_) => IntentError::runtime_error("unsupported batch member with invalid job ID"),
+    }
+}
+
 // A member without its protocol tag must never take the ordinary job path.
 pub(crate) fn supported_member(data: &Map) -> bool {
     match data.get("batch_id") {

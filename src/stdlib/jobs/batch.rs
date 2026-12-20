@@ -6,9 +6,9 @@ pub(super) fn validate(id: &str, meta: &HashMap<String, Value>) -> Result<()> {
     if !store::current(meta)
         || !matches!(meta.get("id"), Some(Value::String(actual)) if actual == id)
     {
-        return Err(IntentError::runtime_error(
-            "unsupported batch record; use the original runtime or a fresh job store",
-        ));
+        return Err(IntentError::runtime_error(format!(
+            "unsupported batch record {id:?}; use the original runtime or a fresh job store"
+        )));
     }
     Ok(())
 }
@@ -94,7 +94,7 @@ pub(super) fn add(h: &Value, id: &str, def: &JobDefinition, payload: Value) -> R
 pub(super) fn report_terminal(h: &Value, data: &HashMap<String, Value>, job: &str) {
     if let Some(Value::String(id)) = data.get("batch_id") {
         if let Err(e) = report(h, id, job) {
-            eprintln!("[ntnt] batch event unavailable: {e}");
+            eprintln!("[ntnt] batch {id:?} event unavailable for job {job:?}: {e}");
         }
     }
 }

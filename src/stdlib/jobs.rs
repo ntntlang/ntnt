@@ -3272,7 +3272,7 @@ fn operator_job(
         )));
     };
     if !kv::job_leases::batch::supported_member(&data) {
-        return Err(kv::job_leases::format::incompatible());
+        return Err(kv::job_leases::batch::unsupported_member(job_id));
     }
     if matches!(data.get("status"), Some(Value::String(s)) if matches!(s.as_str(), "claimed" | "active"))
     {
@@ -3542,7 +3542,11 @@ pub fn list_batches(opts: ListBatchesOpts) -> Result<Vec<HashMap<String, Value>>
                     results.push(m);
                 }
             }
-            _ => return Err(IntentError::runtime_error("unsupported batch record")),
+            _ => {
+                return Err(IntentError::runtime_error(format!(
+                    "unsupported batch record {id:?}"
+                )))
+            }
         }
     }
 
