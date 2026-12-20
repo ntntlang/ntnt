@@ -400,6 +400,24 @@ pub struct Startup {
     guard: std::sync::MutexGuard<'static, Option<SocketHandle>>,
 }
 impl Startup {
+    /// Reusing the same listener still transfers it to the new pool. The
+    /// startup guard serializes this handoff with conditional cleanup.
+    pub(crate) fn commit_pool(self, pool: &std::sync::Arc<crate::stdlib::jobs::Pool>) {
+        #[cfg(unix)]
+        {
+            let mut startup = self;
+            let handle = startup
+                .new
+                .as_mut()
+                .or(startup.guard.as_mut())
+                .expect("prepared listener");
+            handle.owner = Arc::downgrade(pool);
+            startup.commit();
+        }
+        #[cfg(not(unix))]
+        let _ = pool;
+    }
+
     pub fn commit(self) {
         #[cfg(unix)]
         {
@@ -496,8 +514,24 @@ pub fn stop_control_socket() {
     }
 }
 
+/// A blocking worker owns only its publication, unlike host shutdown.
+pub(crate) fn stop_pool_socket(pool: &std::sync::Arc<crate::stdlib::jobs::Pool>) {
+    #[cfg(unix)]
+    if let Ok(mut guard) = SOCKET_HANDLE.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|handle| handle.owner.ptr_eq(&Arc::downgrade(pool)))
+        {
+            *guard = None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pool;
+}
+
 #[cfg(unix)]
 struct SocketHandle {
+    owner: std::sync::Weak<crate::stdlib::jobs::Pool>,
     ready: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     path: PathBuf,
@@ -584,6 +618,7 @@ impl SocketHandle {
         let listener = UnixListener::bind(path)?;
         let m = std::fs::symlink_metadata(path)?;
         let mut handle = Self {
+            owner: std::sync::Weak::new(),
             ready: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             path: path.to_path_buf(),

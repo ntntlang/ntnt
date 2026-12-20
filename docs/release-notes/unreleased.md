@@ -8,7 +8,11 @@ If setup selects several stores, intermediate calls still open those stores so r
 
 Initial workers cannot claim jobs until every initializer succeeds. Ctrl-C during this wait stops `ntnt worker` without turning the interruption into a timeout. In `ntnt run`, Ctrl-C exits with status 130. If a caller task is cancelled before the pool starts, `work_jobs()` returns Unit unless an initializer failure is already queued, in which case it raises that failure. `work_async()` raises a startup error without returning handles. An initializer that panics now reports failure even if a sibling is still blocked.
 
-The ten-second limit on initial source replay remains. Cancellation closes the workers' permission to claim; it cannot interrupt arbitrary application I/O. A blocked initializer can keep a task slot until it returns. Already running pools and asynchronous scale-up retain their existing behavior.
+The ten-second limit on initial source replay remains. Cancellation closes the workers' permission to claim; it cannot interrupt arbitrary application I/O. A blocked initializer can keep a task slot until it returns. Scale-up remains asynchronous.
+
+## Running worker pools
+
+Cancelling a `work_jobs()` caller now stops its own pool cooperatively, including workers added by `scale_workers()`. Previously, after a replacement started, the old caller could shut down the new pool and leave a scaled worker processing the old queue. A replacement keeps control whether it uses the same or a different socket. Starting another pool does not itself cancel earlier workers. Saved `work_async()` handles do not stop workers added by scaling. See [embedded pool replacement](../worker-control.md#replacing-an-embedded-pool).
 
 ## Public KV interruptions in jobs
 

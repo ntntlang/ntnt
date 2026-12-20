@@ -23,7 +23,7 @@ pub(in crate::stdlib::jobs) fn before_decision(workers: &[Arc<CancelToken>]) {
 
 // Re-execute tests that hold a worker, own a listener, or shut down the
 // runtime. The parent can still kill and reap a deadlocked starter.
-fn isolated() -> bool {
+pub(super) fn isolated() -> bool {
     use crate::bounded_output::BoundedOutput;
     const CHILD: &str = "NTNT_TEST_PENDING_START";
     let thread = std::thread::current();
@@ -34,6 +34,7 @@ fn isolated() -> bool {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
+        .env("NTNT_MAX_TASKS", "8")
         .env_remove("NTNT_WORKER_GROUP")
         .env_remove("NTNT_CONTROL_SOCKET")
         .bounded_output();
@@ -44,7 +45,7 @@ fn isolated() -> bool {
     true
 }
 
-fn directory() -> tempfile::TempDir {
+pub(super) fn directory() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
@@ -53,7 +54,7 @@ fn directory() -> tempfile::TempDir {
     }
     dir
 }
-fn opts(dir: &std::path::Path, count: i64) -> Value {
+pub(super) fn opts(dir: &std::path::Path, count: i64) -> Value {
     let mut opts = HashMap::from([("concurrency".into(), Value::Int(count))]);
     if cfg!(unix) {
         opts.insert(

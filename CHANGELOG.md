@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Stop only the [running worker pool](docs/release-notes/unreleased.md#running-worker-pools) owned by a cancelled `work_jobs()` caller, including its scaled workers. Keep the replacement running.
 - Allow cancellation while [job workers initialize](docs/release-notes/unreleased.md#job-worker-initialization). A cancelled start cannot claim jobs, and a setup panic no longer waits for a silent sibling.
 - Keep late [job worker initialization](docs/release-notes/unreleased.md#job-worker-initialization) from redirecting the application's subsequent enqueues or clearing its test captures.
 - Preserve [uncertain child admissions](docs/release-notes/unreleased.md#job-admission) and partially published bulk jobs for reconciliation without automatic parent replay.
