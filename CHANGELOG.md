@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Breaking: [use a fresh job store for 0.6.11](docs/release-notes/unreleased.md#breaking-change-persistent-job-stores).** One transaction now owns batch membership, outcomes and notifications. Old queues are rejected, not converted.
+- Prevent automatic replay after [unconfirmed job-control writes](docs/release-notes/unreleased.md#queue-controls-and-job-reads). Surface failed rate-window and job-list reads instead of assuming missing data.
 - Let a [Redis or Valkey worker on a shared connection](docs/release-notes/unreleased.md#lease-renewal-on-a-shared-connection) renew a running job while a producer waits for a reply.
 - Stop only the [running worker pool](docs/release-notes/unreleased.md#running-worker-pools) owned by a cancelled `work_jobs()` caller, including its scaled workers. Do not stop a replacement or wait for it to finish setup.
 - Wait for [all initial job workers](docs/release-notes/unreleased.md#job-worker-initialization) to load the application before claiming jobs, without imposing a startup deadline. A cancelled or failed start cannot claim jobs.

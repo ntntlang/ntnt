@@ -527,15 +527,14 @@ impl SQLiteKV {
                 let pattern = format!("{}%", p);
                 stmt.query_map(params![pattern, now], |row| row.get(0))
                     .map_err(|e| IntentError::runtime_error(format!("KV list error: {}", e)))?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<_>>()
             }
             None => stmt
                 .query_map(params![now], |row| row.get(0))
                 .map_err(|e| IntentError::runtime_error(format!("KV list error: {}", e)))?
-                .filter_map(|r| r.ok())
-                .collect(),
-        };
+                .collect::<rusqlite::Result<_>>(),
+        }
+        .map_err(|e| IntentError::runtime_error(format!("KV list error: {e}")))?;
 
         // Filter out internal type metadata keys (consistent with Redis impl)
         let filtered: Vec<String> = keys
@@ -756,6 +755,32 @@ impl SQLiteKV {
 // Redis/Valkey Backend Implementation
 // ============================================================================
 
+// A complete RESP frame is not necessarily an acknowledgement. Do not let
+// permissive conversion (notably to Unit) turn a bad reply into success.
+fn job_reply_data(mut value: redis::Value) -> redis::Value {
+    while let redis::Value::Attribute { data, .. } = value {
+        value = *data;
+    }
+    value
+}
+
+fn bad_job_reply() -> redis::RedisError {
+    (
+        redis::ErrorKind::ParseError,
+        "invalid job write acknowledgement",
+    )
+        .into()
+}
+
+// Single-key DEL and the conditional commit script both return exactly 0 or 1.
+fn job_write_bit(value: redis::Value) -> redis::RedisResult<bool> {
+    match job_reply_data(value) {
+        redis::Value::Int(0) => Ok(false),
+        redis::Value::Int(1) => Ok(true),
+        _ => Err(bad_job_reply()),
+    }
+}
+
 impl RedisKV {
     /// Create a new Redis/Valkey connection within the default connect deadline.
     pub fn new(url: &str) -> Result<Self> {
@@ -801,6 +826,17 @@ impl RedisKV {
                 state: transport::JobState::Ready(Box::new(conn)),
             },
         })
+    }
+
+    // Pause and resume use ordinary SET and DEL. Observe only the primary
+    // command, not setup, a rejected call, or cleanup after a confirmed reply.
+    fn observe_control_error(error: &redis::RedisError) {
+        if matches!(
+            error.kind(),
+            redis::ErrorKind::IoError | redis::ErrorKind::ParseError
+        ) {
+            crate::stdlib::jobs::outcome::control_unconfirmed();
+        }
     }
 
     /// Get a value by key
@@ -855,6 +891,15 @@ impl RedisKV {
                 Some(ttl) => self
                     .conn
                     .set_ex::<_, _, ()>(key, &serialized, ttl as u64)
+                    .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?,
+                None if matches!(self.conn, RedisSocket::Job { .. }) => self
+                    .conn
+                    .set::<_, _, redis::Value>(key, &serialized)
+                    .and_then(|reply| match job_reply_data(reply) {
+                        redis::Value::Okay => Ok(()),
+                        _ => Err(bad_job_reply()),
+                    })
+                    .inspect_err(Self::observe_control_error)
                     .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?,
                 None => self
                     .conn
@@ -943,12 +988,17 @@ impl RedisKV {
                 .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
             return Ok(deleted.first().copied().unwrap_or_default() > 0);
         }
-        let deleted: i32 = self
-            .conn
-            .del(key)
-            .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
+        let deleted = if matches!(self.conn, RedisSocket::Job { .. }) {
+            self.conn
+                .del::<_, redis::Value>(key)
+                .and_then(job_write_bit)
+                .inspect_err(Self::observe_control_error)
+        } else {
+            self.conn.del::<_, i32>(key).map(|n| n > 0)
+        }
+        .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
         self.conn.cleanup_hint(key, "del")?;
-        Ok(deleted > 0)
+        Ok(deleted)
     }
 
     /// Check if a key exists
@@ -2740,24 +2790,28 @@ pub fn kv_set(handle: &Value, key: &str, value: &Value, ttl: Option<i64>) -> Res
 
 /// Get a value from a KV store handle. Returns Value::Unit if not found.
 pub fn kv_get(handle: &Value, key: &str) -> Result<Value> {
+    Ok(kv_get_optional(handle, key)?.unwrap_or(Value::Unit))
+}
+
+// Preserve a present but undecodable value (Some(Unit)) for strict readers.
+pub(crate) fn kv_get_optional(handle: &Value, key: &str) -> Result<Option<Value>> {
     let backend = get_backend_type(handle)?;
-    let result = match backend {
+    match backend {
         KVBackend::SQLite => {
             let kv_arc = get_sqlite_kv(handle)?;
             let kv = kv_arc
                 .lock()
                 .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
-            kv.get(key)?
+            kv.get(key)
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
             let mut kv = kv_arc
                 .lock()
                 .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
-            kv.get(key)?
+            kv.get(key)
         }
-    };
-    Ok(result.unwrap_or(Value::Unit))
+    }
 }
 
 /// Delete a key from a KV store handle.
@@ -3320,6 +3374,14 @@ mod tests {
         assert!(kv.expire("no_ttl", 600).unwrap());
         let ttl = kv.ttl("no_ttl").unwrap();
         assert!(matches!(ttl, Some(t) if t > 500 && t <= 600));
+    }
+
+    #[test]
+    fn sqlite_key_decode_failure_does_not_shorten_the_list() {
+        let kv = SQLiteKV::new(":memory:").unwrap();
+        kv.conn.execute("INSERT INTO _kv(key,value) VALUES ('jobs:data:ok','x'), ('jobs:data:' || CAST(x'ff' AS TEXT), 'x')", []).unwrap();
+        assert!(kv.list(Some("jobs:data:")).is_err());
+        assert!(kv.list(None).is_err());
     }
 
     #[test]

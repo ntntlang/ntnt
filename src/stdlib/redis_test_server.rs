@@ -62,6 +62,13 @@ pub(crate) enum Plan {
     RejectGet,
     /// Queueing error hides the subsequent loss of the EXEC reply in redis-rs.
     RejectSetLoseExec,
+    LoseDelReply,
+    RejectSet,
+    InvalidControlReply,
+    /// SCAN returns one job, whose GET either misses or loses its reply.
+    ListKey {
+        lose: bool,
+    },
     /// Hold the first setup reply until the test allows setup to succeed.
     PauseSetup,
     /// Read the client's first bytes (a TLS ClientHello) and never answer.
@@ -195,15 +202,7 @@ fn run(
         )),
     };
     let mut reader = BufReader::new(transport);
-    if matches!(
-        plan,
-        Plan::Serve
-            | Plan::LoseSetReply
-            | Plan::PauseSetup
-            | Plan::MalformedGet
-            | Plan::RejectGet
-            | Plan::RejectSetLoseExec
-    ) {
+    if !matches!(plan, Plan::StallHandshake | Plan::StallSetup) {
         if let Plan::PauseSetup = plan {
             let (resume, gate) = mpsc::channel();
             if !matches!(reader.fill_buf(), Ok(bytes) if !bytes.is_empty())
@@ -255,6 +254,11 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
             "SET" if matches!(plan, Plan::RejectSetLoseExec) => b"-ERR queue rejected\r\n",
             "GET" if matches!(plan, Plan::MalformedGet) => b"?invalid\r\n",
             "GET" if matches!(plan, Plan::RejectGet) => b"-WRONGTYPE expected a string\r\n",
+            "SET" | "DEL" if matches!(plan, Plan::InvalidControlReply) => b"+unexpected\r\n",
+            "SET" if matches!(plan, Plan::RejectSet) => b"-NOPERM denied\r\n",
+            "SCAN" if matches!(plan, Plan::ListKey { .. }) => {
+                b"*2\r\n$1\r\n0\r\n*1\r\n$11\r\njobs:data:x\r\n"
+            }
             "GET" => b"$-1\r\n",
             "SCAN" => b"*2\r\n$1\r\n0\r\n*0\r\n",
             _ => b"+OK\r\n",
@@ -262,7 +266,10 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
         let quit = name == "QUIT";
         let lose_reply = matches!(
             (plan, name.as_str()),
-            (Plan::LoseSetReply, "SET") | (Plan::RejectSetLoseExec, "EXEC")
+            (Plan::LoseSetReply, "SET")
+                | (Plan::RejectSetLoseExec, "EXEC")
+                | (Plan::LoseDelReply, "DEL")
+                | (Plan::ListKey { lose: true }, "GET")
         );
         commands.push(name);
         if lose_reply {
