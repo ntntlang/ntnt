@@ -2,7 +2,7 @@
 //! invalidates this attempt, not a later start or a previously running pool.
 use super::*;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Only for locks that may be held across I/O. Cancellation checks do not
 // impose a deadline on a legitimate store open or a competing startup.
@@ -121,16 +121,11 @@ impl<'a> Attempt<'a> {
             .map_err(|_| IntentError::runtime_error("job store lock poisoned"))
     }
 
-    pub(super) fn next(
-        &self,
-        reports: &Receiver<StartupReport>,
-        deadline: Instant,
-    ) -> Result<Option<Ready>> {
+    pub(super) fn next(&self, reports: &Receiver<StartupReport>) -> Result<Option<Ready>> {
         loop {
-            // Wake to observe independent cancellation tokens. A wakeup is
-            // never a job deadline or a reason to fail a healthy worker.
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let report = reports.recv_timeout(remaining.min(WAKE));
+            // Cancellation can arrive without a report. A quiet channel says
+            // nothing about whether the initializer will succeed.
+            let report = reports.recv_timeout(WAKE);
             #[cfg(test)]
             if report.is_err() {
                 if let Some(f) = tests::startup::ON_WAKE.take() {
@@ -141,10 +136,8 @@ impl<'a> Attempt<'a> {
                 Ok(Ok(None)) => break,
                 Ok(report) => return report.map_err(IntentError::runtime_error),
                 Err(_) if self.stopped() => break,
-                // A short tick may have expired before the thread was
-                // rescheduled. Let recv_timeout inspect any queued report.
-                Err(RecvTimeoutError::Timeout) if remaining > WAKE => continue,
-                Err(error) => {
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(error @ RecvTimeoutError::Disconnected) => {
                     return Err(IntentError::runtime_error(format!(
                         "job worker initialization failed: {error}"
                     )))

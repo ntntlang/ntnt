@@ -3825,20 +3825,13 @@ fn start_worker_pool(
         return Ok(None);
     }
     // Replay can call worker_status(), so hold no pool locks while waiting.
-    // As with HTTP startup, use one deadline for all setup acknowledgements.
-    #[cfg(not(test))]
-    let timeout = std::time::Duration::from_secs(10);
-    // Unit tests order reports through explicit gates, not the real cutoff.
-    #[cfg(test)]
-    let timeout = crate::system_fixture::HANG_GUARD;
-    let deadline = std::time::Instant::now() + timeout;
     for activate in activations {
         let _ = activate.send(());
     }
     let mut starts = Vec::with_capacity(handles.len());
     let mut definitions = Vec::new();
     for _ in &handles {
-        let Some((start, jobs)) = attempt.next(&reports, deadline)? else {
+        let Some((start, jobs)) = attempt.next(&reports)? else {
             return Ok(None);
         };
         starts.push(start);
@@ -5368,8 +5361,9 @@ pub fn init() -> HashMap<String, Value> {
     //   - "queues": only claim matching queues; omit for all, [] for none
     // Control options: "control_socket" and "worker_group" override NTNT_CONTROL_SOCKET
     // and NTNT_WORKER_GROUP. Paths resolve from the source project; see docs/worker-control.md.
-    // The initial pool must finish source replay within 10 seconds before any
-    // worker can claim a job. Ownership or replay failures raise a startup error.
+    // This call waits for every initial worker to finish loading the source
+    // before returning handles or allowing claims. There is no fixed time limit
+    // on this wait. Ownership or replay failures raise a startup error.
     // Cancellation before publication raises a startup error without handles.
     // After publication, cancel workers individually with their handles.
     // Starting another pool transfers control, not cancellation. Handles cover
@@ -5404,8 +5398,9 @@ pub fn init() -> HashMap<String, Value> {
     // cooperative cancellation. Typically called at the end of a worker script.
     // If configure_queue() hasn't been called, auto-initializes with the
     // default SQLite store.
-    // The initial pool must finish source replay within 10 seconds. A replay
-    // failure raises a startup error rather than waiting with no workers.
+    // No initial worker can claim jobs until all finish loading the source.
+    // There is no fixed time limit on this wait. A replay failure raises a
+    // startup error rather than waiting with no workers.
     // Cooperative cancellation before publication returns Unit without starting
     // the pool, unless an initializer failure is already queued. In that case
     // the call raises the failure. A blocked initializer may keep its task slot
