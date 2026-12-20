@@ -68,6 +68,8 @@ pub(crate) mod outcome;
 mod outcome_tests;
 #[cfg(test)]
 mod persistence_tests;
+mod pool;
+pub(crate) use pool::Pool;
 mod reconciliation;
 mod resolution;
 pub(crate) use reconciliation::begin_cli_configuration;
@@ -354,6 +356,7 @@ impl BandStats {
 ///   2. `band_cancel_arcs`
 ///   3. `active_bands`
 ///   4. `active_queues`
+///   5. `active_pool`
 ///      Startup and scaling hold these together to publish a coherent pool. Status
 ///      snapshots task IDs and bands together, then releases them before reading stats.
 ///      Prefer acquiring one lock at a time (release before acquiring another).
@@ -380,6 +383,7 @@ pub struct JobRuntime {
     pub band_cancel_arcs: Mutex<HashMap<String, Vec<Arc<CancelToken>>>>,
     /// Queue filter active at worker startup — so scale_workers uses the same queue filter.
     pub active_queues: Mutex<Option<Vec<String>>>,
+    active_pool: Mutex<Option<Arc<Pool>>>,
     /// Main source file path — set when a job is registered so workers can recreate a
     /// full interpreter (with imports and user functions) for each job execution.
     source_file: Mutex<Option<String>>,
@@ -431,6 +435,7 @@ impl JobRuntime {
             active_bands: Mutex::new(Vec::new()),
             band_cancel_arcs: Mutex::new(HashMap::new()),
             active_queues: Mutex::new(None),
+            active_pool: Mutex::new(None),
             source_file: Mutex::new(None),
             paused_queues: RwLock::new(HashSet::new()),
             recovery_gate: Mutex::new(RecoveryGate {
@@ -639,6 +644,7 @@ impl JobRuntime {
         if let Ok(mut aq) = self.active_queues.lock() {
             *aq = None;
         }
+        *self.active_pool.lock().unwrap() = None;
         if let Ok(mut sf) = self.source_file.lock() {
             *sf = None;
         }
@@ -3606,9 +3612,9 @@ pub fn run_cli_workers(args: &[Value]) -> Result<()> {
         let _ = tx.send(());
     })
     .map_err(|e| IntentError::runtime_error(format!("Failed to set Ctrl-C handler: {e}")))?;
-    if let Some((handles, workers)) = start_workers(args, &stopped, || Ok(()))? {
+    if let Some((handles, pool)) = start_workers(args, &stopped, || Ok(()))? {
         if handles.len() == 1 {
-            wait_for_blocking_pool(&stopped, workers);
+            wait_for_blocking_pool(&stopped, pool)?;
         } else {
             let _ = rx.recv();
         }
@@ -3616,34 +3622,16 @@ pub fn run_cli_workers(args: &[Value]) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_blocking_pool(shutdown: &AtomicBool, all_cancel_arcs: Vec<Arc<CancelToken>>) {
-    // Block until Ctrl-C, then cooperatively cancel ALL workers
-    // (including any spawned later via scale_workers)
-    loop {
-        if shutdown.load(AtomicOrdering::Acquire)
-            || crate::stdlib::concurrent::is_current_task_cancelled()
-        {
-            // Signal workers from JOB_RUNTIME (includes scaled workers)
-            if let Ok(ca) = JOB_RUNTIME.band_cancel_arcs.lock() {
-                for arcs in ca.values() {
-                    for arc in arcs {
-                        arc.cancel();
-                    }
-                }
-            }
-            // Also signal the initial arcs (belt and suspenders)
-            for arc in &all_cancel_arcs {
-                arc.cancel();
-            }
-            break;
-        }
+fn wait_for_blocking_pool(shutdown: &AtomicBool, pool: Arc<Pool>) -> Result<()> {
+    while !shutdown.load(AtomicOrdering::Acquire) && !is_current_task_cancelled() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-
-    // Wait briefly for workers to finish current jobs
+    let result = pool.cancel();
+    // Preserve the grace period, but not authority over a replacement that
+    // may have committed even on the same listener during this wait.
     std::thread::sleep(std::time::Duration::from_millis(500));
-
-    crate::control_socket::stop_control_socket();
+    crate::control_socket::stop_pool_socket(&pool);
+    result
 }
 
 fn start_async_workers(args: &[Value], signal: &AtomicBool) -> Result<Option<Vec<Value>>> {
@@ -3789,7 +3777,7 @@ fn spawn_worker_task(
     Ok((Value::TaskHandle(task_id), cancel_clone))
 }
 
-type StartedPool = (Vec<Value>, Vec<Arc<CancelToken>>);
+type StartedPool = (Vec<Value>, Arc<Pool>);
 
 /// No replay until every initial thread exists, no claims until publication.
 /// Dropping the gates on failure leaves the previous pool untouched.
@@ -3867,24 +3855,7 @@ fn start_worker_pool(
         };
         Some(setup.additions_locked(definitions, store)?)
     };
-    // Same lock order as scaling. Do not allow a scaler to read an old band or
-    // queue filter and subsequently apply it to the newly published task maps.
-    let mut task_ids = JOB_RUNTIME
-        .band_worker_task_ids
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    let mut cancel_arcs = JOB_RUNTIME
-        .band_cancel_arcs
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    let mut active_bands = JOB_RUNTIME
-        .active_bands
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    let mut active_queues = JOB_RUNTIME
-        .active_queues
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
+    let membership = JOB_RUNTIME.membership()?;
 
     // Linearize admission at the final stop check, under the publication
     // locks (including the registry if needed). Stop signals only latch;
@@ -3899,22 +3870,17 @@ fn start_worker_pool(
     if !admitted {
         return Ok(None);
     }
-    *task_ids = staged_ids;
-    *cancel_arcs = staged_arcs;
-    *active_bands = bands;
-    *active_queues = queues;
-    drop(active_queues);
-    drop(active_bands);
-    drop(cancel_arcs);
-    drop(task_ids);
+    let pool = membership.publish(staged_ids, staged_arcs, bands, queues);
+    // Admission transferred cancellation authority to the published pool.
+    attempt.workers.clear();
 
     // Replacing a listener joins its thread, which may be serving status/scale;
     // never hold pool locks while committing (or dropping) the listener guard.
-    control.commit();
+    control.commit_pool(&pool);
     for start in starts {
         let _ = start.send(());
     }
-    Ok(Some((handles, std::mem::take(&mut attempt.workers))))
+    Ok(Some((handles, pool)))
 }
 
 // ============================================================================
@@ -4582,23 +4548,9 @@ fn scale_workers_with_spawn_and_liveness(
 ) -> Result<Value> {
     let setup = Setup::capture()?;
     // Hold the publication locks from configuration lookup through map update.
-    let mut task_ids_map = JOB_RUNTIME
-        .band_worker_task_ids
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    let mut cancel_map = JOB_RUNTIME
-        .band_cancel_arcs
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    let mut active = JOB_RUNTIME
-        .active_bands
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    let queues = JOB_RUNTIME
-        .active_queues
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-    let band_config = active
+    let mut membership = JOB_RUNTIME.membership()?;
+    let band_config = membership
+        .bands
         .iter()
         .find(|b| b.name == band_name)
         .cloned()
@@ -4609,8 +4561,8 @@ fn scale_workers_with_spawn_and_liveness(
             ))
         })?;
 
-    let ids = task_ids_map.entry(band_name.to_string()).or_default();
-    let arcs = cancel_map.entry(band_name.to_string()).or_default();
+    let ids = membership.ids.entry(band_name.to_string()).or_default();
+    let arcs = membership.tokens.entry(band_name.to_string()).or_default();
     prune_finished_workers(ids, arcs, &mut is_running);
     let current_count = arcs.len();
     let mut activations = Vec::new();
@@ -4625,7 +4577,7 @@ fn scale_workers_with_spawn_and_liveness(
             let (handle, cancel_arc) = spawn(
                 setup.clone(),
                 band_config.clone(),
-                queues.clone(),
+                membership.queues.clone(),
                 Some(activation),
             )?;
             let Value::TaskHandle(id) = handle else {
@@ -4648,13 +4600,10 @@ fn scale_workers_with_spawn_and_liveness(
 
     // Publish count, IDs and cancellation handles before allowing any new worker
     // to enter app code. Lock order matches start_worker_pool and status readers.
-    if let Some(band) = active.iter_mut().find(|b| b.name == band_name) {
+    if let Some(band) = membership.bands.iter_mut().find(|b| b.name == band_name) {
         band.concurrency = target_count;
     }
-    drop(queues);
-    drop(active);
-    drop(cancel_map);
-    drop(task_ids_map);
+    drop(membership);
     for activate in activations {
         let _ = activate.send(());
     }
@@ -5415,6 +5364,8 @@ pub fn init() -> HashMap<String, Value> {
     // worker can claim a job. Ownership or replay failures raise a startup error.
     // Cancellation before publication raises a startup error without handles.
     // After publication, cancel workers individually with their handles.
+    // Starting another pool transfers control, not cancellation: the original
+    // handles remain valid and their workers can still process jobs.
     // @returns Array of TaskHandles (one per worker)
     // @see_also work_jobs, cancel_task
     // @example work_async() ~ "Start a single background worker"
@@ -5449,7 +5400,9 @@ pub fn init() -> HashMap<String, Value> {
     // Cooperative cancellation before publication returns Unit without starting
     // the pool, unless an initializer failure is already queued. In that case
     // the call raises the failure. A blocked initializer may keep its task slot
-    // until it returns.
+    // until it returns. After startup, cancelling the caller signals only this
+    // pool's workers, including those added by scaling. An already-published
+    // replacement keeps its workers and control socket.
     // @param opts Optional configuration map:
     //   - "poll_interval": poll interval in milliseconds (default 1000)
     //   - "queues": only claim matching queues; omit for all, [] for none
@@ -5480,11 +5433,11 @@ pub fn init() -> HashMap<String, Value> {
                     }
                     Ok(())
                 })?;
-                let Some((_, all_cancel_arcs)) = started else {
+                let Some((_, pool)) = started else {
                     return Ok(Value::Unit);
                 };
 
-                wait_for_blocking_pool(&shutdown, all_cancel_arcs);
+                wait_for_blocking_pool(&shutdown, pool)?;
                 Ok(Value::Unit)
             },
         },
@@ -6672,6 +6625,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) mod batch_boundary;
+    mod ownership;
     mod replay;
     mod selection;
     pub(super) mod startup;

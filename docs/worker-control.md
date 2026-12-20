@@ -28,6 +28,19 @@ import { work_async } from "std/jobs"
 let workers = work_async(map { "worker_group": "emails", "concurrency": 4 })
 ```
 
+## Replacing an embedded pool
+
+In one process, a successful new start takes over worker control, even when
+it reuses the same socket. It does not cancel the previous workers. If you
+cancel the earlier `work_jobs()` caller, it signals its own workers, including
+any added by scaling. The new pool keeps its listener and remains scalable.
+If there is no replacement, scaling cannot restart the retired pool.
+
+Keep the handles returned by `work_async()` to cancel those workers
+individually. A new start does not transfer those handles or change which
+jobs are already in progress. A pending start can still delay listener
+cleanup. Process-wide shutdown remains separate from cancelling one caller.
+
 ## Several processes in one group
 
 Several `ntnt worker` processes can run with the same project and group on

@@ -3450,6 +3450,8 @@ work_jobs()
 
 Cancelling a task during initial worker setup stops that unpublished pool. `work_jobs()` returns Unit unless an initializer failure is already queued, in which case it raises that failure. `work_async()` raises a startup error and returns no handles. A late initializer cannot claim jobs. After `work_async()` succeeds, use the individual handles to stop its workers.
 
+Starting a replacement changes which pool responds to status and scaling commands. It does not stop the previous pool. Cancelling an earlier `work_jobs()` caller signals its own workers, including ones added by scaling, not the replacement. Keep `work_async()` handles if you need to stop those workers later.
+
 **CLI — Workers:**
 ```bash
 ntnt worker server.tnt                          # Single worker
