@@ -1483,10 +1483,8 @@ fn calculate_backoff(strategy: &str, attempt: i64, base_secs: i64) -> i64 {
 /// Return replay errors to the pool starter, not just to a detached task.
 fn create_job_interpreter(entry: Option<&str>) -> Result<crate::interpreter::Interpreter> {
     let Some(source_path) = entry else {
-        // No source file set — return a bare interpreter (sufficient for tests).
-        // In production this means work_async() was called before any job declarations,
-        // so there's nothing useful for the worker to execute anyway.
-        eprintln!("[ntnt] warning: worker started without source file — jobs will run without app context");
+        // A host may hold stderr while waiting for this worker to report ready.
+        // Source-less startup needs only a bare interpreter, not diagnostic I/O.
         return Ok(crate::interpreter::Interpreter::new());
     };
 

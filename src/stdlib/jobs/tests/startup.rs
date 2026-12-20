@@ -244,6 +244,31 @@ fn shutdown_covers_queued_callers_and_allows_later_starts() {
 }
 
 #[test]
+fn source_less_start_does_not_need_the_callers_stderr_lock() {
+    if isolated() {
+        return;
+    }
+    with_temp_kv("bare", |_| {
+        let dir = directory();
+        assert!(JOB_RUNTIME.get_source_file().is_none());
+        // The embedding application can hold stderr until startup returns.
+        // A worker cannot acquire that lock before reporting readiness.
+        let result = {
+            let _stderr = std::io::stderr().lock();
+            get_fn(&init(), "work_async")(&[opts(dir.path(), 1)])
+        };
+        let Value::Array(handles) = result.unwrap() else {
+            panic!()
+        };
+        assert_eq!(handles.len(), 1);
+        assert!(matches!(handles[0], Value::TaskHandle(_)));
+        JOB_RUNTIME.band_cancel_arcs.lock().unwrap()["normal"][0].cancel();
+        super::ownership::wait_stopped();
+        crate::control_socket::stop_control_socket();
+    });
+}
+
+#[test]
 fn stopped_replay_wait_does_not_join_the_silent_worker() {
     with_clean_runtime(|| {
         let signal = AtomicBool::new(false);
