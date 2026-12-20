@@ -3,7 +3,7 @@ use super::*;
 use std::sync::Condvar;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {
     pub duration_ms: i64,
 }

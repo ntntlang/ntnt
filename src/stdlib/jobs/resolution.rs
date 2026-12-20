@@ -16,8 +16,7 @@ fn check_id(id: &str) -> std::result::Result<(), &'static str> {
     if !store::valid_id(id) {
         return Err("invalid job ID");
     }
-    if JOB_RUNTIME
-        .test_queue
+    if bootstrap::test_queue()
         .lock()
         .map_err(|_| UNAVAILABLE)?
         .is_some()

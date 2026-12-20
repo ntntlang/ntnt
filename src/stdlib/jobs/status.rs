@@ -130,8 +130,7 @@ pub(super) fn snapshot(
 /// A failed enumeration or clock read is an error, not an empty report.
 pub fn jobs_status() -> std::result::Result<Json, &'static str> {
     const UNAVAILABLE: &str = "job status store unavailable";
-    if JOB_RUNTIME
-        .test_queue
+    if bootstrap::test_queue()
         .lock()
         .map_err(|_| UNAVAILABLE)?
         .is_some()

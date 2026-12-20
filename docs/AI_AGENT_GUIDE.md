@@ -4027,6 +4027,8 @@ work_jobs(map { "concurrency": 10 })  // blocks until Ctrl-C
 
 ### Queue Configuration
 
+Configure the queue before starting workers. Each job worker, including one added by `scale_workers`, runs setup again to load the application's helpers. Its final store string, lease, retention and testing mode must agree with the configuration selected at startup or scale-up. A mismatch fails that worker's initialization. This pass does not reconfigure the host or clear test captures. Keep other top-level code safe to run more than once.
+
 ```ntnt
 import { configure_queue } from "std/jobs"
 

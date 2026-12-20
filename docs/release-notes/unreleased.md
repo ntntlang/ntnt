@@ -1,5 +1,11 @@
 # Unreleased
 
+## Job worker initialization
+
+The application or `ntnt worker` selects the queue before starting workers. Each new job worker evaluates the entry file and its imports again to load helpers. That pass can no longer switch the application's store, change its lease or retention settings, or clear its captured test jobs. This also applies to workers added by `scale_workers`.
+
+If setup selects several stores, intermediate calls still open those stores so reads and error handling work as before. The final settings must match those selected for that worker. A mismatch fails worker initialization rather than redirecting enqueues. Keep other top-level side effects out of the entry file: this change does not undo application I/O or change startup time limits.
+
 ## Public KV interruptions in jobs
 
 Persistent workers now stop automatic replay when `perform` fails after a public Redis/Valkey setup timeout, lost reply or interrupted legacy cleanup. This includes a lost read after an earlier write. A handled interruption followed by a normal body return remains under application control. An error raised by deferred cleanup after an interruption also leaves the attempt unknown.
