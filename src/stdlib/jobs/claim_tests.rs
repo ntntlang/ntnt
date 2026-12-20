@@ -57,15 +57,9 @@ fn worker(role: &str) {
     kv::set_sqlite_test_time(&handle, if first { 100 } else { 110 });
     if first {
         drop(create_job_interpreter(JOB_RUNTIME.get_source_file().as_deref()).unwrap());
-        let created = enqueue_internal(
-            "Once",
-            Value::Map(HashMap::new()),
-            &timestamp_key(),
-            None,
-            EnqueueTarget::Callback("once"),
-        )
-        .unwrap();
-        assert!(matches!(created, EnqueueResult::Created(id) if id == "once"));
+        let created =
+            enqueue_internal("Once", Value::Map(HashMap::new()), &timestamp_key(), None).unwrap();
+        assert!(matches!(created, EnqueueResult::Created(_)));
     }
     AFTER_CLAIM.set(Some(if first { hold_claim } else { || {} }));
     worker_loop(
@@ -121,7 +115,7 @@ fn resumed_stale_process_cannot_execute_recovered_claim() {
     let record = || -> serde_json::Value {
         let raw: String = db
             .query_row(
-                "SELECT value FROM _kv WHERE key='jobs:data:once'",
+                "SELECT value FROM _kv WHERE key GLOB 'jobs:data:*'",
                 [],
                 |r| r.get(0),
             )
@@ -165,7 +159,7 @@ fn resumed_stale_process_cannot_execute_recovered_claim() {
     );
     let remaining: i64 = db
         .query_row(
-            "SELECT count(*) FROM _kv WHERE key='jobs:lease:once' OR key GLOB 'jobs:pending:*'",
+            "SELECT count(*) FROM _kv WHERE key GLOB 'jobs:lease:*' OR key GLOB 'jobs:pending:*'",
             [],
             |r| r.get(0),
         )

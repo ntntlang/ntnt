@@ -252,6 +252,46 @@ print("started")"#
 }
 
 #[test]
+fn caught_selection_error_cannot_redirect_a_queue_command() {
+    let store = store();
+    status(&store.app);
+    job(
+        &store.db,
+        "waiting",
+        serde_json::json!({"status":"pending"}),
+    );
+    let before = rows(&store.db);
+    let old = store.app.with_file_name("old.db");
+    rusqlite::Connection::open(&old).unwrap().execute_batch(
+        "CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL,expires_at INTEGER);
+         INSERT INTO _kv VALUES('jobs:pending:old','old','string',NULL);").unwrap();
+    let rejected = rows(&old);
+    for exit in ["return 0", "return Err(err)"] {
+        std::fs::write(
+            &store.app,
+            format!(
+                r#"import {{ configure_queue }} from "std/jobs"
+unwrap(configure_queue(map {{}}))
+let cfg=configure_queue(map {{"store":"old.db"}}) otherwise {{ {exit} }}"#
+            ),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(store.app.parent().unwrap())
+            .args(["jobs", "cancel"])
+            .arg(&store.app)
+            .arg("waiting")
+            .bounded_output();
+        assert!(
+            !out.status.success(),
+            "{exit}: cancelled in the previous queue"
+        );
+        assert_eq!(rows(&store.db), before);
+        assert_eq!(rows(&old), rejected);
+    }
+}
+
+#[test]
 fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     let store = store();
     status(&store.app);
@@ -281,11 +321,16 @@ fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     let mut running = owned("auth", "active");
     running["dedup_key"] = "jobs:unique:run".into();
     running["batch_id"] = "batch".into();
+    running["_batch_v1"] = true.into();
     job(&store.db, "run", running);
     lease(&store.db, "run", "auth", "executing", 1);
     put(&store.db, "jobs:unique:run", "v1:run", "string");
-    put(&store.db, "jobs:batch:batch:counter:total", "1", "int");
-    put(&store.db, "jobs:batch:batch:counter:pending", "1", "int");
+    put(
+        &store.db,
+        "jobs:batch:batch",
+        r#"{"_batch_v1":true,"id":"batch","pending":1,"total":1,"status":"sealed"}"#,
+        "map",
+    );
     let db = rusqlite::Connection::open(&store.db).unwrap();
     let before = rows(&store.db);
     db.execute_batch("CREATE TRIGGER skip BEFORE DELETE ON _kv WHEN OLD.key='jobs:lease:run' BEGIN SELECT RAISE(IGNORE); END").unwrap();
@@ -316,7 +361,7 @@ fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     assert_eq!(stopped["recovery_reason"], "operator_force_stop");
     assert_eq!(record("jobs:data:run").3, None);
     assert_eq!(record("jobs:unique:run").1, "v1:run");
-    assert_eq!(record("jobs:batch:batch:counter:pending").1, "1");
+    assert_eq!(state("jobs:batch:batch")["pending"], 1);
     assert!(!after.iter().any(|row| row.0 == "jobs:batch:batch:done:run"));
     assert!(!after.iter().any(|row| row.0.starts_with("jobs:lease")));
     assert!(!action("cancel", "run", true).status.success());
@@ -926,7 +971,7 @@ fn reconciliation_opens_existing_sqlite_without_schema_setup() {
     let store = store();
     let conn = rusqlite::Connection::open(&store.db).unwrap();
     conn.execute_batch("CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL, expires_at INTEGER);
-    INSERT INTO _kv(key,value,type,expires_at) VALUES('jobs:data:expired','{}','map',1)").unwrap();
+    INSERT INTO _kv(key,value,type,expires_at) VALUES('jobs:format','ntnt-jobs-v1','string',NULL),('jobs:data:expired','{}','map',1)").unwrap();
     job(
         &store.db,
         "kept",

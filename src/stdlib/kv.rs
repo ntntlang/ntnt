@@ -2601,13 +2601,39 @@ pub fn open_kv(url: &str) -> Result<Value> {
     open_job_store(url, None)
 }
 
-/// A temporary selection during worker setup uses job-store semantics but
-/// must not leave a connection registered after replay returns or unwinds.
+/// Only the primary selection initializes a new namespace. Temporary worker
+/// selections verify privately and must not install a format marker.
+pub(crate) fn open_queue(url: &str) -> Result<Value> {
+    select_queue(url, None)
+}
+
 pub(crate) fn open_scoped_job_store(url: &str) -> Result<OwnedKvHandle> {
     Ok(OwnedKvHandle {
-        handle: open_job_store(url, Some(rand::random()))?,
+        handle: select_queue(url, Some(rand::random()))?,
         owner: Owner::Scope,
     })
+}
+
+fn select_queue(url: &str, close_key: Option<u128>) -> Result<Value> {
+    let initialize = close_key.is_none();
+    let handle = open_store(url, close_key, RedisKV::job_store, |url| {
+        let db = SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))?;
+        job_leases::format::sqlite(&db.conn, initialize)?;
+        Ok(db)
+    })?;
+    if get_backend_type(&handle)? == KVBackend::Redis {
+        let checked = job_leases::require_supported_server(&handle)
+            .and_then(|_| job_leases::format::redis(&handle, initialize));
+        if let Err(error) = checked {
+            if let Value::Map(fields) = &handle {
+                if let Some(Value::Int(id)) = fields.get("_kv_store_id") {
+                    let _ = detach(&REDIS_KV_REGISTRY, *id as u64, close_key);
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(handle)
 }
 
 fn open_job_store(url: &str, close_key: Option<u128>) -> Result<Value> {

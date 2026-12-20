@@ -58,7 +58,7 @@ fn assert_ttl(handle: &Value, key: &str, expected: Option<i64>) {
 
 fn conditional_contract(handle: &Value) {
     use history::Prepared;
-    use kv::conditional::{read, release};
+    use kv::conditional::read;
     let key = "jobs:data:conditional";
     let pending = "jobs:pending:50:00000000000000000000:conditional";
     let unique = "jobs:unique:conditional";
@@ -93,12 +93,11 @@ fn conditional_contract(handle: &Value) {
         "retry must not overwrite a concurrent cancellation"
     );
     assert!(matches!(kv::kv_get(handle,unique).unwrap(),Value::String(id) if id=="new-owner"));
-    assert!(!release(handle, unique, "conditional").unwrap());
     assert_ttl(handle, unique, Some(3600));
     kv::kv_expire(handle, key, 17).unwrap();
     assert!(cancel.apply(handle).unwrap());
     assert_ttl(handle, key, Some(17)); // ACK retry must not refresh history TTL.
-    assert!(release(handle, unique, "new-owner").unwrap());
+    assert!(matches!(kv::kv_get(handle,unique).unwrap(),Value::String(id) if id=="new-owner"));
 }
 
 #[test]
@@ -319,11 +318,13 @@ fn history_ttl_sqlite_contract() {
 #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
 fn history_ttl_redis_contract() {
     let url = std::env::var("NTNT_RETENTION_TEST_REDIS").expect("set disposable Redis test URL");
+    let Value::NativeFunction { func: flush, .. } = kv::create_kv_module()["flush"] else {
+        panic!()
+    };
+    // Reset the disposable fixture before selecting it as a job queue.
+    let fixture = kv::open_kv(&url).unwrap();
+    flush(std::slice::from_ref(&fixture)).unwrap();
     with_store(&url, |handle| {
-        let Value::NativeFunction { func: flush, .. } = kv::create_kv_module()["flush"] else {
-            panic!()
-        };
-        flush(std::slice::from_ref(handle)).unwrap();
         // Redis owns its clock; use its native immediate expiry instead of racing it.
         expiry_contract(
             handle,
@@ -410,7 +411,6 @@ fn unique_expiry_does_not_let_an_old_owner_release_its_successor() {
                 Value::Map(HashMap::new()),
                 &timestamp_key(),
                 None,
-                EnqueueTarget::Queue,
             )
             .unwrap()
         };
@@ -445,7 +445,7 @@ fn unique_expiry_does_not_let_an_old_owner_release_its_successor() {
 }
 
 #[test]
-fn history_expiry_keeps_existing_dedup_and_callback_guards() {
+fn history_expiry_keeps_existing_dedup() {
     with_store("sqlite::memory:", |handle| {
         let def = JobDefinition {
             name: "HistoryTest".into(),
@@ -463,7 +463,6 @@ fn history_expiry_keeps_existing_dedup_and_callback_guards() {
                 Value::Map(HashMap::new()),
                 &timestamp_key(),
                 None,
-                EnqueueTarget::Queue,
             )
             .unwrap()
         };
@@ -498,29 +497,6 @@ fn history_expiry_keeps_existing_dedup_and_callback_guards() {
             matches!(enqueue(), EnqueueResult::Deduplicated(id) if id == first),
             "manual history deletion must preserve the uniqueness window too"
         );
-
-        let batch = "ttl-batch";
-        let snapshot = build_batch_meta(batch, "test", "0", "sealed", 1, 0);
-        fire_batch_callback(batch, "on_complete", &snapshot).unwrap();
-        let cb_key = format!("jobs:data:cb-{batch}-on_complete");
-        let Value::Map(cb) = kv::kv_get(handle, &cb_key).unwrap() else {
-            panic!()
-        };
-        let Some(Value::String(pending)) = cb.get("pending_key") else {
-            panic!()
-        };
-        kv::kv_del(handle, pending).unwrap(); // callback has been claimed
-        kv::kv_set(
-            handle,
-            &format!("jobs:batch:{batch}:fired:on_complete"),
-            &Value::Bool(true),
-            Some(3600),
-        )
-        .unwrap();
-        kv::kv_expire(handle, &cb_key, -1).unwrap();
-        fire_batch_callback(batch, "on_complete", &snapshot).unwrap();
-        assert!(matches!(kv::kv_get(handle, &cb_key).unwrap(), Value::Unit));
-        assert!(matches!(kv::kv_get(handle, pending).unwrap(), Value::Unit));
     });
 }
 
@@ -534,27 +510,17 @@ fn history_ttl_worker_terminal_paths() {
         crate::interpreter::Interpreter::new().eval(&ast).unwrap();
         let mut expected = Vec::new();
         for (kind, state, days) in [("Good", "completed", 30), ("Bad", "dead", 90)] {
-            let EnqueueResult::Created(id) = enqueue_internal(
-                kind,
-                Value::Map(HashMap::new()),
-                &timestamp_key(),
-                None,
-                EnqueueTarget::Queue,
-            )
-            .unwrap() else {
+            let EnqueueResult::Created(id) =
+                enqueue_internal(kind, Value::Map(HashMap::new()), &timestamp_key(), None).unwrap()
+            else {
                 panic!()
             };
             expected.push((id, state, days));
         }
         // An unregistered type takes the separate dead-state path.
-        let EnqueueResult::Created(id) = enqueue_internal(
-            "Good",
-            Value::Map(HashMap::new()),
-            &timestamp_key(),
-            None,
-            EnqueueTarget::Queue,
-        )
-        .unwrap() else {
+        let EnqueueResult::Created(id) =
+            enqueue_internal("Good", Value::Map(HashMap::new()), &timestamp_key(), None).unwrap()
+        else {
             panic!()
         };
         let key = format!("jobs:data:{id}");

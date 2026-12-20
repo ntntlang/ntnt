@@ -94,6 +94,15 @@ pub(crate) fn current(meta: &Map) -> bool {
     matches!(meta.get(VERSION), Some(Value::Bool(true)))
 }
 
+// A member without its protocol tag must never take the ordinary job path.
+pub(crate) fn supported_member(data: &Map) -> bool {
+    match data.get("batch_id") {
+        None => !data.contains_key(VERSION),
+        Some(Value::String(id)) => !id.is_empty() && current(data),
+        _ => false,
+    }
+}
+
 fn load(store: &mut Store<'_>, id: &str) -> R<Map> {
     match store.read(&format!("jobs:batch:{id}"))?.map(|s| s.value()) {
         Some(Value::Map(meta)) if current(&meta) && text(&meta, "id") == Some(id) => Ok(meta),

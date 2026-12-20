@@ -74,12 +74,8 @@ pub(crate) fn observation(id: &str, primary: &Snapshot, data: &Map) -> Option<St
             ) => {}
         _ => return None,
     }
-    // The old split-counter protocol has no atomic membership proof. Never
-    // guess whether an old cancellation already counted toward its batch.
-    match data.get("batch_id") {
-        None if !data.contains_key(batch::VERSION) => (),
-        Some(Value::String(b)) if !b.is_empty() && batch::current(data) => (),
-        _ => return None,
+    if !batch::supported_member(data) {
+        return None;
     }
     let mut hash = Sha256::new();
     hash.update(b"ntnt:job-observation:v1");

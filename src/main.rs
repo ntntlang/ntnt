@@ -1731,8 +1731,8 @@ fn run_worker_command(
         ntnt::control_socket::resolve(&canonical_path, &options)?;
     }
 
-    // Evaluate the file to register all job definitions
-    interpreter.eval_source(&parsed_source)?;
+    // Do not start a pool on the default queue after a rejected configuration.
+    ntnt::stdlib::jobs::eval_queue_setup(|| interpreter.eval_source(&parsed_source))?;
 
     // Build opts map
     let mut opts = std::collections::HashMap::new();
@@ -2227,18 +2227,8 @@ fn jobs_eval_config(path: &PathBuf) -> anyhow::Result<()> {
     // Worker mode permits configuration but rejects queue operator calls.
     // Other top-level code still runs; loading a source file is not a sandbox.
     interpreter.set_execution_mode(ExecutionMode::Worker);
-    let result = interpreter.eval(&ast)?;
-    // A top-level `otherwise { return Err(err) }` is a normal interpreter
-    // return, not a successful setup. Never continue on the default store.
-    if matches!(result, ntnt::interpreter::Value::EnumValue { enum_name, variant, .. }
-        if enum_name == "Result" && variant == "Err")
-    {
-        anyhow::bail!(
-            "{}: job queue configuration returned an error",
-            path.display()
-        );
-    }
-    Ok(())
+    ntnt::stdlib::jobs::eval_queue_setup(|| interpreter.eval(&ast))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
 /// Dispatch jobs subcommands
@@ -2249,7 +2239,7 @@ fn run_jobs_command(cmd: JobsCommands) -> anyhow::Result<()> {
             ntnt::stdlib::jobs::with_reconciliation_config(|| {
                 jobs_eval_config(&file).map_err(|_| {
                     anyhow::anyhow!(
-                        "{}: job status unavailable; check the configuration file and store access",
+                        "{}: job status unavailable; check the configuration file and store access. For an incompatible job store, use its original runtime and start 0.6.11 with a fresh queue",
                         file.display()
                     )
                 })?;

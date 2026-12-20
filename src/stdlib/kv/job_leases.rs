@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 mod admission;
 pub(crate) mod batch;
 mod dispatch;
-pub(crate) use admission::{admit, admit_legacy};
+pub(crate) mod format;
+pub(crate) use admission::admit;
 
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
@@ -1372,6 +1373,9 @@ pub(crate) fn claim_for_queues(
             let Value::Map(mut data) = primary.value() else {
                 return Err(err(()));
             };
+            if !batch::supported_member(&data) {
+                return Err(err(()));
+            }
             // A manual retry of a legacy job without pending_key can leave
             // two positions. Adopt an old key only if no live replacement
             // for this same job exists. Both reads are commit guards.
@@ -1554,6 +1558,9 @@ pub(crate) fn recover(handle: &Value, limit: usize) -> Result<RecoveryCounts> {
                 let Value::Map(mut data) = primary.value() else {
                     return Err(err(()));
                 };
+                if !batch::supported_member(&data) {
+                    return Err(err(()));
+                }
                 if text(&data, "claim_token") == Some(lease.token.as_str()) {
                     match (lease.phase.as_str(), text(&data, "status")) {
                         ("claimed", Some("claimed")) => {
@@ -1837,7 +1844,6 @@ mod tests {
             ("status".into(), Value::String(status.into())),
             ("pending_key".into(), Value::String(pending.clone())),
             ("attempts".into(), Value::Int(3)),
-            ("batch_id".into(), Value::String("untouched-batch".into())),
         ]));
         kv_set(handle, &data_key(&id), &data, None).unwrap();
         kv_set(handle, &pending, &Value::String(id.clone()), None).unwrap();
@@ -2044,6 +2050,10 @@ mod tests {
     }
     fn executing_contract(handle: &Value) {
         let (id, pending) = fixture(handle, "pending");
+        let mut member = state(handle, &id);
+        set_text(&mut member, "batch_id", "untouched-batch");
+        member.insert(batch::VERSION.into(), Value::Bool(true));
+        kv_set(handle, &data_key(&id), &Value::Map(member), None).unwrap();
         let claim = take(handle);
         let unique = format!("jobs:unique:{id}");
         let batch = "jobs:batch:untouched-batch";

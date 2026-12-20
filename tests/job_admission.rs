@@ -110,115 +110,54 @@ const LEGACY_ADD: &str = r#"import { enqueue_into } from "std/jobs"
 print(unwrap(enqueue_into("old", "Member", map { "n": 2 })))"#;
 
 #[test]
-fn legacy_invalid_total_rejects_before_changing_pending() {
+fn capture_rejects_a_durable_add_without_opening_the_default_store() {
     let dir = tempfile::tempdir().unwrap();
-    success(run(dir.path(), "jobs.db", ""));
-    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-    // Decimal strings are valid bare Redis counters, not SQLite integer rows.
-    // Looking only at the final pending count would miss a compensating write.
-    db.execute_batch(
-        r#"INSERT INTO _kv(key,value,type) VALUES
-        ('jobs:batch:old','{"id":"old","status":"sealed","total":2}','map'),
-        ('jobs:batch:old:counter:total','1','string'),
-        ('jobs:batch:old:counter:pending','1','int');
-        CREATE TABLE changes(n);
-        CREATE TRIGGER changed AFTER UPDATE ON _kv
-        WHEN NEW.key='jobs:batch:old:counter:pending'
-        BEGIN INSERT INTO changes VALUES(NEW.value); END;"#,
+    std::fs::write(
+        dir.path().join("producer.tnt"),
+        format!(
+            r#"import {{ configure_queue }} from "std/jobs"
+unwrap(configure_queue(map {{"mode":"testing"}}))
+job Member on default {{ perform() {{ 1 }} }}
+{LEGACY_ADD}"#
+        ),
     )
     .unwrap();
-    let error = rejected(run(dir.path(), "jobs.db", LEGACY_ADD));
-    assert!(error.contains("total"), "{error}");
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM changes", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        0
+    let err = rejected(produce(dir.path(), "unused"));
+    assert!(err.contains("capture mode"), "{err}");
+    assert!(!dir.path().join("jobs.db").exists());
+}
+
+#[test]
+fn old_job_namespace_is_not_adopted_or_modified() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(r#"CREATE TABLE _kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, type TEXT NOT NULL, expires_at INTEGER);
+        INSERT INTO _kv(key,value,type) VALUES ('jobs:data:old','{"id":"old","status":"pending","batch_id":"expired"}','map');"#).unwrap();
+    let err = rejected(run(dir.path(), "jobs.db", SUBMIT));
+    assert!(
+        err.contains("incompatible job store") && err.contains("0.6.10"),
+        "{err}"
     );
-    assert_eq!(count(&db, "data"), 0);
-    assert_eq!(count(&db, "unique"), 0);
-}
-
-#[test]
-fn legacy_add_requires_a_seed_and_a_confirmed_reservation() {
-    for (key, fault) in [
-        ("jobs:batch:old:counter:total", "RAISE(ABORT,'no seed')"),
-        ("jobs:batch:old:counter:total", "RAISE(IGNORE)"),
-        ("jobs:unique:*", "RAISE(ABORT,'no owner')"),
-        ("jobs:unique:*", "RAISE(IGNORE)"),
-        ("jobs:unique:*", "RAISE(FAIL,'lost reply')"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        success(run(dir.path(), "jobs.db", ""));
-        let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-        let when = if fault.starts_with("RAISE(FAIL,") {
-            "AFTER"
-        } else {
-            "BEFORE"
-        };
-        db.execute_batch(&format!(
-            r#"
-            INSERT INTO _kv(key,value,type) VALUES
-              ('jobs:batch:old','{{"id":"old","status":"sealed","total":3}}','map'),
-              ('jobs:batch:old:counter:pending','1','int');
-            CREATE TRIGGER reject {when} INSERT ON _kv WHEN NEW.key GLOB '{key}'
-              BEGIN SELECT {fault}; END;
-        "#
-        ))
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM _kv", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    db.execute("UPDATE _kv SET key='application:old'", [])
         .unwrap();
-        rejected(run(dir.path(), "jobs.db", LEGACY_ADD));
-        for k in ["data", "pending", "unique"] {
-            assert_eq!(count(&db, k), 0, "{key}: {fault}: {k}");
-        }
-        let counter = |name: &str| {
-            db.query_row(
-                "SELECT value FROM _kv WHERE key='jobs:batch:old:counter:'||?",
-                [name],
-                |r| r.get::<_, String>(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(counter("pending"), "1");
-        db.execute_batch("DROP TRIGGER reject").unwrap();
-        let created = success(produce(dir.path(), "jobs.db"));
-        assert_eq!(success(produce(dir.path(), "jobs.db")), created);
-        assert_eq!(counter("pending"), "2");
-        assert_eq!(counter("total"), "4");
-        let owner: String = db
-            .query_row(
-                "SELECT value FROM _kv WHERE key GLOB 'jobs:unique:*'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(owner, created);
-    }
+    let created = compete(dir.path(), "jobs.db");
+    assert_eq!(success(produce(dir.path(), "jobs.db")), created);
+    assert_eq!(
+        db.execute("UPDATE _kv SET value='unknown' WHERE key='jobs:format'", [])
+            .unwrap(),
+        1
+    );
+    assert!(rejected(produce(dir.path(), "jobs.db")).contains("incompatible job store"));
+    assert_eq!(count(&db, "data"), 1);
 }
 
 #[test]
-fn legacy_owner_and_ready_record_publish_together() {
-    let dir = tempfile::tempdir().unwrap();
-    success(run(dir.path(), "jobs.db", ""));
-    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-    db.execute_batch(
-        r#"INSERT INTO _kv(key,value,type) VALUES
-       ('jobs:batch:old','{"id":"old","status":"sealed","total":1}','map'),
-       ('jobs:batch:old:counter:pending','1','int');
-       CREATE TRIGGER require_member BEFORE INSERT ON _kv
-       WHEN NEW.key GLOB 'jobs:unique:*' AND (
-         NOT EXISTS(SELECT 1 FROM _kv WHERE key='jobs:data:'||NEW.value) OR
-         NOT EXISTS(SELECT 1 FROM _kv WHERE key GLOB 'jobs:pending:*' AND value=NEW.value))
-       BEGIN SELECT RAISE(ABORT,'visible reservation without member'); END;"#,
-    )
-    .unwrap();
-    let original = success(run(dir.path(), "jobs.db", LEGACY_ADD));
-    assert_eq!(success(produce(dir.path(), "jobs.db")), original);
-    for k in ["unique", "data", "pending"] {
-        assert_eq!(count(&db, k), 1);
-    }
-}
-
-#[test]
-fn legacy_duplicate_needs_a_member_or_its_done_marker() {
+fn an_unversioned_batch_in_a_current_queue_cannot_be_extended() {
     let dir = tempfile::tempdir().unwrap();
     success(run(dir.path(), "jobs.db", ""));
     let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
@@ -228,32 +167,17 @@ fn legacy_duplicate_needs_a_member_or_its_done_marker() {
        ('jobs:batch:old:counter:pending','1','int');"#,
     )
     .unwrap();
-    let original = success(run(dir.path(), "jobs.db", LEGACY_ADD));
-    // Completed history can expire while the reservation and batch stay live.
-    db.execute_batch(
-        "DELETE FROM _kv WHERE key GLOB 'jobs:data:*' OR key GLOB 'jobs:pending:*';
-        UPDATE _kv SET value='1' WHERE key='jobs:batch:old:counter:pending';
-        INSERT INTO _kv(key,value,type) VALUES ('jobs:batch:old:counter:succeeded','1','int');",
-    )
-    .unwrap();
-    assert!(rejected(produce(dir.path(), "jobs.db")).contains("unconfirmed"));
-    db.execute(
-        "INSERT INTO _kv(key,value,type) VALUES('jobs:batch:old:done:'||?,'true','bool')",
-        [&original],
-    )
-    .unwrap();
-    assert_eq!(success(produce(dir.path(), "jobs.db")), original);
+    let err = rejected(run(dir.path(), "jobs.db", LEGACY_ADD));
+    assert!(err.contains("unsupported batch"), "{err}");
+    rejected(run(
+        dir.path(),
+        "jobs.db",
+        r#"import { batch_status } from "std/jobs"
+print(unwrap(batch_status("old")))"#,
+    ));
     assert_eq!(count(&db, "data"), 0);
-    assert_eq!(count(&db, "pending"), 0);
-    assert_eq!(
-        db.query_row(
-            "SELECT value FROM _kv WHERE key='jobs:batch:old:counter:total'",
-            [],
-            |r| r.get::<_, String>(0)
-        )
-        .unwrap(),
-        "2"
-    );
+    assert_eq!(count(&db, "unique"), 0);
+    assert_eq!(count(&db, "batch"), 2);
 }
 
 #[test]
@@ -278,6 +202,7 @@ fn redis_rejected_publication_leaves_no_reservation() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     redis::cmd("FLUSHDB").query::<()>(&mut db).unwrap();
+    success(run(dir, &url, ""));
     redis::cmd("SET")
         .arg("jobs:ready")
         .arg("wrong type")
@@ -289,7 +214,13 @@ fn redis_rejected_publication_leaves_no_reservation() {
         .arg("jobs:ready")
         .query::<()>(&mut db)
         .unwrap();
-    assert_eq!(redis::cmd("DBSIZE").query::<usize>(&mut db).unwrap(), 0);
+    assert_eq!(
+        redis::cmd("KEYS")
+            .arg("jobs:*")
+            .query::<Vec<String>>(&mut db)
+            .unwrap(),
+        ["jobs:format"]
+    );
     let id = compete(dir, &url);
     let ready = redis::cmd("ZRANGE")
         .arg("jobs:ready")
@@ -410,7 +341,7 @@ unwrap(enqueue("Huge", map {}))"#,
 }
 
 #[test]
-fn legacy_reservation_requires_an_independent_ready_job() {
+fn bare_reservation_is_not_a_current_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let submit = || run(dir.path(), "jobs.db", SUBMIT);
     let id = success(submit());
@@ -423,23 +354,7 @@ fn legacy_reservation_requires_an_independent_ready_job() {
         )
     };
     set_owner(&id);
-    assert_eq!(success(submit()), id);
-    let update = |status: &str| {
-        db.execute(
-            "UPDATE _kv SET value=json_set(value,'$.status',?) WHERE key GLOB 'jobs:data:*'",
-            [status],
-        )
-        .unwrap()
-    };
-    update("failed");
-    assert_eq!(success(submit()), id);
-    update("dead");
-    let err = rejected(submit());
-    assert!(
-        err.contains("unconfirmed") && err.contains("jobs:unique:Member:"),
-        "{err}"
-    );
-    update("pending");
+    assert!(rejected(submit()).contains("unconfirmed"));
     db.execute("DELETE FROM _kv WHERE key GLOB 'jobs:pending:*'", [])
         .unwrap();
     assert!(rejected(submit()).contains("unconfirmed"));

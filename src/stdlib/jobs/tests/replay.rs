@@ -305,9 +305,9 @@ fn replay_worker_status_never_replaces_the_host_pause_cache() {
         let src = dir.path().join("pause.tnt");
         JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
         let alt = dir.path().join("private.db");
-        let store = kv::open_scoped_job_store(alt.to_str().unwrap()).unwrap();
+        let store = kv::open_queue(alt.to_str().unwrap()).unwrap();
         kv::kv_set(
-            store.value(),
+            &store,
             "jobs:paused:private",
             &Value::String("1".into()),
             None,

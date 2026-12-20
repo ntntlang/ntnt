@@ -179,6 +179,20 @@ fn shared_status_does_not_invent_zero_or_hide_a_failed_index() {
 }
 
 #[test]
+fn default_status_rejects_old_queue_without_reporting_an_empty_store() {
+    let store = store();
+    std::fs::write(&store.app, "import { jobs_status } from \"std/jobs\"\n").unwrap();
+    let db = rusqlite::Connection::open(&store.db).unwrap();
+    db.execute_batch("CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL,expires_at INTEGER);
+        INSERT INTO _kv VALUES('jobs:pending:old','old','string',NULL);").unwrap();
+    let before = rows(&store.db);
+    let out = summary(&store.app);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("incompatible job store"));
+    assert_eq!(rows(&store.db), before);
+}
+
+#[test]
 fn failed_configuration_cannot_fall_back_to_an_existing_default_queue() {
     let store = store();
     status(&store.app);
@@ -315,7 +329,7 @@ assert(s["due"]["now"]["value"] == 0)
     );
     let conn = rusqlite::Connection::open(&store.db).unwrap();
     conn.execute_batch("CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL,expires_at INTEGER);
-    INSERT INTO _kv VALUES('jobs:data:expired','{}','map',1);").unwrap();
+    INSERT INTO _kv VALUES('jobs:format','ntnt-jobs-v1','string',NULL),('jobs:data:expired','{}','map',1);").unwrap();
     job(&store.db, "owned", owned("t", "claimed"));
     lease(&store.db, "owned", "t", "claimed", 1);
     let before = rows(&store.db);

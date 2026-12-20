@@ -641,25 +641,6 @@ pub(crate) fn check_redis_acl_abort(handle: &Value) {
         .unwrap();
 }
 
-/// Release only the caller's reservation, never one acquired after its TTL.
-pub(crate) fn release(handle: &Value, key: &str, owner: &str) -> Result<bool> {
-    match get_backend_type(handle)? {
-        KVBackend::SQLite => get_sqlite_kv(handle)?
-            .lock()
-            .map_err(error)?
-            .conn
-            .execute(
-                "DELETE FROM _kv WHERE key=? AND value=? AND type='string'",
-                params![key, owner],
-            )
-            .map(|n| n > 0)
-            .map_err(error),
-        KVBackend::Redis => redis_call(handle, |conn| {
-            redis::Script::new("if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1],KEYS[1]..':__type') else return 0 end").key(key).arg(owner).invoke::<i64>(conn).map(|n|n>0)
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
