@@ -9678,7 +9678,7 @@ scale_workers(band_name: String, count: Int) -> Result<Unit, String>
 
 Scale the number of worker threads for a named band up or down.
 
-Adds workers (up to count) or cancels excess workers cooperatively. Only takes effect after work_async() has been called to initialise the band pool. Returns Err if the band name is not found.
+Accepts a target count. New workers initialize asynchronously and can fail setup after this call succeeds. Excess workers cancel cooperatively. The band must exist in a pool started by work_async() or work_jobs().
 
 **Parameters:**
 

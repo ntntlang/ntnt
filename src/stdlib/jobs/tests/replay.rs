@@ -71,6 +71,7 @@ fn late_replay_cannot_redirect_host_enqueues() {
         assert!(JOB_RUNTIME.get_job("ReplayOnly").unwrap().is_none());
     });
 }
+
 #[test]
 fn replay_testing_helpers_do_not_observe_or_drain_host_captures() {
     with_temp_kv("replay_capture", |_| {
@@ -140,7 +141,12 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
                 .err()
                 .expect("divergence must fail")
                 .to_string();
-            assert!(error.contains("differs from the host") && !error.contains("not-selected"));
+            assert!(
+                error.contains("options.tnt")
+                    && error.contains("differs from the host")
+                    && !error.contains("not-selected"),
+                "{error}"
+            );
         }
         // A failed configuration must remain catchable, not a successful
         // selection that first reports a mismatch after setup has returned.
@@ -167,6 +173,7 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
         assert!(JOB_RUNTIME.test_queue.lock().unwrap().is_none());
     });
 }
+
 #[test]
 fn imported_declarations_wait_for_admission_and_host_definitions_win() {
     with_temp_kv("replay_declarations", |original| {
@@ -288,4 +295,96 @@ fn scaled_replay_uses_its_captured_entry_and_cannot_install_stale_declarations()
         );
         assert!(JOB_RUNTIME.get_job("Stale").unwrap().is_none());
     });
+}
+
+#[test]
+fn replay_worker_status_never_replaces_the_host_pause_cache() {
+    with_temp_kv("replay_pause_cache", |_| {
+        pause_queue_impl("host").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pause.tnt");
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        let alt = dir.path().join("private.db");
+        let store = kv::open_scoped_job_store(alt.to_str().unwrap()).unwrap();
+        kv::kv_set(
+            store.value(),
+            "jobs:paused:private",
+            &Value::String("1".into()),
+            None,
+        )
+        .unwrap();
+        let setup = Setup::capture().unwrap();
+        let select = format!(
+            r#"import {{ configure_queue, worker_status }} from "std/jobs"
+            unwrap(configure_queue(map {{ "store": {} }}))
+            assert(worker_status()["paused_queues"][0] == "private")"#,
+            serde_json::to_string(&alt).unwrap()
+        );
+        std::fs::write(&src, &select).unwrap();
+        assert!(setup
+            .evaluate()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("differs from the host"));
+        // Inspect the fallback directly: a successful host refresh would hide the leak.
+        assert_eq!(read_paused_cache(&JOB_RUNTIME.paused_queues), ["host"]);
+        std::fs::write(
+            &src,
+            format!(
+                r#"{select}
+            unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))"#
+            ),
+        )
+        .unwrap();
+        setup.evaluate().unwrap();
+        assert_eq!(read_paused_cache(&JOB_RUNTIME.paused_queues), ["host"]);
+    });
+}
+
+#[test]
+fn only_a_current_scaled_worker_can_publish_new_jobs() {
+    for keep in [false, true] {
+        with_temp_kv("scaled_membership", |_| {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("scale.tnt");
+            std::fs::write(&src, "job Added on other { perform() { 1 } }").unwrap();
+            JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+            let band = default_bands().remove(0);
+            let name = band.name.clone();
+            let (go, gate) = mpsc::channel();
+            let (task, token) = spawn_worker_task(
+                Setup::capture().unwrap(),
+                band,
+                Some(vec![]),
+                Some(gate),
+                None,
+            )
+            .unwrap();
+            let Value::TaskHandle(id) = task else {
+                unreachable!()
+            };
+            {
+                let mut members = JOB_RUNTIME.band_worker_task_ids.lock().unwrap();
+                members.insert(name.clone(), vec![id]);
+                if !keep {
+                    members.remove(&name);
+                }
+            }
+            go.send(()).unwrap();
+            // Publication and terminal task state are both stable. Wait for
+            // either outcome before cancelling, so cancellation cannot mask it.
+            let limit = std::time::Instant::now() + HANG_GUARD;
+            while RUNTIME.task_is_running(id) && JOB_RUNTIME.get_job("Added").unwrap().is_none() {
+                assert!(std::time::Instant::now() < limit);
+                std::thread::yield_now();
+            }
+            token.cancel();
+            while RUNTIME.task_is_running(id) {
+                assert!(std::time::Instant::now() < limit);
+                std::thread::yield_now();
+            }
+            assert_eq!(JOB_RUNTIME.get_job("Added").unwrap().is_some(), keep);
+        });
+    }
 }

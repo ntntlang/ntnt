@@ -4271,11 +4271,16 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
         .unwrap_or(0);
 
     let mut result = worker_process_stats();
-    if let Ok(kv) = JOB_RUNTIME.get_or_init_kv() {
-        refresh_paused_cache(&kv);
-    }
-    let paused_queue_names: Vec<Value> =
-        read_paused_cache().into_iter().map(Value::String).collect();
+    let kv = JOB_RUNTIME.get_or_init_kv();
+    let paused = bootstrap::with_pause_cache(|cache| {
+        if let Ok(refreshed) = kv.and_then(|kv| paused_queues(&kv)) {
+            if let Ok(mut cached) = cache.write() {
+                *cached = refreshed;
+            }
+        }
+        read_paused_cache(cache)
+    });
+    let paused_queue_names: Vec<Value> = paused.into_iter().map(Value::String).collect();
 
     result.insert("pending".to_string(), Value::Int(pending_count));
     result.insert(
@@ -4555,23 +4560,17 @@ pub(crate) fn resume_queue_impl(queue_name: &str) -> crate::error::Result<Value>
     set_queue_paused(queue_name, false)
 }
 
-fn refresh_paused_cache(kv_handle: &Value) {
-    if let Ok(keys) = kv::kv_list(kv_handle, Some("jobs:paused:")) {
-        let refreshed = keys
-            .iter()
-            .filter_map(|k| k.strip_prefix("jobs:paused:"))
-            .map(str::to_string)
-            .collect();
-        if let Ok(mut paused) = JOB_RUNTIME.paused_queues.write() {
-            *paused = refreshed;
-        }
-    }
+fn paused_queues(kv_handle: &Value) -> Result<HashSet<String>> {
+    Ok(kv::kv_list(kv_handle, Some("jobs:paused:"))?
+        .iter()
+        .filter_map(|k| k.strip_prefix("jobs:paused:"))
+        .map(str::to_string)
+        .collect())
 }
 
 /// Read the cached paused queue names (sorted).
-fn read_paused_cache() -> Vec<String> {
-    JOB_RUNTIME
-        .paused_queues
+fn read_paused_cache(cache: &RwLock<HashSet<String>>) -> Vec<String> {
+    cache
         .read()
         .map(|p| {
             let mut names: Vec<String> = p.iter().cloned().collect();
@@ -5377,9 +5376,9 @@ pub fn init() -> HashMap<String, Value> {
     // @signature scale_workers(band_name: String, count: Int) -> Result<Unit, String>
     // Scale the number of worker threads for a named band up or down.
     //
-    // Adds workers (up to count) or cancels excess workers cooperatively.
-    // Only takes effect after work_async() has been called to initialise
-    // the band pool. Returns Err if the band name is not found.
+    // Accepts a target count. New workers initialize asynchronously and can
+    // fail setup after this call succeeds. Excess workers cancel cooperatively.
+    // The band must exist in a pool started by work_async() or work_jobs().
     // @param band_name The band to scale (e.g. "critical", "high", "normal", "low")
     // @param count Target number of concurrent workers for this band (>= 1)
     // @returns Ok(Unit) on success, Err(String) if band not found or count < 1

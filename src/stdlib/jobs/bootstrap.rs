@@ -71,22 +71,35 @@ impl Setup {
         Selection::lock(true)?.snapshot()
     }
 
+    fn rejected(&self, reason: &str) -> IntentError {
+        let entry = self.source.as_deref().unwrap_or("<no entry file>");
+        IntentError::runtime_error(format!(
+            "job worker initialization failed for '{entry}': {reason}"
+        ))
+    }
+
     pub(super) fn evaluate(&self) -> Result<(crate::interpreter::Interpreter, Vec<JobDefinition>)> {
         let replay = Replay {
             setup: self.clone(),
             alternate: RefCell::new(None),
             policies_match: std::cell::Cell::new(true),
+            paused: RwLock::default(),
             test: Arc::new(Mutex::new(self.testing.then(TestQueue::default))),
             definitions: RefCell::new(Vec::new()),
         };
         REPLAY.sync_scope(replay, || {
             let interp = create_job_interpreter(self.source.as_deref())?;
             REPLAY.with(|state| {
-                let testing = state.test.lock().expect("private replay test queue").is_some();
-                if state.alternate.borrow().is_some() || !state.policies_match.get() || testing != self.testing {
-                    return Err(IntentError::runtime_error(
-                        "job worker initialization failed: replay queue configuration differs from the host",
-                    ));
+                let testing = state
+                    .test
+                    .lock()
+                    .expect("private replay test queue")
+                    .is_some();
+                if state.alternate.borrow().is_some()
+                    || !state.policies_match.get()
+                    || testing != self.testing
+                {
+                    return Err(self.rejected("replay queue configuration differs from the host"));
                 }
                 Ok((interp, state.definitions.take()))
             })
@@ -101,9 +114,7 @@ impl Setup {
         }
         let selection = Selection::lock(false)?;
         if &selection.snapshot()? != self {
-            return Err(IntentError::runtime_error(
-                "job worker setup changed before registration",
-            ));
+            return Err(self.rejected("job worker setup changed before registration"));
         }
         Ok(Some(Additions {
             _selection: selection,
@@ -133,6 +144,7 @@ struct Replay {
     setup: Setup,
     alternate: RefCell<Option<(String, kv::OwnedKvHandle)>>,
     policies_match: std::cell::Cell<bool>,
+    paused: RwLock<HashSet<String>>,
     test: Arc<Mutex<Option<TestQueue>>>,
     definitions: RefCell<Vec<JobDefinition>>,
 }
@@ -177,15 +189,22 @@ pub(super) fn configure(
     REPLAY
         .try_with(|state| {
             let mut alternate = state.alternate.borrow_mut();
-            if state.setup.store.url == url {
-                *alternate = None;
-            } else if !alternate
+            let current = alternate
                 .as_ref()
-                .is_some_and(|(current, _)| current == url)
-            {
-                let store = kv::open_scoped_job_store(url)?;
-                kv::job_leases::require_supported_server(store.value())?;
-                *alternate = Some((url.to_owned(), store));
+                .map_or(&state.setup.store.url, |(current, _)| current);
+            if current != url {
+                *alternate = if state.setup.store.url == url {
+                    None
+                } else {
+                    let store = kv::open_scoped_job_store(url)?;
+                    kv::job_leases::require_supported_server(store.value())?;
+                    Some((url.to_owned(), store))
+                };
+                state
+                    .paused
+                    .write()
+                    .expect("private replay pause cache")
+                    .clear();
             }
             state
                 .policies_match
@@ -193,6 +212,16 @@ pub(super) fn configure(
             Ok(Value::ok(Value::Unit))
         })
         .ok()
+}
+
+// worker_status is best-effort. Keep the fallback scoped to this selection
+// so neither a successful nor a failed refresh crosses the host boundary.
+pub(super) fn with_pause_cache<T>(read: impl FnOnce(&RwLock<HashSet<String>>) -> T) -> T {
+    if active() {
+        REPLAY.with(|state| read(&state.paused))
+    } else {
+        read(&JOB_RUNTIME.paused_queues)
+    }
 }
 
 pub(super) fn configure_testing() -> bool {

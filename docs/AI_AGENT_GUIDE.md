@@ -3869,7 +3869,7 @@ job WeeklyDigest on notifications (priority: "low") {
 }
 ```
 
-Scale workers per band at runtime (no restart needed):
+Set a target per band at runtime (no restart needed). Scale-up returns before new workers finish setup. Check worker stderr and the running count after initialization:
 ```ntnt
 import { scale_workers, worker_status } from "std/jobs"
 
