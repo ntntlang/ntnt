@@ -140,7 +140,10 @@ device and inode, so a replaced file or socket survives shutdown. Failed
 reconfiguration retains the previous in-process listener. Server connection IO
 has a five-second total deadline and checks cancellation; a trickling client
 cannot extend that deadline indefinitely. Requests remain limited to 64 KiB.
-Runtime shutdown closes the control socket, including for embedded workers.
+Runtime shutdown signals pending job starts before it waits for the control
+socket. A cancelled start discards its own staged listener and cannot publish
+workers, even if their source evaluation finishes later. This does not stop
+arbitrary blocking I/O or change the ten-second initial replay limit.
 Clients wait for connection completion within a ten-second deadline, including
 temporary backlog saturation. In-progress connections use readiness polling and
 `SO_ERROR`; a backlog refusal retries only connection establishment, never a

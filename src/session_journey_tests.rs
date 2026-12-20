@@ -2,14 +2,11 @@
 //! are about the eight HTTP steps, not how quickly a CLI can start the app.
 //! The normal CLI (including --case, JSON and -vv) is exercised separately
 //! in tests/intent_journey.rs.
+use crate::bounded_output::BoundedOutput;
 use crate::intent::{journey, IntentFile};
 use crate::native_test::write_transport;
-use bounded_output::BoundedOutput;
 use serde_json::Value;
 use std::process::Command;
-
-#[path = "../tests/support/bounded_output.rs"]
-mod bounded_output;
 
 const APP: &str = include_str!("../examples/session_journey/server.tnt");
 const SUITE: &str = include_str!("../examples/session_journey/server.intent");

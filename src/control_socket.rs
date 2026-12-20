@@ -392,10 +392,12 @@ static SOCKET_HANDLE: LazyLock<Mutex<Option<SocketHandle>>> = LazyLock::new(|| M
 /// A staged listener: dropping on startup failure preserves the previous listener.
 /// Commit only after all workers have been started successfully.
 pub struct Startup {
-    #[cfg(unix)]
-    guard: std::sync::MutexGuard<'static, Option<SocketHandle>>,
+    // Drop the uncommitted listener (including inode cleanup) before a
+    // waiting shutdown can acquire the guard and exit the process.
     #[cfg(unix)]
     new: Option<SocketHandle>,
+    #[cfg(unix)]
+    guard: std::sync::MutexGuard<'static, Option<SocketHandle>>,
 }
 impl Startup {
     pub fn commit(self) {
@@ -412,6 +414,13 @@ impl Startup {
 
 /// Acquire ownership and start listening before any workers run.
 pub fn start_control_socket(options: &ControlOptions) -> std::io::Result<Startup> {
+    start_unless_stopped(options, || false).map(|s| s.expect("unconditional listener start"))
+}
+
+pub(crate) fn start_unless_stopped(
+    options: &ControlOptions,
+    stopped: impl Fn() -> bool,
+) -> std::io::Result<Option<Startup>> {
     #[cfg(not(unix))]
     {
         if options.control_socket.is_some()
@@ -424,7 +433,7 @@ pub fn start_control_socket(options: &ControlOptions) -> std::io::Result<Startup
                 "Unix worker control sockets and worker groups are unsupported on Windows",
             ));
         }
-        Ok(Startup {})
+        Ok((!stopped()).then_some(Startup {}))
     }
     #[cfg(unix)]
     {
@@ -433,13 +442,15 @@ pub fn start_control_socket(options: &ControlOptions) -> std::io::Result<Startup
             .map(Ok)
             .unwrap_or_else(std::env::current_dir)?;
         let base = resolve(&context, options)?;
-        let guard = SOCKET_HANDLE
-            .lock()
-            .map_err(|_| endpoint_error(&base, "listener mutex poisoned"))?;
+        let Some(guard) = crate::stdlib::jobs::lock_for_start(&SOCKET_HANDLE, &stopped)
+            .map_err(|_| endpoint_error(&base, "listener mutex poisoned"))?
+        else {
+            return Ok(None);
+        };
         if guard.as_ref().is_some_and(|h| {
             h.endpoint == base && h.owns_path() && !h.thread.as_ref().unwrap().is_finished()
         }) {
-            return Ok(Startup { guard, new: None });
+            return Ok(Some(Startup { guard, new: None }));
         }
         let slots = if explicit_path(options) {
             1
@@ -448,6 +459,9 @@ pub fn start_control_socket(options: &ControlOptions) -> std::io::Result<Startup
         };
         let mut last = None;
         for slot in 0..slots {
+            if stopped() {
+                return Ok(None);
+            }
             let path = instance_path(&base, slot);
             if std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).len() > 103 {
                 return Err(endpoint_error(
@@ -458,10 +472,10 @@ pub fn start_control_socket(options: &ControlOptions) -> std::io::Result<Startup
             match SocketHandle::bind(&path) {
                 Ok(mut new) => {
                     new.endpoint = base.clone();
-                    return Ok(Startup {
+                    return Ok(Some(Startup {
                         guard,
                         new: Some(new),
-                    });
+                    }));
                 }
                 // Another live process owns this slot: try the next one.
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && slots > 1 => {
