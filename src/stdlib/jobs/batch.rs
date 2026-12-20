@@ -105,8 +105,19 @@ pub(super) fn legacy_owner(h: &Value, batch: &str, key: &str) -> Result<Option<S
         Value::String(id) => id,
         _ => return Err(unknown()),
     };
-    let Value::Map(data) = kv::kv_get(h, &format!("jobs:data:{id}"))? else {
-        return Err(unknown());
+    let data = match kv::kv_get(h, &format!("jobs:data:{id}"))? {
+        Value::Map(data) => data,
+        // A completed job's history may expire before its uniqueness window.
+        // Require independent evidence for this exact member of this batch.
+        Value::Unit => {
+            let done = kv::kv_get(h, &format!("jobs:batch:{batch}:done:{id}"))?;
+            return if matches!(done, Value::Bool(true)) {
+                Ok(Some(id))
+            } else {
+                Err(unknown())
+            };
+        }
+        _ => return Err(unknown()),
     };
     for (field, expected) in [("id", id.as_str()), ("batch_id", batch), ("dedup_key", key)] {
         if !matches!(data.get(field), Some(Value::String(s)) if s == expected) {
@@ -131,70 +142,34 @@ pub(super) fn legacy_owner(h: &Value, batch: &str, key: &str) -> Result<Option<S
     Ok(Some(id))
 }
 
-pub(super) fn reserve_legacy(
-    h: &Value,
-    batch: &str,
-    key: &str,
-    id: &str,
-    ttl: i64,
-) -> Result<Option<String>> {
-    let owner = Value::String(id.to_string());
-    // If a competing owner expired between NX and lookup, try once more.
-    // A second collision can also have a valid winner.
-    for _ in 0..2 {
-        match kv::kv_set_nx(h, key, &owner, Some(ttl)) {
-            Ok(true) => return Ok(None),
-            Ok(false) => {
-                if let Some(existing) = legacy_owner(h, batch, key)? {
-                    return Ok(Some(existing));
-                }
-            }
-            Err(error) => {
-                // The reservation may have landed, but no publication was
-                // attempted. Never delete another candidate's reservation.
-                let _ = kv::conditional::release(h, key, id);
-                return Err(error);
-            }
-        }
-    }
-    Err(IntentError::runtime_error(format!(
-        "batch '{batch}' reservation not acquired"
-    )))
-}
-
-pub(super) fn legacy_count(h: &Value, batch: &str, field: &str) -> Result<Option<i64>> {
-    let value = kv::kv_get(h, &format!("jobs:batch:{batch}:counter:{field}"))?;
-    let count = match value {
-        Value::Unit => return Ok(None),
-        Value::Int(n) => Some(n),
-        // Older Redis counters may have no type hint.
-        Value::String(raw) if kv::get_backend_type(h)? == kv::KVBackend::Redis => {
-            raw.parse::<i64>().ok()
-        }
-        _ => None,
-    };
-    count.filter(|n| *n >= 0).map(Some).ok_or_else(|| {
-        IntentError::runtime_error(format!("batch '{batch}' {field} counter invalid"))
-    })
-}
-
 // Seed only on confirmed absence. A lost SET NX is not proof of a usable
 // counter, nor is a write that did not insert a row.
-pub(super) fn ensure_legacy_total(
-    h: &Value,
-    batch: &str,
-    seed: impl FnOnce() -> Result<i64>,
-) -> Result<()> {
-    if legacy_count(h, batch, "total")?.is_some() {
+pub(super) fn ensure_legacy_total(h: &Value, batch: &str, meta_total: Option<i64>) -> Result<()> {
+    let key = format!("jobs:batch:{batch}:counter:total");
+    let initialized = || -> Result<bool> {
+        let count = match kv::kv_get(h, &key)? {
+            Value::Unit => return Ok(false),
+            Value::Int(n) => Some(n),
+            // Older Redis counters may have no type hint.
+            Value::String(raw) if kv::get_backend_type(h)? == kv::KVBackend::Redis => {
+                raw.parse::<i64>().ok()
+            }
+            _ => None,
+        };
+        if count.is_some_and(|n| n >= 0) {
+            return Ok(true);
+        }
+        Err(IntentError::runtime_error(format!(
+            "batch '{batch}' total counter invalid"
+        )))
+    };
+    if initialized()? {
         return Ok(());
     }
-    let n = seed()?;
-    let key = format!("jobs:batch:{batch}:counter:total");
-    if n >= 0
-        && (kv::kv_set_nx(h, &key, &Value::Int(n), Some(30 * 24 * 3600))?
-            || legacy_count(h, batch, "total")?.is_some())
-    {
-        return Ok(());
+    if let Some(n) = meta_total.filter(|n| *n >= 0) {
+        if kv::kv_set_nx(h, &key, &Value::Int(n), Some(30 * 24 * 3600))? || initialized()? {
+            return Ok(());
+        }
     }
     Err(IntentError::runtime_error(format!(
         "batch '{batch}' total counter not initialized"

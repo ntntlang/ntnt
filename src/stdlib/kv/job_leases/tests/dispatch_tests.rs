@@ -64,10 +64,7 @@ fn put(
         data.insert("expires".into(), Value::Int(1));
     }
     let snapshot = Snapshot::prepare(h, &Value::Map(data)).unwrap();
-    assert_eq!(
-        admit(h, id, &key, &snapshot, None, &mut false).unwrap(),
-        None
-    );
+    assert_eq!(admit(h, id, &key, &snapshot, None).unwrap(), None);
     key
 }
 
@@ -485,15 +482,7 @@ fn invalid_wrapped_primary_cannot_create_invisible_ready_work() {
     )
     .unwrap();
     let key = "jobs:pending:50:00000000000000000001:deep";
-    assert!(admit(
-        &h,
-        "deep",
-        key,
-        &primary,
-        Some(("jobs:unique:deep", 100)),
-        &mut false
-    )
-    .is_err());
+    assert!(admit(&h, "deep", key, &primary, Some(("jobs:unique:deep", 100))).is_err());
     assert!(kv_list(&h, Some("jobs:")).unwrap().is_empty());
 }
 

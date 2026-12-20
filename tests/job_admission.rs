@@ -110,6 +110,35 @@ const LEGACY_ADD: &str = r#"import { enqueue_into } from "std/jobs"
 print(unwrap(enqueue_into("old", "Member", map { "n": 2 })))"#;
 
 #[test]
+fn legacy_invalid_total_rejects_before_changing_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    success(run(dir.path(), "jobs.db", ""));
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    // Decimal strings are valid bare Redis counters, not SQLite integer rows.
+    // Looking only at the final pending count would miss a compensating write.
+    db.execute_batch(
+        r#"INSERT INTO _kv(key,value,type) VALUES
+        ('jobs:batch:old','{"id":"old","status":"sealed","total":2}','map'),
+        ('jobs:batch:old:counter:total','1','string'),
+        ('jobs:batch:old:counter:pending','1','int');
+        CREATE TABLE changes(n);
+        CREATE TRIGGER changed AFTER UPDATE ON _kv
+        WHEN NEW.key='jobs:batch:old:counter:pending'
+        BEGIN INSERT INTO changes VALUES(NEW.value); END;"#,
+    )
+    .unwrap();
+    let error = rejected(run(dir.path(), "jobs.db", LEGACY_ADD));
+    assert!(error.contains("total"), "{error}");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM changes", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(count(&db, "data"), 0);
+    assert_eq!(count(&db, "unique"), 0);
+}
+
+#[test]
 fn legacy_add_requires_a_seed_and_a_confirmed_reservation() {
     for (key, fault) in [
         ("jobs:batch:old:counter:total", "RAISE(ABORT,'no seed')"),
@@ -166,7 +195,30 @@ fn legacy_add_requires_a_seed_and_a_confirmed_reservation() {
 }
 
 #[test]
-fn legacy_second_collision_returns_the_published_owner() {
+fn legacy_owner_and_ready_record_publish_together() {
+    let dir = tempfile::tempdir().unwrap();
+    success(run(dir.path(), "jobs.db", ""));
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO _kv(key,value,type) VALUES
+       ('jobs:batch:old','{"id":"old","status":"sealed","total":1}','map'),
+       ('jobs:batch:old:counter:pending','1','int');
+       CREATE TRIGGER require_member BEFORE INSERT ON _kv
+       WHEN NEW.key GLOB 'jobs:unique:*' AND (
+         NOT EXISTS(SELECT 1 FROM _kv WHERE key='jobs:data:'||NEW.value) OR
+         NOT EXISTS(SELECT 1 FROM _kv WHERE key GLOB 'jobs:pending:*' AND value=NEW.value))
+       BEGIN SELECT RAISE(ABORT,'visible reservation without member'); END;"#,
+    )
+    .unwrap();
+    let original = success(run(dir.path(), "jobs.db", LEGACY_ADD));
+    assert_eq!(success(produce(dir.path(), "jobs.db")), original);
+    for k in ["unique", "data", "pending"] {
+        assert_eq!(count(&db, k), 1);
+    }
+}
+
+#[test]
+fn legacy_duplicate_needs_a_member_or_its_done_marker() {
     let dir = tempfile::tempdir().unwrap();
     success(run(dir.path(), "jobs.db", ""));
     let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
@@ -177,36 +229,31 @@ fn legacy_second_collision_returns_the_published_owner() {
     )
     .unwrap();
     let original = success(run(dir.path(), "jobs.db", LEGACY_ADD));
-    // First NX loses but its owner has vanished at lookup. At the second NX
-    // an independently published winner is visible, with both ready and data.
+    // Completed history can expire while the reservation and batch stay live.
     db.execute_batch(
-        "CREATE TABLE winner AS SELECT * FROM _kv WHERE key GLOB 'jobs:unique:*';
-        DELETE FROM _kv WHERE key GLOB 'jobs:unique:*';
-        CREATE TABLE attempts(n); CREATE TRIGGER compete BEFORE INSERT ON _kv
-        WHEN NEW.key GLOB 'jobs:unique:*' AND NEW.value != (SELECT value FROM winner)
-        BEGIN INSERT INTO attempts VALUES(1);
-        INSERT INTO _kv SELECT * FROM winner WHERE (SELECT count(*) FROM attempts)=2;
-        SELECT RAISE(IGNORE); END;",
+        "DELETE FROM _kv WHERE key GLOB 'jobs:data:*' OR key GLOB 'jobs:pending:*';
+        UPDATE _kv SET value='1' WHERE key='jobs:batch:old:counter:pending';
+        INSERT INTO _kv(key,value,type) VALUES ('jobs:batch:old:counter:succeeded','1','int');",
+    )
+    .unwrap();
+    assert!(rejected(produce(dir.path(), "jobs.db")).contains("unconfirmed"));
+    db.execute(
+        "INSERT INTO _kv(key,value,type) VALUES('jobs:batch:old:done:'||?,'true','bool')",
+        [&original],
     )
     .unwrap();
     assert_eq!(success(produce(dir.path(), "jobs.db")), original);
-    assert_eq!(count(&db, "data"), 1);
+    assert_eq!(count(&db, "data"), 0);
+    assert_eq!(count(&db, "pending"), 0);
     assert_eq!(
-        db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        2
+        db.query_row(
+            "SELECT value FROM _kv WHERE key='jobs:batch:old:counter:total'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "2"
     );
-    for name in ["pending", "total"] {
-        assert_eq!(
-            db.query_row(
-                "SELECT value FROM _kv WHERE key='jobs:batch:old:counter:'||?",
-                [name],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "2"
-        );
-    }
 }
 
 #[test]

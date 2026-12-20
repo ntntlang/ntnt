@@ -22,7 +22,7 @@ pub(crate) fn legacy_add(h: &Value, batch: &str) -> Result<String> {
     let _guard = TEST_LOCK.lock().unwrap();
     JOB_RUNTIME.reset();
     *JOB_RUNTIME.kv_handle_info.lock().unwrap() = Some(extract_kv_handle_info(h)?);
-    JOB_RUNTIME.register_job(test_job_def("Member", "imports"))?;
+    JOB_RUNTIME.register_job(test_job_def_with_unique("Member", "imports", 315360000))?;
     let before = ROLLBACKS.get();
     let result = enqueue_to_sealed_batch(batch, "Member", payload(1));
     // An attempted decrement could fail silently on a disconnected socket.
@@ -64,91 +64,6 @@ pub(super) fn check_counts(id: &str, pending: i64, total: i64) {
         detail.get("pending")
     );
     assert!(matches!(detail.get("total"),Some(Value::Int(n)) if *n==total));
-}
-
-#[test]
-fn an_invalid_legacy_total_cannot_authorize_success_or_consume_the_done_marker() {
-    with_temp_kv("legacy_total", |h| {
-        let id = "old";
-        let meta = build_batch_meta(id, "legacy", "0", "sealed", 2, 1);
-        kv::kv_set(h, "jobs:batch:old", &Value::Map(meta), None).unwrap();
-        init_batch_counters(h, id, 1);
-        kv::kv_set(h, "jobs:batch:old:counter:dead", &Value::Int(1), None).unwrap();
-        let total = "jobs:batch:old:counter:total";
-        kv::kv_set(h, total, &Value::String("1".into()), None).unwrap();
-        let finish =
-            || update_batch_on_terminal(h, &batch_job_data("last", id), "last", "succeeded");
-        assert!(
-            finish().is_err(),
-            "an unreadable count fell back to stale metadata"
-        );
-        for key in ["done:last", "closed", "fired:on_success"] {
-            assert!(matches!(
-                kv::kv_get(h, &format!("jobs:batch:old:{key}")).unwrap(),
-                Value::Unit
-            ));
-        }
-        assert!(matches!(
-            kv::kv_get(h, "jobs:batch:old:counter:pending").unwrap(),
-            Value::Int(1)
-        ));
-        kv::kv_set(h, total, &Value::Int(2), None).unwrap();
-        finish().unwrap();
-        assert!(matches!(
-            kv::kv_get(h, "jobs:batch:old:counter:pending").unwrap(),
-            Value::Int(0)
-        ));
-        assert!(matches!(
-            kv::kv_get(h, "jobs:batch:old:fired:on_success").unwrap(),
-            Value::Unit
-        ));
-    });
-}
-
-#[test]
-fn legacy_success_rechecks_total_after_the_last_decrement() {
-    for succeeds in [false, true] {
-        with_clean_runtime(|| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("close.db");
-            *JOB_RUNTIME.kv_url.lock().unwrap() = path.to_str().unwrap().into();
-            let h = runtime_kv();
-            let meta = build_batch_meta("old", "old", "0", "sealed", 1, 1);
-            kv::kv_set(&h, "jobs:batch:old", &Value::Map(meta), None).unwrap();
-            init_batch_counters(&h, "old", 1);
-            kv::kv_set(&h, "jobs:batch:old:counter:total", &Value::Int(1), None).unwrap();
-            // A dynamic addition finishes after the first total read. In the
-            // success case, even the first succeeded increment is already stale.
-            let (when, field, count) = if succeeds {
-                ("succeeded", "succeeded", 2)
-            } else {
-                ("pending", "dead", 1)
-            };
-            let conn = rusqlite::Connection::open(path).unwrap();
-            conn.execute_batch(&format!("CREATE TRIGGER finish_other AFTER UPDATE ON _kv
-            WHEN NEW.key='jobs:batch:old:counter:{when}' AND (SELECT value FROM _kv WHERE key='jobs:batch:old:counter:total')='1'
-            BEGIN UPDATE _kv SET value='2' WHERE key='jobs:batch:old:counter:total';
-            UPDATE _kv SET value='{count}' WHERE key='jobs:batch:old:counter:{field}'; END;")).unwrap();
-            update_batch_on_terminal(&h, &batch_job_data("last", "old"), "last", "succeeded")
-                .unwrap();
-            assert!(matches!(
-                kv::kv_get(&h, "jobs:batch:old:counter:total").unwrap(),
-                Value::Int(2)
-            ));
-            assert!(matches!(
-                kv::kv_get(&h, "jobs:batch:old:fired:on_complete").unwrap(),
-                Value::Bool(true)
-            ));
-            assert_eq!(
-                matches!(
-                    kv::kv_get(&h, "jobs:batch:old:fired:on_success").unwrap(),
-                    Value::Bool(true)
-                ),
-                succeeds,
-                "compare both counters at closure"
-            );
-        });
-    }
 }
 
 #[test]

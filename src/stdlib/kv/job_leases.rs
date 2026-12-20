@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 mod admission;
 pub(crate) mod batch;
 mod dispatch;
-pub(crate) use admission::admit;
+pub(crate) use admission::{admit, admit_legacy};
 
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
@@ -946,11 +946,23 @@ impl<'a> Store<'a> {
     }
 
     fn commit_tracking(&mut self, uncertain: &mut bool) -> R<()> {
+        if !self.try_commit(uncertain)? {
+            return Err(redis::RedisError::from((
+                redis::ErrorKind::ResponseError,
+                "job state transaction conflicted; retry",
+            )));
+        }
+        Ok(())
+    }
+
+    // A definite guard rejection is distinct from losing a commit reply.
+    // Some producers must check for a winning owner outside the store lock.
+    fn try_commit(&mut self, uncertain: &mut bool) -> R<bool> {
         let Some(conn) = self.redis.as_deref_mut() else {
-            return Ok(());
+            return Ok(true);
         };
         if self.writes.is_empty() && !self.fence {
-            return Ok(());
+            return Ok(true);
         }
         let mut commit = redis::cmd("EVALSHA");
         commit.arg(COMMIT.get_hash()).arg(0); // all parameters are ARGV
@@ -997,13 +1009,7 @@ impl<'a> Store<'a> {
                     redis::ErrorKind::IoError | redis::ErrorKind::ParseError
                 )
             });
-        if result? != 1 {
-            return Err(redis::RedisError::from((
-                redis::ErrorKind::ResponseError,
-                "job state transaction conflicted; retry",
-            )));
-        }
-        Ok(())
+        Ok(result? == 1)
     }
 }
 
@@ -3775,16 +3781,7 @@ mod tests {
                 ("pending_key".into(), Value::String(ready.clone())),
             ])),
         )?;
-        gated_io(|| {
-            admit(
-                handle,
-                id,
-                &ready,
-                &next,
-                Some((key, 315360000)),
-                &mut false,
-            )
-        })
+        gated_io(|| admit(handle, id, &ready, &next, Some((key, 315360000))))
     }
 
     #[test]

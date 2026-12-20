@@ -3,6 +3,65 @@ use batch::Member;
 
 #[test]
 #[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_legacy_reservation_race_cannot_overwrite_the_winner() {
+    let (url, h) = redis_fixture();
+    let key = "jobs:unique:legacy-race";
+    fn submit(h: &Value, id: &str, key: &str) -> bool {
+        let pending = format!("jobs:pending:05:00000000000000000000:{id}");
+        let primary = Snapshot::prepare(
+            h,
+            &Value::Map(HashMap::from([
+                ("id".into(), Value::String(id.into())),
+                ("status".into(), Value::String("pending".into())),
+                ("batch_id".into(), Value::String("old".into())),
+                ("dedup_key".into(), Value::String(key.into())),
+                ("pending_key".into(), Value::String(pending.clone())),
+            ])),
+        )
+        .unwrap();
+        let mut uncertain = false;
+        let created = gated_io(|| {
+            admit_legacy(
+                h,
+                id,
+                &pending,
+                &primary,
+                Some((key, 315360000)),
+                &mut uncertain,
+            )
+        })
+        .unwrap();
+        assert!(!uncertain);
+        created
+    }
+    let other = url.clone();
+    // Commit the peer after the original producer's prefetch. Its bare key
+    // must be absent until the member is published, then fence the loser.
+    let (proxy, thread) = exec_proxy(
+        &url,
+        ExecFault::AtQueueRead(
+            COMMIT.get_hash().as_bytes().to_vec(),
+            Box::new(move || {
+                let direct = open_kv(&other).unwrap();
+                assert!(matches!(kv_get(&direct, key).unwrap(), Value::Unit));
+                assert!(submit(&direct, "winner", key));
+            }),
+        ),
+    );
+    let created = submit(&proxy, "loser", key);
+    conditional::redis_call(&proxy, |conn| redis::cmd("PING").query::<String>(conn)).unwrap();
+    assert_eq!(thread.join().unwrap(), b"+PONG\r\n");
+    assert!(!created);
+    assert!(matches!(kv_get(&h,key).unwrap(),Value::String(id) if id=="winner"));
+    assert!(matches!(
+        kv_get(&h, &data_key("loser")).unwrap(),
+        Value::Unit
+    ));
+    assert_eq!(kv_list(&h, Some("jobs:pending:")).unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
 fn redis_legacy_member_lost_reply_keeps_its_counts_and_candidate() {
     let (url, h) = redis_fixture();
     let id = uuid::Uuid::new_v4().to_string();
@@ -36,6 +95,9 @@ fn redis_legacy_member_lost_reply_keeps_its_counts_and_candidate() {
     let candidate = receive.try_recv().unwrap();
     assert_eq!(decision.reason, Some("child_admission_unconfirmed"));
     assert!(result.unwrap_err().to_string().contains(&candidate));
+    let owners = kv_list(&h, Some("jobs:unique:")).unwrap();
+    assert_eq!(owners.len(), 1);
+    assert!(matches!(kv_get(&h,&owners[0]).unwrap(),Value::String(s) if s == candidate));
     for name in ["pending", "total"] {
         assert!(matches!(
             kv_get(&h, &format!("{cp}:{name}")).unwrap(),

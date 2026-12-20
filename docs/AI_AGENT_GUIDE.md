@@ -3949,8 +3949,8 @@ A failed prefetch or rejected first insert, a duplicate-only prefix and an
 in-memory capture alone do not trigger this protection. Separate successful
 submissions followed by an unrelated application failure can still be repeated.
 Use application idempotency. For an older split-counter batch, an unconfirmed
-member publication also records the candidate. This does not cover a failure
-of a separate counter update or uniqueness reservation.
+member publication also records the candidate. This does not cover failures
+of the separate counter updates.
 
 ### Job Batches
 
@@ -3985,7 +3985,9 @@ job ImportUser on imports {
 
 For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together; their split counters do not have this guarantee.
 
-For those older batches, `enqueue_into()` stops on a failed total lookup or seed, an unconfirmed reservation, or a reservation without a matching job record. If Redis or Valkey loses the final publication reply, NTNT checks the original candidate without resending the write. An unconfirmed publication leaves its counts in place. Check the candidate ID, queue and batch state before retrying. This does not repair old counters or make the separate writes atomic.
+For those older batches, `enqueue_into()` requires a usable total and publishes the job, ready entry and any uniqueness reservation together. A duplicate needs a matching job or, after history cleanup, that member’s completion marker. An unproven reservation is an error.
+
+If Redis or Valkey loses the publication reply, NTNT checks the original candidate without resending the write. An unconfirmed publication leaves its counts in place. Check the candidate ID, queue and batch state before retrying. This does not repair old counters or make the separate counter updates atomic.
 
 Testing mode captures each buffered call, even for identical unique inputs. Repeating `seal` in the same capture session does not capture more jobs. On Redis/Valkey, workers and cancelling operators need summary and notification publication permissions across all ready-key timestamps. Activation preflights publication with a sample timestamp; settlement checks the actual keys. Processing notification jobs separately requires ordinary claim and lease permissions. A rejected cancellation does not stop execution.
 
