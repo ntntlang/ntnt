@@ -14,23 +14,12 @@ pub(crate) fn retry_claim(h: &Value, c: &kv::job_leases::Claim, status: &str) ->
     .retry(h)
 }
 
-thread_local! {
-    pub(in crate::stdlib::jobs) static ROLLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(crate) fn legacy_add(h: &Value, batch: &str) -> Result<String> {
     let _guard = TEST_LOCK.lock().unwrap();
     JOB_RUNTIME.reset();
     *JOB_RUNTIME.kv_handle_info.lock().unwrap() = Some(extract_kv_handle_info(h)?);
     JOB_RUNTIME.register_job(test_job_def_with_unique("Member", "imports", 315360000))?;
-    let before = ROLLBACKS.get();
     let result = enqueue_to_sealed_batch(batch, "Member", payload(1));
-    // An attempted decrement could fail silently on a disconnected socket.
-    assert_eq!(
-        ROLLBACKS.get(),
-        before,
-        "attempted rollback after a lost commit reply"
-    );
     JOB_RUNTIME.reset();
     result
 }
@@ -67,9 +56,98 @@ pub(super) fn check_counts(id: &str, pending: i64, total: i64) {
 }
 
 #[test]
+fn legacy_closer_does_not_use_a_total_sampled_before_pending_reached_zero() {
+    // An admitted and cancelled peer raises total. Expiry followed by a
+    // seed from stale metadata can lower it. Neither case proves success.
+    for (initial, final_count) in [(1, 2), (2, 1)] {
+        with_clean_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("q.db");
+            *JOB_RUNTIME.kv_url.lock().unwrap() = path.to_str().unwrap().into();
+            let h = runtime_kv();
+            let meta = build_batch_meta("old", "old", "0", "sealed", 1, 1);
+            kv::kv_set(&h, "jobs:batch:old", &Value::Map(meta), None).unwrap();
+            init_batch_counters(&h, "old", 1);
+            kv::kv_set(
+                &h,
+                "jobs:batch:old:counter:total",
+                &Value::Int(initial),
+                None,
+            )
+            .unwrap();
+            // Model the snapshot at the last decrement.
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER peer AFTER UPDATE ON _kv
+            WHEN NEW.key='jobs:batch:old:counter:pending' AND NEW.value='0'
+            BEGIN UPDATE _kv SET value='{final_count}' WHERE key='jobs:batch:old:counter:total';
+            UPDATE _kv SET value='1' WHERE key='jobs:batch:old:counter:cancelled'; END;"
+            ))
+            .unwrap();
+            update_batch_on_terminal(&h, &batch_job_data("a", "old"), "a", "succeeded").unwrap();
+            for (key, expected) in [
+                ("counter:total", final_count),
+                ("counter:pending", 0),
+                ("counter:cancelled", 1),
+                ("counter:succeeded", 1),
+            ] {
+                assert!(
+                    matches!(kv::kv_get(&h,&format!("jobs:batch:old:{key}")).unwrap(), Value::Int(n) if n==expected)
+                );
+            }
+            assert!(matches!(
+                kv::kv_get(&h, "jobs:batch:old:fired:on_complete").unwrap(),
+                Value::Bool(true)
+            ));
+            for key in [
+                "jobs:batch:old:fired:on_success",
+                "jobs:data:cb-old-on_success",
+            ] {
+                assert!(
+                    matches!(kv::kv_get(&h, key).unwrap(), Value::Unit),
+                    "false success: {key}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn legacy_capture_and_expired_pending_cannot_create_members() {
+    with_temp_kv("legacy_pending", |_| {
+        let h = runtime_kv();
+        kv::set_sqlite_test_time(&h, 100);
+        JOB_RUNTIME
+            .register_job(test_job_def("Member", "imports"))
+            .unwrap();
+        let meta = build_batch_meta("old", "old", "0", "sealed", 1, 1);
+        kv::kv_set(&h, "jobs:batch:old", &Value::Map(meta), None).unwrap();
+        let key = "jobs:batch:old:counter:pending";
+        kv::kv_set(&h, key, &Value::Int(1), Some(10)).unwrap();
+        enqueue_to_sealed_batch("old", "Member", payload(1)).unwrap();
+        kv::set_sqlite_test_time(&h, 110);
+        assert!(matches!(kv::kv_get(&h, key).unwrap(), Value::Unit));
+        assert!(enqueue_to_sealed_batch("old", "Member", payload(2)).is_err());
+        kv::kv_set(&h, key, &Value::Int(2), None).unwrap();
+        let m = init();
+        activate_testing_mode(&m);
+        assert!(enqueue_to_sealed_batch("old", "Member", payload(3)).is_err());
+        get_fn(&m, "assert_not_enqueued")(&[Value::String("Member".into())]).unwrap();
+        check_counts("old", 2, 2);
+        assert_eq!(batch_job_ids(&h, "old").len(), 1);
+    });
+}
+
+#[test]
 fn only_a_force_cancelled_execution_blocks_legacy_owner_release() {
     with_temp_kv("legacy_release", |h| {
-        let key = "jobs:unique:Member:proof";
+        let def = test_job_def_with_unique("Member", "imports", 3600);
+        let (_, key, _) = job_options(&def, "Member", &payload(1), Some("old")).unwrap();
+        let key = key.as_deref().unwrap();
+        JOB_RUNTIME.register_job(def).unwrap();
+        let meta = build_batch_meta("old", "old", "0", "sealed", 1, 1);
+        kv::kv_set(h, "jobs:batch:old", &Value::Map(meta), None).unwrap();
+        init_batch_counters(h, "old", 1);
         let mut data = batch_job_data("owner", "old");
         data.insert("dedup_key".into(), Value::String(key.into()));
         data.insert("execution_phase".into(), Value::String("executing".into()));
@@ -77,13 +155,14 @@ fn only_a_force_cancelled_execution_blocks_legacy_owner_release() {
         for status in ["cancelled", "dead"] {
             data.insert("status".into(), Value::String(status.into()));
             kv::kv_set(h, "jobs:data:owner", &Value::Map(data.clone()), None).unwrap();
-            let owner = batch::legacy_owner(h, "old", key);
+            let owner = enqueue_to_sealed_batch("old", "Member", payload(1));
             if status == "cancelled" {
                 assert!(owner.is_err());
                 assert!(matches!(kv::kv_get(h,key).unwrap(),Value::String(s) if s=="owner"));
             } else {
-                assert!(owner.unwrap().is_none());
-                assert!(matches!(kv::kv_get(h, key).unwrap(), Value::Unit));
+                let next = owner.unwrap();
+                assert_ne!(next, "owner");
+                assert!(matches!(kv::kv_get(h,key).unwrap(), Value::String(s) if s==next));
             }
         }
     });

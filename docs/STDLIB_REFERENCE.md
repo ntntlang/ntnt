@@ -9403,7 +9403,7 @@ enqueue_into(batch_id_or_handle: String | Map, job_type: String, args: Map) -> R
 
 Dynamically add a job to a sealed batch.
 
-For new batches, adds one JSON map (1 MiB encoded member limit) with the pending and total counts, or rejects it if closure won. A duplicate in a live uniqueness window does not increase either count. Inspect an unconfirmed add by its candidate ID before deciding whether to retry. Older batches still use separate counters. A lost publication reply can leave a counted candidate; inspect it rather than adding it again.
+For new batches, adds one JSON map (1 MiB encoded member limit) with the pending and total counts, or rejects it if closure won. A duplicate in a live uniqueness window does not increase either count. Inspect an unconfirmed add by its candidate ID before deciding whether to retry. Older batches commit the member and both counter changes together. Once pending reaches zero, even a duplicate is rejected. Finishing an older job still updates its batch separately from the job result.
 
 **Parameters:**
 

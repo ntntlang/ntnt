@@ -110,6 +110,67 @@ const LEGACY_ADD: &str = r#"import { enqueue_into } from "std/jobs"
 print(unwrap(enqueue_into("old", "Member", map { "n": 2 })))"#;
 
 #[test]
+fn legacy_zero_pending_fences_new_and_duplicate_members_before_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    success(run(dir.path(), "jobs.db", ""));
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO _kv(key,value,type) VALUES
+       ('jobs:batch:old','{"id":"old","status":"sealing","total":1}','map'),
+       ('jobs:batch:old:counter:pending','1','int');"#,
+    )
+    .unwrap();
+    let owner = success(run(dir.path(), "jobs.db", LEGACY_ADD));
+    assert_eq!(success(produce(dir.path(), "jobs.db")), owner);
+    // The last decrement won, but the closer has not written its NX marker yet.
+    db.execute(
+        "UPDATE _kv SET value='0' WHERE key='jobs:batch:old:counter:pending'",
+        [],
+    )
+    .unwrap();
+    let duplicate = produce(dir.path(), "jobs.db");
+    let fresh = run(dir.path(), "jobs.db", &LEGACY_ADD.replace(": 2", ": 3"));
+    assert!(rejected(fresh).contains("closing"));
+    assert!(rejected(duplicate).contains("closing"));
+    for k in ["data", "pending", "unique"] {
+        assert_eq!(count(&db, k), 1);
+    }
+}
+
+#[test]
+fn legacy_rejection_commits_no_counter_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    success(run(dir.path(), "jobs.db", ""));
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO _kv(key,value,type) VALUES
+       ('jobs:batch:old','{"id":"old","status":"sealed","total":1}','map'),
+       ('jobs:batch:old:counter:pending','1','int');
+       CREATE TABLE changes(n);
+       CREATE TRIGGER changed AFTER UPDATE ON _kv WHEN NEW.key GLOB 'jobs:batch:old:counter:*'
+       BEGIN INSERT INTO changes VALUES(NEW.value); END;
+       CREATE TRIGGER reject BEFORE INSERT ON _kv WHEN NEW.key GLOB 'jobs:data:*'
+       BEGIN SELECT RAISE(IGNORE); END;"#,
+    )
+    .unwrap();
+    rejected(run(dir.path(), "jobs.db", LEGACY_ADD));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM changes", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM _kv WHERE key='jobs:batch:old:counter:total'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn legacy_invalid_total_rejects_before_changing_pending() {
     let dir = tempfile::tempdir().unwrap();
     success(run(dir.path(), "jobs.db", ""));

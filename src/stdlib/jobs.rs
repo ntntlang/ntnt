@@ -906,8 +906,7 @@ fn try_fire_batch_callback(
     false
 }
 
-/// New batches commit membership with the job. Never mix this protocol
-/// with the split counters of a batch that predates this writer.
+/// Commit membership with the job using the batch's original storage format.
 ///
 /// Returns `Ok(job_id)` on success, or an error if the batch doesn't exist,
 /// is complete, or is closed.
@@ -926,95 +925,17 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
     let meta_key = format!("jobs:batch:{}", batch_id);
 
     // Existing unversioned batches keep their legacy protocol until drained.
-    let meta_total = match kv::kv_get(&kv_handle, &meta_key)? {
+    match kv::kv_get(&kv_handle, &meta_key)? {
         Value::Map(m) if kv::job_leases::batch::current(&m) => {
             return batch::add(&kv_handle, batch_id, &job_def, payload)
         }
-        Value::Map(m) => {
-            let status = match m.get("status") {
-                Some(Value::String(s)) => s.clone(),
-                _ => {
-                    return Err(IntentError::runtime_error(format!(
-                        "batch '{}' has missing or invalid status",
-                        batch_id
-                    )));
-                }
-            };
-            if status == "complete" {
-                return Err(IntentError::runtime_error(format!(
-                    "batch '{}' is complete — cannot add jobs after all jobs have reached terminal state",
-                    batch_id
-                )));
-            }
-            if status != "sealing" && status != "sealed" {
-                return Err(IntentError::runtime_error(format!(
-                    "batch '{}' has status '{}' — dynamic adds only allowed for sealing/sealed batches",
-                    batch_id, status
-                )));
-            }
-            match m.get("total") {
-                Some(Value::Int(n)) => Some(*n),
-                _ => None,
-            }
-        }
+        Value::Map(_) => {} // The guarded admission checks the live summary, not this routing read.
         _ => {
             return Err(IntentError::runtime_error(format!(
-                "batch '{}' not found — it may have expired or the ID is invalid",
-                batch_id
-            )));
-        }
-    };
-
-    // Reject a broken reservation before touching the batch counters.
-    let (_, key, _) = job_options(&job_def, job_name, &payload, Some(batch_id))?;
-    if let Some(key) = key {
-        if let Some(existing) = batch::legacy_owner(&kv_handle, batch_id, &key)? {
-            return Ok(existing);
+                "batch '{batch_id}' not found — it may have expired or the ID is invalid"
+            )))
         }
     }
-    let counter_prefix = format!("jobs:batch:{}:counter", batch_id);
-    batch::ensure_legacy_total(&kv_handle, batch_id, meta_total)?;
-
-    // Increment counters before checking the closed flag.
-    // This legacy compensation cannot fence concurrent closure.
-    kv::kv_incr(&kv_handle, &format!("{}:pending", counter_prefix), 1).map_err(|e| {
-        IntentError::runtime_error(format!(
-            "batch '{}' pending counter increment failed: {}",
-            batch_id, e
-        ))
-    })?;
-    kv::kv_incr(&kv_handle, &format!("{}:total", counter_prefix), 1).map_err(|e| {
-        // Roll back pending on total increment failure.
-        let _ = kv::kv_incr(&kv_handle, &format!("{}:pending", counter_prefix), -1);
-        IntentError::runtime_error(format!(
-            "batch '{}' total counter increment failed: {}",
-            batch_id, e
-        ))
-    })?;
-
-    // If closed, roll back and return error. The batch completed between our
-    // metadata read and counter increment — our increment is stale.
-    let closed_key = format!("jobs:batch:{}:closed", batch_id);
-    match kv::kv_get(&kv_handle, &closed_key) {
-        Ok(Value::Bool(true)) => {
-            rollback_batch_counters(&kv_handle, &counter_prefix);
-            return Err(IntentError::runtime_error(format!(
-                "batch '{}' is closing — a completion callback is in flight, cannot add jobs",
-                batch_id
-            )));
-        }
-        Ok(_) => {} // Key missing (Unit) or false — batch is open, proceed
-        Err(e) => {
-            rollback_batch_counters(&kv_handle, &counter_prefix);
-            return Err(IntentError::runtime_error(format!(
-                "batch '{}' closed flag check failed: {} — refusing to add jobs during KV error",
-                batch_id, e
-            )));
-        }
-    }
-
-    // Pre-commit errors permit compensation. A lost publication reply does not.
-    let mut uncertain = false;
     let result = enqueue_internal_with_def(
         &job_def,
         job_name,
@@ -1024,31 +945,13 @@ fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Re
         EnqueueTarget::Legacy {
             batch: batch_id,
             handle: &kv_handle,
-            uncertain: &mut uncertain,
         },
-    );
-
+    )?;
     match result {
-        Ok(EnqueueResult::Created(job_id) | EnqueueResult::Captured(job_id)) => Ok(job_id),
-        Ok(EnqueueResult::Deduplicated(existing_id)) => {
-            // A competing producer published between pre-check and commit.
-            rollback_batch_counters(&kv_handle, &counter_prefix);
-            Ok(existing_id)
-        }
-        Err(e) => {
-            if !uncertain {
-                rollback_batch_counters(&kv_handle, &counter_prefix);
-            }
-            Err(e)
-        }
+        EnqueueResult::Created(id)
+        | EnqueueResult::Deduplicated(id)
+        | EnqueueResult::Captured(id) => Ok(id),
     }
-}
-
-fn rollback_batch_counters(kv_handle: &Value, counter_prefix: &str) {
-    #[cfg(test)]
-    tests::batch_boundary::ROLLBACKS.set(tests::batch_boundary::ROLLBACKS.get() + 1);
-    let _ = kv::kv_incr(kv_handle, &format!("{}:pending", counter_prefix), -1);
-    let _ = kv::kv_incr(kv_handle, &format!("{}:total", counter_prefix), -1);
 }
 
 /// Update batch counters when a job reaches a terminal state.
@@ -1113,37 +1016,23 @@ fn update_batch_on_terminal(
     // rather than silently becoming 0 (which would falsely trigger on_complete).
     let counter_prefix = format!("jobs:batch:{}:counter", batch_id);
 
-    // Read total from atomic counter key (not metadata) — dynamic adds
-    // increment counter:total, making the metadata total stale.
-    let meta_key = format!("jobs:batch:{}", batch_id);
-    let total_jobs = match kv::kv_get(kv_handle, &format!("{}:total", counter_prefix)) {
-        Ok(Value::Int(n)) => n,
-        _ => {
-            // Counter key missing — fall back to metadata total for
-            // backwards compatibility with batches sealed before Phase 3.
-            match kv::kv_get(kv_handle, &meta_key) {
-                Ok(Value::Map(ref m)) => match m.get("total") {
-                    Some(Value::Int(n)) => *n,
-                    _ => 0,
-                },
-                _ => {
-                    let _ = kv::kv_del(kv_handle, &done_key);
-                    eprintln!(
-                        "[ntnt] warning: batch metadata not found for batch '{}' (job '{}'), released done-set",
-                        batch_id, job_id
-                    );
-                    return Ok(());
+    let meta_key = format!("jobs:batch:{batch_id}");
+    let total_key = format!("{counter_prefix}:total");
+    // Only older batches with no counter need a seed. NX cannot overwrite a
+    // concurrent addition. Neither this read nor metadata proves final success.
+    let read_total = || kv::job_leases::legacy_total(kv_handle, &total_key);
+    let initial_total = read_total().or_else(|_| read_total());
+    if matches!(initial_total, Ok(None)) {
+        if let Ok(Value::Map(meta)) = kv::kv_get(kv_handle, &meta_key) {
+            if let Some(Value::Int(n)) = meta.get("total") {
+                if *n > 0 {
+                    let _ = kv::kv_set_nx(kv_handle, &total_key, &Value::Int(*n), batch_ttl);
                 }
             }
         }
-    };
+    }
 
-    // Ensure counter keys exist (handles race where worker runs before seal()
-    // finishes initializing counters). kv_set_nx is a no-op if already set.
-    // Note: counter:total must be initialized to total_jobs (from metadata),
-    // not 0 — legacy Phase 1-2 batches don't have counter:total, and
-    // initializing to 0 would break on_success (succeeded can never == 0 for
-    // a non-empty batch) and make batch_status() report total: 0.
+    // A sealing writer may not have created every outcome counter yet.
     for suffix in &["pending", "succeeded", "dead", "cancelled"] {
         let _ = kv::kv_set_nx(
             kv_handle,
@@ -1152,12 +1041,6 @@ fn update_batch_on_terminal(
             batch_ttl,
         );
     }
-    let _ = kv::kv_set_nx(
-        kv_handle,
-        &format!("{}:total", counter_prefix),
-        &Value::Int(total_jobs),
-        batch_ttl,
-    );
 
     let pending_raw =
         kv::kv_incr(kv_handle, &format!("{}:pending", counter_prefix), -1).map_err(|e| {
@@ -1224,13 +1107,24 @@ fn update_batch_on_terminal(
     // --- Callback conditions ---
     // on_death:    new_dead==1 means this worker caused the 0→1 transition.
     // on_complete: new_pending==0 means this worker brought pending to zero.
-    // on_success:  succeeded==total is race-free — if every job succeeded,
-    //              there's no room for dead/cancelled. Avoids the TOCTOU race
-    //              of reading dead/cancelled as separate non-atomic KV gets.
+    // Zero pending fences membership even before SET NX below. Until then a
+    // new member can arrive and finish, leaving pending unchanged but raising
+    // total. Repeat only the read on failure, never accounting or execution.
     let mut fire_death = terminal_type == "dead" && new_dead == 1;
     let mut fire_complete = new_pending == 0 && !pending_underflow;
-    let mut fire_success =
-        fire_complete && terminal_type == "succeeded" && new_succeeded == total_jobs;
+    let mut fire_success = fire_complete
+        && terminal_type == "succeeded"
+        && match read_total().or_else(|_| read_total()) {
+            // Expiry can let a concurrent finisher re-seed stale metadata.
+            // A total can grow during admission, but it can never shrink.
+            Ok(Some(total)) if !matches!(initial_total, Ok(Some(before)) if before > total) => {
+                new_succeeded == total
+            }
+            _ => {
+                eprintln!("[ntnt] batch '{batch_id}': final total unavailable; withholding success notification");
+                false
+            }
+        };
 
     // Set closed flag atomically BEFORE firing callbacks.
     // Only the worker that sets this flag proceeds with callbacks.
@@ -1629,16 +1523,11 @@ fn enqueue_result_to_value(result: EnqueueResult) -> Value {
     Value::ok(result.into_value())
 }
 
-// Unversioned batches count a candidate before insertion. Keep the store and
-// the commit evidence with that specific addition, not with the worker thread.
+// Keep the handle that selected the batch protocol through publication.
 enum EnqueueTarget<'a> {
     Queue,
     Callback(&'a str),
-    Legacy {
-        batch: &'a str,
-        handle: &'a Value,
-        uncertain: &'a mut bool,
-    },
+    Legacy { batch: &'a str, handle: &'a Value },
 }
 
 /// Core implementation shared by `enqueue()`, `enqueue_at()`, and `enqueue_in()`.
@@ -1863,6 +1752,11 @@ fn enqueue_internal_with_def(
             .lock()
             .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
         if let Some(ref mut queue) = *test_queue {
+            if batch_id.is_some() {
+                return Err(IntentError::runtime_error(
+                    "cannot add to a durable batch in job capture mode",
+                ));
+            }
             let payload_json = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(
                 &payload,
             ))
@@ -1883,40 +1777,38 @@ fn enqueue_internal_with_def(
         EnqueueTarget::Legacy { handle, .. } => (*handle).clone(),
         _ => JOB_RUNTIME.get_or_init_kv()?,
     };
-    let (job_data, _) = ready_record(
-        job_def,
-        job_name,
-        &job_id,
-        payload,
-        priority,
-        pending_ts,
-        scheduled_at,
-        batch_id,
-        dedup_key.as_deref(),
-    );
-
     let data_key = format!("jobs:data:{job_id}");
-    let write = history::Prepared::new(&kv_handle, &data_key, None, job_data)?;
-    match target {
-        EnqueueTarget::Queue => {
-            let unique = dedup_key.as_deref().zip(unique_secs);
-            if let Some(existing) = write.admit(&kv_handle, &job_id, unique)? {
-                return Ok(EnqueueResult::Deduplicated(existing));
-            }
-        }
-        EnqueueTarget::Legacy {
-            batch, uncertain, ..
-        } => {
-            let unique = dedup_key.as_deref().zip(unique_secs);
-            if let Some(existing) = write.admit_legacy(&kv_handle, batch, unique, uncertain)? {
-                return Ok(EnqueueResult::Deduplicated(existing));
-            }
+    let unique = dedup_key.as_deref().zip(unique_secs);
+    let prepare = |payload, stamp: &str| {
+        let (job_data, _) = ready_record(
+            job_def,
+            job_name,
+            &job_id,
+            payload,
+            priority,
+            stamp,
+            scheduled_at,
+            batch_id,
+            dedup_key.as_deref(),
+        );
+        history::Prepared::new(&kv_handle, &data_key, None, job_data)
+    };
+    let prior = match target {
+        EnqueueTarget::Queue => prepare(payload, pending_ts)?.admit(&kv_handle, &job_id, unique)?,
+        EnqueueTarget::Legacy { batch, .. } => {
+            history::Prepared::admit_legacy(&kv_handle, batch, &job_id, unique, || {
+                prepare(payload.clone(), &timestamp_key())
+            })?
         }
         EnqueueTarget::Callback(_) => {
-            if !write.apply(&kv_handle)? {
+            if !prepare(payload, pending_ts)?.apply(&kv_handle)? {
                 return Err(IntentError::runtime_error("job already exists"));
             }
+            None
         }
+    };
+    if let Some(existing) = prior {
+        return Ok(EnqueueResult::Deduplicated(existing));
     }
 
     emit_job_event(
@@ -6470,8 +6362,9 @@ pub fn init() -> HashMap<String, Value> {
     // the pending and total counts, or rejects it if closure won. A duplicate
     // in a live uniqueness window does not increase either count. Inspect an
     // unconfirmed add by its candidate ID before deciding whether to retry.
-    // Older batches still use separate counters. A lost publication reply
-    // can leave a counted candidate; inspect it rather than adding it again.
+    // Older batches commit the member and both counter changes together.
+    // Once pending reaches zero, even a duplicate is rejected. Finishing
+    // an older job still updates its batch separately from the job result.
     // @param batch_id_or_handle Batch ID string or batch handle map (from batch_id() or batch())
     // @param job_type The registered job type name
     // @param args The job payload map

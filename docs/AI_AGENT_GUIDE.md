@@ -3931,7 +3931,7 @@ also show the evidence. Verify the IDs in the queue and downstream system:
 
 - `child_admission_unconfirmed`: `kind: unconfirmed` and `candidate_id` identify
   a possibly committed `enqueue`, `enqueue_in`, `enqueue_at`, bulk item or
-  current-format `enqueue_into`. Lookup did not prove the original admission.
+  `enqueue_into` in either batch format. Lookup did not prove the original admission.
 - `child_seal_unconfirmed`: `kind: seal_unconfirmed` and `batch_id` identify an
   uncertain tracked seal. Check that batch instead of sealing a new buffer.
 - `child_admission_partial`: `kind: partial` includes the zero-based `failed_index`
@@ -3955,9 +3955,8 @@ the parent does not cancel, replay or resolve its children.
 A failed prefetch or rejected first insert, a duplicate-only prefix and an
 in-memory capture alone do not trigger this protection. Separate successful
 submissions followed by an unrelated application failure can still be repeated.
-Use application idempotency. For an older split-counter batch, an unconfirmed
-member publication also records the candidate. This does not cover failures
-of the separate counter updates.
+Use application idempotency. Evidence about adding a child does not establish
+that it ran or that its batch finished.
 
 ### Job Batches
 
@@ -3990,11 +3989,11 @@ job ImportUser on imports {
 }
 ```
 
-For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together; their split counters do not have this guarantee.
+`enqueue_into()` admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Testing mode cannot add to a durable batch.
 
-For those older batches, `enqueue_into()` requires a usable total and publishes the job, ready entry and any uniqueness reservation together. A duplicate needs a matching job or, after history cleanup, that member’s completion marker. An unproven reservation is an error.
+For older, unversioned batches, a positive pending count and an open batch are required even for duplicates. The last decrement to zero ends admission, before any callback is queued. The job, ready entries, uniqueness reservation and both increments commit together. A bare reservation needs a matching job or, after history cleanup, that member’s completion marker.
 
-If Redis or Valkey loses the publication reply, NTNT checks the original candidate without resending the write. An unconfirmed publication leaves its counts in place. Check the candidate ID, queue and batch state before retrying. This does not repair old counters or make the separate counter updates atomic.
+If Redis or Valkey loses the publication reply, NTNT checks the original candidate without resending the write. Inspect an unconfirmed candidate and its effects before retrying. Drain older batches and upgrade all queue writers together. This does not repair existing counters. Finishing an older job still updates its batch separately from the job result.
 
 Testing mode captures each buffered call, even for identical unique inputs. Repeating `seal` in the same capture session does not capture more jobs. On Redis/Valkey, workers and cancelling operators need summary and notification publication permissions across all ready-key timestamps. Activation preflights publication with a sample timestamp; settlement checks the actual keys. Processing notification jobs separately requires ordinary claim and lease permissions. A rejected cancellation does not stop execution.
 

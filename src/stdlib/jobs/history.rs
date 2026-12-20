@@ -210,30 +210,17 @@ impl Prepared {
             .map_err(|e| IntentError::runtime_error(format!("enqueue candidate {id}: {e}")))
     }
     pub fn admit_legacy(
-        &self,
         handle: &Value,
         batch: &str,
+        id: &str,
         unique: Option<(&str, i64)>,
-        uncertain: &mut bool,
+        prepare: impl Fn() -> Result<Self>,
     ) -> Result<Option<String>> {
-        let id = &self.owner;
-        let pending = self.admission_key(id)?;
-        // Only a definite rejection with a vanished owner permits another
-        // attempt. Keep the original candidate and check the second winner too.
-        for _ in 0..2 {
-            if kv::job_leases::admit_legacy(handle, id, pending, &self.next, unique, uncertain)
-                .map_err(|e| IntentError::runtime_error(format!("enqueue candidate {id}: {e}")))?
-            {
-                return Ok(None);
-            }
-            let Some((key, _)) = unique else { break };
-            if let Some(winner) = super::batch::legacy_owner(handle, batch, key)? {
-                return Ok(Some(winner));
-            }
-        }
-        Err(IntentError::runtime_error(format!(
-            "batch '{batch}' reservation not acquired"
-        )))
+        kv::job_leases::admit_legacy(handle, batch, id, unique, || {
+            let write = prepare()?;
+            Ok((write.admission_key(id)?.to_owned(), write.next))
+        })
+        .map_err(|e| IntentError::runtime_error(format!("enqueue candidate {id}: {e}")))
     }
 
     pub fn apply(&self, handle: &Value) -> Result<bool> {

@@ -6,6 +6,13 @@ use batch::Member;
 fn redis_legacy_reservation_race_cannot_overwrite_the_winner() {
     let (url, h) = redis_fixture();
     let key = "jobs:unique:legacy-race";
+    let meta = Value::Map(HashMap::from([
+        ("id".into(), Value::String("old".into())),
+        ("status".into(), Value::String("sealed".into())),
+        ("total".into(), Value::Int(1)),
+    ]));
+    kv_set(&h, "jobs:batch:old", &meta, None).unwrap();
+    kv_set(&h, "jobs:batch:old:counter:pending", &Value::Int(1), None).unwrap();
     fn submit(h: &Value, id: &str, key: &str) -> bool {
         let pending = format!("jobs:pending:05:00000000000000000000:{id}");
         let primary = Snapshot::prepare(
@@ -19,20 +26,16 @@ fn redis_legacy_reservation_race_cannot_overwrite_the_winner() {
             ])),
         )
         .unwrap();
-        let mut uncertain = false;
-        let created = gated_io(|| {
-            admit_legacy(
-                h,
-                id,
-                &pending,
-                &primary,
-                Some((key, 315360000)),
-                &mut uncertain,
-            )
+        let prior = gated_io(|| {
+            admit_legacy(h, "old", id, Some((key, 315360000)), || {
+                Ok((pending.clone(), primary.clone()))
+            })
         })
         .unwrap();
-        assert!(!uncertain);
-        created
+        if let Some(owner) = &prior {
+            assert_eq!(owner, "winner");
+        }
+        prior.is_none()
     }
     let other = url.clone();
     // Commit the peer after the original producer's prefetch. Its bare key
@@ -52,12 +55,53 @@ fn redis_legacy_reservation_race_cannot_overwrite_the_winner() {
     conditional::redis_call(&proxy, |conn| redis::cmd("PING").query::<String>(conn)).unwrap();
     assert_eq!(thread.join().unwrap(), b"+PONG\r\n");
     assert!(!created);
+    for suffix in ["pending", "total"] {
+        let k = format!("jobs:batch:old:counter:{suffix}");
+        assert!(matches!(kv_get(&h, &k).unwrap(), Value::Int(2)));
+    }
     assert!(matches!(kv_get(&h,key).unwrap(),Value::String(id) if id=="winner"));
     assert!(matches!(
         kv_get(&h, &data_key("loser")).unwrap(),
         Value::Unit
     ));
     assert_eq!(kv_list(&h, Some("jobs:pending:")).unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
+fn redis_legacy_duplicate_rechecks_closure_in_the_commit() {
+    let (url, h) = redis_fixture();
+    let meta = Value::Map(HashMap::from([
+        ("id".into(), Value::String("old".into())),
+        ("status".into(), Value::String("sealed".into())),
+        ("total".into(), Value::Int(1)),
+    ]));
+    kv_set(&h, "jobs:batch:old", &meta, None).unwrap();
+    let pending = "jobs:batch:old:counter:pending";
+    kv_set(&h, pending, &Value::Int(1), None).unwrap();
+    let add = crate::stdlib::jobs::tests::batch_boundary::legacy_add;
+    gated_io(|| add(&h, "old")).unwrap();
+    let other = url.clone();
+    let (proxy, thread) = exec_proxy(
+        &url,
+        ExecFault::AtQueueRead(
+            COMMIT.get_hash().as_bytes().to_vec(),
+            Box::new(move || {
+                let direct = open_kv(&other).unwrap();
+                kv_set(&direct, pending, &Value::Int(0), None).unwrap();
+            }),
+        ),
+    );
+    let result = gated_io(|| add(&proxy, "old"));
+    conditional::redis_call(&proxy, |conn| redis::cmd("PING").query::<String>(conn)).unwrap();
+    assert_eq!(thread.join().unwrap(), b"+PONG\r\n");
+    assert!(result.unwrap_err().to_string().contains("closing"));
+    assert!(matches!(kv_get(&h, pending).unwrap(), Value::Int(0)));
+    assert!(matches!(
+        kv_get(&h, "jobs:batch:old:counter:total").unwrap(),
+        Value::Int(2)
+    ));
+    assert_eq!(kv_list(&h, Some("jobs:data:")).unwrap().len(), 1);
 }
 
 #[test]

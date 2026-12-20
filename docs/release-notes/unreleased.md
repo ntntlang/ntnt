@@ -93,8 +93,7 @@ On Unix, `ntnt workers status --json` reports each worker process separately. Ch
 **Parent retry policy.** If a persistent job fails after an unconfirmed child
 publication or a bulk call fails after creating children, the worker preserves
 `outcome_unknown` instead of replaying the parent. This covers unconfirmed
-current-format tracked adds and seals, and the final member publication for an
-older batch. Separate legacy counter writes are not covered. Read
+tracked seals and additions to both new and older batches. Read
 [child admission evidence](../AI_AGENT_GUIDE.md#child-admission-in-a-persistent-job)
 before resolving. Check both blocks for an `on_failure_` reason. Upgrade workers
 and readers together: older workers can still retry and older readers may not
@@ -114,8 +113,8 @@ Move job options that collide with internal fields such as `id`, `status`, `payl
 - Unsettled summaries no longer expire after 30 days. This includes unknown execution. Completed summaries expire after 24 hours. Age expiry counts as finished under `expired`, never as success. Retrying a dead member detaches it from its old batch. An automatic retry stays in the batch. Internal notification jobs are records, not application callback execution or a guarantee of external delivery.
 - Redis/Valkey workers and operators who cancel tracked jobs must be able to update the batch summary and publish internal notifications. Allow the notification job keys and `jobs:pending:50:*:cb-*` across all timestamps. Activation checks publication permissions with a sample pending timestamp before running a member. Settlement checks the actual keys at publication. Processing those notifications needs normal worker permissions too, including writing their leases; activation does not check that separate step.
 - A permission denial before execution leaves an unstarted claim for lease recovery rather than holding the worker. Fix permissions before retrying. An operator cancellation that returns an error has **not** confirmed a stop: the job can still run. Inspect its current state and retry with settlement authority. Keep permissions stable while jobs run: revocation or storage loss after authorization can still leave an unknown outcome.
-- Legacy `enqueue_into()` checks the total first and publishes any uniqueness reservation with the member. A duplicate needs a matching job or its batch completion marker. A lost member publication reply is not permission to decrement the counters. Inspect unconfirmed candidates before retrying; a count may include a member that never landed. This change only covers adding members. Older batches still account for finished members separately.
-- Drain unversioned batches first and upgrade all queue writers together, including CLI tools. Older batches retain their old split-counter behavior; the runtime does not infer or repair their membership. Older versions cannot settle new batches. Do not downgrade with live new-format batches or outstanding tagged reservations. Keep a pre-upgrade backup and account separately for effects after the backup.
+- When adding to an unversioned batch, `enqueue_into()` commits the job, ready entries, any uniqueness reservation and both count changes together. Once pending reaches zero, even a duplicate is rejected. A live duplicate needs a matching job or its completion marker. If a reply is lost, check the original candidate before retrying. The closing worker checks the final total before reporting success. If it cannot verify the total, it withholds success rather than trusting an earlier count.
+- Drain unversioned batches first and upgrade all queue writers together, including CLI tools. The runtime does not repair old counters. Older jobs still record their result and update their batch in separate steps. Older versions cannot settle new batches. Do not downgrade with live new-format batches or outstanding tagged reservations. Keep a pre-upgrade backup and account separately for effects after the backup.
 
 ## Worker queue selection
 

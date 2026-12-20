@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 mod admission;
 pub(crate) mod batch;
 mod dispatch;
-pub(crate) use admission::{admit, admit_legacy};
+pub(crate) use admission::{admit, admit_legacy, legacy_total};
 
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
