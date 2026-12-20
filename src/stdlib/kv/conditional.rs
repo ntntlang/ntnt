@@ -757,6 +757,16 @@ mod tests {
         });
     }
 
+    // The client's configured database does not prove what the peer saw.
+    fn assert_selected_database(commands: &[String]) {
+        let selections: Vec<_> = commands
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("SELECT"))
+            .collect();
+        assert_eq!(selections, ["SELECT 7"]);
+    }
+
     #[test]
     fn ordinary_job_write_loss_retires_without_repeating_it() {
         for (key, plan) in [
@@ -788,7 +798,7 @@ mod tests {
             });
             drop(worker);
             let commands = served(&server, 1);
-            assert!(commands.iter().any(|s| s == "SELECT"));
+            assert_selected_database(&commands);
             assert!(!commands
                 .iter()
                 .any(|s| matches!(s.as_str(), "SET" | "MULTI" | "ZADD" | "EXEC")));
@@ -859,7 +869,7 @@ mod tests {
             });
             drop(worker);
             let commands = served(&server, 1);
-            assert!(commands.iter().any(|name| name == "SELECT"));
+            assert_selected_database(&commands);
             assert!(!commands.iter().any(|name| name == "SET"));
         }
     }
