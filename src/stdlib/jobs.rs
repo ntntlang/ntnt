@@ -61,7 +61,7 @@ mod history_tests;
 #[cfg(test)]
 mod import_origin_tests;
 #[cfg(test)]
-mod lease_tests;
+pub(crate) mod lease_tests;
 mod leases;
 pub(crate) mod outcome;
 #[cfg(test)]
@@ -2184,9 +2184,8 @@ fn run_worker(
     mut interp: crate::interpreter::Interpreter,
     policy: leases::Policy,
 ) {
-    // Redis/Valkey workers own one bounded-lifetime connection per slot. The
-    // control-plane handle remains shared, but no worker data-plane traffic is
-    // serialized through it.
+    // A Redis/Valkey slot normally owns its own connection. Only the shared
+    // fallback can contend with application producers during user code.
     let redis_worker = matches!(kv_info.backend.as_str(), "redis" | "valkey");
     let mut owned_kv = if redis_worker {
         retry_worker_resource(
@@ -2218,7 +2217,12 @@ fn run_worker(
     let poll_duration = std::time::Duration::from_millis(band.poll_interval_ms);
     let band_stats = JOB_RUNTIME.get_or_create_band_stats(&band.name);
 
-    let mut keeper = match leases::Keeper::new(worker_kv_info) {
+    let initial_keeper = if redis_worker && owned_kv.is_none() {
+        leases::Keeper::shared_redis(worker_kv_info)
+    } else {
+        leases::Keeper::new(worker_kv_info)
+    };
+    let mut keeper = match initial_keeper {
         Ok(keeper) => keeper,
         Err(error) => {
             eprintln!("[ntnt] {error}");
@@ -2829,8 +2833,8 @@ fn run_worker(
         CURRENT_BATCH_ID.with(|c| *c.borrow_mut() = batch_id_for_context);
         let _batch_guard = BatchIdGuard;
 
-        let (exec_result, mut decision) =
-            outcome::perform(|| execute_in_worker(&mut interp, &def, &payload));
+        let (exec_result, mut decision) = _lease_scope
+            .invoke(|| outcome::perform(|| execute_in_worker(&mut interp, &def, &payload)));
 
         let body_elapsed = start.elapsed();
         #[cfg(test)]
@@ -2874,8 +2878,10 @@ fn run_worker(
                         if _lease_scope.cancel.is_cancelled() {
                             continue;
                         }
-                        decision = outcome::handler(|| {
-                            execute_on_failure_in_worker(&mut interp, &def, error, attempts + 1)
+                        decision = _lease_scope.invoke(|| {
+                            outcome::handler(|| {
+                                execute_on_failure_in_worker(&mut interp, &def, error, attempts + 1)
+                            })
                         });
                     }
                     Ok(false) => continue,
@@ -4620,6 +4626,9 @@ pub fn init() -> HashMap<String, Value> {
     // Durable execution leases default to 300 seconds, renewed every 30 seconds.
     // Advanced lease_seconds accepts integers 10..86400; renewal uses one-third
     // of the duration capped at 30 seconds. Configure before starting workers.
+    // A worker sharing the Redis/Valkey producer connection can try a
+    // temporary connection for renewal during perform or on_failure. This
+    // does not change the lease policy or retry the producer command.
     // When a job worker reloads the entry file, its final store string, lease,
     // retention and testing mode must match the setup selected at startup or
     // scale-up. A mismatch fails initialization without reconfiguring the host.

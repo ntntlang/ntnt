@@ -130,7 +130,7 @@ pub(crate) fn redis_transaction_conflicts() -> u64 {
 // Keep local ownership waits and transaction backoff on the same monotonic
 // clock. A synchronous test scope can drive these waits without changing I/O.
 #[cfg(test)]
-pub(super) mod timing {
+pub(crate) mod timing {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
@@ -147,11 +147,11 @@ pub(super) mod timing {
 
     // A proxy, stand-in or competing migrator deliberately stops progress.
     // Use only the harness watchdog for unrelated real I/O and lock expiry.
-    pub(in crate::stdlib::kv) fn gated_io<T>(run: impl FnOnce() -> T) -> T {
+    pub(crate) fn gated_io<T>(run: impl FnOnce() -> T) -> T {
         GATED_IO.sync_scope((), run)
     }
 
-    pub(in crate::stdlib::kv) fn external_limit(normal: Duration) -> Duration {
+    pub(crate) fn external_limit(normal: Duration) -> Duration {
         GATED_IO
             .try_with(|_| crate::system_fixture::HANG_GUARD)
             .unwrap_or(normal)
@@ -254,6 +254,13 @@ pub(super) fn sql_put(
     Ok(())
 }
 
+pub(in crate::stdlib) fn job_socket_wait() -> Duration {
+    let timeout = Duration::from_secs(1);
+    #[cfg(test)]
+    let timeout = timing::external_limit(timeout);
+    timeout
+}
+
 pub(super) fn redis_call_raw<T>(
     handle: &Value,
     call: impl FnOnce(&mut RedisSocket) -> redis::RedisResult<T>,
@@ -270,9 +277,7 @@ pub(super) fn redis_call_raw<T>(
     if store.reconnecting {
         return Err(StorageFailure::Connection);
     }
-    let timeout = Duration::from_secs(1);
-    #[cfg(test)]
-    let timeout = timing::external_limit(timeout);
+    let timeout = job_socket_wait();
     let RedisSocket::Job { socket, .. } = &store.conn else {
         return Err(StorageFailure::Other);
     };
@@ -322,12 +327,25 @@ pub(super) fn redis_call_raw<T>(
 
 pub(super) fn redis_call<T>(
     handle: &Value,
+    f: impl FnMut(&mut RedisSocket) -> redis::RedisResult<T>,
+) -> Result<T> {
+    redis_call_or_busy(handle, f, Err)
+}
+
+// Only the initial lock miss proves no command was attempted. A conflict or
+// BUSY followed by a lock miss must not enter a different execution path.
+pub(super) fn redis_call_or_busy<T>(
+    handle: &Value,
     mut f: impl FnMut(&mut RedisSocket) -> redis::RedisResult<T>,
+    unavailable: impl FnOnce(IntentError) -> Result<T>,
 ) -> Result<T> {
     const ATTEMPTS: usize = 32;
     for attempt in 0..ATTEMPTS {
         match redis_call_raw(handle, |conn| f(conn)) {
             Ok(value) => return Ok(value),
+            Err(StorageFailure::LocalBusy) if attempt == 0 => {
+                return unavailable(StorageFailure::LocalBusy.intent());
+            }
             Err(failure) if failure.retryable() && attempt + 1 < ATTEMPTS => {
                 if failure == StorageFailure::Conflict {
                     record_redis_transaction_conflict();
@@ -662,6 +680,61 @@ mod tests {
         };
         assert_eq!(connection, expected);
         commands
+    }
+
+    #[test]
+    fn only_an_initial_lock_miss_allows_a_renewal_fallback() {
+        let server = stand_in::start(vec![Plan::Serve], None);
+        let owner = open_owned_kv(
+            &format!("redis://127.0.0.1:{}/0", server.port),
+            stand_in::HANG_GUARD,
+        )
+        .unwrap();
+        let handle = owner.value();
+        let store = get_redis_kv(handle).unwrap();
+        let held = store.lock().unwrap();
+        let result = timing::controlled(
+            |_, _| {},
+            || redis_call_or_busy(handle, |_| panic!("entered a locked socket"), |_| Ok(true)),
+        );
+        assert!(result.unwrap());
+        drop(held);
+        // Model a definite conflict, then lose the lock before replanning.
+        // The first command ran: this is no longer a pre-send contention miss.
+        let contender = Arc::clone(&store);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ack, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            rx.recv_timeout(stand_in::HANG_GUARD).unwrap();
+            let _held = contender.lock().unwrap();
+            ack.send(()).unwrap();
+            wait.recv_timeout(stand_in::HANG_GUARD).unwrap();
+        });
+        let first = std::cell::Cell::new(Some(tx));
+        let blocked = timing::controlled(
+            move |_, _| {
+                if let Some(tx) = first.take() {
+                    tx.send(()).unwrap();
+                    ready.recv_timeout(stand_in::HANG_GUARD).unwrap();
+                }
+            },
+            || {
+                redis_call_or_busy::<()>(
+                    handle,
+                    |_| {
+                        Err(redis::RedisError::from((
+                            redis::ErrorKind::ResponseError,
+                            "job state transaction conflicted; retry",
+                        )))
+                    },
+                    |_| panic!("replayed an attempted operation"),
+                )
+            },
+        );
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!(contention_label(&blocked.unwrap_err()), Some("local_busy"));
     }
 
     #[test]

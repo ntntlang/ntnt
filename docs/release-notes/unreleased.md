@@ -1,5 +1,13 @@
 # Unreleased
 
+## Lease renewal on a shared connection
+
+Redis and Valkey workers normally use a private connection. If that connection cannot open, a worker can run on the same connection producers use. A slow enqueue could then prevent a running job from renewing its lease, even after the server could accept another connection.
+
+If the supervisor cannot acquire that shared connection during `perform` or `on_failure`, it can try one temporary connection per job attempt. The temporary connection handles only renewal for that invocation. Setup and renewal run in the background so a stalled reply cannot delay the supervisor’s next shared attempt. Ending the invocation or returning to the shared connection cancels temporary setup and outstanding I/O. The temporary socket uses bounded setup and command exchanges, with no automatic reconnect. A native DNS lookup may finish later without holding a renewal slot. At most 32 of these optional helpers can run concurrently per process.
+
+No new deadline applies to the producer or job. If neither connection can confirm renewal before expiry, the existing `outcome_unknown` rules still apply to an authorized execution. Cancellation cannot interrupt arbitrary application I/O. SQLite and workers with private connections are unchanged.
+
 ## Job worker initialization
 
 The application or `ntnt worker` selects the queue before starting workers. Each new job worker evaluates the entry file and its imports again to load helpers. That pass can no longer switch the application's store, change its lease or retention settings, or clear its captured test jobs. This also applies to workers added by `scale_workers`.

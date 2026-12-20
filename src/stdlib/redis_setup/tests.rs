@@ -14,6 +14,33 @@ async fn listener() -> TcpListener {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retiring_renewal_drops_the_driver_during_an_unanswered_pipeline() {
+    controlled(async {
+        let listener = listener().await;
+        let url = format!("redis://{}/7", listener.local_addr().unwrap());
+        let (owner, stop) = tokio::sync::watch::channel(());
+        let clock = tokio::runtime::Handle::current();
+        let helper = tokio::task::spawn_blocking(move || {
+            TEST_RUNTIME.with_borrow_mut(|runtime| *runtime = Some(clock));
+            let mut connection = Connection::connect_renewal(&url, LIMIT, SECOND, stop).unwrap();
+            let result = connection
+                .pipeline::<Vec<redis::Value>>(redis::pipe().cmd("GET").arg("lease").cmd("TIME"));
+            TEST_RUNTIME.with_borrow_mut(|runtime| *runtime = None);
+            assert!(result.is_err());
+        });
+        let (mut peer, _) = listener.accept().await.unwrap();
+        commands(&mut peer, &["SELECT", "CLIENT", "CLIENT"]).await;
+        peer.write_all(b"+OK\r\n+OK\r\n+OK\r\n").await.unwrap();
+        commands(&mut peer, &["GET", "TIME"]).await;
+        drop(owner);
+        // Frozen time: only dropping the owner can release the helper.
+        closed(&mut peer).await;
+        helper.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn stalled_native_work_keeps_its_permit_but_not_the_caller() {
     static SLOT: Semaphore = Semaphore::const_new(1);
     controlled(async {

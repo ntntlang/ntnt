@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Let a [Redis or Valkey worker on a shared connection](docs/release-notes/unreleased.md#lease-renewal-on-a-shared-connection) renew a running job while a producer waits for a reply.
 - Check the [legacy batch](docs/release-notes/unreleased.md#tracked-batches) total and publish a job together with its uniqueness reservation. Keep a possibly committed addition counted when its publication reply is lost.
 - Stop only the [running worker pool](docs/release-notes/unreleased.md#running-worker-pools) owned by a cancelled `work_jobs()` caller, including its scaled workers. Do not stop a replacement or wait for it to finish setup.
 - Wait for [all initial job workers](docs/release-notes/unreleased.md#job-worker-initialization) to load the application before claiming jobs, without imposing a startup deadline. A cancelled or failed start cannot claim jobs.

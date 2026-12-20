@@ -1,7 +1,13 @@
 //! Worker-local lease supervision. No jobs or task-history entries are spawned.
 use super::*;
-use std::sync::Condvar;
+use std::sync::{Condvar, Weak};
 use std::time::{Duration, Instant};
+
+mod fallback;
+
+// The invoking stack is the sole owner. Its disappearance also wakes an
+// optional helper in network I/O, independently of the keeper loop.
+type Window = tokio::sync::watch::Sender<()>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {
@@ -40,6 +46,7 @@ struct Assignment {
     token: String,
     cancel: Arc<CancelToken>,
     policy: Policy,
+    window: Weak<Window>,
 }
 #[derive(Default)]
 struct State {
@@ -65,15 +72,25 @@ pub(super) enum Tick {
 
 pub(super) struct Keeper {
     shared: Arc<(Mutex<State>, Condvar)>,
+    shared_redis: bool,
 }
 impl Keeper {
     pub fn new(info: KvHandleInfo) -> Result<Self> {
+        Self::start(info, false)
+    }
+
+    pub fn shared_redis(info: KvHandleInfo) -> Result<Self> {
+        Self::start(info, true)
+    }
+
+    fn start(info: KvHandleInfo, shared_redis: bool) -> Result<Self> {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let state = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("ntnt-job-lease".into())
             .spawn(move || {
                 let handle = info.to_value();
+                let mut fallback = shared_redis.then(fallback::Fallback::default);
                 let mut previous = String::new();
                 let mut next = Instant::now();
                 loop {
@@ -81,6 +98,11 @@ impl Keeper {
                     let mut current = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if current.stopped {
                         break;
+                    }
+                    if let Some(lane) = fallback.as_mut().filter(|lane| lane.expired()) {
+                        drop(current);
+                        lane.clear();
+                        continue;
                     }
                     let Some(assignment) = current.assignment.clone() else {
                         drop(wake.wait(current).unwrap_or_else(|e| e.into_inner()));
@@ -107,6 +129,9 @@ impl Keeper {
                     };
                     if assignment.token != previous {
                         previous = assignment.token.clone();
+                        if let Some(lane) = &mut fallback {
+                            lane.next_assignment();
+                        }
                         next = now() + assignment.policy.renewal_interval();
                     }
                     let remaining = next.saturating_duration_since(now());
@@ -124,6 +149,10 @@ impl Keeper {
                     }
                     if assignment.cancel.is_cancelled() {
                         current.assignment = None;
+                        drop(current);
+                        if let Some(lane) = &mut fallback {
+                            lane.clear();
+                        }
                         #[cfg(test)]
                         if let Some((_, reply)) = tick {
                             let _ = reply.send(Tick::Cancelled);
@@ -131,8 +160,12 @@ impl Keeper {
                         continue;
                     }
                     drop(current);
-                    let sent = now();
-                    let renew = || {
+                    let started = now();
+                    let mut sent = started;
+                    let mut renew = || {
+                        if let Some(lane) = &mut fallback {
+                            return lane.renew(&handle, &info.url, &assignment, &mut sent);
+                        }
                         kv::job_leases::renew(
                             &handle,
                             &assignment.id,
@@ -142,7 +175,11 @@ impl Keeper {
                     };
                     #[cfg(test)]
                     let result = if tick.is_some() {
-                        super::lease_tests::retry_local_busy("renew", renew)
+                        if shared_redis {
+                            kv::conditional::timing::gated_io(renew)
+                        } else {
+                            super::lease_tests::retry_local_busy("renew", renew)
+                        }
                     } else {
                         renew()
                     };
@@ -168,7 +205,20 @@ impl Keeper {
                         // still expires the attempt.
                         Err(_) => assignment.policy.renewal_interval(),
                     };
-                    next = now() + retry_after;
+                    if let Some(lane) = fallback
+                        .as_mut()
+                        .filter(|_| assignment.cancel.is_cancelled())
+                    {
+                        lane.clear();
+                    }
+                    // A private reply can arrive several ticks after dispatch.
+                    // Charge that time to both the deadline and next renewal.
+                    let anchor = if sent != started && matches!(result, Ok(true)) {
+                        sent
+                    } else {
+                        now()
+                    };
+                    next = anchor + retry_after;
                     #[cfg(test)]
                     if let Some((_, reply)) = tick {
                         let _ = reply.send(Tick::Attempt { next, result });
@@ -178,7 +228,10 @@ impl Keeper {
             .map_err(|e| {
                 IntentError::runtime_error(format!("cannot start job lease supervisor: {e}"))
             })?;
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            shared_redis,
+        })
     }
 
     #[cfg(test)]
@@ -242,6 +295,7 @@ impl Keeper {
             token: claim.token.clone(),
             cancel: Arc::clone(&cancel),
             policy,
+            window: Weak::new(),
         });
         wake.notify_all();
         Scope {
@@ -250,6 +304,7 @@ impl Keeper {
             cancel,
             previous,
             attached: true,
+            shared_redis: self.shared_redis,
         }
     }
 }
@@ -273,8 +328,50 @@ pub(super) struct Scope {
     pub cancel: Arc<CancelToken>,
     previous: Option<Arc<CancelToken>>,
     attached: bool,
+    shared_redis: bool,
+}
+
+// `executing` also covers activation and rate limiting. A stalled pre-body
+// operation must not acquire an independent source of indefinite renewals.
+struct Invocation<'a> {
+    scope: &'a Scope,
+    // Only the invoking stack owns the strong reference. An old connector
+    // cannot keep a window alive through unwind, detach or a new assignment.
+    window: Option<Arc<Window>>,
+}
+impl Drop for Invocation<'_> {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.scope.shared;
+        // Synchronize with the condition wait, but never inspect poisoned
+        // state or panic a second time during unwinding.
+        let _state = lock.lock();
+        self.window.take();
+        wake.notify_one();
+    }
 }
 impl Scope {
+    pub fn invoke<T>(&self, f: impl FnOnce() -> T) -> T {
+        if !self.shared_redis {
+            return f();
+        }
+        let window = Arc::new(Window::new(()));
+        {
+            let mut state = self
+                .shared
+                .0
+                .lock()
+                .expect("lease state poisoned before user invocation");
+            if let Some(a) = state.assignment.as_mut().filter(|a| a.token == self.token) {
+                a.window = Arc::downgrade(&window);
+            }
+        }
+        let _guard = Invocation {
+            scope: self,
+            window: Some(window),
+        };
+        f()
+    }
+
     pub fn detach(&mut self) {
         if !self.attached {
             return;
