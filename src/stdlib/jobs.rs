@@ -356,7 +356,7 @@ impl BandStats {
 ///   2. `band_cancel_arcs`
 ///   3. `active_bands`
 ///   4. `active_queues`
-///   5. `active_pool`
+///   5. `pool_state`
 ///      Startup and scaling hold these together to publish a coherent pool. Status
 ///      snapshots task IDs and bands together, then releases them before reading stats.
 ///      Prefer acquiring one lock at a time (release before acquiring another).
@@ -383,7 +383,7 @@ pub struct JobRuntime {
     pub band_cancel_arcs: Mutex<HashMap<String, Vec<Arc<CancelToken>>>>,
     /// Queue filter active at worker startup — so scale_workers uses the same queue filter.
     pub active_queues: Mutex<Option<Vec<String>>>,
-    active_pool: Mutex<Option<Arc<Pool>>>,
+    pool_state: Mutex<pool::State>,
     /// Main source file path — set when a job is registered so workers can recreate a
     /// full interpreter (with imports and user functions) for each job execution.
     source_file: Mutex<Option<String>>,
@@ -435,7 +435,7 @@ impl JobRuntime {
             active_bands: Mutex::new(Vec::new()),
             band_cancel_arcs: Mutex::new(HashMap::new()),
             active_queues: Mutex::new(None),
-            active_pool: Mutex::new(None),
+            pool_state: Mutex::default(),
             source_file: Mutex::new(None),
             paused_queues: RwLock::new(HashSet::new()),
             recovery_gate: Mutex::new(RecoveryGate {
@@ -644,7 +644,7 @@ impl JobRuntime {
         if let Ok(mut aq) = self.active_queues.lock() {
             *aq = None;
         }
-        *self.active_pool.lock().unwrap() = None;
+        *self.pool_state.lock().unwrap() = pool::State::Idle;
         if let Ok(mut sf) = self.source_file.lock() {
             *sf = None;
         }
@@ -4416,7 +4416,14 @@ pub(crate) fn worker_process_stats() -> HashMap<String, Value> {
             .active_bands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        (active_bands.clone(), task_ids.clone())
+        let state = JOB_RUNTIME
+            .pool_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            pool::State::Draining { ids, bands } => (bands.clone(), ids.clone()),
+            _ => (active_bands.clone(), task_ids.clone()),
+        }
     };
     let stats_map_guard = JOB_RUNTIME
         .band_stats
@@ -5364,8 +5371,9 @@ pub fn init() -> HashMap<String, Value> {
     // worker can claim a job. Ownership or replay failures raise a startup error.
     // Cancellation before publication raises a startup error without handles.
     // After publication, cancel workers individually with their handles.
-    // Starting another pool transfers control, not cancellation: the original
-    // handles remain valid and their workers can still process jobs.
+    // Starting another pool transfers control, not cancellation. Handles cover
+    // only the initial workers. Those added by scale_workers() have no returned
+    // handles and can keep processing the old queue after replacement.
     // @returns Array of TaskHandles (one per worker)
     // @see_also work_jobs, cancel_task
     // @example work_async() ~ "Start a single background worker"

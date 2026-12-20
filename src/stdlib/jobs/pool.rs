@@ -5,6 +5,20 @@ use super::*;
 use std::sync::{MutexGuard, OnceLock};
 
 type Workers = HashMap<String, Vec<Arc<CancelToken>>>;
+type TaskIds = HashMap<String, Vec<u64>>;
+
+// Keep at most the last pool's status inputs while its workers drain. These
+// are not live membership: they cannot be scaled or publish declarations.
+#[derive(Default)]
+pub(super) enum State {
+    #[default]
+    Idle,
+    Running(Arc<Pool>),
+    Draining {
+        ids: TaskIds,
+        bands: Vec<BandConfig>,
+    },
+}
 
 #[derive(Default)]
 pub(crate) struct Pool {
@@ -14,11 +28,11 @@ pub(crate) struct Pool {
 // Acquire the same locks, in the same order, for start, scale and retirement.
 // Never wait for a listener or a worker while holding this guard.
 pub(super) struct Membership<'a> {
-    pub(super) ids: MutexGuard<'a, HashMap<String, Vec<u64>>>,
+    pub(super) ids: MutexGuard<'a, TaskIds>,
     pub(super) tokens: MutexGuard<'a, Workers>,
     pub(super) bands: MutexGuard<'a, Vec<BandConfig>>,
     pub(super) queues: MutexGuard<'a, Option<Vec<String>>>,
-    owner: MutexGuard<'a, Option<Arc<Pool>>>,
+    state: MutexGuard<'a, State>,
 }
 
 impl JobRuntime {
@@ -42,7 +56,7 @@ impl JobRuntime {
             tokens: lock(&self.band_cancel_arcs, &mut poisoned),
             bands: lock(&self.active_bands, &mut poisoned),
             queues: lock(&self.active_queues, &mut poisoned),
-            owner: lock(&self.active_pool, &mut poisoned),
+            state: lock(&self.pool_state, &mut poisoned),
         };
         if poisoned {
             Err(std::sync::PoisonError::new(live))
@@ -54,7 +68,7 @@ impl JobRuntime {
 
 impl Membership<'_> {
     fn detach(&mut self) {
-        if let Some(previous) = self.owner.take() {
+        if let State::Running(previous) = &*self.state {
             let workers = std::mem::take(&mut *self.tokens);
             assert!(
                 previous.detached.set(workers).is_ok(),
@@ -65,14 +79,14 @@ impl Membership<'_> {
 
     pub(super) fn publish(
         mut self,
-        ids: HashMap<String, Vec<u64>>,
+        ids: TaskIds,
         tokens: Workers,
         bands: Vec<BandConfig>,
         queues: Option<Vec<String>>,
     ) -> Arc<Pool> {
         let next = Arc::new(Pool::default());
         self.detach();
-        *self.owner = Some(next.clone());
+        *self.state = State::Running(next.clone());
         *self.ids = ids;
         *self.tokens = tokens;
         *self.bands = bands;
@@ -92,14 +106,12 @@ impl Pool {
                 error.into_inner()
             });
             // Replacement may have completed while we waited for these locks.
-            if live
-                .owner
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, self))
-            {
+            if matches!(&*live.state, State::Running(current) if Arc::ptr_eq(current,self)) {
                 live.detach();
-                live.ids.clear();
-                live.bands.clear();
+                *live.state = State::Draining {
+                    ids: std::mem::take(&mut *live.ids),
+                    bands: std::mem::take(&mut *live.bands),
+                };
                 *live.queues = None;
             }
         }

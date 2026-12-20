@@ -36,10 +36,16 @@ cancel the earlier `work_jobs()` caller, it signals its own workers, including
 any added by scaling. The new pool keeps its listener and remains scalable.
 If there is no replacement, scaling cannot restart the retired pool.
 
-Keep the handles returned by `work_async()` to cancel those workers
-individually. A new start does not transfer those handles or change which
-jobs are already in progress. A pending start can still delay listener
-cleanup. Process-wide shutdown remains separate from cancelling one caller.
+Cancellation is cooperative. Without a replacement, status keeps reporting
+the last pool's bands and live counts as workers finish, but the pool can no
+longer scale. A new pool replaces that view. A pending start can still delay
+listener cleanup.
+
+`work_async()` returns handles for the initial workers only. `scale_workers()`
+does not return handles for added workers. After replacement, those workers
+can still consume the old queue even if you cancel all the saved handles.
+If you need to stop the entire pool, use a dedicated worker process or host
+shutdown. Neither operation rolls back work already in progress.
 
 ## Several processes in one group
 

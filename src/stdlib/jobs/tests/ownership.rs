@@ -205,3 +205,62 @@ fn poisoned_queue_metadata_does_not_skip_worker_and_listener_cleanup() {
         wait_stopped();
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn draining_body_remains_visible_but_its_pool_cannot_scale() {
+    use std::os::unix::fs::OpenOptionsExt;
+    if isolated() {
+        return;
+    }
+    with_temp_kv("draining", |_| {
+        let d = directory();
+        let fifo = d.path().join("gate");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is a live NUL-terminated string in this private directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let src = format!(
+            r#"import {{ read_file }} from "std/fs"
+            job Hold on owned {{ perform() {{ unwrap(read_file({})) }} }}"#,
+            serde_json::to_string(&fifo).unwrap()
+        );
+        let entry = d.path().join("worker.tnt");
+        std::fs::write(&entry, &src).unwrap();
+        parse_job_def(&src);
+        JOB_RUNTIME.set_source_file(entry.to_string_lossy().into_owned());
+        enqueue_job(&init(), "Hold", HashMap::new());
+        let (_, owner) = start(d.path(), "owned");
+        // A successful writer open proves the job is in read_file. Keep the
+        // writer silent until after observing status; cancellation is cooperative.
+        let limit = std::time::Instant::now() + HANG_GUARD;
+        let writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    assert!(std::time::Instant::now() < limit);
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("open fixture gate: {e}"),
+            }
+        };
+        owner.cancel().unwrap();
+        assert!(scale_workers_impl("normal", 2).is_err());
+        let stats = worker_process_stats();
+        let Value::Array(bands) = &stats["bands"] else {
+            panic!()
+        };
+        assert_eq!(bands.len(), 1, "retirement hid the blocked job");
+        let Value::Map(band) = &bands[0] else {
+            panic!()
+        };
+        assert!(matches!(band["workers"], Value::Int(1)));
+        assert!(matches!(band["active"], Value::Int(1)));
+        drop(writer);
+        wait_stopped();
+        crate::control_socket::stop_pool_socket(&owner);
+    });
+}
