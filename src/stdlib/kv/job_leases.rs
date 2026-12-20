@@ -1010,7 +1010,7 @@ impl<'a> Store<'a> {
             if !live() {
                 return Err(err(()));
             }
-            commit.query::<i64>(conn)
+            commit.query::<redis::Value>(conn).and_then(job_write_bit)
         };
         let result = match execute(conn) {
             Err(e) if e.kind() == redis::ErrorKind::NoScriptError && live() => {
@@ -1027,7 +1027,7 @@ impl<'a> Store<'a> {
                     redis::ErrorKind::IoError | redis::ErrorKind::ParseError
                 )
             });
-        Ok(result? == 1)
+        result
     }
 }
 
@@ -2634,6 +2634,7 @@ mod tests {
         Pass,
         ExpireAuthorization { key: String, deadline: i64 },
         LoseAck,
+        InvalidAck(&'static [u8]),
         LoseScriptLoad,
         AtQueueRead(Vec<u8>, Box<dyn FnOnce() + Send>),
         Compete(Box<dyn FnOnce() + Send>),
@@ -2778,6 +2779,10 @@ mod tests {
                         action();
                         return response;
                     }
+                }
+                if let (true, ExecFault::InvalidAck(reply)) = (is_exec, &fault) {
+                    client.write_all(reply).unwrap();
+                    return response;
                 }
                 if is_exec && matches!(fault, ExecFault::LoseAck) {
                     return response; // Drop the successful reply and connection.
@@ -3954,6 +3959,8 @@ mod tests {
         for (fault, committed) in [
             (ExecFault::LoseScriptLoad, false),
             (ExecFault::LoseAck, true),
+            (ExecFault::InvalidAck(b"+unexpected\r\n"), true),
+            (ExecFault::InvalidAck(b":2\r\n"), true),
         ] {
             let (url, handle) = redis_fixture();
             let id = "clear";

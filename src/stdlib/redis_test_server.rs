@@ -59,6 +59,7 @@ pub(crate) enum Plan {
     LoseSetReply,
     LoseDelReply,
     RejectSet,
+    InvalidControlReply,
     /// SCAN returns one job, whose GET either misses or loses its reply.
     ListKey {
         lose: bool,
@@ -244,6 +245,7 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
     while let Some(name) = read_command(reader) {
         let reply: &[u8] = match name.as_str() {
             "PING" => b"+PONG\r\n",
+            "SET" | "DEL" if matches!(plan, Plan::InvalidControlReply) => b"+unexpected\r\n",
             "SET" if matches!(plan, Plan::RejectSet) => b"-NOPERM denied\r\n",
             "SCAN" if matches!(plan, Plan::ListKey { .. }) => {
                 b"*2\r\n$1\r\n0\r\n*1\r\n$11\r\njobs:data:x\r\n"

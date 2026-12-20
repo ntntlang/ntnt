@@ -15,6 +15,18 @@ fn with_job_socket(plan: crate::stdlib::redis_test_server::Plan, run: impl FnOnc
 }
 
 #[test]
+fn unusable_control_ack_is_not_success_or_a_definite_rejection() {
+    use crate::stdlib::redis_test_server::Plan;
+    for paused in [false, true] {
+        with_job_socket(Plan::InvalidControlReply, || {
+            let (result, decision) = perform(|| set_queue_paused("mail", paused));
+            assert!(result.is_err());
+            assert_eq!(decision.reason, Some("job_control_unconfirmed"));
+        });
+    }
+}
+
+#[test]
 fn queue_control_loss_prevents_body_and_handler_replay() {
     use crate::stdlib::redis_test_server::Plan;
     with_job_socket(Plan::LoseDelReply, || {
