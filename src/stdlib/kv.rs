@@ -2553,6 +2553,31 @@ fn open_public_kv(url: &str) -> Result<Value> {
     open_store(url, Some(rand::random()), RedisKV::new, SQLiteKV::new)
 }
 
+// SQLite rejects mode=rw/rwc with SQLITE_OPEN_READ_ONLY. Narrow only that
+// option; parsing the path as a URL could change a relative filename.
+fn sqlite_reader_path(path: &str) -> String {
+    let fragment = path.find('#').unwrap_or(path.len());
+    let (uri, suffix) = path.split_at(fragment);
+    let Some((file, query)) = uri.split_once('?').filter(|_| uri.starts_with("file:")) else {
+        return path.to_owned();
+    };
+    let options = query
+        .split('&')
+        .map(|part| {
+            if let Some((name, value)) = part.split_once('=') {
+                if urlencoding::decode(name).is_ok_and(|s| s == "mode")
+                    && urlencoding::decode(value).is_ok_and(|s| matches!(s.as_ref(), "rw" | "rwc"))
+                {
+                    return "mode=ro";
+                }
+            }
+            part
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{file}?{options}{suffix}")
+}
+
 /// A cold inspection must not create an empty queue, install schema or
 /// enlist SQLite in TTL maintenance. Drop the scoped reader after use.
 pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
@@ -2562,7 +2587,7 @@ pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI;
-        let conn = Connection::open_with_flags(path, flags).map_err(|_| {
+        let conn = Connection::open_with_flags(sqlite_reader_path(path), flags).map_err(|_| {
             IntentError::runtime_error("Cannot open the existing SQLite job store for inspection")
         })?;
         Ok(SQLiteKV {
@@ -2601,13 +2626,39 @@ pub fn open_kv(url: &str) -> Result<Value> {
     open_job_store(url, None)
 }
 
-/// A temporary selection during worker setup uses job-store semantics but
-/// must not leave a connection registered after replay returns or unwinds.
+/// Only the primary selection initializes a new namespace. Temporary worker
+/// selections verify privately and must not install a format marker.
+pub(crate) fn open_queue(url: &str) -> Result<Value> {
+    select_queue(url, None)
+}
+
 pub(crate) fn open_scoped_job_store(url: &str) -> Result<OwnedKvHandle> {
     Ok(OwnedKvHandle {
-        handle: open_job_store(url, Some(rand::random()))?,
+        handle: select_queue(url, Some(rand::random()))?,
         owner: Owner::Scope,
     })
+}
+
+fn select_queue(url: &str, close_key: Option<u128>) -> Result<Value> {
+    let initialize = close_key.is_none();
+    let handle = open_store(url, close_key, RedisKV::job_store, |url| {
+        let db = SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))?;
+        job_leases::format::sqlite(&db.conn, initialize)?;
+        Ok(db)
+    })?;
+    if get_backend_type(&handle)? == KVBackend::Redis {
+        let checked = job_leases::require_supported_server(&handle)
+            .and_then(|_| job_leases::format::redis(&handle, initialize));
+        if let Err(error) = checked {
+            if let Value::Map(fields) = &handle {
+                if let Some(Value::Int(id)) = fields.get("_kv_store_id") {
+                    let _ = detach(&REDIS_KV_REGISTRY, *id as u64, close_key);
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(handle)
 }
 
 fn open_job_store(url: &str, close_key: Option<u128>) -> Result<Value> {

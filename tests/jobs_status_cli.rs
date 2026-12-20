@@ -37,6 +37,21 @@ job Noop on default {{
     Store { _dir: dir, app, db }
 }
 
+// Only the writer creates the schema and the job format marker. Exercise
+// inspection in a separate process, like an operator with read-only access.
+fn initialize(app: &Path) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .current_dir(app.parent().unwrap())
+        .arg("run")
+        .arg(app)
+        .bounded_output();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn status(app: &Path) -> Vec<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
         .current_dir(app.parent().unwrap())
@@ -145,7 +160,7 @@ fn assert_days_and_hours(line: &str, prefix: &str) {
 #[test]
 fn queue_mutations_fail_during_cli_and_worker_bootstrap() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     put(&store.db, "jobs:paused:held", "1", "string");
     for (id, state) in [
         ("waiting", "pending"),
@@ -252,9 +267,95 @@ print("started")"#
 }
 
 #[test]
+fn caught_selection_error_cannot_redirect_a_queue_command() {
+    let store = store();
+    initialize(&store.app);
+    job(
+        &store.db,
+        "waiting",
+        serde_json::json!({"status":"pending"}),
+    );
+    let before = rows(&store.db);
+    let old = store.app.with_file_name("old.db");
+    rusqlite::Connection::open(&old).unwrap().execute_batch(
+        "CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL,expires_at INTEGER);
+         INSERT INTO _kv VALUES('jobs:pending:old','old','string',NULL);").unwrap();
+    let rejected = rows(&old);
+    for exit in ["return 0", "return Err(err)"] {
+        std::fs::write(
+            &store.app,
+            format!(
+                r#"import {{ configure_queue }} from "std/jobs"
+unwrap(configure_queue(map {{}}))
+let cfg=configure_queue(map {{"store":"old.db"}}) otherwise {{ {exit} }}"#
+            ),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(store.app.parent().unwrap())
+            .args(["jobs", "cancel"])
+            .arg(&store.app)
+            .arg("waiting")
+            .bounded_output();
+        assert!(
+            !out.status.success(),
+            "{exit}: cancelled in the previous queue"
+        );
+        assert_eq!(rows(&store.db), before);
+        assert_eq!(rows(&old), rejected);
+    }
+}
+
+#[test]
+fn inspect_an_existing_queue_with_the_writers_sqlite_uri() {
+    let store = store();
+    let source = std::fs::read_to_string(&store.app).unwrap();
+    let path = serde_json::to_string(store.db.to_str().unwrap()).unwrap();
+    for mode in ["mode=rwc", "mode=rw", "%6dode=r%77c"] {
+        let uri = format!(r#""sqlite:file:jobs.db?cache=private&{mode}&immutable=0""#);
+        std::fs::write(&store.app, source.replace(&path, &uri)).unwrap();
+        initialize(&store.app);
+        let before = rows(&store.db);
+        let report = status(&store.app);
+        assert!(report.iter().any(|line| line.contains("Total:      0")));
+        assert_eq!(
+            reconciliation(&store.app, &[])["items"],
+            serde_json::json!([])
+        );
+        assert_eq!(rows(&store.db), before);
+    }
+}
+
+#[test]
+fn read_commands_do_not_initialize_an_empty_job_namespace() {
+    let store = store();
+    let db = rusqlite::Connection::open(&store.db).unwrap();
+    db.execute_batch("CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL,expires_at INTEGER);
+        INSERT INTO _kv VALUES('app:key','keep','string',NULL);").unwrap();
+    let before = rows(&store.db);
+    for command in ["status", "list", "batches", "reconciliation"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(store.app.parent().unwrap())
+            .args(["jobs", command])
+            .arg(&store.app)
+            .bounded_output();
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rows(&store.db),
+            before,
+            "{command} wrote to an empty job namespace"
+        );
+    }
+}
+
+#[test]
 fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     let action = |verb: &str, id: &str, force: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ntnt"));
         cmd.current_dir(store.app.parent().unwrap())
@@ -281,11 +382,16 @@ fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     let mut running = owned("auth", "active");
     running["dedup_key"] = "jobs:unique:run".into();
     running["batch_id"] = "batch".into();
+    running["_batch_v1"] = true.into();
     job(&store.db, "run", running);
     lease(&store.db, "run", "auth", "executing", 1);
     put(&store.db, "jobs:unique:run", "v1:run", "string");
-    put(&store.db, "jobs:batch:batch:counter:total", "1", "int");
-    put(&store.db, "jobs:batch:batch:counter:pending", "1", "int");
+    put(
+        &store.db,
+        "jobs:batch:batch",
+        r#"{"_batch_v1":true,"id":"batch","pending":1,"total":1,"status":"sealed"}"#,
+        "map",
+    );
     let db = rusqlite::Connection::open(&store.db).unwrap();
     let before = rows(&store.db);
     db.execute_batch("CREATE TRIGGER skip BEFORE DELETE ON _kv WHEN OLD.key='jobs:lease:run' BEGIN SELECT RAISE(IGNORE); END").unwrap();
@@ -316,7 +422,7 @@ fn only_a_matching_claim_can_be_cancelled_or_fenced() {
     assert_eq!(stopped["recovery_reason"], "operator_force_stop");
     assert_eq!(record("jobs:data:run").3, None);
     assert_eq!(record("jobs:unique:run").1, "v1:run");
-    assert_eq!(record("jobs:batch:batch:counter:pending").1, "1");
+    assert_eq!(state("jobs:batch:batch")["pending"], 1);
     assert!(!after.iter().any(|row| row.0 == "jobs:batch:batch:done:run"));
     assert!(!after.iter().any(|row| row.0.starts_with("jobs:lease")));
     assert!(!action("cancel", "run", true).status.success());
@@ -334,7 +440,7 @@ fn only_a_matching_claim_can_be_cancelled_or_fenced() {
 #[test]
 fn invalid_delete_filters_never_expand_the_scope() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     job(
         &store.db,
         "done",
@@ -367,7 +473,7 @@ assert(unwrap(delete_jobs(map { "status": "dead" })) == 0)
 #[test]
 fn clear_accepts_only_terminal_history_and_counts_actual_removals() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     let clear = |state: &str, opts: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_ntnt"))
             .current_dir(store.app.parent().unwrap())
@@ -473,7 +579,7 @@ fn clear_accepts_only_terminal_history_and_counts_actual_removals() {
 #[test]
 fn status_reports_due_work_lag_and_expired_claims_without_changes() {
     let store = store();
-    // An empty store: the first run also creates it.
+    initialize(&store.app);
     let empty = status(&store.app);
     assert_eq!(
         section(&empty, "Job Queue Status").last().unwrap(),
@@ -591,7 +697,7 @@ fn reconciliation(app: &Path, args: &[&str]) -> serde_json::Value {
 #[test]
 fn reconciliation_is_read_only_redacted_and_matches_std_jobs() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     let db = &store.db;
     job(
         db,
@@ -737,7 +843,7 @@ print(stringify(unwrap(job_reconciliation())))
 #[test]
 fn child_evidence_must_match_reason_and_never_expose_the_claim_token() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     let child = uuid::Uuid::new_v4().to_string();
     let token = uuid::Uuid::new_v4().to_string();
     for (id, reason, record) in [
@@ -775,7 +881,7 @@ fn child_evidence_must_match_reason_and_never_expose_the_claim_token() {
 #[test]
 fn reconciliation_continues_after_empty_pages_and_rejects_invalid_queries() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     for n in 0..130 {
         job(
             &store.db,
@@ -823,7 +929,7 @@ fn reconciliation_continues_after_empty_pages_and_rejects_invalid_queries() {
 #[test]
 fn reconciliation_distinguishes_legacy_force_stops_from_known_cancellations() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     for phase in ["executing", "outcome_unknown", "claimed", "unexpected"] {
         job(
             &store.db,
@@ -857,7 +963,7 @@ fn reconciliation_distinguishes_legacy_force_stops_from_known_cancellations() {
 #[test]
 fn reconciliation_isolates_bad_sqlite_fields_and_filters_before_lease_errors() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     job(
         &store.db,
         "keep",
@@ -926,7 +1032,7 @@ fn reconciliation_opens_existing_sqlite_without_schema_setup() {
     let store = store();
     let conn = rusqlite::Connection::open(&store.db).unwrap();
     conn.execute_batch("CREATE TABLE _kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,type TEXT NOT NULL, expires_at INTEGER);
-    INSERT INTO _kv(key,value,type,expires_at) VALUES('jobs:data:expired','{}','map',1)").unwrap();
+    INSERT INTO _kv(key,value,type,expires_at) VALUES('jobs:format','ntnt-jobs-v1','string',NULL),('jobs:data:expired','{}','map',1)").unwrap();
     job(
         &store.db,
         "kept",
@@ -946,7 +1052,7 @@ fn reconciliation_opens_existing_sqlite_without_schema_setup() {
 #[test]
 fn reconciliation_never_substitutes_the_default_store_for_test_capture() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     job(
         &store.db,
         "private-real-job",

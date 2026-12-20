@@ -18,6 +18,41 @@ enum CliReader {
 
 tokio::task_local! {
     static CLI_READER: RefCell<CliReader>;
+    static SELECTION_PENDING: std::cell::Cell<bool>;
+}
+
+/// Loading a worker or operator entry point must not turn a caught selection
+/// error into authority to run on the default (or a previous) queue.
+#[doc(hidden)]
+pub fn eval_queue_setup(run: impl FnOnce() -> Result<Value>) -> Result<()> {
+    SELECTION_PENDING.sync_scope(std::cell::Cell::new(false), || {
+        let result = run()?;
+        if matches!(result, Value::EnumValue { enum_name, variant, .. }
+            if enum_name == "Result" && variant == "Err")
+        {
+            return Err(IntentError::runtime_error(
+                "job queue configuration returned an error",
+            ));
+        }
+        require_selection()
+    })
+}
+
+pub(super) fn require_selection() -> Result<()> {
+    if SELECTION_PENDING
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+    {
+        return Err(IntentError::runtime_error(
+            "job queue configuration failed; select a compatible job store before continuing",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn configured() -> Result<Value> {
+    let _ = SELECTION_PENDING.try_with(|pending| pending.set(false));
+    Ok(Value::ok(Value::Unit))
 }
 
 /// Scope configuration replay and inspection together. The previous runtime
@@ -34,7 +69,14 @@ pub(super) fn in_cli() -> bool {
 // An explicitly requested store must open successfully, even if source
 // code catches a validation or open error and returns a non-error value.
 pub(crate) fn begin_cli_configuration() {
+    let _ = SELECTION_PENDING.try_with(|pending| pending.set(true));
     let _ = CLI_READER.try_with(|slot| *slot.borrow_mut() = CliReader::Invalid);
+}
+
+fn open_reader(url: &str) -> Result<kv::OwnedKvHandle> {
+    let reader = kv::open_job_reader(url)?;
+    kv::job_leases::format::inspect(reader.value())?;
+    Ok(reader)
 }
 
 pub(super) fn cli_reader(configure: Option<&str>) -> Option<Result<Value>> {
@@ -50,8 +92,7 @@ pub(super) fn cli_reader(configure: Option<&str>) -> Option<Result<Value>> {
                     CliReader::Default => {}
                 }
             }
-            let reader = kv::open_job_reader(configure.unwrap_or(DEFAULT_STORE))?;
-            kv::job_leases::require_supported_server(reader.value())?;
+            let reader = open_reader(configure.unwrap_or(DEFAULT_STORE))?;
             let handle = reader.value().clone();
             *slot = CliReader::Open(reader);
             Ok(handle)
@@ -104,6 +145,18 @@ pub fn job_reconciliation(
     with_reader(|handle| inspect(handle, job_id, queue, cursor))
 }
 
+fn reader_error(e: IntentError) -> &'static str {
+    // Public monitoring gets only a known diagnostic, never raw backend errors.
+    match e {
+        IntentError::RuntimeError { message, .. }
+            if message == kv::job_leases::format::INCOMPATIBLE =>
+        {
+            kv::job_leases::format::INCOMPATIBLE
+        }
+        _ => UNAVAILABLE,
+    }
+}
+
 pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> QueryResult<T> {
     // Application code may already have an open store (including an
     // in-memory queue). Do not initialize a writable default on a cold read.
@@ -111,7 +164,7 @@ pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> Que
     let handle = if let Some(handle) = bootstrap::handle() {
         handle
     } else if let Some(reader) = cli_reader(None) {
-        reader.map_err(|_| UNAVAILABLE)?
+        reader.map_err(reader_error)?
     } else {
         let configured = JOB_RUNTIME
             .kv_handle_info
@@ -121,7 +174,7 @@ pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> Que
         match configured {
             Some(h) => h.to_value(),
             None => {
-                cold = kv::open_job_reader(DEFAULT_STORE).map_err(|_| UNAVAILABLE)?;
+                cold = open_reader(DEFAULT_STORE).map_err(reader_error)?;
                 cold.value().clone()
             }
         }

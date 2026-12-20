@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 struct FaultGate {
-    rejected: mpsc::Sender<String>,
+    rejected: mpsc::Sender<(String, Option<Arc<CancelToken>>)>,
     release: mpsc::Receiver<()>,
     observed: bool,
     body_elapsed: Option<Duration>,
@@ -41,7 +41,8 @@ pub(super) fn rejected(next: &kv::conditional::Snapshot) {
             panic!("missing rejected status")
         };
         gate.observed = true;
-        gate.rejected.send(status.clone()).unwrap();
+        let token = CURRENT_CANCEL_TOKEN.with_borrow(Clone::clone);
+        gate.rejected.send((status.clone(), token)).unwrap();
         gate.release
             .recv_timeout(HANG_GUARD)
             .expect("fault not released");
@@ -167,14 +168,9 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
     *JOB_RUNTIME.kv_url.lock().unwrap() = path.to_str().unwrap().into();
     let handle = JOB_RUNTIME.get_or_init_kv().unwrap();
     kv::set_sqlite_test_time(&handle, 100);
-    let EnqueueResult::Created(id) = enqueue_internal(
-        "Fault",
-        Value::Map(HashMap::new()),
-        &timestamp_key(),
-        None,
-        EnqueueTarget::Queue,
-    )
-    .unwrap() else {
+    let EnqueueResult::Created(id) =
+        enqueue_internal("Fault", Value::Map(HashMap::new()), &timestamp_key(), None).unwrap()
+    else {
         panic!()
     };
     let key = format!("jobs:data:{id}");
@@ -261,10 +257,16 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
         done.send(()).unwrap();
     });
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_eq!(
-            failure.recv_timeout(HANG_GUARD).expect("no rejected write"),
-            target
-        );
+        let (status, token) = failure.recv_timeout(HANG_GUARD).expect("no rejected write");
+        assert_eq!(status, target);
+        if target == "expired" {
+            // The original worker token is restored only after detaching the
+            // claim. A rejected expiry write must not keep renewing that lease.
+            assert!(
+                token.is_some_and(|active| Arc::ptr_eq(&active, &cancel)),
+                "expiry persistence still has its renewal scope attached"
+            );
+        }
         assert!(matches!(
             kv::kv_get(&handle, &pending).unwrap(),
             Value::Unit

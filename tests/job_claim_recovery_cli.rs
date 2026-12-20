@@ -577,6 +577,7 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
     )
     .unwrap();
     let mut writes = redis::pipe();
+    writes.set("jobs:format", "ntnt-jobs-v1").ignore();
     for n in 0..140 {
         let id = format!("j{n}");
         let record = serde_json::json!({"__ntnt_t":"map","v":{"id":id,"type":"Ship","queue":"q","status":"active","payload":"canary","error":"canary"}});
@@ -669,7 +670,7 @@ unwrap(configure_queue(map {"store":unwrap(get_env("NTNT_CLAIMS_TEST_REDIS"))}))
         sample["recovery"]["expired"],
         serde_json::json!({"value":0,"quality":"exact"})
     );
-    assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 143);
+    assert_eq!(redis::cmd("DBSIZE").query::<i64>(&mut conn).unwrap(), 144);
     assert_eq!(
         redis::cmd("LLEN")
             .arg("jobs:lease:j1")

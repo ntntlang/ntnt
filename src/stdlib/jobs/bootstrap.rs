@@ -223,7 +223,6 @@ pub(super) fn configure(
                     None
                 } else {
                     let store = kv::open_scoped_job_store(url)?;
-                    kv::job_leases::require_supported_server(store.value())?;
                     Some((url.to_owned(), store))
                 };
                 state

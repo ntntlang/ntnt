@@ -69,7 +69,7 @@ fn unknown(store: &Store, id: &str) {
 #[test]
 fn resolution_success_receipt_survives_clear_and_refuses_replay() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     unknown(&store, "x");
     let conn = rusqlite::Connection::open(&store.db).unwrap();
     conn.execute(
@@ -121,7 +121,7 @@ fn resolution_success_receipt_survives_clear_and_refuses_replay() {
 #[test]
 fn resolution_requires_unchanged_state_and_no_lease() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     unknown(&store, "x");
     let row = inspect(&store, "x");
     let obs = row["observation_id"].as_str().unwrap();
@@ -180,7 +180,7 @@ unwrap(configure_queue(map { "mode": "testing" }))
 #[test]
 fn legacy_pending_pointer_is_guarded_even_without_an_id_suffix() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     let key = "jobs:pending:50:00000000000000000001";
     job(
         &store.db,
@@ -214,7 +214,7 @@ fn lease_less_observation_does_not_invent_an_attempt_or_disable_audit_expiry() {
         ),
     )
     .unwrap();
-    status(&store.app);
+    initialize(&store.app);
     job(&store.db, "legacy", json!({"status":"active"}));
     let row = inspect(&store, "legacy");
     let obs = row["observation_id"].as_str().unwrap();
@@ -250,7 +250,7 @@ fn lease_less_observation_does_not_invent_an_attempt_or_disable_audit_expiry() {
 #[test]
 fn native_resolution_and_cli_share_the_same_decision() {
     let store = store();
-    status(&store.app);
+    initialize(&store.app);
     unknown(&store, "y");
     let obs = inspect(&store, "y")["observation_id"]
         .as_str()

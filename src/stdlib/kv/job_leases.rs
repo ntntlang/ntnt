@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 mod admission;
 pub(crate) mod batch;
 mod dispatch;
-pub(crate) use admission::{admit, admit_legacy};
+pub(crate) mod format;
+pub(crate) use admission::admit;
 
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
@@ -1303,6 +1304,7 @@ pub(crate) fn claim_for_queues(
         let mut attempts = 0usize;
         let mut retry_scoped = false;
         let mut repaired = false;
+        let mut unsupported = None;
         let select = |store: &mut Store<'_>| -> R<Option<Claim>> {
             retry_scoped = false;
             repaired = false;
@@ -1372,6 +1374,10 @@ pub(crate) fn claim_for_queues(
             let Value::Map(mut data) = primary.value() else {
                 return Err(err(()));
             };
+            if !batch::supported_member(&data) {
+                unsupported = Some(batch::unsupported_member(&id));
+                return Err(err(()));
+            }
             // A manual retry of a legacy job without pending_key can leave
             // two positions. Adopt an old key only if no live replacement
             // for this same job exists. Both reads are commit guards.
@@ -1456,10 +1462,11 @@ pub(crate) fn claim_for_queues(
         };
         // Scoped selection checks the selected pair, lease and pause keys at commit.
         let picked = if scoped && redis {
-            independent_redis_transaction(handle, select, Err)?
+            independent_redis_transaction(handle, select, Err)
         } else {
-            transaction(handle, select)?
-        };
+            transaction(handle, select)
+        }
+        .map_err(|e| unsupported.unwrap_or(e))?;
         if repaired && repairs < MAX_STALE_BATCHES_PER_CLAIM {
             repairs += 1;
             continue;
@@ -1532,6 +1539,7 @@ pub(crate) fn recover(handle: &Value, limit: usize) -> Result<RecoveryCounts> {
     if limit == 0 {
         return Ok(RecoveryCounts::default());
     }
+    let mut unsupported = None;
     transaction(handle, |store| {
         let now = store.now()?;
         let mut counts = RecoveryCounts::default();
@@ -1554,6 +1562,10 @@ pub(crate) fn recover(handle: &Value, limit: usize) -> Result<RecoveryCounts> {
                 let Value::Map(mut data) = primary.value() else {
                     return Err(err(()));
                 };
+                if !batch::supported_member(&data) {
+                    unsupported = Some(batch::unsupported_member(&id));
+                    return Err(err(()));
+                }
                 if text(&data, "claim_token") == Some(lease.token.as_str()) {
                     match (lease.phase.as_str(), text(&data, "status")) {
                         ("claimed", Some("claimed")) => {
@@ -1603,6 +1615,7 @@ pub(crate) fn recover(handle: &Value, limit: usize) -> Result<RecoveryCounts> {
         }
         Ok(counts)
     })
+    .map_err(|e| unsupported.unwrap_or(e))
 }
 
 fn transition(
@@ -1837,7 +1850,6 @@ mod tests {
             ("status".into(), Value::String(status.into())),
             ("pending_key".into(), Value::String(pending.clone())),
             ("attempts".into(), Value::Int(3)),
-            ("batch_id".into(), Value::String("untouched-batch".into())),
         ]));
         kv_set(handle, &data_key(&id), &data, None).unwrap();
         kv_set(handle, &pending, &Value::String(id.clone()), None).unwrap();
@@ -2044,6 +2056,10 @@ mod tests {
     }
     fn executing_contract(handle: &Value) {
         let (id, pending) = fixture(handle, "pending");
+        let mut member = state(handle, &id);
+        set_text(&mut member, "batch_id", "untouched-batch");
+        member.insert(batch::VERSION.into(), Value::Bool(true));
+        kv_set(handle, &data_key(&id), &Value::Map(member), None).unwrap();
         let claim = take(handle);
         let unique = format!("jobs:unique:{id}");
         let batch = "jobs:batch:untouched-batch";
@@ -2178,6 +2194,25 @@ mod tests {
     #[test]
     fn sqlite_terminal_ready_lost_ack_receipts() {
         receipt_contract(&open_kv("sqlite::memory:").unwrap());
+    }
+    #[test]
+    fn recovery_identifies_an_unsupported_member_without_requeueing_it() {
+        let h = open_kv("sqlite::memory:").unwrap();
+        let (id, pending) = fixture(&h, "pending");
+        let claimed = take(&h);
+        let mut data = claimed.data;
+        set_text(&mut data, "batch_id", "old");
+        kv_set(&h, &data_key(&id), &Value::Map(data), None).unwrap();
+        expire(&h, &id);
+        let message = retry_test_contention(HANG_GUARD, || recover(&h, 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("unsupported batch member") && message.contains(&id),
+            "{message}"
+        );
+        assert!(matches!(kv_get(&h, &pending).unwrap(), Value::Unit));
+        assert!(get(&h, &id).unwrap().is_some());
     }
     #[test]
     fn sqlite_claimed_recovery() {

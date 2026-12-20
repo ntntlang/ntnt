@@ -14,27 +14,6 @@ pub(crate) fn retry_claim(h: &Value, c: &kv::job_leases::Claim, status: &str) ->
     .retry(h)
 }
 
-thread_local! {
-    pub(in crate::stdlib::jobs) static ROLLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn legacy_add(h: &Value, batch: &str) -> Result<String> {
-    let _guard = TEST_LOCK.lock().unwrap();
-    JOB_RUNTIME.reset();
-    *JOB_RUNTIME.kv_handle_info.lock().unwrap() = Some(extract_kv_handle_info(h)?);
-    JOB_RUNTIME.register_job(test_job_def_with_unique("Member", "imports", 315360000))?;
-    let before = ROLLBACKS.get();
-    let result = enqueue_to_sealed_batch(batch, "Member", payload(1));
-    // An attempted decrement could fail silently on a disconnected socket.
-    assert_eq!(
-        ROLLBACKS.get(),
-        before,
-        "attempted rollback after a lost commit reply"
-    );
-    JOB_RUNTIME.reset();
-    result
-}
-
 fn payload(n: i64) -> Value {
     Value::Map(HashMap::from([("n".into(), Value::Int(n))]))
 }
@@ -67,25 +46,34 @@ pub(super) fn check_counts(id: &str, pending: i64, total: i64) {
 }
 
 #[test]
-fn only_a_force_cancelled_execution_blocks_legacy_owner_release() {
-    with_temp_kv("legacy_release", |h| {
-        let key = "jobs:unique:Member:proof";
-        let mut data = batch_job_data("owner", "old");
-        data.insert("dedup_key".into(), Value::String(key.into()));
-        data.insert("execution_phase".into(), Value::String("executing".into()));
-        kv::kv_set(h, key, &Value::String("owner".into()), None).unwrap();
-        for status in ["cancelled", "dead"] {
-            data.insert("status".into(), Value::String(status.into()));
-            kv::kv_set(h, "jobs:data:owner", &Value::Map(data.clone()), None).unwrap();
-            let owner = batch::legacy_owner(h, "old", key);
-            if status == "cancelled" {
-                assert!(owner.is_err());
-                assert!(matches!(kv::kv_get(h,key).unwrap(),Value::String(s) if s=="owner"));
-            } else {
-                assert!(owner.unwrap().is_none());
-                assert!(matches!(kv::kv_get(h, key).unwrap(), Value::Unit));
-            }
-        }
+fn cannot_claim_or_cancel_an_unversioned_member() {
+    with_temp_kv("incompatible_member", |h| {
+        let b = buffered(&[1]);
+        let id = batch_id_from_handle(&b);
+        get_fn(&init(), "seal")(&[b]).unwrap();
+        let members = batch_job_ids(h, &id);
+        let job = &members[0];
+        let key = format!("jobs:data:{job}");
+        let mut record = job_record(&init(), job);
+        record.remove(kv::job_leases::batch::VERSION);
+        kv::kv_set(h, &key, &Value::Map(record.clone()), None).unwrap();
+        let Some(Value::String(pending)) = record.get("pending_key") else {
+            panic!()
+        };
+        let cancel = cancel_job_by_id(job, false);
+        assert!(cancel.is_err(), "unversioned member cancelled");
+        let claim = kv::job_leases::claim(h, pending, pending, "worker", 60_000);
+        let message = claim
+            .err()
+            .expect("unversioned member claim must fail")
+            .to_string();
+        assert!(
+            message.contains("unsupported batch member") && message.contains(job),
+            "{message}"
+        );
+        assert!(matches!(kv::kv_get(h,pending).unwrap(),Value::String(value) if &value==job));
+        assert!(kv::job_leases::get(h, job).unwrap().is_none());
+        check_counts(&id, 1, 1);
     });
 }
 
@@ -192,7 +180,7 @@ fn buffer_limits_and_payload_validation_precede_publication() {
             enqueue(payload(n as i64)).unwrap();
         }
         assert!(enqueue(payload(-1)).is_err());
-        assert!(kv::kv_list(h, Some("jobs:")).unwrap().is_empty());
+        assert_eq!(kv::kv_list(h, Some("jobs:")).unwrap(), ["jobs:format"]);
         let other = buffered(&[]);
         let large = Value::Map(HashMap::from([(
             "pad".into(),
@@ -201,7 +189,7 @@ fn buffer_limits_and_payload_validation_precede_publication() {
         get_fn(&init(), "enqueue")(&[other.clone(), Value::String("Member".into()), large])
             .unwrap();
         assert!(get_fn(&init(), "seal")(&[other]).is_err());
-        assert!(kv::kv_list(h, Some("jobs:")).unwrap().is_empty());
+        assert_eq!(kv::kv_list(h, Some("jobs:")).unwrap(), ["jobs:format"]);
     });
 }
 
@@ -256,7 +244,7 @@ fn capture_reseals_without_publishing_or_duplicating_jobs() {
         let seal = get_fn(&m, "seal");
         seal(std::slice::from_ref(&b)).unwrap();
         seal(std::slice::from_ref(&b)).unwrap();
-        assert!(kv::kv_list(h, Some("jobs:")).unwrap().is_empty());
+        assert_eq!(kv::kv_list(h, Some("jobs:")).unwrap(), ["jobs:format"]);
         {
             let queue = JOB_RUNTIME.test_queue.lock().unwrap();
             let jobs = &queue.as_ref().unwrap().jobs;
@@ -332,6 +320,6 @@ fn reject_payload_that_only_fits_before_the_job_wrapper() {
         let m = init();
         let result = get_fn(&m, "enqueue")(&[b.clone(), Value::String("Member".into()), map]);
         assert!(result.is_err() || get_fn(&m, "seal")(&[b]).is_err());
-        assert!(kv::kv_list(h, Some("jobs:")).unwrap().is_empty());
+        assert_eq!(kv::kv_list(h, Some("jobs:")).unwrap(), ["jobs:format"]);
     });
 }

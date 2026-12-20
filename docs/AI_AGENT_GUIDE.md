@@ -3392,6 +3392,26 @@ job SendEmail on emails (retry: 3) {
 - Hot-reload picks up new/changed job files automatically (dev mode)
 - Workers re-discover jobs on startup via the same `jobs()` call
 
+### Breaking change: persistent job stores in 0.6.11
+
+Keep the `std/jobs` calls. **Do not point 0.6.11 at a populated 0.6.10 job store.**
+Stop producers and schedules, drain ready, delayed and retry work on the old
+runtime, investigate unfinished effects, then stop workers and queue tools.
+Back up the store and keep its matching runtime. Start every writer together on
+a fresh SQLite file or a dedicated, empty Redis/Valkey database. Draining alone
+may leave history, reservations and indexes. Do not copy `jobs:*` keys, add a
+marker by hand, or mix versions. For rollback, stop new writers, reconcile any
+new effects, then use the old snapshot and binary together.
+
+The first writer initializes `jobs:format` only in an empty `jobs:` namespace.
+An incompatible store is rejected, not converted, cleared or replayed. Keep
+that namespace exclusively for NTNT. Redis/Valkey need `GET` and `PTTL` on the
+marker, `SCAN` to check an unmarked store, and `SET` for initialization. Cold
+read-only inspection never installs the marker. CLI reads (including text
+status, list and batch detail) require an existing SQLite store; they do not
+create one. `std/kv` data outside the
+queue namespace does not need conversion.
+
 ### Enqueueing Jobs
 
 ```ntnt
@@ -3417,11 +3437,8 @@ without submitting it again. On `admission unconfirmed`, inspect the candidate
 and downstream effects before deciding whether to retry. See [child admission](#child-admission-in-a-persistent-job)
 when the producer is itself a job. Use stable application keys for non-repeatable effects.
 
-Upgrade all queue writers together. New `unique` values in the store carry a
-`v1:` prefix, not part of the public job ID. Old reservations without a matching
-ready or leased job are ambiguous; NTNT leaves the window intact and reports
-uncertainty. Before downgrading, stop writers and wait for tagged reservations
-to expire, even if job history is already gone. Do not strip or delete them.
+The `v1:` prefix in stored uniqueness receipts is not part of a public job ID.
+A bare reservation is not proof of admission. Never strip or edit the tag.
 Job options cannot shadow queue fields such as `id`, `status`, `payload`,
 `pending_key`, `batch_id`, `child_admissions`, or names beginning with `_`. Use positive
 integer seconds for `unique` or omit it. For ordinary unique jobs, pass JSON
@@ -3530,21 +3547,22 @@ complete report is **not** an atomic snapshot across jobs. Fetch it on demand,
 not in a hot request path. Reports exclude payloads, IDs, raw errors and
 receipts. Authorize access to aggregate counts before exposing them remotely.
 
-Use a trusted configuration-only CLI file with no stdout. JSON mode opens
-an existing SQLite queue read-only. Text mode keeps normal initialization.
+Use a trusted configuration-only CLI file with no stdout. Both text and JSON
+status open an existing SQLite queue read-only. Neither initializes a store.
 Native calls take no arguments and use the application's configured store,
 including ordinary expiry maintenance. A cold read needs an existing default
 store. Failed explicit configuration in the read-only CLI does not select the
 default queue. Redis/Valkey need `TIME`, `SCAN`, script support, job and lease
 reads with type hints and due-index reads. Allow the no-writes script on job
-and lease keys with `EVAL` or `EVAL_RO`, in addition to the normal server probe
-and recovery-index script. Status does not read audit receipts.
+and lease keys with `EVAL` or `EVAL_RO`, plus the recovery-index reads.
+CLI readers do not need the writer’s setup probe. Status does not read audit receipts.
 
 **Before upgrading a restricted Redis/Valkey reader**, use its actual role on
 an isolated queue containing a known job. Check the job's count with both
 `ntnt jobs status queue.tnt` and `ntnt jobs status queue.tnt --json` and verify
-recovery quality. An empty queue never exercises the pair script. A role with
-only direct `GET` on job and lease keys can lose **text status too**. Allow
+recovery quality. An empty queue never exercises the pair script. Grant `GET`
+and `PTTL` on `jobs:format`. A reader with only direct `GET` on job and lease
+keys can lose **text status too**. Allow
 key-scoped `EVAL_RO` for those keys and their type hints rather than granting
 broader write access. Retest before switching monitoring to the new binary.
 No recovery, retry, resolution or repair runs during inspection.
@@ -3602,9 +3620,9 @@ print(stringify(page))
 - `next_action: verify_external_effects` means check the downstream system.
   `can_replay` is always false. When `can_resolve` is true, `observation_id`
   identifies the exact stored job snapshot, even without an attempt token.
-  Inspection withholds that ID and reports `can_resolve: false` for legacy
-  split-counter batches or a live active, authorization or recorded pending
-  marker. A `true` value proves neither the effect nor that a later write will
+  Inspection withholds that ID and reports `can_resolve: false` for an invalid
+  member or a live active, authorization or recorded pending marker.
+  A `true` value proves neither the effect nor that a later write will
   succeed. Inspection changes no job, lease, reservation
   or batch. It returns no payload, raw error or ownership token.
 
@@ -3655,8 +3673,7 @@ assert(saved["decision_id"] == receipt["decision_id"])
   legacy active marker or live entry at the recorded pending key blocks the
   decision. Unreferenced old positions cannot authorize execution: workers
   recheck the primary status before claiming.
-  Old split-counter batch members are inspection-only: NTNT cannot establish
-  whether they already counted. Drain old writers before upgrading.
+  Use the original runtime to inspect a pre-cutover queue.
 - The caller supplies a nonblank single-line `actor` (up to 128 UTF-8 bytes),
   `reason` (1024) and optional `evidence_ref` (512). Pass a reference, not
   the underlying evidence. Use no secrets: arguments may appear in process
@@ -3829,15 +3846,10 @@ cannot read or update a type's slot record, no job of that type runs; each
 requeued attempt emits a `job.concurrency_error` event with the job, type and
 error.
 
-**Upgrade:** stop/drain old workers before starting upgraded workers. Existing
-ready jobs are eligible (queued legacy `failed` jobs normalize to pending when
-deferred); `active` and `claimed` records without a lease are shown
-as `outcome_unknown` and are never automatically replayed. There is no history
-backfill. Never give older queue writers access to unresolved attempts, even
-if their uniqueness windows have expired. Inspection does not start workers or
-perform recovery. Workers older than lease-owned concurrency slots count slots
-in `jobs:concurrency:<type>`,
-which upgraded workers ignore, so a mixed fleet enforces each limit per version.
+**Upgrade:** [start with a fresh job store](#breaking-change-persistent-job-stores-in-0611).
+Workers do not import old ready jobs. Within a supported store, `active` or
+`claimed` records without a lease are shown as `outcome_unknown` and never
+automatically replayed. Inspection does not start workers or perform recovery.
 
 **Durability:** use file-backed SQLite (not `:memory:`) or Redis/Valkey with
 persistence and a `noeviction` policy appropriate to the required loss window.
@@ -3931,7 +3943,7 @@ also show the evidence. Verify the IDs in the queue and downstream system:
 
 - `child_admission_unconfirmed`: `kind: unconfirmed` and `candidate_id` identify
   a possibly committed `enqueue`, `enqueue_in`, `enqueue_at`, bulk item or
-  current-format `enqueue_into`. Lookup did not prove the original admission.
+  `enqueue_into`. Lookup did not prove the original admission.
 - `child_seal_unconfirmed`: `kind: seal_unconfirmed` and `batch_id` identify an
   uncertain tracked seal. Check that batch instead of sealing a new buffer.
 - `child_admission_partial`: `kind: partial` includes the zero-based `failed_index`
@@ -3955,9 +3967,7 @@ the parent does not cancel, replay or resolve its children.
 A failed prefetch or rejected first insert, a duplicate-only prefix and an
 in-memory capture alone do not trigger this protection. Separate successful
 submissions followed by an unrelated application failure can still be repeated.
-Use application idempotency. For an older split-counter batch, an unconfirmed
-member publication also records the candidate. This does not cover failures
-of the separate counter updates.
+Use application idempotency.
 
 ### Job Batches
 
@@ -3990,11 +4000,7 @@ job ImportUser on imports {
 }
 ```
 
-For batches sealed by the new runtime, `enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. Inspect an unconfirmed seal or add before retrying. Drain older batches before upgrading all writers together; their split counters do not have this guarantee.
-
-For those older batches, `enqueue_into()` requires a usable total and publishes the job, ready entry and any uniqueness reservation together. A duplicate needs a matching job or, after history cleanup, that member’s completion marker. An unproven reservation is an error.
-
-If Redis or Valkey loses the publication reply, NTNT checks the original candidate without resending the write. An unconfirmed publication leaves its counts in place. Check the candidate ID, queue and batch state before retrying. This does not repair old counters or make the separate counter updates atomic.
+`enqueue_into()` either admits a job with its membership or loses to closure. A live duplicate returns the original ID without changing counts. The member result, batch summary and any internal notification records commit together. If a seal or addition is unconfirmed, inspect the batch, candidate and downstream effects before retrying. The runtime does not reconstruct old split counters.
 
 Testing mode captures each buffered call, even for identical unique inputs. Repeating `seal` in the same capture session does not capture more jobs. On Redis/Valkey, workers and cancelling operators need summary and notification publication permissions across all ready-key timestamps. Activation preflights publication with a sample timestamp; settlement checks the actual keys. Processing notification jobs separately requires ordinary claim and lease permissions. A rejected cancellation does not stop execution.
 

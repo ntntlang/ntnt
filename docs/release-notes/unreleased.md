@@ -1,5 +1,17 @@
 # Unreleased
 
+## Breaking change: persistent job stores
+
+**Use a fresh job store for 0.6.11.** This changes persisted queue data, not `std/jobs` calls. The runtime does not import, execute or clear jobs from an unmarked 0.6.10 queue. A drained queue can still contain history, leases, reservations or indexes.
+
+1. Stop producers and schedules. Drain workers on the old runtime, including delayed jobs and retries. Investigate incomplete work and external effects instead of resubmitting blindly.
+2. Stop every old worker and CLI writer. Back up the store and retain its configuration and binary for inspection.
+3. Configure a fresh SQLite file or empty dedicated Redis/Valkey database. Move producers, workers and tools together. Do not copy `jobs:*` keys or manufacture a version marker. Verify a new job and a tracked batch before resuming traffic.
+
+The first writer installs a persistent `jobs:format` marker only in an empty job namespace. Redis and Valkey require `GET` and `PTTL` on the marker, `SCAN` on first use of an unmarked database and `SET` for initialization. CLI inspection commands do not create a store or install the marker. For SQLite, initialize the store with a writer before inspecting it. Ordinary `std/kv` data is unchanged. Never mix queue versions.
+
+**Rollback:** stop new writers and account for work and effects since cutover. Use the old binary with its own snapshot, never with the new queue. Restoring a backup does not reverse external effects.
+
 ## Lease renewal on a shared connection
 
 Redis and Valkey workers normally use a private connection. If that connection cannot open, a worker can run on the same connection producers use. A slow enqueue could then prevent a running job from renewing its lease, even after the server could accept another connection.
@@ -74,7 +86,7 @@ Queue CLI commands now reject a top-level `Result::Err` from setup instead of co
 
 ## Explicit job resolution
 
-After independently verifying the outcome of an interrupted execution, pass its `observation_id`, `success` or `non_success`, actor and reason to `resolve_job` or `ntnt jobs resolve`. An evidence reference is optional. Never use a timeout alone. Resolution does not retry the job. Success preserves uniqueness; `resolved_non_success` is a separate terminal job and batch outcome, not a dead job. Update status consumers and all queue writers together. Legacy split-counter members remain inspection-only.
+After independently verifying the outcome of an interrupted execution, pass its `observation_id`, `success` or `non_success`, actor and reason to `resolve_job` or `ntnt jobs resolve`. An evidence reference is optional. Never use a timeout alone. Resolution does not retry the job. Success preserves uniqueness; `resolved_non_success` is a separate terminal job and batch outcome, not a dead job. Update status consumers and all queue writers together.
 
 `job_resolution` and `ntnt jobs resolution` read the decision receipt even after job history is cleared. The default is 90 days; `retention.resolution_days` stays finite even with ordinary history expiry disabled. Authorize access to these records separately. [Review the decision contract and store permissions](../AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt) before enabling operator writes. Inspection also needs `EXISTS` on active, lease authorization and pending keys.
 
@@ -93,8 +105,7 @@ On Unix, `ntnt workers status --json` reports each worker process separately. Ch
 **Parent retry policy.** If a persistent job fails after an unconfirmed child
 publication or a bulk call fails after creating children, the worker preserves
 `outcome_unknown` instead of replaying the parent. This covers unconfirmed
-current-format tracked adds and seals, and the final member publication for an
-older batch. Separate legacy counter writes are not covered. Read
+tracked additions and seals. Read
 [child admission evidence](../AI_AGENT_GUIDE.md#child-admission-in-a-persistent-job)
 before resolving. Check both blocks for an `on_failure_` reason. Upgrade workers
 and readers together: older workers can still retry and older readers may not
@@ -102,7 +113,7 @@ show the evidence. The `child_admissions` job option is now reserved.
 
 `enqueue`, `enqueue_in`, `enqueue_at` and each `enqueue_batch` item now publish the job, its ready entry and any uniqueness reservation together. A failed insert no longer leaves a reservation that makes the next submission appear successful. A duplicate returns the prior ID without extending its window. A lost response is not retried as a fresh submission. If admission is unconfirmed, inspect the job and effects before retrying. Bulk calls validate arguments first but can commit a prefix on storage failure. Tracked batches use the separate rules below.
 
-**Upgrade producers, workers and queue tools together.** New uniqueness reservations store a tagged owner (`v1:<id>`). A legacy reservation without matching ready or leased work yields an unconfirmed result until expiry. Before a downgrade, stop new writes and wait for all live tagged `jobs:unique:*` values to expire; history cleanup does not remove them. Older binaries can return the tag as part of a job ID and miss the matching release. Don't delete reservations to force rollback. Use NTNT as the sole writer of the queue keys; custom triggers that change queue rows bypass the protocol.
+Uniqueness reservations carry a tagged owner (`v1:<id>`). Only a valid receipt proves admission. Use NTNT as the sole writer of the queue keys. Custom triggers that change queue rows bypass the protocol.
 
 Move job options that collide with internal fields such as `id`, `status`, `payload`, `batch_id` and names beginning with `_` into the job payload. Those option names now fail at registration. Omit `unique` to disable deduplication, or specify positive integer seconds. Ordinary unique jobs reject payload values that would silently become null, such as `Some(...)`; unwrap them before enqueueing.
 
@@ -114,20 +125,19 @@ Move job options that collide with internal fields such as `id`, `status`, `payl
 - Unsettled summaries no longer expire after 30 days. This includes unknown execution. Completed summaries expire after 24 hours. Age expiry counts as finished under `expired`, never as success. Retrying a dead member detaches it from its old batch. An automatic retry stays in the batch. Internal notification jobs are records, not application callback execution or a guarantee of external delivery.
 - Redis/Valkey workers and operators who cancel tracked jobs must be able to update the batch summary and publish internal notifications. Allow the notification job keys and `jobs:pending:50:*:cb-*` across all timestamps. Activation checks publication permissions with a sample pending timestamp before running a member. Settlement checks the actual keys at publication. Processing those notifications needs normal worker permissions too, including writing their leases; activation does not check that separate step.
 - A permission denial before execution leaves an unstarted claim for lease recovery rather than holding the worker. Fix permissions before retrying. An operator cancellation that returns an error has **not** confirmed a stop: the job can still run. Inspect its current state and retry with settlement authority. Keep permissions stable while jobs run: revocation or storage loss after authorization can still leave an unknown outcome.
-- Legacy `enqueue_into()` checks the total first and publishes any uniqueness reservation with the member. A duplicate needs a matching job or its batch completion marker. A lost member publication reply is not permission to decrement the counters. Inspect unconfirmed candidates before retrying; a count may include a member that never landed. This change only covers adding members. Older batches still account for finished members separately.
-- Drain unversioned batches first and upgrade all queue writers together, including CLI tools. Older batches retain their old split-counter behavior; the runtime does not infer or repair their membership. Older versions cannot settle new batches. Do not downgrade with live new-format batches or outstanding tagged reservations. Keep a pre-upgrade backup and account separately for effects after the backup.
+- Batches use one versioned summary. The runtime does not read or update separate legacy counts. Use the [fresh-store upgrade](#breaking-change-persistent-job-stores) above.
 
 ## Worker queue selection
 
 A worker now skips excluded jobs without claiming and returning them. Priority and scheduling apply among eligible jobs in the worker’s band. Omitting `queues` permits all queues; an empty list selects none. A durable pause blocks new execution authorizations, not work already authorized. A matching, due job can still age-expire while paused. Observe `queue.paused` and `queue.resumed` instead of repeated `job.queue_paused` events.
 
-**Upgrade every queue writer together**, including CLI tools. Back up the queue first and allow time and storage for queue-specific ordering of waiting jobs. On first queue-specific use SQLite walks existing KV keys in transactions of up to 128 rows, loading job data only for waiting entries. Redis/Valkey rebuild during ready-index initialization. Waiting for the migration lock and advancing between chunks no longer hold a worker’s shared connection mutex. A wrong-type legacy pending/primary pair is reported and skipped during backfill, not deleted or repaired. Inspect malformed records before relying on that queue.
+SQLite builds queue-specific ordering in transactions of up to 128 rows, loading job data only for waiting entries. Redis/Valkey build it during ready-index initialization. The index can be rebuilt within a supported store; it is not an upgrade mechanism.
 
 **Review Redis/Valkey reader permissions before upgrading.** The existing `jobs:ready` sorted set now contains queue names (hex-encoded, not private) and due/expiry ordering information linked to job IDs. Its cardinality is **not** the pending count. Restrict index readers to principals allowed that metadata, including monitoring accounts. Workers need read access to `jobs:paused:*`, waiting jobs and their primaries, including during initialization.
 
 A worker without a filter normally uses the global order. When a paused job blocks that order, it can visit every distinct waiting queue. Steady-state selection cost depends on queue count and priority range rather than skipped backlog depth. Redis compares the queue heads in one script. New submissions must decode after wrapping in the stored job record; excessively nested inputs may now fail admission.
 
-Older writers cannot maintain the new order. Do not alternate versions on a live queue. For rollback use a known-safe pre-upgrade backup and reconcile subsequent effects, subject to the batch and ownership restrictions here.
+Do not alternate versions on a live queue. For rollback use the pre-upgrade snapshot and reconcile subsequent effects.
 
 ## Queue operations
 
@@ -137,6 +147,6 @@ Use a configuration-only entry point with `ntnt jobs`. Worker setup, job CLI set
 
 `jobs cancel --force` and `cancel_job` with `force: true` now revoke the active worker's lease and record `outcome_unknown`, not `cancelled`. A successful stop does not prove an external effect stopped. Uniqueness keeps its existing deadline, the member stays unsettled and the record gets no history TTL. Missing leases on active or claimed jobs are also treated as unknown. Do not retry, cancel or clear these outcomes; inspect the downstream operation. Reconciliation remains separate. Scripts must check `job_status` after a forced `Ok(true)`: the Boolean means the request was applied, not that the job reached terminal cancellation.
 
-**Rollback:** do not give older workers, producers or queue tools write access while unresolved attempts remain. They can erase or reclassify the evidence. Expiring uniqueness tags is necessary but not sufficient for a downgrade. Stay upgraded until the outcomes have been reconciled or restore a known-safe backup with separate accounting for intervening effects.
+**Rollback:** never grant an older writer access to a new queue, even after uniqueness windows expire. Preserve unresolved attempts and decision receipts with their matching reader.
 
 `jobs clear` and `delete_jobs` accept only `completed`, `cancelled`, `dead`, `expired` and `resolved_non_success`. Legacy cancellations with an executing or unknown phase are skipped; previously assigned TTLs do not change. Cancel specific waiting jobs instead of clearing queues. Age means time since creation. The prompt confirms the filter, not an estimate. Each deletion checks the observed version and skips changed or leased records. A storage failure can leave earlier deletions committed.
