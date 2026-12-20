@@ -147,6 +147,43 @@ pub(crate) fn parse_rate_limit(s: &str) -> Option<RateLimit> {
     Some(RateLimit { count, window_secs })
 }
 
+// Read the previous window before charging this attempt. A failed read is
+// not an empty window, and requeueing it must not consume current capacity.
+fn charge_rate_window(
+    handle: &Value,
+    current: &str,
+    previous: &str,
+    ttl: i64,
+    in_window: impl Fn() -> bool,
+) -> Result<(i64, i64)> {
+    let invalid = || IntentError::runtime_error("invalid previous job rate counter");
+    let prior = match kv::kv_get_optional(handle, previous)? {
+        None => 0,
+        Some(Value::Int(n)) => n,
+        Some(Value::String(s)) => s.parse::<i64>().map_err(|_| invalid())?,
+        _ => return Err(invalid()),
+    };
+    if prior < 0 {
+        return Err(invalid());
+    }
+    // Do not grant a start in a window that changed while reading the
+    // previous counter, or while awaiting the charge and its cleanup. Never
+    // compensate a late charge against a key that may have expired already.
+    let stale = || IntentError::runtime_error("job rate window changed during admission");
+    if !in_window() {
+        return Err(stale());
+    }
+    let count = kv::kv_incr(handle, current, 1)?;
+    if count == 1 {
+        // Best-effort TTL. Deleting the key on error would reset the window.
+        let _ = kv::kv_expire(handle, current, ttl);
+    }
+    if !in_window() {
+        return Err(stale());
+    }
+    Ok((count, prior))
+}
+
 /// Default worker band configuration (used when work_jobs/work_async gets no "bands" option).
 ///
 /// | Band     | Range | Workers | Poll  |
@@ -2071,28 +2108,22 @@ fn run_worker(
         // Uses weighted average of current + previous window to smooth boundary bursts.
         if let Some(JobOptionValue::String(rate_str)) = def.options.get("rate") {
             if let Some(rl) = parse_rate_limit(rate_str) {
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
+                let now = || {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64
+                };
+                let now_secs = now();
                 let ws = rl.window_secs as i64;
                 let window_start = now_secs - (now_secs % ws);
                 let prev_window_start = window_start - ws;
                 let rl_key = format!("jobs:ratelimit:{}:{}", job_type, window_start);
                 let prev_key = format!("jobs:ratelimit:{}:{}", job_type, prev_window_start);
-                match kv::kv_incr(&kv_handle, &rl_key, 1) {
-                    Ok(current_count) => {
-                        if current_count == 1 {
-                            // Best-effort TTL — if it fails, key may leak but counter stays
-                            // correct. Deleting would reset the window and allow overage.
-                            let _ = kv::kv_expire(&kv_handle, &rl_key, ws * 2);
-                        }
+                let in_window = || now() / ws == window_start / ws;
+                match charge_rate_window(&kv_handle, &rl_key, &prev_key, ws * 2, in_window) {
+                    Ok((current_count, prev_count)) => {
                         // Sliding window: weight previous window by how much of it is still relevant
-                        let prev_count = match kv::kv_get(&kv_handle, &prev_key) {
-                            Ok(Value::Int(n)) => n,
-                            Ok(Value::String(s)) => s.parse::<i64>().unwrap_or(0),
-                            _ => 0,
-                        };
                         let elapsed_pct = (now_secs % ws) as f64 / ws as f64;
                         let weighted =
                             current_count as f64 + prev_count as f64 * (1.0 - elapsed_pct);
@@ -3408,7 +3439,7 @@ pub fn list_jobs_filtered(opts: ListJobsOpts) -> Result<Vec<HashMap<String, Valu
 
     let mut results = Vec::new();
     for key in &data_keys {
-        if let Ok(Value::Map(mut data)) = kv::kv_get(&kv_handle, key) {
+        if let Value::Map(mut data) = kv::kv_get(&kv_handle, key)? {
             leases::inspect(&kv_handle, &mut data)?;
             if let Some(ref sf) = opts.status {
                 match data.get("status") {
@@ -4298,7 +4329,8 @@ pub fn init() -> HashMap<String, Value> {
     // Read only. Uses the configured queue or an existing default store, not test capture.
     // job_timeout means perform reached its configured limit. Public Redis/Valkey
     // reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted
-    // (primary confirmed). The on_failure_ prefix identifies the handler;
+    // (primary confirmed). job_control_unconfirmed means a job-control write
+    // may have committed; inspect the target. The on_failure_ prefix identifies the handler;
     // on_failure_panic means the handler panicked. unknown_since_ms records
     // when uncertainty was observed, not when the external effect occurred.
     // child_admissions, when present, lists unconfirmed candidate_id or batch_id
@@ -5220,7 +5252,8 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Returns an array of job data maps. Pass a map with optional "status"
     // and/or "queue" keys to filter. Pass "limit" to cap the result count
-    // (default 100).
+    // (default 100). A job that vanishes after the scan is skipped. A storage
+    // read error fails the listing instead of returning partial results.
     // @param opts Optional filter map with "status", "queue", "limit" keys
     // @returns Ok(Array of job data Maps)
     // @example list_jobs() ~ "List all jobs (up to 100)"
@@ -9115,6 +9148,61 @@ pub(crate) mod tests {
         ] {
             assert!(parse_rate_limit(input).is_none(), "{}", reason);
         }
+    }
+
+    #[test]
+    fn rate_window_rollover_during_read_cannot_grant_a_second_start() {
+        let store = kv::open_scoped_job_store("sqlite::memory:").unwrap();
+        let h = store.value();
+        // A is returning from its previous-window read. B has entered the
+        // next second and sees A's not-yet-charged window as empty.
+        let stale = charge_rate_window(h, "a", "previous", 120, || {
+            assert_eq!(
+                charge_rate_window(h, "b", "a", 120, || true).unwrap(),
+                (1, 0)
+            );
+            false
+        });
+        assert!(stale.is_err());
+        assert!(matches!(kv::kv_get(h, "a").unwrap(), Value::Unit));
+        // A delayed increment reply cannot authorize entry either.
+        let first = std::cell::Cell::new(true);
+        assert!(charge_rate_window(h, "c", "b", 120, || first.replace(false)).is_err());
+    }
+
+    #[test]
+    fn an_undecodable_rate_value_is_not_a_missing_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rate.db");
+        let store = kv::open_scoped_job_store(path.to_str().unwrap()).unwrap();
+        let handle = store.value();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO _kv(key,value,type) VALUES ('previous','bad','int')",
+            [],
+        )
+        .unwrap();
+        assert!(charge_rate_window(handle, "current", "previous", 120, || true).is_err());
+        assert!(matches!(
+            kv::kv_get(handle, "current").unwrap(),
+            Value::Unit
+        ));
+    }
+
+    #[test]
+    fn a_bad_previous_window_does_not_charge_a_requeued_job() {
+        let store = kv::open_scoped_job_store("sqlite::memory:").unwrap();
+        let h = store.value();
+        let charge = || charge_rate_window(h, "current", "previous", 120, || true);
+        for previous in [Value::String("bad".into()), Value::Int(-1)] {
+            kv::kv_set(h, "previous", &previous, None).unwrap();
+            assert!(charge().is_err());
+            assert!(matches!(kv::kv_get(h, "current").unwrap(), Value::Unit));
+        }
+        kv::kv_del(h, "previous").unwrap();
+        assert_eq!(charge().unwrap(), (1, 0));
+        kv::kv_set(h, "previous", &Value::String("12".into()), None).unwrap();
+        assert_eq!(charge().unwrap(), (2, 12));
     }
 
     #[test]

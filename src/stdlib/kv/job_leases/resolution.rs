@@ -236,6 +236,7 @@ pub(crate) fn resolve(
                 Err(CONFLICT)
             };
         }
+        crate::stdlib::jobs::outcome::control_unconfirmed();
         return Err("resolution unconfirmed; check the receipt or repeat the identical decision");
     }
     result.map_err(storage_error)?

@@ -162,8 +162,14 @@ fn redis_resolution_lost_reply_rechecks_receipt_without_repeating_settlement() {
     let (url, h) = redis_fixture();
     let (bid, c, d) = lost(&h);
     let (proxy, th) = exec_proxy(&url, ExecFault::LoseAck);
-    let result = gated_io(|| resolve(&proxy, &c.id, &d, Some(86400), AUDIT_TTL));
+    let (result, evidence) = crate::stdlib::jobs::outcome::perform(|| {
+        gated_io(|| resolve(&proxy, &c.id, &d, Some(86400), AUDIT_TTL))
+    });
     assert_eq!(th.join().unwrap(), COMMITTED);
+    assert_eq!(
+        evidence.reason,
+        result.is_err().then_some("job_control_unconfirmed")
+    );
     match result {
         Err(e) => assert!(e.contains("unconfirmed"), "{e}"),
         Ok(receipt) => assert_eq!(

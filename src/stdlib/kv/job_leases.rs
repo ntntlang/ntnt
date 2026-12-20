@@ -943,7 +943,14 @@ impl<'a> Store<'a> {
         }
     }
     fn commit(&mut self) -> R<()> {
-        self.commit_tracking(&mut false)
+        // Admission and resolution track their own confirmations. Ordinary
+        // operator writes (retry, cancel, clear) have no second proof here.
+        let mut uncertain = false;
+        let result = self.commit_tracking(&mut uncertain);
+        if uncertain {
+            crate::stdlib::jobs::outcome::control_unconfirmed();
+        }
+        result
     }
 
     fn commit_tracking(&mut self, uncertain: &mut bool) -> R<()> {
@@ -1003,7 +1010,7 @@ impl<'a> Store<'a> {
             if !live() {
                 return Err(err(()));
             }
-            commit.query::<i64>(conn)
+            commit.query::<redis::Value>(conn).and_then(job_write_bit)
         };
         let result = match execute(conn) {
             Err(e) if e.kind() == redis::ErrorKind::NoScriptError && live() => {
@@ -1020,7 +1027,7 @@ impl<'a> Store<'a> {
                     redis::ErrorKind::IoError | redis::ErrorKind::ParseError
                 )
             });
-        Ok(result? == 1)
+        result
     }
 }
 
@@ -2627,6 +2634,7 @@ mod tests {
         Pass,
         ExpireAuthorization { key: String, deadline: i64 },
         LoseAck,
+        InvalidAck(&'static [u8]),
         LoseScriptLoad,
         AtQueueRead(Vec<u8>, Box<dyn FnOnce() + Send>),
         Compete(Box<dyn FnOnce() + Send>),
@@ -2771,6 +2779,10 @@ mod tests {
                         action();
                         return response;
                     }
+                }
+                if let (true, ExecFault::InvalidAck(reply)) = (is_exec, &fault) {
+                    client.write_all(reply).unwrap();
+                    return response;
                 }
                 if is_exec && matches!(fault, ExecFault::LoseAck) {
                     return response; // Drop the successful reply and connection.
@@ -3938,6 +3950,37 @@ mod tests {
             ])),
         )?;
         gated_io(|| admit(handle, id, &ready, &next, Some((key, 315360000))))
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_operator_commit_loss_is_not_a_preflight_failure() {
+        use crate::stdlib::jobs::outcome::perform;
+        for (fault, committed) in [
+            (ExecFault::LoseScriptLoad, false),
+            (ExecFault::LoseAck, true),
+            (ExecFault::InvalidAck(b"+unexpected\r\n"), true),
+            (ExecFault::InvalidAck(b":2\r\n"), true),
+        ] {
+            let (url, handle) = redis_fixture();
+            let id = "clear";
+            let key = data_key(id);
+            kv_set(&handle, &key, &Value::String("history".into()), None).unwrap();
+            let old = conditional::read(&handle, &key).unwrap().unwrap();
+            let (proxy, thread) = exec_proxy(&url, fault);
+            let (result, decision) = perform(|| gated_io(|| delete_history(&proxy, id, &old)));
+            assert!(result.is_err());
+            let reply = thread.join().unwrap();
+            assert_eq!(reply == COMMITTED, committed);
+            assert_eq!(
+                matches!(kv_get(&handle, &key).unwrap(), Value::Unit),
+                committed
+            );
+            assert_eq!(
+                decision.reason,
+                committed.then_some("job_control_unconfirmed")
+            );
+        }
     }
 
     #[test]
