@@ -129,14 +129,21 @@ pub(super) struct Additions {
 }
 impl Additions {
     pub(super) fn publish(self) -> Result<()> {
+        self.publish_if(|| true).map(|_| ())
+    }
+
+    pub(super) fn publish_if(self, allow: impl FnOnce() -> bool) -> Result<bool> {
         let mut jobs = JOB_RUNTIME
             .job_registry
             .write()
             .map_err(|_| IntentError::runtime_error("job registry lock poisoned"))?;
+        if !allow() {
+            return Ok(false);
+        }
         for def in self.defs {
             jobs.entry(def.name.clone()).or_insert(def);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

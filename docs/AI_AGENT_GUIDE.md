@@ -3448,6 +3448,8 @@ let workers = work_async(map { "concurrency": 4, "poll_interval": 500 })
 work_jobs()
 ```
 
+Cancelling a task during initial worker setup stops that unpublished pool. `work_jobs()` returns Unit; `work_async()` raises a startup error and returns no handles. A late initializer cannot claim jobs. After `work_async()` succeeds, use the individual handles to stop its workers.
+
 **CLI — Workers:**
 ```bash
 ntnt worker server.tnt                          # Single worker

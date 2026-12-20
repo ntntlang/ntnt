@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Allow cancellation while [job workers initialize](docs/release-notes/unreleased.md#job-worker-initialization). A cancelled start cannot claim jobs, and a setup panic no longer waits for a silent sibling.
 - Keep late [job worker initialization](docs/release-notes/unreleased.md#job-worker-initialization) from redirecting the application's subsequent enqueues or clearing its test captures.
 - Preserve [uncertain child admissions](docs/release-notes/unreleased.md#job-admission) and partially published bulk jobs for reconciliation without automatic parent replay.
 - Keep [public KV interruptions](docs/release-notes/unreleased.md#public-kv-interruptions-in-jobs) in job bodies and failure handlers from triggering unsafe whole-job retries. Inspect the specific reason with `jobs reconciliation`.

@@ -73,6 +73,8 @@ mod resolution;
 pub(crate) use reconciliation::begin_cli_configuration;
 pub use reconciliation::{job_reconciliation, with_reconciliation_config};
 pub use resolution::{job_resolution, resolve_job};
+mod startup;
+pub(crate) use startup::begin_shutdown;
 mod status;
 #[cfg(test)]
 mod status_tests;
@@ -3177,6 +3179,25 @@ pub fn use_host_shutdown_handler() {
     HOST_MANAGES_SHUTDOWN.store(true, AtomicOrdering::Release);
 }
 
+// Only `ntnt run` commits to process exit on interruption. Embedders using
+// shutdown_runtimes directly can continue running after cancellation.
+static RUN_EXIT: std::sync::OnceLock<&'static AtomicBool> = std::sync::OnceLock::new();
+
+fn run_is_exiting() -> bool {
+    RUN_EXIT
+        .get()
+        .is_some_and(|flag| flag.load(AtomicOrdering::Acquire))
+}
+
+/// Register the terminal flag of the CLI handler that exits with code 130.
+#[doc(hidden)]
+pub fn use_run_shutdown_handler(interrupted: &'static AtomicBool) {
+    RUN_EXIT
+        .set(interrupted)
+        .expect("run signal handler already registered");
+    use_host_shutdown_handler();
+}
+
 /// Validate control options before opening a queue or starting any workers.
 fn control_options(args: &[Value]) -> Result<crate::control_socket::ControlOptions> {
     let get = |key: &str| -> Result<Option<String>> {
@@ -3571,13 +3592,47 @@ fn parse_bands_and_queues(args: &[Value]) -> Result<(Vec<BandConfig>, Option<Vec
     ))
 }
 
+/// Shared with the multi-worker CLI so its existing Ctrl-C handler can stop
+/// an unpublished start. Only a published pool returns task handles.
+#[doc(hidden)]
+pub fn start_async_workers(args: &[Value], signal: &AtomicBool) -> Result<Option<Vec<Value>>> {
+    Ok(start_workers(args, signal, || Ok(()))?.map(|(handles, _)| handles))
+}
+
+fn start_workers(
+    args: &[Value],
+    signal: &AtomicBool,
+    on_bound: impl FnOnce() -> Result<()>,
+) -> Result<Option<StartedPool>> {
+    let outcome = (|| {
+        let Some(attempt) = startup::Attempt::begin(signal) else {
+            return Ok(None);
+        };
+        let (bands, queues) = parse_bands_and_queues(args)?;
+        let Some((setup, control)) = attempt.prepare(args)? else {
+            return Ok(None);
+        };
+        on_bound()?;
+        start_worker_pool(attempt, setup, bands, queues, control)
+    })();
+    // The startup scope has released the listener. Returning even an error
+    // to the script could run application code while `ntnt run` is exiting.
+    if run_is_exiting() {
+        loop {
+            std::thread::park();
+        }
+    }
+    outcome
+}
+
 // Interpreters stay on their own threads. Only the starter may adopt new
 // declarations, after every initializer has reported success.
-type StartupReport = std::result::Result<(std::sync::mpsc::Sender<()>, Vec<JobDefinition>), String>;
+type Ready = (std::sync::mpsc::Sender<()>, Vec<JobDefinition>);
+type StartupReport = std::result::Result<Option<Ready>, String>;
 
 /// Spawn a single worker task registered with the ConcurrencyRuntime.
 ///
-/// Returns `(TaskHandle, cancel_arc)` — the `Arc<AtomicBool>` is the cooperative
+/// Returns `(TaskHandle, cancel_arc)` — the `Arc<CancelToken>` is the cooperative
 /// cancellation flag for this worker, stored in `JOB_RUNTIME.band_cancel_arcs`
 /// so `scale_workers` can cancel excess threads without going through RUNTIME.
 fn spawn_worker_task(
@@ -3585,7 +3640,7 @@ fn spawn_worker_task(
     band: BandConfig,
     queues: Option<Vec<String>>,
     activation: Option<std::sync::mpsc::Receiver<()>>,
-    startup: Option<std::sync::mpsc::Sender<StartupReport>>,
+    mut startup: Option<std::sync::mpsc::Sender<StartupReport>>,
 ) -> Result<(Value, Arc<CancelToken>)> {
     RUNTIME.try_reap_expired_tasks();
     check_task_limit()?;
@@ -3600,55 +3655,66 @@ fn spawn_worker_task(
         .get_task_arcs(task_id)?
         .expect("task just registered must exist");
 
+    #[cfg(test)]
+    let before_replay = tests::startup::take_replay_gate();
     std::thread::Builder::new()
         .spawn(move || {
             CURRENT_CANCEL_TOKEN.with(|cell| {
                 *cell.borrow_mut() = Some(cancelled);
             });
             let scaled = startup.is_none();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // A partial spawn must not evaluate application code.
-                if let Some(activation) = activation {
-                    if activation.recv().is_err() {
-                        return Ok(Value::Unit);
-                    }
-                }
-                RUNTIME.mark_task_started(task_id);
-                let (interp, definitions) = match setup.evaluate() {
-                    Ok(interp) => interp,
-                    Err(error) => {
-                        if let Some(tx) = startup {
-                            let _ = tx.send(Err(error.to_string()));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
+                    // A partial spawn must not evaluate application code.
+                    if let Some(activation) = activation {
+                        if activation.recv().is_err() {
+                            return Ok(Value::Unit);
                         }
-                        return Err(error);
                     }
+                    RUNTIME.mark_task_started(task_id);
+                    if startup.is_some() && is_current_task_cancelled() {
+                        return Ok(Value::Unit);
+                    }
+                    #[cfg(test)]
+                    if let Some(gate) = before_replay {
+                        gate();
+                    }
+                    let (interp, definitions) = setup.evaluate()?;
+                    if let Some(tx) = startup.take() {
+                        let (start, published) = std::sync::mpsc::channel();
+                        let reported = tx.send(Ok(Some((start, definitions))));
+                        drop(tx);
+                        if reported.is_err() || published.recv().is_err() {
+                            return Ok(Value::Unit);
+                        }
+                    } else if let Some(additions) = setup.additions(definitions)? {
+                        // Scale-up publishes membership before replay. A displaced
+                        // or scaled-down task must not install late declarations.
+                        let ids = JOB_RUNTIME.band_worker_task_ids.lock().map_err(|_| {
+                            IntentError::runtime_error("worker registry lock poisoned")
+                        })?;
+                        if is_current_task_cancelled()
+                            || !ids
+                                .get(&band.name)
+                                .is_some_and(|ids| ids.contains(&task_id))
+                        {
+                            return Ok(Value::Unit);
+                        }
+                        additions.publish()?;
+                    }
+                    run_worker(setup.store, band, queues, interp, setup.lease);
+                    Ok(Value::Unit)
+                }));
+            // A sibling may keep the report channel open indefinitely. Report
+            // a failed or panicking initializer even while that sibling is silent.
+            if let Some(tx) = startup {
+                let report = match &result {
+                    Err(_) => Err("job worker initialization panicked".to_owned()),
+                    Ok(Err(error)) if !is_current_task_cancelled() => Err(error.to_string()),
+                    _ => Ok(None),
                 };
-                if let Some(tx) = startup {
-                    let (start, published) = std::sync::mpsc::channel();
-                    let reported = tx.send(Ok((start, definitions)));
-                    drop(tx);
-                    if reported.is_err() || published.recv().is_err() {
-                        return Ok(Value::Unit);
-                    }
-                } else if let Some(additions) = setup.additions(definitions)? {
-                    // Scale-up publishes membership before replay. A displaced
-                    // or scaled-down task must not install late declarations.
-                    let ids = JOB_RUNTIME
-                        .band_worker_task_ids
-                        .lock()
-                        .map_err(|_| IntentError::runtime_error("worker registry lock poisoned"))?;
-                    if is_current_task_cancelled()
-                        || !ids
-                            .get(&band.name)
-                            .is_some_and(|ids| ids.contains(&task_id))
-                    {
-                        return Ok(Value::Unit);
-                    }
-                    additions.publish()?;
-                }
-                run_worker(setup.store, band, queues, interp, setup.lease);
-                Ok(Value::Unit)
-            }));
+                let _ = tx.send(report);
+            }
             // Scaling returns before replay and has no startup receiver. Report
             // both replay and registration errors after releasing all guards.
             if let (true, Ok(Err(error))) = (scaled, &result) {
@@ -3664,18 +3730,19 @@ fn spawn_worker_task(
     Ok((Value::TaskHandle(task_id), cancel_clone))
 }
 
-/// Stage workers behind activation channels and publish all pool metadata at
-/// once. Errors leave the old pool untouched; dropping the channels prevents
-/// every partially spawned worker from ever entering its consuming loop.
+type StartedPool = (Vec<Value>, Vec<Arc<CancelToken>>);
+
+/// No replay until every initial thread exists, no claims until publication.
+/// Dropping the gates on failure leaves the previous pool untouched.
 fn start_worker_pool(
+    mut attempt: startup::Attempt<'_>,
     setup: Setup,
     bands: Vec<BandConfig>,
     queues: Option<Vec<String>>,
     control: crate::control_socket::Startup,
-) -> Result<(Vec<Value>, Vec<Arc<CancelToken>>)> {
+) -> Result<Option<StartedPool>> {
     let (report, reports) = std::sync::mpsc::channel();
     let mut handles = Vec::new();
-    let mut all_cancel_arcs = Vec::new();
     let mut staged_ids = HashMap::new();
     let mut staged_arcs = HashMap::new();
     let mut activations = Vec::new();
@@ -3683,6 +3750,9 @@ fn start_worker_pool(
         let mut ids = Vec::new();
         let mut arcs = Vec::new();
         for _ in 0..band.concurrency {
+            if attempt.caller_stopped() {
+                return Ok(None);
+            }
             let (activate, activation) = std::sync::mpsc::channel();
             let (handle, cancel_arc) = spawn_worker_task(
                 setup.clone(),
@@ -3695,7 +3765,7 @@ fn start_worker_pool(
                 ids.push(*id);
             }
             handles.push(handle);
-            all_cancel_arcs.push(Arc::clone(&cancel_arc));
+            attempt.workers.push(Arc::clone(&cancel_arc));
             arcs.push(cancel_arc);
             activations.push(activate);
         }
@@ -3703,31 +3773,31 @@ fn start_worker_pool(
         staged_arcs.insert(band.name.clone(), arcs);
     }
     drop(report);
+    if attempt.stopped() {
+        return Ok(None);
+    }
     // Replay can call worker_status(), so hold no pool locks while waiting.
     // As with HTTP startup, use one deadline for all setup acknowledgements.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    #[cfg(not(test))]
+    let timeout = std::time::Duration::from_secs(10);
+    // Unit tests order reports through explicit gates, not the real cutoff.
+    #[cfg(test)]
+    let timeout = crate::system_fixture::HANG_GUARD;
+    let deadline = std::time::Instant::now() + timeout;
     for activate in activations {
         let _ = activate.send(());
     }
     let mut starts = Vec::with_capacity(handles.len());
     let mut definitions = Vec::new();
     for _ in &handles {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let report = reports
-            .recv_timeout(remaining)
-            .unwrap_or_else(|error| Err(format!("job worker initialization failed: {error}")));
-        match report {
-            Ok((start, jobs)) => {
-                starts.push(start);
-                definitions.extend(jobs);
-            }
-            Err(error) => {
-                for arc in &all_cancel_arcs {
-                    arc.cancel();
-                }
-                return Err(IntentError::runtime_error(error));
-            }
-        }
+        let Some((start, jobs)) = attempt.next(&reports, deadline)? else {
+            return Ok(None);
+        };
+        starts.push(start);
+        definitions.extend(jobs);
+    }
+    if attempt.stopped() {
+        return Ok(None);
     }
 
     let additions = setup.additions(definitions)?;
@@ -3750,8 +3820,18 @@ fn start_worker_pool(
         .lock()
         .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
 
-    if let Some(additions) = additions {
-        additions.publish()?;
+    // Linearize admission at the final stop check, under the publication
+    // locks (including the registry if needed). Stop signals only latch;
+    // if every read is clear, all were clear when the check began.
+    #[cfg(test)]
+    tests::startup::before_decision(&attempt.workers);
+    let publish = || !attempt.stopped();
+    let admitted = match additions {
+        Some(jobs) => jobs.publish_if(publish)?,
+        None => publish(),
+    };
+    if !admitted {
+        return Ok(None);
     }
     *task_ids = staged_ids;
     *cancel_arcs = staged_arcs;
@@ -3768,7 +3848,7 @@ fn start_worker_pool(
     for start in starts {
         let _ = start.send(());
     }
-    Ok((handles, all_cancel_arcs))
+    Ok(Some((handles, std::mem::take(&mut attempt.workers))))
 }
 
 // ============================================================================
@@ -5255,7 +5335,7 @@ pub fn init() -> HashMap<String, Value> {
     // @signature work_async(opts?: Map) -> Array<TaskHandle>
     // Start one or more background worker threads that process jobs from the queue.
     //
-    // Always returns an Array of TaskHandles (even for a single worker) that
+    // On success returns an Array of TaskHandles (even for a single worker) that
     // can be used with cancel_task() to stop the workers. Workers run until
     // cancelled. If configure_queue() hasn't been called, auto-initializes
     // with the default SQLite store.
@@ -5267,6 +5347,8 @@ pub fn init() -> HashMap<String, Value> {
     // and NTNT_WORKER_GROUP. Paths resolve from the source project; see docs/worker-control.md.
     // The initial pool must finish source replay within 10 seconds before any
     // worker can claim a job. Ownership or replay failures raise a startup error.
+    // Cancellation before publication raises a startup error without handles.
+    // After publication, cancel workers individually with their handles.
     // @returns Array of TaskHandles (one per worker)
     // @see_also work_jobs, cancel_task
     // @example work_async() ~ "Start a single background worker"
@@ -5280,13 +5362,9 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: Some(RuntimeCapability::JobWorkers),
             func: |args| {
-                let (bands, queues) = parse_bands_and_queues(args)?;
-                let options = control_options(args)?;
-                let control = crate::control_socket::start_control_socket(&options)
-                    .map_err(|e| IntentError::runtime_error(e.to_string()))?;
-                let setup = Setup::capture()?;
-                let (handles, _) = start_worker_pool(setup, bands, queues, control)?;
-                Ok(Value::array(handles))
+                start_async_workers(args, &AtomicBool::new(false))?
+                    .map(Value::array)
+                    .ok_or_else(|| IntentError::runtime_error("job worker startup cancelled"))
             },
         },
     );
@@ -5302,6 +5380,8 @@ pub fn init() -> HashMap<String, Value> {
     // default SQLite store.
     // The initial pool must finish source replay within 10 seconds. A replay
     // failure raises a startup error rather than waiting with no workers.
+    // Cooperative cancellation before publication returns Unit without starting
+    // the pool. A blocked initializer may keep its task slot until it returns.
     // @param opts Optional configuration map:
     //   - "poll_interval": poll interval in milliseconds (default 1000)
     //   - "queues": only claim matching queues; omit for all, [] for none
@@ -5319,25 +5399,22 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: Some(RuntimeCapability::JobWorkers),
             func: |args| {
-                let (bands, queues) = parse_bands_and_queues(args)?;
-                let options = control_options(args)?;
-                let control = crate::control_socket::start_control_socket(&options)
-                    .map_err(|e| IntentError::runtime_error(e.to_string()))?;
-                let setup = Setup::capture()?;
-
-                // Set up Ctrl-C handler — sets a shared shutdown flag
                 let shutdown = Arc::new(AtomicBool::new(false));
-                let shutdown_clone = Arc::clone(&shutdown);
-                if !HOST_MANAGES_SHUTDOWN.load(AtomicOrdering::Acquire) {
-                    ctrlc::set_handler(move || {
-                        shutdown_clone.store(true, AtomicOrdering::Release);
-                    })
-                    .map_err(|e| {
-                        IntentError::runtime_error(format!("Failed to set Ctrl-C handler: {}", e))
-                    })?;
-                }
-
-                let (_, all_cancel_arcs) = start_worker_pool(setup, bands, queues, control)?;
+                let started = start_workers(args, &shutdown, || {
+                    if !HOST_MANAGES_SHUTDOWN.load(AtomicOrdering::Acquire) {
+                        let signal = shutdown.clone();
+                        ctrlc::set_handler(move || signal.store(true, AtomicOrdering::Release))
+                            .map_err(|e| {
+                                IntentError::runtime_error(format!(
+                                    "Failed to set Ctrl-C handler: {e}"
+                                ))
+                            })?;
+                    }
+                    Ok(())
+                })?;
+                let Some((_, all_cancel_arcs)) = started else {
+                    return Ok(Value::Unit);
+                };
 
                 // Block until Ctrl-C, then cooperatively cancel ALL workers
                 // (including any spawned later via scale_workers)
@@ -6555,6 +6632,7 @@ pub(crate) mod tests {
     pub(crate) mod batch_boundary;
     mod replay;
     mod selection;
+    pub(super) mod startup;
 
     /// Serialize tests that use the global JOB_RUNTIME.
     /// Parallel tests that call reset() or configure_queue() will race.

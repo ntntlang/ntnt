@@ -1122,10 +1122,17 @@ fn exit_with_runtime_cleanup(code: i32) -> ! {
     std::process::exit(code)
 }
 
+// An interrupted native call can now unwind before the signal thread
+// finishes cleanup. Do not race its exit-130 with a normal or error exit.
+static RUN_INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn install_run_shutdown_handler() -> anyhow::Result<()> {
-    ctrlc::set_handler(|| exit_with_runtime_cleanup(130))
-        .map_err(|error| anyhow::anyhow!("Failed to set Ctrl-C handler: {}", error))?;
-    ntnt::stdlib::jobs::use_host_shutdown_handler();
+    ctrlc::set_handler(|| {
+        RUN_INTERRUPTED.store(true, std::sync::atomic::Ordering::Release);
+        exit_with_runtime_cleanup(130)
+    })
+    .map_err(|error| anyhow::anyhow!("Failed to set Ctrl-C handler: {}", error))?;
+    ntnt::stdlib::jobs::use_run_shutdown_handler(&RUN_INTERRUPTED);
     Ok(())
 }
 
@@ -1270,6 +1277,9 @@ fn main() {
     // these calls are intentionally idempotent.
     ntnt::stdlib::shutdown_runtimes();
 
+    if RUN_INTERRUPTED.load(std::sync::atomic::Ordering::Acquire) {
+        std::process::exit(130);
+    }
     if let Err(e) = result {
         // A rendered DB report needs no second, synchronous write to a
         // possibly backpressured progress pipe.
@@ -1765,23 +1775,25 @@ fn run_worker_command(
             "concurrency".to_string(),
             ntnt::interpreter::Value::Int(concurrency as i64),
         );
-        let func = match module.get("work_async") {
-            Some(ntnt::interpreter::Value::NativeFunction { func, .. }) => *func,
-            _ => anyhow::bail!("work_async not found in std/jobs module"),
-        };
-        // Register Ctrl-C handler BEFORE spawning workers so shutdown is always reachable
+        // The same signal must reach both sides of publication.
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = stopped.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         ctrlc::set_handler(move || {
+            signal.store(true, std::sync::atomic::Ordering::Release);
             let _ = tx.send(());
         })
         .map_err(|e| anyhow::anyhow!("Failed to set Ctrl-C handler: {}", e))?;
 
-        ntnt::control_socket::with_source(Some(&canonical_path), || {
-            func(&[ntnt::interpreter::Value::Map(opts)])
+        let started = ntnt::control_socket::with_source(Some(&canonical_path), || {
+            ntnt::stdlib::jobs::start_async_workers(
+                &[ntnt::interpreter::Value::Map(opts)],
+                &stopped,
+            )
         })?;
-
-        // Block until Ctrl-C, then shut down all workers
-        let _ = rx.recv();
+        if started.is_some() {
+            let _ = rx.recv();
+        }
         ntnt::stdlib::shutdown_runtimes();
         return Ok(());
     }
