@@ -27,7 +27,7 @@ fn start(dir: &std::path::Path, queue: &str) -> StartedPool {
     .unwrap()
 }
 
-fn wait_stopped() {
+pub(super) fn wait_stopped() {
     let limit = std::time::Instant::now() + HANG_GUARD;
     while RUNTIME.active_tasks.load(AtomicOrdering::Acquire) != 0 {
         assert!(std::time::Instant::now() < limit);
@@ -148,6 +148,134 @@ fn replacement_between_cancellation_and_socket_cleanup_keeps_its_listener() {
             wait_stopped();
         });
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn retirement_finishes_during_replay_without_revoking_the_reservation() {
+    use std::os::unix::fs::MetadataExt;
+    if isolated() {
+        return;
+    }
+    for reuse in [true, false] {
+        for fail in [false, true] {
+            with_temp_kv("pending", |_| {
+                let first = directory();
+                let second = directory();
+                let next = if reuse { first.path() } else { second.path() };
+                let (_, a) = start(first.path(), "old");
+                scale_workers_impl("normal", 2).unwrap();
+                let old = tokens();
+                let original = first.path().join("staged.sock");
+                let path = next.join("staged.sock");
+                let pending = path.clone();
+                if fail {
+                    JOB_RUNTIME
+                        .set_source_file(next.join("missing.tnt").to_string_lossy().into_owned());
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                // Replay itself waits for A's cleanup, so it cannot release the
+                // reservation first. A failed start must not restore retired A.
+                super::startup::REPLAY.set(vec![Box::new(move || {
+                    let inode = pending.metadata().unwrap().ino();
+                    a.cancel().unwrap();
+                    crate::control_socket::stop_pool_socket(&a);
+                    assert!(old.iter().all(|t| t.is_cancelled()));
+                    assert_eq!(original.exists(), reuse);
+                    assert_eq!(pending.metadata().unwrap().ino(), inode);
+                    let lock = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(pending.with_extension("sock.lock"))
+                        .unwrap();
+                    assert!(matches!(
+                        lock.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                    assert!(scale_workers_impl("normal", 1).is_err());
+                    tx.send(inode).unwrap();
+                })]);
+                let result =
+                    start_workers(&[options(next, "new", 1)], &AtomicBool::new(false), || {
+                        Ok(())
+                    });
+                let inode = rx
+                    .try_recv()
+                    .expect("old pool could not retire during replay");
+                if fail {
+                    assert!(result.err().unwrap().to_string().contains("missing.tnt"));
+                    assert!(JOB_RUNTIME.active_bands.lock().unwrap().is_empty());
+                } else {
+                    let (_, b) = result.unwrap().unwrap();
+                    assert_eq!(path.metadata().unwrap().ino(), inode);
+                    assert!(!tokens()[0].is_cancelled());
+                    b.cancel().unwrap();
+                    crate::control_socket::stop_pool_socket(&b);
+                }
+                assert!(!path.exists());
+                wait_stopped();
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn listener_only_recommit_cannot_revive_a_retired_owner() {
+    if isolated() {
+        return;
+    }
+    with_temp_kv("recommit", |_| {
+        let d = directory();
+        let (_, owner) = start(d.path(), "old");
+        let control = control_options(&[opts(d.path(), 1)]).unwrap();
+        let pending = crate::control_socket::start_control_socket(&control).unwrap();
+        owner.cancel().unwrap();
+        crate::control_socket::stop_pool_socket(&owner);
+        pending.commit();
+        assert!(!d.path().join("staged.sock").exists());
+        wait_stopped();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_cancels_staged_worker_before_joining_reused_listener() {
+    use crate::control_socket::{stop_pool_socket, BEFORE_JOIN};
+    use std::sync::mpsc;
+    if isolated() {
+        return;
+    }
+    with_temp_kv("join", |_| {
+        let d = directory();
+        let (_, owner) = start(d.path(), "old");
+        let signal = Arc::new(AtomicBool::new(false));
+        let stop = signal.clone();
+        let (release, held) = mpsc::channel();
+        let (report, observed) = mpsc::channel();
+        super::startup::REPLAY.set(vec![Box::new(move || {
+            owner.cancel().unwrap();
+            stop_pool_socket(&owner);
+            stop.store(true, AtomicOrdering::Release);
+            held.recv().unwrap();
+            report.send(is_current_task_cancelled()).unwrap();
+        })]);
+        // The last reservation can join a listener blocked on a store call.
+        // Check cancellation while the starter is still inside that teardown.
+        BEFORE_JOIN.set(Some(Box::new(move || {
+            release.send(()).unwrap();
+            assert!(
+                observed.recv_timeout(HANG_GUARD).unwrap(),
+                "listener join preceded staged cancellation"
+            );
+        })));
+        assert!(start_async_workers(&[opts(d.path(), 1)], &signal)
+            .unwrap()
+            .is_none());
+        assert!(BEFORE_JOIN.take().is_none());
+        assert!(!d.path().join("staged.sock").exists());
+        wait_stopped();
+    });
 }
 
 #[test]

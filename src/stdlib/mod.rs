@@ -72,7 +72,7 @@ pub fn capture_host_policy() {
 
 /// Stop process-local runtimes before the host exits.
 pub fn shutdown_runtimes() {
-    // An unpublished job pool may still own the listener lock during replay.
+    // Signal pending starts before waiting for their socket reservations.
     let _stopping = jobs::begin_shutdown();
     crate::control_socket::stop_control_socket();
     net::persistent::shutdown();

@@ -12,7 +12,7 @@ The ten-second limit on initial source replay remains. Cancellation closes the w
 
 ## Running worker pools
 
-Cancelling a `work_jobs()` caller now stops its own pool cooperatively, including workers added by `scale_workers()`. Previously, after a replacement started, the old caller could shut down the new pool and leave a scaled worker processing the old queue. A replacement keeps control whether it uses the same or a different socket. Starting another pool does not itself cancel earlier workers. Saved `work_async()` handles do not stop workers added by scaling. See [embedded pool replacement](../worker-control.md#replacing-an-embedded-pool).
+Cancelling a `work_jobs()` caller now stops its own pool cooperatively, including workers added by `scale_workers()`. Previously, after a replacement started, the old caller could shut down the new pool and leave a scaled worker processing the old queue. A replacement keeps control whether it uses the same or a different socket. The old caller no longer waits for the replacement to finish evaluating the entry file. Starting another pool does not itself cancel earlier workers. Saved `work_async()` handles do not stop workers added by scaling. See [embedded pool replacement](../worker-control.md#replacing-an-embedded-pool).
 
 ## Public KV interruptions in jobs
 
