@@ -172,8 +172,7 @@ job Fault on default (retry: {retries}, backoff: "constant", backoff_base: 60{ti
         Value::Map(HashMap::new()),
         &timestamp_key(),
         None,
-        None,
-        None,
+        EnqueueTarget::Queue,
     )
     .unwrap() else {
         panic!()

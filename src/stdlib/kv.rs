@@ -1235,7 +1235,7 @@ impl RedisKV {
 // ============================================================================
 
 /// Determine backend type from handle
-fn get_backend_type(handle: &Value) -> Result<KVBackend> {
+pub(crate) fn get_backend_type(handle: &Value) -> Result<KVBackend> {
     match handle {
         Value::Map(map) => {
             if let Some(Value::String(backend)) = map.get("_backend") {

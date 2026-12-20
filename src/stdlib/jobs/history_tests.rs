@@ -410,8 +410,7 @@ fn unique_expiry_does_not_let_an_old_owner_release_its_successor() {
                 Value::Map(HashMap::new()),
                 &timestamp_key(),
                 None,
-                None,
-                None,
+                EnqueueTarget::Queue,
             )
             .unwrap()
         };
@@ -464,8 +463,7 @@ fn history_expiry_keeps_existing_dedup_and_callback_guards() {
                 Value::Map(HashMap::new()),
                 &timestamp_key(),
                 None,
-                None,
-                None,
+                EnqueueTarget::Queue,
             )
             .unwrap()
         };
@@ -541,8 +539,7 @@ fn history_ttl_worker_terminal_paths() {
                 Value::Map(HashMap::new()),
                 &timestamp_key(),
                 None,
-                None,
-                None,
+                EnqueueTarget::Queue,
             )
             .unwrap() else {
                 panic!()
@@ -555,8 +552,7 @@ fn history_ttl_worker_terminal_paths() {
             Value::Map(HashMap::new()),
             &timestamp_key(),
             None,
-            None,
-            None,
+            EnqueueTarget::Queue,
         )
         .unwrap() else {
             panic!()

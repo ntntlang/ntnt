@@ -36,14 +36,7 @@ pub(crate) fn admit(
                 return duplicate(store, reservation.value(), name, next);
             }
         }
-        if store.read(&key)?.is_some()
-            || store.read(pending)?.is_some()
-            || store.lease(id)?.is_some()
-        {
-            return Err(err(()));
-        }
-        store.put(&key, next)?;
-        store.put_ready(pending, id, next)?;
+        insert(store, &key, id, pending, next)?;
         if let Some((name, ttl)) = unique {
             // Write the proof last. Its lifetime is independent of the job history.
             let receipt = store.snapshot(&Value::String(format!("v1:{id}")))?;
@@ -64,6 +57,69 @@ pub(crate) fn admit(
             unique.map_or("the reservation", |(key, _)| key)
         ))),
     }
+}
+
+fn insert(store: &mut Store<'_>, key: &str, id: &str, pending: &str, next: &Snapshot) -> R<()> {
+    if store.read(key)?.is_some() || store.read(pending)?.is_some() || store.lease(id)?.is_some() {
+        return Err(err(()));
+    }
+    store.put(key, next)?;
+    store.put_ready(pending, id, next)
+}
+
+/// Publish a legacy member and its bare reservation together. A false result
+/// is a definite guard rejection; the producer can check for a competing owner.
+pub(crate) fn admit_legacy(
+    handle: &Value,
+    id: &str,
+    pending: &str,
+    next: &Snapshot,
+    unique: Option<(&str, i64)>,
+    uncertain: &mut bool,
+) -> Result<bool> {
+    if unique.is_some_and(|(_, ttl)| !(1..=i64::MAX / 2000).contains(&ttl)) {
+        return Err(IntentError::runtime_error("invalid job uniqueness TTL"));
+    }
+    let plan = |store: &mut Store<'_>| -> R<bool> {
+        store.prefetch(&job_keys(id, Some(pending)), false)?;
+        if let Some((name, _)) = unique {
+            if store.sql.is_some() {
+                if store.read(name)?.is_some() {
+                    return Ok(false);
+                }
+            } else {
+                // The producer observed absence with ordinary KV waits. Recheck
+                // in the commit itself, not another timed prefetch of this key.
+                store.guards.push(name.to_owned());
+                store.cache.insert(name.to_owned(), None);
+            }
+        }
+        insert(store, &data_key(id), id, pending, next)?;
+        if let Some((name, ttl)) = unique {
+            if store.redis.is_some() {
+                // Match the legacy SET ... EX: bare ID, no sidecar delete or
+                // extra ACL requirement. The absence guard supplies NX.
+                store.writes.cmd("SET").arg(name).arg(id).arg("EX").arg(ttl);
+            } else {
+                let owner = store.snapshot(&Value::String(id.to_owned()))?;
+                store.put_with_ttl(name, &owner, Some(ttl))?;
+            }
+        }
+        Ok(true)
+    };
+    let result = match get_backend_type(handle)? {
+        KVBackend::Redis if unique.is_some() => conditional::redis_call(handle, |conn| {
+            let mut store = Store::redis(conn);
+            plan(&mut store)?;
+            store.try_commit(uncertain)
+        }),
+        _ => guarded_write(handle, plan, uncertain),
+    };
+    if *uncertain {
+        // A bare reservation is not an independent publication receipt.
+        return confirm(handle, id, None).map(|_| true);
+    }
+    result
 }
 
 fn duplicate(store: &mut Store<'_>, value: Value, key: &str, next: &Snapshot) -> R<Admission> {

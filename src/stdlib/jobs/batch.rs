@@ -92,6 +92,90 @@ pub(super) fn add(h: &Value, id: &str, def: &JobDefinition, payload: Value) -> R
     Ok(member.id)
 }
 
+// Older batches have a bare reservation and separately updated counters.
+// Reconnecting must not turn a failed lookup into evidence of absence.
+pub(super) fn legacy_owner(h: &Value, batch: &str, key: &str) -> Result<Option<String>> {
+    let unknown = || {
+        IntentError::runtime_error(format!(
+            "batch '{batch}' prior job admission unconfirmed; inspect before retrying"
+        ))
+    };
+    let id = match kv::kv_get(h, key)? {
+        Value::Unit => return Ok(None),
+        Value::String(id) => id,
+        _ => return Err(unknown()),
+    };
+    let data = match kv::kv_get(h, &format!("jobs:data:{id}"))? {
+        Value::Map(data) => data,
+        // A completed job's history may expire before its uniqueness window.
+        // Require independent evidence for this exact member of this batch.
+        Value::Unit => {
+            let done = kv::kv_get(h, &format!("jobs:batch:{batch}:done:{id}"))?;
+            return if matches!(done, Value::Bool(true)) {
+                Ok(Some(id))
+            } else {
+                Err(unknown())
+            };
+        }
+        _ => return Err(unknown()),
+    };
+    for (field, expected) in [("id", id.as_str()), ("batch_id", batch), ("dedup_key", key)] {
+        if !matches!(data.get(field), Some(Value::String(s)) if s == expected) {
+            return Err(unknown());
+        }
+    }
+    let Some(Value::String(status)) = data.get("status") else {
+        return Err(unknown());
+    };
+    if matches!(status.as_str(), "cancelled" | "expired" | "dead") {
+        // A normal exhausted attempt can retain its executing phase. Only
+        // legacy force-cancellation is ambiguous about execution here.
+        if status == "cancelled"
+            && matches!(data.get("execution_phase"),
+            Some(Value::String(s)) if matches!(s.as_str(), "executing" | "outcome_unknown"))
+        {
+            return Err(unknown());
+        }
+        kv::conditional::release(h, key, &id)?;
+        return Ok(None);
+    }
+    Ok(Some(id))
+}
+
+// Seed only on confirmed absence. A lost SET NX is not proof of a usable
+// counter, nor is a write that did not insert a row.
+pub(super) fn ensure_legacy_total(h: &Value, batch: &str, meta_total: Option<i64>) -> Result<()> {
+    let key = format!("jobs:batch:{batch}:counter:total");
+    let initialized = || -> Result<bool> {
+        let count = match kv::kv_get(h, &key)? {
+            Value::Unit => return Ok(false),
+            Value::Int(n) => Some(n),
+            // Older Redis counters may have no type hint.
+            Value::String(raw) if kv::get_backend_type(h)? == kv::KVBackend::Redis => {
+                raw.parse::<i64>().ok()
+            }
+            _ => None,
+        };
+        if count.is_some_and(|n| n >= 0) {
+            return Ok(true);
+        }
+        Err(IntentError::runtime_error(format!(
+            "batch '{batch}' total counter invalid"
+        )))
+    };
+    if initialized()? {
+        return Ok(());
+    }
+    if let Some(n) = meta_total.filter(|n| *n >= 0) {
+        if kv::kv_set_nx(h, &key, &Value::Int(n), Some(30 * 24 * 3600))? || initialized()? {
+            return Ok(());
+        }
+    }
+    Err(IntentError::runtime_error(format!(
+        "batch '{batch}' total counter not initialized"
+    )))
+}
+
 pub(super) fn too_large() -> IntentError {
     IntentError::runtime_error(format!(
         "tracked batch exceeds {} buffered items or {} encoded bytes; split before sealing",
