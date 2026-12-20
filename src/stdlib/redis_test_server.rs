@@ -57,6 +57,12 @@ pub(crate) enum Plan {
     Serve,
     /// Record the first SET but close instead of acknowledging it.
     LoseSetReply,
+    LoseDelReply,
+    RejectSet,
+    /// SCAN returns one job, whose GET either misses or loses its reply.
+    ListKey {
+        lose: bool,
+    },
     /// Hold the first setup reply until the test allows setup to succeed.
     PauseSetup,
     /// Read the client's first bytes (a TLS ClientHello) and never answer.
@@ -190,7 +196,7 @@ fn run(
         )),
     };
     let mut reader = BufReader::new(transport);
-    if matches!(plan, Plan::Serve | Plan::LoseSetReply | Plan::PauseSetup) {
+    if !matches!(plan, Plan::StallHandshake | Plan::StallSetup) {
         if let Plan::PauseSetup = plan {
             let (resume, gate) = mpsc::channel();
             if !matches!(reader.fill_buf(), Ok(bytes) if !bytes.is_empty())
@@ -238,12 +244,21 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
     while let Some(name) = read_command(reader) {
         let reply: &[u8] = match name.as_str() {
             "PING" => b"+PONG\r\n",
+            "SET" if matches!(plan, Plan::RejectSet) => b"-NOPERM denied\r\n",
+            "SCAN" if matches!(plan, Plan::ListKey { .. }) => {
+                b"*2\r\n$1\r\n0\r\n*1\r\n$11\r\njobs:data:x\r\n"
+            }
             "GET" => b"$-1\r\n",
             "SCAN" => b"*2\r\n$1\r\n0\r\n*0\r\n",
             _ => b"+OK\r\n",
         };
         let quit = name == "QUIT";
-        let lose_reply = matches!(plan, Plan::LoseSetReply) && name == "SET";
+        let lose_reply = matches!(
+            (plan, name.as_str()),
+            (Plan::LoseSetReply, "SET")
+                | (Plan::LoseDelReply, "DEL")
+                | (Plan::ListKey { lose: true }, "GET")
+        );
         commands.push(name);
         if lose_reply {
             break;

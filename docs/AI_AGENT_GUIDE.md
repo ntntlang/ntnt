@@ -3281,6 +3281,14 @@ read-only. For synchronous public Redis/Valkey calls through `open()` or
   timed out. The new command did not start. Earlier effects may still need
   verification. Successful failover does not count as a setup failure.
 
+A lost Redis or Valkey job-control write reply can also make replay unsafe.
+`job_control_unconfirmed` or `on_failure_job_control_unconfirmed` means a
+pause, resume, retry, cancellation, history deletion or resolution may have
+committed. Check the target and any newer changes before deciding what to do.
+For example, repeating `resume_queue` could remove a newer pause. Confirmed
+rejections and lost replies to cleanup after a confirmed pause or resume do not
+set this reason. A matching resolution receipt confirms the decision.
+
 If `perform` fails after an interruption, changing the error message or making
 another successful call does not make the earlier effect safe to repeat. The
 reason describes an observed interruption, not a list of all effects. Catching

@@ -12,6 +12,12 @@ The first writer installs a persistent `jobs:format` marker only in an empty job
 
 **Rollback:** stop new writers and account for work and effects since cutover. Use the old binary with its own snapshot, never with the new queue. Restoring a backup does not reverse external effects.
 
+## Queue controls and job reads
+
+A Redis or Valkey pause, resume, retry, cancellation, history deletion or resolution can commit even when its reply is lost. If `perform` fails after an unconfirmed control write, a persistent worker records `outcome_unknown` with reason `job_control_unconfirmed` instead of repeating the body. A handler interruption uses `on_failure_job_control_unconfirmed`. Check the affected queue or job and any other effects before resolving the attempt. A confirmed rejection or a matching resolution receipt is not an unconfirmed write.
+
+A worker that cannot read the previous rate window now takes the rate-limit error and requeue path before charging the current window. `list_jobs` and `ntnt jobs list` now fail on a storage read error instead of returning a partial listing. A job that disappeared since the scan is still skipped.
+
 ## Lease renewal on a shared connection
 
 Redis and Valkey workers normally use a private connection. If that connection cannot open, a worker can run on the same connection producers use. A slow enqueue could then prevent a running job from renewing its lease, even after the server could accept another connection.

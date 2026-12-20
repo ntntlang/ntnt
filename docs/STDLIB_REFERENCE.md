@@ -9431,7 +9431,7 @@ job_reconciliation(opts?: Map) -> Result<Map, String>
 
 Inspect one page of unresolved jobs or a single unresolved attempt.
 
-Read only. Uses the configured queue or an existing default store, not test capture. job_timeout means perform reached its configured limit. Public Redis/Valkey reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted (primary confirmed). The on_failure_ prefix identifies the handler; on_failure_panic means the handler panicked. unknown_since_ms records when uncertainty was observed, not when the external effect occurred. child_admissions, when present, lists unconfirmed candidate_id or batch_id and partial bulk results (failed_index, created_ids). A final truncated record means incomplete evidence. Check the children independently. Inspect reason and next_action. For supported cases, pass observation_id (not attempt_id) to resolve_job only after independently verifying external effects. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
+Read only. Uses the configured queue or an existing default store, not test capture. job_timeout means perform reached its configured limit. Public Redis/Valkey reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted (primary confirmed). job_control_unconfirmed means a job-control write may have committed; inspect the target. The on_failure_ prefix identifies the handler; on_failure_panic means the handler panicked. unknown_since_ms records when uncertainty was observed, not when the external effect occurred. child_admissions, when present, lists unconfirmed candidate_id or batch_id and partial bulk results (failed_index, created_ids). A final truncated record means incomplete evidence. Check the children independently. Inspect reason and next_action. For supported cases, pass observation_id (not attempt_id) to resolve_job only after independently verifying external effects. No payload, raw error or claim token. Follow next_cursor until null even on empty pages. Nonzero unreadable means the result is incomplete. No replay.
 
 **Parameters:**
 
@@ -9544,7 +9544,7 @@ list_jobs(opts?: Map) -> Result<Array<Map>, String>
 
 List jobs with optional status and queue filters.
 
-Returns an array of job data maps. Pass a map with optional "status" and/or "queue" keys to filter. Pass "limit" to cap the result count (default 100).
+Returns an array of job data maps. Pass a map with optional "status" and/or "queue" keys to filter. Pass "limit" to cap the result count (default 100). A job that vanishes after the scan is skipped. A storage read error fails the listing instead of returning partial results.
 
 **Parameters:**
 

@@ -2,6 +2,72 @@ use super::*;
 use crate::interpreter::Interpreter;
 use outcome::{handler, interrupted, perform, Issue};
 
+fn with_job_socket(plan: crate::stdlib::redis_test_server::Plan, run: impl FnOnce()) {
+    use crate::stdlib::redis_test_server as peer;
+    let _lock = tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    JOB_RUNTIME.reset();
+    let server = peer::start(vec![plan, peer::Plan::Serve], None);
+    let owner = kv::open_job_reader(&format!("redis://127.0.0.1:{}/7", server.port)).unwrap();
+    *JOB_RUNTIME.kv_handle_info.lock().unwrap() =
+        Some(extract_kv_handle_info(owner.value()).unwrap());
+    run();
+    JOB_RUNTIME.reset();
+}
+
+#[test]
+fn queue_control_loss_prevents_body_and_handler_replay() {
+    use crate::stdlib::redis_test_server::Plan;
+    with_job_socket(Plan::LoseDelReply, || {
+        let (result, decision) = perform(|| resume_queue_impl("mail"));
+        assert!(result.is_err());
+        assert_eq!(decision.reason, Some("job_control_unconfirmed"));
+    });
+    with_job_socket(Plan::LoseSetReply, || {
+        let decision = handler(|| {
+            assert!(pause_queue_impl("mail").is_err());
+            false
+        });
+        assert_eq!(decision.reason, Some("on_failure_job_control_unconfirmed"));
+    });
+}
+
+#[test]
+fn queue_control_rejection_and_confirmed_primary_are_not_uncertain() {
+    use crate::stdlib::redis_test_server::Plan;
+    with_job_socket(Plan::RejectSet, || {
+        let (result, decision) = perform(|| pause_queue_impl("mail"));
+        assert!(result.is_err());
+        assert_eq!(decision.reason, None);
+    });
+    with_job_socket(Plan::LoseDelReply, || {
+        let (_, decision) = perform(|| {
+            // The SET succeeded. Only the legacy type cleanup lost its reply.
+            pause_queue_impl("mail").unwrap();
+            Err::<(), _>("unrelated")
+        });
+        assert_eq!(decision.reason, None);
+    });
+}
+
+#[test]
+fn listing_distinguishes_a_vanished_job_from_a_failed_read() {
+    use crate::stdlib::redis_test_server::Plan;
+    for lose in [false, true] {
+        with_job_socket(Plan::ListKey { lose }, || {
+            let jobs = list_jobs_filtered(ListJobsOpts {
+                status: None,
+                queue: None,
+                limit: 10,
+            });
+            if lose {
+                assert!(jobs.is_err());
+            } else {
+                assert!(jobs.unwrap().is_empty());
+            }
+        });
+    }
+}
+
 #[test]
 fn child_records_are_bounded_even_across_caught_failures() {
     let id = Uuid::new_v4().to_string();

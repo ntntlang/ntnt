@@ -94,6 +94,7 @@ pub(crate) enum Issue {
     SetupTimeout,
     ReplyLost,
     CleanupInterrupted,
+    ControlUnconfirmed,
     ChildUnconfirmed,
     ChildPartial,
     SealUnconfirmed,
@@ -102,6 +103,10 @@ pub(crate) enum Issue {
 impl Issue {
     fn reasons(self) -> [&'static str; 2] {
         match self {
+            Self::ControlUnconfirmed => [
+                "job_control_unconfirmed",
+                "on_failure_job_control_unconfirmed",
+            ],
             Self::ChildUnconfirmed => [
                 "child_admission_unconfirmed",
                 "on_failure_child_admission_unconfirmed",
@@ -129,6 +134,7 @@ pub(super) fn known_reason(reason: &str) -> Option<&'static str> {
         Issue::SetupTimeout,
         Issue::ReplyLost,
         Issue::CleanupInterrupted,
+        Issue::ControlUnconfirmed,
         Issue::ChildUnconfirmed,
         Issue::ChildPartial,
         Issue::SealUnconfirmed,
@@ -199,6 +205,10 @@ fn admission(issue: Issue, build: impl FnOnce() -> Admission) {
             record
         });
     });
+}
+
+pub(crate) fn control_unconfirmed() {
+    interrupted(Issue::ControlUnconfirmed);
 }
 
 pub(crate) fn unconfirmed(id: &str) {

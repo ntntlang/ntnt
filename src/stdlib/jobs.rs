@@ -147,6 +147,22 @@ pub(crate) fn parse_rate_limit(s: &str) -> Option<RateLimit> {
     Some(RateLimit { count, window_secs })
 }
 
+// Read the previous window before charging this attempt. A failed read is
+// not an empty window, and requeueing it must not consume current capacity.
+fn charge_rate_window(handle: &Value, current: &str, previous: &str) -> Result<(i64, i64)> {
+    let invalid = || IntentError::runtime_error("invalid previous job rate counter");
+    let prior = match kv::kv_get(handle, previous)? {
+        Value::Unit => 0,
+        Value::Int(n) => n,
+        Value::String(s) => s.parse::<i64>().map_err(|_| invalid())?,
+        _ => return Err(invalid()),
+    };
+    if prior < 0 {
+        return Err(invalid());
+    }
+    Ok((kv::kv_incr(handle, current, 1)?, prior))
+}
+
 /// Default worker band configuration (used when work_jobs/work_async gets no "bands" option).
 ///
 /// | Band     | Range | Workers | Poll  |
@@ -2080,19 +2096,14 @@ fn run_worker(
                 let prev_window_start = window_start - ws;
                 let rl_key = format!("jobs:ratelimit:{}:{}", job_type, window_start);
                 let prev_key = format!("jobs:ratelimit:{}:{}", job_type, prev_window_start);
-                match kv::kv_incr(&kv_handle, &rl_key, 1) {
-                    Ok(current_count) => {
+                match charge_rate_window(&kv_handle, &rl_key, &prev_key) {
+                    Ok((current_count, prev_count)) => {
                         if current_count == 1 {
                             // Best-effort TTL — if it fails, key may leak but counter stays
                             // correct. Deleting would reset the window and allow overage.
                             let _ = kv::kv_expire(&kv_handle, &rl_key, ws * 2);
                         }
                         // Sliding window: weight previous window by how much of it is still relevant
-                        let prev_count = match kv::kv_get(&kv_handle, &prev_key) {
-                            Ok(Value::Int(n)) => n,
-                            Ok(Value::String(s)) => s.parse::<i64>().unwrap_or(0),
-                            _ => 0,
-                        };
                         let elapsed_pct = (now_secs % ws) as f64 / ws as f64;
                         let weighted =
                             current_count as f64 + prev_count as f64 * (1.0 - elapsed_pct);
@@ -3408,7 +3419,7 @@ pub fn list_jobs_filtered(opts: ListJobsOpts) -> Result<Vec<HashMap<String, Valu
 
     let mut results = Vec::new();
     for key in &data_keys {
-        if let Ok(Value::Map(mut data)) = kv::kv_get(&kv_handle, key) {
+        if let Value::Map(mut data) = kv::kv_get(&kv_handle, key)? {
             leases::inspect(&kv_handle, &mut data)?;
             if let Some(ref sf) = opts.status {
                 match data.get("status") {
@@ -4298,7 +4309,8 @@ pub fn init() -> HashMap<String, Value> {
     // Read only. Uses the configured queue or an existing default store, not test capture.
     // job_timeout means perform reached its configured limit. Public Redis/Valkey
     // reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted
-    // (primary confirmed). The on_failure_ prefix identifies the handler;
+    // (primary confirmed). job_control_unconfirmed means a job-control write
+    // may have committed; inspect the target. The on_failure_ prefix identifies the handler;
     // on_failure_panic means the handler panicked. unknown_since_ms records
     // when uncertainty was observed, not when the external effect occurred.
     // child_admissions, when present, lists unconfirmed candidate_id or batch_id
@@ -5220,7 +5232,8 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Returns an array of job data maps. Pass a map with optional "status"
     // and/or "queue" keys to filter. Pass "limit" to cap the result count
-    // (default 100).
+    // (default 100). A job that vanishes after the scan is skipped. A storage
+    // read error fails the listing instead of returning partial results.
     // @param opts Optional filter map with "status", "queue", "limit" keys
     // @returns Ok(Array of job data Maps)
     // @example list_jobs() ~ "List all jobs (up to 100)"
@@ -9115,6 +9128,21 @@ pub(crate) mod tests {
         ] {
             assert!(parse_rate_limit(input).is_none(), "{}", reason);
         }
+    }
+
+    #[test]
+    fn a_bad_previous_window_does_not_charge_a_requeued_job() {
+        let h = kv::open_kv("sqlite::memory:").unwrap();
+        let charge = || charge_rate_window(&h, "current", "previous");
+        for previous in [Value::String("bad".into()), Value::Int(-1)] {
+            kv::kv_set(&h, "previous", &previous, None).unwrap();
+            assert!(charge().is_err());
+            assert!(matches!(kv::kv_get(&h, "current").unwrap(), Value::Unit));
+        }
+        kv::kv_del(&h, "previous").unwrap();
+        assert_eq!(charge().unwrap(), (1, 0));
+        kv::kv_set(&h, "previous", &Value::String("12".into()), None).unwrap();
+        assert_eq!(charge().unwrap(), (2, 12));
     }
 
     #[test]

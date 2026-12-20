@@ -808,6 +808,19 @@ impl RedisKV {
         })
     }
 
+    // Pause and resume use ordinary SET and DEL. Observe only the primary
+    // command, not setup, a rejected call, or cleanup after a confirmed reply.
+    fn observe_control_error(&self, error: &redis::RedisError) {
+        if matches!(self.conn, RedisSocket::Job { .. })
+            && matches!(
+                error.kind(),
+                redis::ErrorKind::IoError | redis::ErrorKind::ParseError
+            )
+        {
+            crate::stdlib::jobs::outcome::control_unconfirmed();
+        }
+    }
+
     /// Get a value by key
     pub fn get(&mut self, key: &str) -> Result<Option<Value>> {
         self.conn.begin()?;
@@ -864,6 +877,7 @@ impl RedisKV {
                 None => self
                     .conn
                     .set::<_, _, ()>(key, &serialized)
+                    .inspect_err(|e| self.observe_control_error(e))
                     .map_err(|e| IntentError::runtime_error(format!("Redis set error: {e}")))?,
             }
             self.conn.cleanup_hint(key, "set")?;
@@ -951,6 +965,7 @@ impl RedisKV {
         let deleted: i32 = self
             .conn
             .del(key)
+            .inspect_err(|e| self.observe_control_error(e))
             .map_err(|e| IntentError::runtime_error(format!("Redis del error: {e}")))?;
         self.conn.cleanup_hint(key, "del")?;
         Ok(deleted > 0)
