@@ -2553,6 +2553,31 @@ fn open_public_kv(url: &str) -> Result<Value> {
     open_store(url, Some(rand::random()), RedisKV::new, SQLiteKV::new)
 }
 
+// SQLite rejects mode=rw/rwc with SQLITE_OPEN_READ_ONLY. Narrow only that
+// option; parsing the path as a URL could change a relative filename.
+fn sqlite_reader_path(path: &str) -> String {
+    let fragment = path.find('#').unwrap_or(path.len());
+    let (uri, suffix) = path.split_at(fragment);
+    let Some((file, query)) = uri.split_once('?').filter(|_| uri.starts_with("file:")) else {
+        return path.to_owned();
+    };
+    let options = query
+        .split('&')
+        .map(|part| {
+            if let Some((name, value)) = part.split_once('=') {
+                if urlencoding::decode(name).is_ok_and(|s| s == "mode")
+                    && urlencoding::decode(value).is_ok_and(|s| matches!(s.as_ref(), "rw" | "rwc"))
+                {
+                    return "mode=ro";
+                }
+            }
+            part
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{file}?{options}{suffix}")
+}
+
 /// A cold inspection must not create an empty queue, install schema or
 /// enlist SQLite in TTL maintenance. Drop the scoped reader after use.
 pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
@@ -2562,7 +2587,7 @@ pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI;
-        let conn = Connection::open_with_flags(path, flags).map_err(|_| {
+        let conn = Connection::open_with_flags(sqlite_reader_path(path), flags).map_err(|_| {
             IntentError::runtime_error("Cannot open the existing SQLite job store for inspection")
         })?;
         Ok(SQLiteKV {

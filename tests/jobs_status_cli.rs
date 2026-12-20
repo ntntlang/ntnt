@@ -307,6 +307,26 @@ let cfg=configure_queue(map {{"store":"old.db"}}) otherwise {{ {exit} }}"#
 }
 
 #[test]
+fn inspect_an_existing_queue_with_the_writers_sqlite_uri() {
+    let store = store();
+    let source = std::fs::read_to_string(&store.app).unwrap();
+    let path = serde_json::to_string(store.db.to_str().unwrap()).unwrap();
+    for mode in ["mode=rwc", "mode=rw", "%6dode=r%77c"] {
+        let uri = format!(r#""sqlite:file:jobs.db?cache=private&{mode}&immutable=0""#);
+        std::fs::write(&store.app, source.replace(&path, &uri)).unwrap();
+        initialize(&store.app);
+        let before = rows(&store.db);
+        let report = status(&store.app);
+        assert!(report.iter().any(|line| line.contains("Total:      0")));
+        assert_eq!(
+            reconciliation(&store.app, &[])["items"],
+            serde_json::json!([])
+        );
+        assert_eq!(rows(&store.db), before);
+    }
+}
+
+#[test]
 fn read_commands_do_not_initialize_an_empty_job_namespace() {
     let store = store();
     let db = rusqlite::Connection::open(&store.db).unwrap();
