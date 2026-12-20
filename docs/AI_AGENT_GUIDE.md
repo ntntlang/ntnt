@@ -3781,6 +3781,13 @@ already-committed receipt remains acknowledgeable after its lease is removed.
 Stale attempt tokens cannot overwrite recovered state.
 Cancellation cannot retract an external request already in flight.
 
+A Redis or Valkey worker that could not open its private connection shares the
+producer connection. If renewal cannot acquire that connection during `perform`
+or `on_failure`, the supervisor can try one temporary connection per attempt.
+It renews only the same live lease. Setup does not block shared renewal retries,
+shorten a producer wait or replay a command. Allow for this temporary connection
+when sizing a server. If it is unavailable, the existing expiry rules apply.
+
 On startup and between jobs, workers attempt recovery at most every five seconds,
 reading up to 64 due lease-index entries per pass, not scanning job history:
 - Expired `claimed` work is restored to its original ready state/key without

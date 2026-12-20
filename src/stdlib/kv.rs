@@ -773,7 +773,7 @@ impl RedisKV {
     }
 
     /// Job workers supply their own setup budget and own reconnects.
-    fn job_store_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
+    pub(crate) fn job_store_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
         // valkey:// and valkeys:// map to the redis crate's redis:// and rediss://;
         // TLS URLs verify the server against the host CA store.
         let client = crate::stdlib::redis_tls::client(url).map_err(|e| {

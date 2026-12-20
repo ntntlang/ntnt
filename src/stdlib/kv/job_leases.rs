@@ -958,6 +958,10 @@ impl<'a> Store<'a> {
     // A definite guard rejection is distinct from losing a commit reply.
     // Some producers must check for a winning owner outside the store lock.
     fn try_commit(&mut self, uncertain: &mut bool) -> R<bool> {
+        self.try_commit_if(uncertain, || true)
+    }
+
+    fn try_commit_if(&mut self, uncertain: &mut bool, live: impl Fn() -> bool) -> R<bool> {
         let Some(conn) = self.redis.as_deref_mut() else {
             return Ok(true);
         };
@@ -994,10 +998,16 @@ impl<'a> Store<'a> {
         // Script::invoke also reports transport errors from SCRIPT LOAD.
         // Only an executing EVALSHA can publish. Retry solely after a
         // definitive NOSCRIPT, never after losing an execution reply.
-        let result = match commit.query::<i64>(conn) {
-            Err(e) if e.kind() == redis::ErrorKind::NoScriptError => {
+        let execute = |conn: &mut RedisSocket| {
+            if !live() {
+                return Err(err(()));
+            }
+            commit.query::<i64>(conn)
+        };
+        let result = match execute(conn) {
+            Err(e) if e.kind() == redis::ErrorKind::NoScriptError && live() => {
                 COMMIT.prepare_invoke().load(conn)?;
-                commit.query::<i64>(conn)
+                execute(conn)
             }
             other => other,
         };
@@ -1058,13 +1068,18 @@ fn wait_for_lock<T>(lock: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<
 fn independent_redis_transaction<T>(
     handle: &Value,
     mut call: impl FnMut(&mut Store<'_>) -> R<T>,
+    unavailable: impl FnOnce(IntentError) -> Result<T>,
 ) -> Result<T> {
-    conditional::redis_call(handle, |conn| {
-        let mut store = Store::redis(conn);
-        let result = call(&mut store)?;
-        store.commit()?;
-        Ok(result)
-    })
+    conditional::redis_call_or_busy(
+        handle,
+        |conn| {
+            let mut store = Store::redis(conn);
+            let result = call(&mut store)?;
+            store.commit()?;
+            Ok(result)
+        },
+        unavailable,
+    )
 }
 
 /// Redis handle ownership waits are bounded; SQLite restores the original
@@ -1441,7 +1456,7 @@ pub(crate) fn claim_for_queues(
         };
         // Scoped selection checks the selected pair, lease and pause keys at commit.
         let picked = if scoped && redis {
-            independent_redis_transaction(handle, select)?
+            independent_redis_transaction(handle, select, Err)?
         } else {
             transaction(handle, select)?
         };
@@ -1456,31 +1471,69 @@ pub(crate) fn claim_for_queues(
     }
 }
 pub(crate) fn renew(handle: &Value, id: &str, token: &str, duration_ms: i64) -> Result<bool> {
-    let extend = |store: &mut Store<'_>| {
-        // TIME is queued after the reads, so it is sampled after them: a slow
-        // read must not renew based on a timestamp from before expiry.
-        store.prefetch(&job_keys(id, None), true)?;
-        let Some(mut lease) = store.lease(id)? else {
-            return Ok(false);
-        };
-        let now = store.now()?;
-        let next_deadline = deadline(now, duration_ms)?;
-        if lease.token != token || lease.deadline_ms <= now || !store.authorized(id, token)? {
-            return Ok(false);
-        }
-        store.remove_due(&due_key(id, &lease))?;
-        lease.deadline_ms = next_deadline.max(lease.deadline_ms);
-        store.save_lease(id, &lease)?;
-        Ok(true)
-    };
+    renew_or_busy(handle, id, token, duration_ms, Err)
+}
+
+pub(crate) fn renew_or_busy(
+    handle: &Value,
+    id: &str,
+    token: &str,
+    duration_ms: i64,
+    unavailable: impl FnOnce(IntentError) -> Result<bool>,
+) -> Result<bool> {
+    let extend = |store: &mut Store<'_>| extend_lease(store, id, token, duration_ms);
     match get_backend_type(handle)? {
         KVBackend::SQLite => transaction(handle, extend),
         // An unrelated claim or recovery can be waiting on a different socket
         // past our deadline. Only the guarded lease and authorization decide
         // whether this attempt can still renew.
-        KVBackend::Redis => independent_redis_transaction(handle, extend),
+        KVBackend::Redis => independent_redis_transaction(handle, extend, unavailable),
     }
 }
+fn extend_lease(store: &mut Store<'_>, id: &str, token: &str, duration_ms: i64) -> R<bool> {
+    // TIME is queued after the reads, so it is sampled after them: a slow
+    // read must not renew based on a timestamp from before expiry.
+    store.prefetch(&job_keys(id, None), true)?;
+    let Some(mut lease) = store.lease(id)? else {
+        return Ok(false);
+    };
+    let now = store.now()?;
+    let next_deadline = deadline(now, duration_ms)?;
+    if lease.token != token || lease.deadline_ms <= now || !store.authorized(id, token)? {
+        return Ok(false);
+    }
+    store.remove_due(&due_key(id, &lease))?;
+    lease.deadline_ms = next_deadline.max(lease.deadline_ms);
+    store.save_lease(id, &lease)?;
+    Ok(true)
+}
+
+// Dedicated, unregistered socket: no implicit reconnect and no contention
+// replans. Only a definite ownership decision can leave the helper.
+pub(crate) fn renew_once(
+    private: &mut RedisKV,
+    id: &str,
+    token: &str,
+    duration_ms: i64,
+    wait: Duration,
+    live: impl Fn() -> bool,
+) -> Option<bool> {
+    let RedisSocket::Job { socket, .. } = &private.conn else {
+        return None;
+    };
+    socket.set_read_timeout(Some(wait)).ok()?;
+    socket.set_write_timeout(Some(wait)).ok()?;
+    if !live() {
+        return None;
+    }
+    let mut store = Store::redis(&mut private.conn);
+    let owned = extend_lease(&mut store, id, token, duration_ms).ok()?;
+    if owned && !store.try_commit_if(&mut false, live).ok()? {
+        return None;
+    }
+    Some(owned)
+}
+
 pub(crate) fn recover(handle: &Value, limit: usize) -> Result<RecoveryCounts> {
     if limit == 0 {
         return Ok(RecoveryCounts::default());
@@ -3641,6 +3694,80 @@ mod tests {
             Value::Unit
         ));
         assert!(matches!(kv_get(&handle, &pending).unwrap(), Value::Unit));
+    }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_fallback_keeper_renews_while_producer_holds_shared_socket() {
+        let (url, h) = redis_fixture();
+        let (id, _) = fixture(&h, "pending");
+        let claim = claim(
+            &h,
+            "jobs:pending:05:",
+            "jobs:pending:05:~",
+            "fallback",
+            120_000,
+        )
+        .unwrap()
+        .unwrap();
+        let active = next(&h, &claim, "active");
+        assert!(write(&h, &claim, &active, true));
+        let (arrived, ready) = std::sync::mpsc::channel();
+        let (resume, held) = std::sync::mpsc::channel();
+        let (proxy, thread) = exec_proxy(
+            &url,
+            ExecFault::LoseAckAfter(Box::new(move || {
+                arrived.send(()).unwrap();
+                held.recv_timeout(HANG_GUARD).unwrap();
+            })),
+        );
+        let store = get_redis_kv(&proxy).unwrap();
+        let Value::Map(ref fields) = proxy else {
+            panic!()
+        };
+        let Some(Value::Int(store_id)) = fields.get("_kv_store_id").cloned() else {
+            panic!()
+        };
+        let producer = std::thread::spawn(move || {
+            let peer = Value::Map(HashMap::from([
+                ("_backend".into(), Value::String("redis".into())),
+                ("_kv_store_id".into(), Value::Int(store_id)),
+            ]));
+            submit_unique(
+                &peer,
+                &uuid::Uuid::new_v4().to_string(),
+                "jobs:unique:parallel",
+            )
+        });
+        ready.recv_timeout(HANG_GUARD).unwrap();
+        assert!(matches!(
+            store.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        crate::stdlib::jobs::lease_tests::renew_during_production(&proxy, &claim);
+        let lease = get(&h, &id).unwrap().unwrap();
+        assert_eq!(lease.token, claim.token);
+        assert!(lease.deadline_ms > claim.deadline_ms);
+        let (expires, score, members): (i64, i64, usize) = conditional::redis_call(&h, |conn| {
+            redis::pipe()
+                .cmd("PEXPIRETIME")
+                .arg(auth_key(&id))
+                .cmd("ZSCORE")
+                .arg(DUE)
+                .arg(due_key(&id, &lease))
+                .cmd("ZCARD")
+                .arg(DUE)
+                .query(conn)
+        })
+        .unwrap();
+        assert_eq!(
+            (expires, score, members),
+            (lease.deadline_ms, lease.deadline_ms, 1)
+        );
+        assert_eq!(conditional::read(&h, &data_key(&id)).unwrap(), Some(active));
+        resume.send(()).unwrap();
+        assert_eq!(thread.join().unwrap(), COMMITTED);
+        let _ = producer.join().unwrap();
+        assert_eq!(kv_list(&h, Some("jobs:pending:")).unwrap().len(), 1);
     }
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]

@@ -168,6 +168,56 @@ fn attempt(keeper: &leases::Keeper, at: Instant, delay: Duration) -> Result<bool
     }
 }
 
+// Called with a real producer holding the shared connection. The fixture's
+// server authorization outlives the watchdog. The longer policy lets the test
+// distinguish an actual extension from a successful no-op.
+pub(crate) fn renew_during_production(h: &Value, claim: &kv::job_leases::Claim) {
+    let sent = Instant::now();
+    let keeper = leases::Keeper::shared_redis(extract_kv_handle_info(h).unwrap()).unwrap();
+    keeper.freeze(sent);
+    let scope = keeper.attach(claim, sent, leases::Policy::default());
+    let interval = Duration::from_secs(30);
+    waiting(&keeper, sent, sent + interval);
+    // Before body entry no extra connection is eligible, even on an
+    // executing lease. During the body the same lock miss can start setup.
+    let mut at = sent + interval;
+    let blocked = attempt(&keeper, at, RETRY).unwrap_err();
+    assert_eq!(
+        kv::conditional::contention_label(&blocked),
+        Some("local_busy")
+    );
+    at += RETRY;
+    scope.invoke(|| {
+        let dispatched = at;
+        let first = attempt(&keeper, at, RETRY).unwrap_err();
+        assert_eq!(
+            kv::conditional::contention_label(&first),
+            Some("local_busy")
+        );
+        at += RETRY;
+        let result = retry_local_busy("private renewal", || {
+            let leases::Tick::Attempt { next, result } = keeper.tick(at) else {
+                panic!("expected renewal")
+            };
+            assert_eq!(
+                next,
+                if result.is_ok() {
+                    dispatched + interval
+                } else {
+                    at + RETRY
+                }
+            );
+            at = next;
+            result
+        });
+        assert!(result.unwrap());
+    });
+    scope.cancel.set_test_now(
+        sent + Duration::from_millis((claim.deadline_ms - claim.observed_now_ms) as u64),
+    );
+    assert!(!scope.cancel.is_cancelled());
+}
+
 fn blocked(keeper: &leases::Keeper, at: Instant) {
     let error = attempt(keeper, at, RETRY).unwrap_err();
     assert_eq!(kv::conditional::contention_label(&error), Some("busy"));
