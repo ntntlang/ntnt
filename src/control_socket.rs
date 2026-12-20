@@ -538,26 +538,42 @@ pub(crate) fn start_unless_stopped(
 /// Stop accepting, join the listener, remove only its inode, then release the lock.
 pub fn stop_control_socket() {
     #[cfg(unix)]
-    {
-        // Global stop also waits for any uncommitted reservation to drop.
-        let _start = START.lock().unwrap_or_else(|e| e.into_inner());
-        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+    stop_listener(None);
 }
 
 /// A blocking worker owns only its publication, unlike host shutdown.
 pub(crate) fn stop_pool_socket(pool: &std::sync::Arc<crate::stdlib::jobs::Pool>) {
     #[cfg(unix)]
-    if let Ok(mut guard) = LIVE.lock() {
-        if guard
-            .as_ref()
-            .is_some_and(|handle| handle.owner.ptr_eq(&Arc::downgrade(pool)))
-        {
-            *guard = None;
-        }
-    }
+    stop_listener(Some(pool));
     #[cfg(not(unix))]
     let _ = pool;
+}
+
+#[cfg(unix)]
+fn stop_listener(pool: Option<&Arc<crate::stdlib::jobs::Pool>>) {
+    // Only global shutdown waits for an uncommitted reservation. Even a
+    // poisoned lock still excludes other callers. Use it only for teardown:
+    // panicking here would skip shutdown of the remaining runtimes.
+    let start = pool.is_none().then(|| START.lock());
+    let live = LIVE.lock();
+    let poisoned = live.is_err() || start.as_ref().is_some_and(Result::is_err);
+    let mut guard = live.unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pool.is_none_or(|owner| {
+        guard
+            .as_ref()
+            .is_some_and(|handle| handle.owner.ptr_eq(&Arc::downgrade(owner)))
+    }) {
+        *guard = None;
+    }
+    drop(guard);
+    drop(start);
+    if poisoned {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "[ntnt] worker control lock poisoned during shutdown"
+        );
+    }
 }
 
 #[cfg(unix)]
