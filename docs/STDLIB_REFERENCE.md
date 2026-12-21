@@ -12,6 +12,8 @@
 - [std/concurrent](#stdconcurrent)
 - [std/crypto](#stdcrypto)
 - [std/csv](#stdcsv)
+- [std/db/postgres](#stddbpostgres)
+- [std/db/sqlite](#stddbsqlite)
 - [std/email](#stdemail)
 - [std/env](#stdenv)
 - [std/fs](#stdfs)
@@ -26,10 +28,8 @@
 - [std/net](#stdnet)
 - [std/netmon](#stdnetmon)
 - [std/path](#stdpath)
-- [std/postgres](#stdpostgres)
 - [std/process](#stdprocess)
 - [std/secrets](#stdsecrets)
-- [std/sqlite](#stdsqlite)
 - [std/string](#stdstring)
 - [std/time](#stdtime)
 - [std/url](#stdurl)
@@ -6447,6 +6447,628 @@ stringify_with_headers([map { "name": "Alice" }], ["name"])  // => "name\nAlice"
 
 ---
 
+## std/db/postgres
+
+PostgreSQL database operations
+
+```ntnt
+import { connect, query, query_one } from "std/db/postgres"
+```
+
+### Functions
+
+| Function | Description |
+|----------|-------------|
+| [`begin`](#begin) | Begin a database transaction. |
+| [`close`](#close) | Close a PostgreSQL database connection handle. |
+| [`commit`](#commit) | Commit the current transaction. |
+| [`connect`](#connect) | Open or reuse a shared connection pool to a PostgreSQL database. |
+| [`execute`](#execute) | Execute a SQL statement and return the number of affected rows. |
+| [`query`](#query) | Execute a SQL query and return all matching rows. |
+| [`query_one`](#query_one) | Execute a SQL query and return at most one row. |
+| [`rollback`](#rollback) | Roll back the current transaction. |
+
+#### `begin`
+
+```ntnt
+begin(conn: Connection) -> Result<Connection, String>
+```
+
+Begin a database transaction.
+
+Checks out a dedicated connection from the pool and issues a SQL BEGIN statement. On success the same connection handle is returned inside Result::Ok -- subsequent query() and execute() calls on that handle operate within the transaction until commit() or rollback() is called.
+
+**Parameters:**
+
+- `conn` — A Connection handle obtained from connect()
+
+**Returns:** Result::Ok containing the Connection handle (now in a transaction), or Result::Err with a description
+
+**Examples:**
+
+```ntnt
+begin(db)  // => Result::Ok(Connection)  // Start a transaction
+```
+
+**Errors:**
+
+- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure the connection is not being used concurrently*
+
+**See also:** `commit`, `rollback`, `execute`, `query`
+
+*Since v0.2.0*
+
+---
+
+#### `close`
+
+```ntnt
+close(conn: Connection) -> Bool
+```
+
+Close a PostgreSQL database connection handle.
+
+Invalidates this logical handle and clears any transaction pinned to it. Commit or rollback transactions explicitly before close; closing alone does not guarantee SQL rollback. The shared pool stays cached for reuse, but is eligible for LRU eviction when no handle or in-flight operation or transaction snapshot retains it. Returns true if the handle was accepted for close, false otherwise.
+
+**Parameters:**
+
+- `conn` — A Connection handle obtained from connect()
+
+**Returns:** true if the connection was successfully closed, false if it was not found
+
+**Examples:**
+
+```ntnt
+close(db)  // => true  // Close an open connection
+```
+
+**Errors:**
+
+- **TypeError**: Expected a database connection handle — *Fix: Pass a Connection handle returned by connect()*
+
+**See also:** `connect`
+
+*Since v0.2.0*
+
+---
+
+#### `commit`
+
+```ntnt
+commit(conn: Connection) -> Result<Bool, String>
+```
+
+Commit the current transaction.
+
+Issues a SQL COMMIT on the dedicated transaction connection, making all changes since the last begin() permanent. Returns true on success. The dedicated connection is returned to the pool after commit.
+
+**Parameters:**
+
+- `conn` — A Connection handle with an active transaction from begin()
+
+**Returns:** true on success, or Result::Err with a description on failure
+
+**Examples:**
+
+```ntnt
+commit(db)  // => true  // Commit an active transaction
+```
+
+**Errors:**
+
+- **RuntimeError**: COMMIT failed: ... — *Fix: Ensure a transaction was started with begin() before committing*
+
+**See also:** `begin`, `rollback`
+
+*Since v0.2.0*
+
+---
+
+#### `connect`
+
+```ntnt
+connect(connection_string: String) -> Result<Connection, String>
+```
+
+Open or reuse a shared connection pool to a PostgreSQL database.
+
+Establishes a URL-keyed shared connection pool using the provided connection string and returns an opaque connection handle that can be passed to query, execute, and transaction functions. Repeated connect() calls with the same connection string reuse the verified shared pool, so request-path connect() calls use the fast path instead of creating a new pool each time. close(handle) invalidates the logical handle; commit or rollback transactions explicitly before closing. Unused shared pools stay cached until LRU eviction is needed to admit a different connection key. Each process permits at most 32 shared pools, including pending creations. NTNT_POSTGRES_MAX_SHARED_POOLS overrides this with a positive integer and is read once at first connect; zero is invalid, not an unlimited mode. Invalid configuration or a full registry with no unused pool returns Err. Same-key concurrent connects share one verification. Active handles, in-flight operations and transaction snapshots prevent pool eviction. Pool size defaults to 5 connections per pool (configurable via NTNT_DB_POOL_SIZE env var). Note: each worker has its own process-local shared pools, so total connections = num_workers × num_databases × pool_size.
+
+TLS follows sslmode: verify-full checks the certificate chain and host name (host CA store, or sslrootcert=/absolute/ca.pem), verify-ca the chain only (sslrootcert required), require encrypts without verifying the server, disable is plaintext. prefer and allow are rejected because they can fall back to plaintext. Without sslmode, a connection is plaintext only when every host is local (127.0.0.1, ::1, localhost, a Unix socket, or a single-label name such as a Docker service "db"); otherwise it uses verify-full. sslrootcert without sslmode means verify-full, local hosts included. TLS never falls back to plaintext, and the pool identity includes the TLS policy. Trust is read when a pool is created; restart after changing it. With hostaddr and no host, the address is the TLS identity: verify-full then needs a certificate for that IP address. Each new physical connection gets connect_timeout (10 seconds by default) per address for socket setup, TLS negotiation, startup and session checks. Host lookup counts against the first address. A stalled attempt is closed; later addresses and hosts get fresh budgets. This does not limit waiting for a free pool slot or running a query.
+
+**Parameters:**
+
+- `connection_string` — A PostgreSQL connection URI (e.g. "postgres://user:pass@localhost/mydb")
+
+**Returns:** Result::Ok containing a Connection map handle, or Result::Err with a description
+
+**Examples:**
+
+```ntnt
+connect("postgres://user:pass@localhost/mydb")  // => Result::Ok(Connection)  // Open a database connection
+connect("postgres://app:secret@db.example.com/app?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem")  // => Result::Ok(Connection)  // Verified TLS with a private CA
+```
+
+**Errors:**
+
+- **TypeError**: connect() requires a connection string — *Fix: Pass a String connection URI as the argument*
+
+**Gotchas:**
+
+- Without sslmode, a host name with a dot (db.example.com) gets verify-full against the host CA store; add sslmode=disable only for a trusted private network
+
+**See also:** `close`, `query`, `execute`, `begin`
+
+*Since v0.2.0*
+
+---
+
+#### `execute`
+
+```ntnt
+execute(conn: Connection, sql: String, params: Array | Unit) -> Result<Int, String>
+```
+
+Execute a SQL statement and return the number of affected rows.
+
+Use this for INSERT, UPDATE, DELETE, and other statements that do not return row data. Parameters use $1, $2, ... placeholders. The Ok variant contains an Int representing the count of rows affected. Uses the same temporal String parameter coercion as query().
+
+**Parameters:**
+
+- `conn` — A Connection handle obtained from connect()
+- `sql` — The SQL statement string with optional $N parameter placeholders
+- `params` — An Array of bind parameter values, or Unit for no parameters
+
+**Returns:** Result::Ok containing the Int count of affected rows, or Result::Err with a description
+
+**Examples:**
+
+```ntnt
+execute(db, "INSERT INTO users (name) VALUES ($1)", ["Alice"])  // => Result::Ok(1)  // Insert one row
+```
+
+**Errors:**
+
+- **TypeError**: execute() requires (connection, sql_string, params_array) — *Fix: Provide (Connection, String, Array) arguments*
+
+**See also:** `query`, `query_one`, `connect`, `begin`
+
+*Since v0.2.0*
+
+---
+
+#### `query`
+
+```ntnt
+query(conn: Connection, sql: String, params: Array | Unit) -> Result<Array<Map>, String>
+```
+
+Execute a SQL query and return all matching rows.
+
+Runs a parameterized SELECT (or any row-returning statement) against the database. Parameters use PostgreSQL $1, $2, ... placeholders. Each returned row is a Map whose keys are column names. Pass an empty array or Unit when no parameters are needed. Strings bind directly to DATE (YYYY-MM-DD), TIME (HH:MM:SS[.fraction]), TIMESTAMP (date + T/space + time, no timezone), and TIMESTAMPTZ (RFC 3339 with Z or a numeric offset). Fractions truncate to microseconds. Invalid temporal strings, including leap seconds, return Err without echoing input.
+
+**Parameters:**
+
+- `conn` — A Connection handle obtained from connect()
+- `sql` — The SQL query string with optional $N parameter placeholders
+- `params` — An Array of bind parameter values, or Unit for no parameters
+
+**Returns:** Result::Ok containing an Array of row Maps, or Result::Err with a description
+
+**Examples:**
+
+```ntnt
+query(db, "SELECT * FROM users WHERE active = $1", [true])  // => Result::Ok([...])  // Query with parameters
+```
+
+**Errors:**
+
+- **TypeError**: query() requires (connection, sql_string, params_array) — *Fix: Provide (Connection, String, Array) arguments*
+
+**Gotchas:**
+
+- SQL NULL column values are returned as None, not Unit
+
+**See also:** `query_one`, `execute`, `connect`
+
+*Since v0.2.0*
+
+---
+
+#### `query_one`
+
+```ntnt
+query_one(conn: Connection, sql: String, params: Array | Unit) -> Result<Map | None, String>
+```
+
+Execute a SQL query and return at most one row.
+
+Behaves like query() but uses PostgreSQL's query_opt internally to return either a single row Map or None when no row matches. Ideal for lookups by primary key or unique column. Uses the same temporal String parameter coercion as query().
+
+**Parameters:**
+
+- `conn` — A Connection handle obtained from connect()
+- `sql` — The SQL query string with optional $N parameter placeholders
+- `params` — An Array of bind parameter values, or Unit for no parameters
+
+**Returns:** Result::Ok containing a row Map or None if no match, or Result::Err with a description
+
+**Examples:**
+
+```ntnt
+query_one(db, "SELECT * FROM users WHERE id = $1", [1])  // => Result::Ok({...})  // Fetch one row by ID
+query_one(db, "SELECT * FROM users WHERE id = $1", [999])  // => Result::Ok(None)  // No matching row
+```
+
+**Errors:**
+
+- **TypeError**: query_one() requires (connection, sql_string, params_array) — *Fix: Provide (Connection, String, Array) arguments*
+
+**Gotchas:**
+
+- SQL NULL column values are returned as None, not Unit
+- After `otherwise`, the value is a Map (row found) or None (no match). Use `is_none(user)` or `user == None` to check for no match — both work.
+
+**See also:** `query`, `execute`, `connect`
+
+*Since v0.2.0*
+
+---
+
+#### `rollback`
+
+```ntnt
+rollback(conn: Connection) -> Result<Bool, String>
+```
+
+Roll back the current transaction.
+
+Issues a SQL ROLLBACK on the dedicated transaction connection, discarding all changes made since the last begin(). Returns true on success. The dedicated connection is returned to the pool after rollback.
+
+**Parameters:**
+
+- `conn` — A Connection handle with an active transaction from begin()
+
+**Returns:** true on success, or Result::Err with a description on failure
+
+**Examples:**
+
+```ntnt
+rollback(db)  // => true  // Roll back an active transaction
+```
+
+**Errors:**
+
+- **RuntimeError**: ROLLBACK failed: ... — *Fix: Ensure a transaction was started with begin() before rolling back*
+
+**See also:** `begin`, `commit`
+
+*Since v0.2.0*
+
+---
+
+## std/db/sqlite
+
+SQLite database operations
+
+```ntnt
+import { connect, query, query_one } from "std/db/sqlite"
+```
+
+### Functions
+
+| Function | Description |
+|----------|-------------|
+| [`begin`](#begin) | Begin a database transaction. |
+| [`close`](#close) | Close a SQLite database connection. |
+| [`commit`](#commit) | Commit the current transaction. |
+| [`connect`](#connect) | Open a connection to a SQLite database. |
+| [`execute`](#execute) | Execute a SQL statement and return the number of affected rows. |
+| [`query`](#query) | Execute a SELECT query and return all matching rows. |
+| [`query_one`](#query_one) | Execute a SELECT query and return a single row. |
+| [`rollback`](#rollback) | Roll back the current transaction. |
+
+#### `begin`
+
+```ntnt
+begin(conn: Connection, options?: Map) -> Result<Connection, String>
+```
+
+Begin a database transaction.
+
+Starts a new SQLite transaction on the given connection. All subsequent execute and query calls on this connection will be part of the transaction until commit() or rollback() is called. Returns the same connection handle wrapped in a Result for chaining. Omitting options or passing map {} starts a deferred transaction, as does mode: "deferred". Use mode: "immediate" to reserve the writer at BEGIN, before any read-modify-write work; competing writers may return Result::Err after the connection's busy timeout. Mode "exclusive" also blocks readers outside WAL mode; in WAL mode it has the same locking behavior as immediate. Modes are exact lowercase strings. Invalid options return Result::Err without starting a transaction. Nested transactions remain unsupported.
+
+**Parameters:**
+
+- `conn` — A connection handle obtained from connect()
+- `options` — Optional map with mode: "deferred", "immediate", or "exclusive"; no other keys are accepted
+
+**Returns:** Result containing the connection handle on success, or an error string on failure
+
+**Examples:**
+
+```ntnt
+begin(db)  // => Result::Ok(db)  // Start a transaction
+begin(db, map { mode: "immediate" })  // => Result::Ok(db)  // Reserve the writer before read-modify-write work
+```
+
+**Errors:**
+
+- **Result::Err**: begin() mode must be a String: deferred, immediate, or exclusive — *Fix: Pass one of the exact lowercase mode strings*
+- **Result::Err**: begin() options supports only mode — *Fix: Remove unknown option keys*
+- **Result::Err**: begin() options must be a map with optional mode — *Fix: Omit options or pass map { mode: \"immediate\" }*
+- **Result::Err**: BEGIN failed: ... — *Fix: Ensure no transaction is already active; handle writer contention or configure busy_timeout_ms at connect()*
+- **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
+- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
+
+**See also:** `commit`, `rollback`
+
+*Since v0.2.0*
+
+---
+
+#### `close`
+
+```ntnt
+close(conn: Connection) -> Bool
+```
+
+Close a SQLite database connection.
+
+Removes the connection from the internal registry and releases the underlying SQLite resources. Returns true if the connection was found and closed, false otherwise. After closing, any further operations on the connection handle will fail.
+
+**Parameters:**
+
+- `conn` — A connection handle obtained from connect()
+
+**Returns:** true if the connection was successfully closed, false otherwise
+
+**Examples:**
+
+```ntnt
+close(db)  // => true  // Close an open connection
+```
+
+**Errors:**
+
+- **TypeError**: Expected a SQLite connection handle — *Fix: Pass a valid connection handle from connect()*
+
+**See also:** `connect`
+
+*Since v0.2.0*
+
+---
+
+#### `commit`
+
+```ntnt
+commit(conn: Connection) -> Result<Bool, String>
+```
+
+Commit the current transaction.
+
+Commits all changes made since the last begin() call, making them permanent in the database. Returns true on success. If no transaction is active, SQLite will return an error.
+
+**Parameters:**
+
+- `conn` — A connection handle with an active transaction
+
+**Returns:** true on success, or a Result::Err with an error string on failure
+
+**Examples:**
+
+```ntnt
+commit(db)  // => true  // Commit the active transaction
+```
+
+**Errors:**
+
+- **RuntimeError**: COMMIT failed: ... — *Fix: Ensure a transaction was started with begin() before committing*
+- **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
+- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
+
+**See also:** `begin`, `rollback`
+
+*Since v0.2.0*
+
+---
+
+#### `connect`
+
+```ntnt
+connect(path: String, options?: Map) -> Result<Connection, String>
+```
+
+Open a connection to a SQLite database.
+
+Opens a file-based or in-memory SQLite database. Attempts WAL journal mode where supported (in-memory databases remain in memory journal mode) and enables foreign key enforcement. Legacy calls without busy_timeout_ms keep best-effort setup; explicit timeout calls return setup errors before registering a connection. Returns a handle for query/execute/transactions. Optional busy_timeout_ms sets the connection's lock-wait timeout before database setup. It must be an Int in 0..=2147483647; 0 disables waiting. Omitting options or passing map {} preserves the driver's default timeout (5000 ms). Invalid options return Result::Err before opening the database. Failure to apply a requested timeout or complete WAL/foreign-key setup under that explicit timeout returns Result::Err, not a connection.
+
+**Parameters:**
+
+- `path` — File path to the database, or ":memory:" for an in-memory database
+- `options` — Optional map with busy_timeout_ms: Int (0..=2147483647); no other keys are accepted
+
+**Returns:** Result containing a connection handle map on success, or an error string on failure
+
+**Examples:**
+
+```ntnt
+connect(":memory:")  // => Result::Ok(connection)  // Open in-memory database
+connect("app.db")  // => Result::Ok(connection)  // Open file-based database
+connect("app.db", map { busy_timeout_ms: 5000 })  // => Result::Ok(connection)  // Set the lock-wait timeout
+```
+
+**Errors:**
+
+- **Result::Err**: connect() busy_timeout_ms must be an Int in 0..=2147483647 — *Fix: Use an integer millisecond timeout within the supported range*
+- **Result::Err**: connect() options supports only busy_timeout_ms — *Fix: Remove unknown option keys*
+- **Result::Err**: connect() options must be a map with optional busy_timeout_ms — *Fix: Omit options or pass map { busy_timeout_ms: 5000 }*
+- **TypeError**: connect() requires a database path string — *Fix: Pass a String path argument*
+
+**Gotchas:**
+
+- A busy timeout is not a guarantee that every lock conflict will wait; SQLite may return busy immediately to avoid deadlock
+
+**See also:** `close`, `query`, `execute`
+
+*Since v0.2.0*
+
+---
+
+#### `execute`
+
+```ntnt
+execute(conn: Connection, sql: String, params: Array) -> Result<Int, String>
+```
+
+Execute a SQL statement and return the number of affected rows.
+
+Runs a parameterized INSERT, UPDATE, DELETE, or DDL statement against the database. Returns the count of rows affected by the operation. Use positional `?` placeholders for parameterized statements to prevent SQL injection.
+
+**Parameters:**
+
+- `conn` — A connection handle obtained from connect()
+- `sql` — SQL statement string with optional `?` placeholders
+- `params` — Array of parameter values to bind, or unit for no parameters
+
+**Returns:** Result containing the number of affected rows (Int) on success, or an error string on failure
+
+**Examples:**
+
+```ntnt
+execute(db, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", [])  // => Result::Ok(0)  // Create table
+execute(db, "INSERT INTO users (name) VALUES (?)", ["Alice"])  // => Result::Ok(1)  // Insert row
+```
+
+**Errors:**
+
+- **TypeError**: execute() requires (connection, sql_string, params_array) — *Fix: Pass (connection, sql_string, params_array)*
+- **RuntimeError**: Execute failed: ... — *Fix: Check SQL syntax, table/column names, and constraint violations*
+- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
+
+**See also:** `query`, `query_one`, `connect`
+
+*Since v0.2.0*
+
+---
+
+#### `query`
+
+```ntnt
+query(conn: Connection, sql: String, params: Array) -> Result<Array<Map>, String>
+```
+
+Execute a SELECT query and return all matching rows.
+
+Runs a parameterized SQL query against the database and returns all result rows as an array of maps. Each map represents a row with column names as keys. Use positional `?` placeholders for parameterized queries to prevent SQL injection.
+
+**Parameters:**
+
+- `conn` — A connection handle obtained from connect()
+- `sql` — SQL query string with optional `?` placeholders
+- `params` — Array of parameter values to bind, or unit for no parameters
+
+**Returns:** Result containing an Array of row Maps on success, or an error string on failure
+
+**Examples:**
+
+```ntnt
+query(db, "SELECT * FROM users", [])  // => Result::Ok([...])  // Fetch all rows
+query(db, "SELECT * FROM users WHERE id = ?", [1])  // => Result::Ok([...])  // Parameterized query
+```
+
+**Errors:**
+
+- **TypeError**: query() requires (connection, sql_string, params_array) — *Fix: Pass (connection, sql_string, params_array)*
+- **RuntimeError**: Query preparation failed: ... — *Fix: Check SQL syntax and table/column names*
+- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
+
+**Gotchas:**
+
+- SQL NULL column values are returned as None, not Unit
+
+**See also:** `query_one`, `execute`, `connect`
+
+*Since v0.2.0*
+
+---
+
+#### `query_one`
+
+```ntnt
+query_one(conn: Connection, sql: String, params: Array) -> Result<Map | None, String>
+```
+
+Execute a SELECT query and return a single row.
+
+Runs a parameterized SQL query expecting at most one result row. Returns the row as a map if found, or None if no rows match. Useful for lookups by primary key or unique constraint.
+
+**Parameters:**
+
+- `conn` — A connection handle obtained from connect()
+- `sql` — SQL query string with optional `?` placeholders
+- `params` — Array of parameter values to bind, or unit for no parameters
+
+**Returns:** Result containing a row Map if found, None if no match, or an error string on failure
+
+**Examples:**
+
+```ntnt
+query_one(db, "SELECT * FROM users WHERE id = ?", [1])  // => Result::Ok({...})  // Fetch single row
+query_one(db, "SELECT * FROM users WHERE id = ?", [999])  // => Result::Ok(None)  // No matching row
+```
+
+**Errors:**
+
+- **TypeError**: query_one() requires (connection, sql_string, params_array) — *Fix: Pass (connection, sql_string, params_array)*
+- **RuntimeError**: Query preparation failed: ... — *Fix: Check SQL syntax and table/column names*
+- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
+
+**Gotchas:**
+
+- SQL NULL column values are returned as None, not Unit
+- After `otherwise`, the value is a Map (row found) or None (no match). Use `is_none(user)` or `user == None` to check for no match — both work.
+
+**See also:** `query`, `execute`, `connect`
+
+*Since v0.2.0*
+
+---
+
+#### `rollback`
+
+```ntnt
+rollback(conn: Connection) -> Result<Bool, String>
+```
+
+Roll back the current transaction.
+
+Discards all changes made since the last begin() call, reverting the database to the state before the transaction started. Returns true on success. Typically used in error-handling paths to undo partial changes.
+
+**Parameters:**
+
+- `conn` — A connection handle with an active transaction
+
+**Returns:** true on success, or a Result::Err with an error string on failure
+
+**Examples:**
+
+```ntnt
+rollback(db)  // => true  // Roll back the active transaction
+```
+
+**Errors:**
+
+- **RuntimeError**: ROLLBACK failed: ... — *Fix: Ensure a transaction was started with begin() before rolling back*
+- **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
+- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
+
+**See also:** `begin`, `commit`
+
+*Since v0.2.0*
+
+---
+
 ## std/email
 
 SMTP email sending with a log transport for development
@@ -12815,306 +13437,6 @@ with_extension("file.txt", "md")  // => "file.md"  // Changes file extension
 
 ---
 
-## std/postgres
-
-PostgreSQL database operations
-
-```ntnt
-import { connect, query, query_one } from "std/postgres"
-```
-
-### Functions
-
-| Function | Description |
-|----------|-------------|
-| [`begin`](#begin) | Begin a database transaction. |
-| [`close`](#close) | Close a PostgreSQL database connection handle. |
-| [`commit`](#commit) | Commit the current transaction. |
-| [`connect`](#connect) | Open or reuse a shared connection pool to a PostgreSQL database. |
-| [`execute`](#execute) | Execute a SQL statement and return the number of affected rows. |
-| [`query`](#query) | Execute a SQL query and return all matching rows. |
-| [`query_one`](#query_one) | Execute a SQL query and return at most one row. |
-| [`rollback`](#rollback) | Roll back the current transaction. |
-
-#### `begin`
-
-```ntnt
-begin(conn: Connection) -> Result<Connection, String>
-```
-
-Begin a database transaction.
-
-Checks out a dedicated connection from the pool and issues a SQL BEGIN statement. On success the same connection handle is returned inside Result::Ok -- subsequent query() and execute() calls on that handle operate within the transaction until commit() or rollback() is called.
-
-**Parameters:**
-
-- `conn` — A Connection handle obtained from connect()
-
-**Returns:** Result::Ok containing the Connection handle (now in a transaction), or Result::Err with a description
-
-**Examples:**
-
-```ntnt
-begin(db)  // => Result::Ok(Connection)  // Start a transaction
-```
-
-**Errors:**
-
-- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure the connection is not being used concurrently*
-
-**See also:** `commit`, `rollback`, `execute`, `query`
-
-*Since v0.2.0*
-
----
-
-#### `close`
-
-```ntnt
-close(conn: Connection) -> Bool
-```
-
-Close a PostgreSQL database connection handle.
-
-Invalidates this logical handle and clears any transaction pinned to it. Commit or rollback transactions explicitly before close; closing alone does not guarantee SQL rollback. The shared pool stays cached for reuse, but is eligible for LRU eviction when no handle or in-flight operation or transaction snapshot retains it. Returns true if the handle was accepted for close, false otherwise.
-
-**Parameters:**
-
-- `conn` — A Connection handle obtained from connect()
-
-**Returns:** true if the connection was successfully closed, false if it was not found
-
-**Examples:**
-
-```ntnt
-close(db)  // => true  // Close an open connection
-```
-
-**Errors:**
-
-- **TypeError**: Expected a database connection handle — *Fix: Pass a Connection handle returned by connect()*
-
-**See also:** `connect`
-
-*Since v0.2.0*
-
----
-
-#### `commit`
-
-```ntnt
-commit(conn: Connection) -> Result<Bool, String>
-```
-
-Commit the current transaction.
-
-Issues a SQL COMMIT on the dedicated transaction connection, making all changes since the last begin() permanent. Returns true on success. The dedicated connection is returned to the pool after commit.
-
-**Parameters:**
-
-- `conn` — A Connection handle with an active transaction from begin()
-
-**Returns:** true on success, or Result::Err with a description on failure
-
-**Examples:**
-
-```ntnt
-commit(db)  // => true  // Commit an active transaction
-```
-
-**Errors:**
-
-- **RuntimeError**: COMMIT failed: ... — *Fix: Ensure a transaction was started with begin() before committing*
-
-**See also:** `begin`, `rollback`
-
-*Since v0.2.0*
-
----
-
-#### `connect`
-
-```ntnt
-connect(connection_string: String) -> Result<Connection, String>
-```
-
-Open or reuse a shared connection pool to a PostgreSQL database.
-
-Establishes a URL-keyed shared connection pool using the provided connection string and returns an opaque connection handle that can be passed to query, execute, and transaction functions. Repeated connect() calls with the same connection string reuse the verified shared pool, so request-path connect() calls use the fast path instead of creating a new pool each time. close(handle) invalidates the logical handle; commit or rollback transactions explicitly before closing. Unused shared pools stay cached until LRU eviction is needed to admit a different connection key. Each process permits at most 32 shared pools, including pending creations. NTNT_POSTGRES_MAX_SHARED_POOLS overrides this with a positive integer and is read once at first connect; zero is invalid, not an unlimited mode. Invalid configuration or a full registry with no unused pool returns Err. Same-key concurrent connects share one verification. Active handles, in-flight operations and transaction snapshots prevent pool eviction. Pool size defaults to 5 connections per pool (configurable via NTNT_DB_POOL_SIZE env var). Note: each worker has its own process-local shared pools, so total connections = num_workers × num_databases × pool_size.
-
-TLS follows sslmode: verify-full checks the certificate chain and host name (host CA store, or sslrootcert=/absolute/ca.pem), verify-ca the chain only (sslrootcert required), require encrypts without verifying the server, disable is plaintext. prefer and allow are rejected because they can fall back to plaintext. Without sslmode, a connection is plaintext only when every host is local (127.0.0.1, ::1, localhost, a Unix socket, or a single-label name such as a Docker service "db"); otherwise it uses verify-full. sslrootcert without sslmode means verify-full, local hosts included. TLS never falls back to plaintext, and the pool identity includes the TLS policy. Trust is read when a pool is created; restart after changing it. With hostaddr and no host, the address is the TLS identity: verify-full then needs a certificate for that IP address. Each new physical connection gets connect_timeout (10 seconds by default) per address for socket setup, TLS negotiation, startup and session checks. Host lookup counts against the first address. A stalled attempt is closed; later addresses and hosts get fresh budgets. This does not limit waiting for a free pool slot or running a query.
-
-**Parameters:**
-
-- `connection_string` — A PostgreSQL connection URI (e.g. "postgres://user:pass@localhost/mydb")
-
-**Returns:** Result::Ok containing a Connection map handle, or Result::Err with a description
-
-**Examples:**
-
-```ntnt
-connect("postgres://user:pass@localhost/mydb")  // => Result::Ok(Connection)  // Open a database connection
-connect("postgres://app:secret@db.example.com/app?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem")  // => Result::Ok(Connection)  // Verified TLS with a private CA
-```
-
-**Errors:**
-
-- **TypeError**: connect() requires a connection string — *Fix: Pass a String connection URI as the argument*
-
-**Gotchas:**
-
-- Without sslmode, a host name with a dot (db.example.com) gets verify-full against the host CA store; add sslmode=disable only for a trusted private network
-
-**See also:** `close`, `query`, `execute`, `begin`
-
-*Since v0.2.0*
-
----
-
-#### `execute`
-
-```ntnt
-execute(conn: Connection, sql: String, params: Array | Unit) -> Result<Int, String>
-```
-
-Execute a SQL statement and return the number of affected rows.
-
-Use this for INSERT, UPDATE, DELETE, and other statements that do not return row data. Parameters use $1, $2, ... placeholders. The Ok variant contains an Int representing the count of rows affected. Uses the same temporal String parameter coercion as query().
-
-**Parameters:**
-
-- `conn` — A Connection handle obtained from connect()
-- `sql` — The SQL statement string with optional $N parameter placeholders
-- `params` — An Array of bind parameter values, or Unit for no parameters
-
-**Returns:** Result::Ok containing the Int count of affected rows, or Result::Err with a description
-
-**Examples:**
-
-```ntnt
-execute(db, "INSERT INTO users (name) VALUES ($1)", ["Alice"])  // => Result::Ok(1)  // Insert one row
-```
-
-**Errors:**
-
-- **TypeError**: execute() requires (connection, sql_string, params_array) — *Fix: Provide (Connection, String, Array) arguments*
-
-**See also:** `query`, `query_one`, `connect`, `begin`
-
-*Since v0.2.0*
-
----
-
-#### `query`
-
-```ntnt
-query(conn: Connection, sql: String, params: Array | Unit) -> Result<Array<Map>, String>
-```
-
-Execute a SQL query and return all matching rows.
-
-Runs a parameterized SELECT (or any row-returning statement) against the database. Parameters use PostgreSQL $1, $2, ... placeholders. Each returned row is a Map whose keys are column names. Pass an empty array or Unit when no parameters are needed. Strings bind directly to DATE (YYYY-MM-DD), TIME (HH:MM:SS[.fraction]), TIMESTAMP (date + T/space + time, no timezone), and TIMESTAMPTZ (RFC 3339 with Z or a numeric offset). Fractions truncate to microseconds. Invalid temporal strings, including leap seconds, return Err without echoing input.
-
-**Parameters:**
-
-- `conn` — A Connection handle obtained from connect()
-- `sql` — The SQL query string with optional $N parameter placeholders
-- `params` — An Array of bind parameter values, or Unit for no parameters
-
-**Returns:** Result::Ok containing an Array of row Maps, or Result::Err with a description
-
-**Examples:**
-
-```ntnt
-query(db, "SELECT * FROM users WHERE active = $1", [true])  // => Result::Ok([...])  // Query with parameters
-```
-
-**Errors:**
-
-- **TypeError**: query() requires (connection, sql_string, params_array) — *Fix: Provide (Connection, String, Array) arguments*
-
-**Gotchas:**
-
-- SQL NULL column values are returned as None, not Unit
-
-**See also:** `query_one`, `execute`, `connect`
-
-*Since v0.2.0*
-
----
-
-#### `query_one`
-
-```ntnt
-query_one(conn: Connection, sql: String, params: Array | Unit) -> Result<Map | None, String>
-```
-
-Execute a SQL query and return at most one row.
-
-Behaves like query() but uses PostgreSQL's query_opt internally to return either a single row Map or None when no row matches. Ideal for lookups by primary key or unique column. Uses the same temporal String parameter coercion as query().
-
-**Parameters:**
-
-- `conn` — A Connection handle obtained from connect()
-- `sql` — The SQL query string with optional $N parameter placeholders
-- `params` — An Array of bind parameter values, or Unit for no parameters
-
-**Returns:** Result::Ok containing a row Map or None if no match, or Result::Err with a description
-
-**Examples:**
-
-```ntnt
-query_one(db, "SELECT * FROM users WHERE id = $1", [1])  // => Result::Ok({...})  // Fetch one row by ID
-query_one(db, "SELECT * FROM users WHERE id = $1", [999])  // => Result::Ok(None)  // No matching row
-```
-
-**Errors:**
-
-- **TypeError**: query_one() requires (connection, sql_string, params_array) — *Fix: Provide (Connection, String, Array) arguments*
-
-**Gotchas:**
-
-- SQL NULL column values are returned as None, not Unit
-- After `otherwise`, the value is a Map (row found) or None (no match). Use `is_none(user)` or `user == None` to check for no match — both work.
-
-**See also:** `query`, `execute`, `connect`
-
-*Since v0.2.0*
-
----
-
-#### `rollback`
-
-```ntnt
-rollback(conn: Connection) -> Result<Bool, String>
-```
-
-Roll back the current transaction.
-
-Issues a SQL ROLLBACK on the dedicated transaction connection, discarding all changes made since the last begin(). Returns true on success. The dedicated connection is returned to the pool after rollback.
-
-**Parameters:**
-
-- `conn` — A Connection handle with an active transaction from begin()
-
-**Returns:** true on success, or Result::Err with a description on failure
-
-**Examples:**
-
-```ntnt
-rollback(db)  // => true  // Roll back an active transaction
-```
-
-**Errors:**
-
-- **RuntimeError**: ROLLBACK failed: ... — *Fix: Ensure a transaction was started with begin() before rolling back*
-
-**See also:** `begin`, `commit`
-
-*Since v0.2.0*
-
----
-
 ## std/process
 
 ```ntnt
@@ -13376,328 +13698,6 @@ require_secret("STRIPE_SECRET_KEY")  // => [REDACTED]  // Required lookup
 **See also:** `get_secret`
 
 *Since v0.5.1*
-
----
-
-## std/sqlite
-
-SQLite database operations
-
-```ntnt
-import { connect, query, query_one } from "std/sqlite"
-```
-
-### Functions
-
-| Function | Description |
-|----------|-------------|
-| [`begin`](#begin) | Begin a database transaction. |
-| [`close`](#close) | Close a SQLite database connection. |
-| [`commit`](#commit) | Commit the current transaction. |
-| [`connect`](#connect) | Open a connection to a SQLite database. |
-| [`execute`](#execute) | Execute a SQL statement and return the number of affected rows. |
-| [`query`](#query) | Execute a SELECT query and return all matching rows. |
-| [`query_one`](#query_one) | Execute a SELECT query and return a single row. |
-| [`rollback`](#rollback) | Roll back the current transaction. |
-
-#### `begin`
-
-```ntnt
-begin(conn: Connection, options?: Map) -> Result<Connection, String>
-```
-
-Begin a database transaction.
-
-Starts a new SQLite transaction on the given connection. All subsequent execute and query calls on this connection will be part of the transaction until commit() or rollback() is called. Returns the same connection handle wrapped in a Result for chaining. Omitting options or passing map {} starts a deferred transaction, as does mode: "deferred". Use mode: "immediate" to reserve the writer at BEGIN, before any read-modify-write work; competing writers may return Result::Err after the connection's busy timeout. Mode "exclusive" also blocks readers outside WAL mode; in WAL mode it has the same locking behavior as immediate. Modes are exact lowercase strings. Invalid options return Result::Err without starting a transaction. Nested transactions remain unsupported.
-
-**Parameters:**
-
-- `conn` — A connection handle obtained from connect()
-- `options` — Optional map with mode: "deferred", "immediate", or "exclusive"; no other keys are accepted
-
-**Returns:** Result containing the connection handle on success, or an error string on failure
-
-**Examples:**
-
-```ntnt
-begin(db)  // => Result::Ok(db)  // Start a transaction
-begin(db, map { mode: "immediate" })  // => Result::Ok(db)  // Reserve the writer before read-modify-write work
-```
-
-**Errors:**
-
-- **Result::Err**: begin() mode must be a String: deferred, immediate, or exclusive — *Fix: Pass one of the exact lowercase mode strings*
-- **Result::Err**: begin() options supports only mode — *Fix: Remove unknown option keys*
-- **Result::Err**: begin() options must be a map with optional mode — *Fix: Omit options or pass map { mode: \"immediate\" }*
-- **Result::Err**: BEGIN failed: ... — *Fix: Ensure no transaction is already active; handle writer contention or configure busy_timeout_ms at connect()*
-- **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
-- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
-
-**See also:** `commit`, `rollback`
-
-*Since v0.2.0*
-
----
-
-#### `close`
-
-```ntnt
-close(conn: Connection) -> Bool
-```
-
-Close a SQLite database connection.
-
-Removes the connection from the internal registry and releases the underlying SQLite resources. Returns true if the connection was found and closed, false otherwise. After closing, any further operations on the connection handle will fail.
-
-**Parameters:**
-
-- `conn` — A connection handle obtained from connect()
-
-**Returns:** true if the connection was successfully closed, false otherwise
-
-**Examples:**
-
-```ntnt
-close(db)  // => true  // Close an open connection
-```
-
-**Errors:**
-
-- **TypeError**: Expected a SQLite connection handle — *Fix: Pass a valid connection handle from connect()*
-
-**See also:** `connect`
-
-*Since v0.2.0*
-
----
-
-#### `commit`
-
-```ntnt
-commit(conn: Connection) -> Result<Bool, String>
-```
-
-Commit the current transaction.
-
-Commits all changes made since the last begin() call, making them permanent in the database. Returns true on success. If no transaction is active, SQLite will return an error.
-
-**Parameters:**
-
-- `conn` — A connection handle with an active transaction
-
-**Returns:** true on success, or a Result::Err with an error string on failure
-
-**Examples:**
-
-```ntnt
-commit(db)  // => true  // Commit the active transaction
-```
-
-**Errors:**
-
-- **RuntimeError**: COMMIT failed: ... — *Fix: Ensure a transaction was started with begin() before committing*
-- **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
-- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
-
-**See also:** `begin`, `rollback`
-
-*Since v0.2.0*
-
----
-
-#### `connect`
-
-```ntnt
-connect(path: String, options?: Map) -> Result<Connection, String>
-```
-
-Open a connection to a SQLite database.
-
-Opens a file-based or in-memory SQLite database. Attempts WAL journal mode where supported (in-memory databases remain in memory journal mode) and enables foreign key enforcement. Legacy calls without busy_timeout_ms keep best-effort setup; explicit timeout calls return setup errors before registering a connection. Returns a handle for query/execute/transactions. Optional busy_timeout_ms sets the connection's lock-wait timeout before database setup. It must be an Int in 0..=2147483647; 0 disables waiting. Omitting options or passing map {} preserves the driver's default timeout (5000 ms). Invalid options return Result::Err before opening the database. Failure to apply a requested timeout or complete WAL/foreign-key setup under that explicit timeout returns Result::Err, not a connection.
-
-**Parameters:**
-
-- `path` — File path to the database, or ":memory:" for an in-memory database
-- `options` — Optional map with busy_timeout_ms: Int (0..=2147483647); no other keys are accepted
-
-**Returns:** Result containing a connection handle map on success, or an error string on failure
-
-**Examples:**
-
-```ntnt
-connect(":memory:")  // => Result::Ok(connection)  // Open in-memory database
-connect("app.db")  // => Result::Ok(connection)  // Open file-based database
-connect("app.db", map { busy_timeout_ms: 5000 })  // => Result::Ok(connection)  // Set the lock-wait timeout
-```
-
-**Errors:**
-
-- **Result::Err**: connect() busy_timeout_ms must be an Int in 0..=2147483647 — *Fix: Use an integer millisecond timeout within the supported range*
-- **Result::Err**: connect() options supports only busy_timeout_ms — *Fix: Remove unknown option keys*
-- **Result::Err**: connect() options must be a map with optional busy_timeout_ms — *Fix: Omit options or pass map { busy_timeout_ms: 5000 }*
-- **TypeError**: connect() requires a database path string — *Fix: Pass a String path argument*
-
-**Gotchas:**
-
-- A busy timeout is not a guarantee that every lock conflict will wait; SQLite may return busy immediately to avoid deadlock
-
-**See also:** `close`, `query`, `execute`
-
-*Since v0.2.0*
-
----
-
-#### `execute`
-
-```ntnt
-execute(conn: Connection, sql: String, params: Array) -> Result<Int, String>
-```
-
-Execute a SQL statement and return the number of affected rows.
-
-Runs a parameterized INSERT, UPDATE, DELETE, or DDL statement against the database. Returns the count of rows affected by the operation. Use positional `?` placeholders for parameterized statements to prevent SQL injection.
-
-**Parameters:**
-
-- `conn` — A connection handle obtained from connect()
-- `sql` — SQL statement string with optional `?` placeholders
-- `params` — Array of parameter values to bind, or unit for no parameters
-
-**Returns:** Result containing the number of affected rows (Int) on success, or an error string on failure
-
-**Examples:**
-
-```ntnt
-execute(db, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", [])  // => Result::Ok(0)  // Create table
-execute(db, "INSERT INTO users (name) VALUES (?)", ["Alice"])  // => Result::Ok(1)  // Insert row
-```
-
-**Errors:**
-
-- **TypeError**: execute() requires (connection, sql_string, params_array) — *Fix: Pass (connection, sql_string, params_array)*
-- **RuntimeError**: Execute failed: ... — *Fix: Check SQL syntax, table/column names, and constraint violations*
-- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
-
-**See also:** `query`, `query_one`, `connect`
-
-*Since v0.2.0*
-
----
-
-#### `query`
-
-```ntnt
-query(conn: Connection, sql: String, params: Array) -> Result<Array<Map>, String>
-```
-
-Execute a SELECT query and return all matching rows.
-
-Runs a parameterized SQL query against the database and returns all result rows as an array of maps. Each map represents a row with column names as keys. Use positional `?` placeholders for parameterized queries to prevent SQL injection.
-
-**Parameters:**
-
-- `conn` — A connection handle obtained from connect()
-- `sql` — SQL query string with optional `?` placeholders
-- `params` — Array of parameter values to bind, or unit for no parameters
-
-**Returns:** Result containing an Array of row Maps on success, or an error string on failure
-
-**Examples:**
-
-```ntnt
-query(db, "SELECT * FROM users", [])  // => Result::Ok([...])  // Fetch all rows
-query(db, "SELECT * FROM users WHERE id = ?", [1])  // => Result::Ok([...])  // Parameterized query
-```
-
-**Errors:**
-
-- **TypeError**: query() requires (connection, sql_string, params_array) — *Fix: Pass (connection, sql_string, params_array)*
-- **RuntimeError**: Query preparation failed: ... — *Fix: Check SQL syntax and table/column names*
-- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
-
-**Gotchas:**
-
-- SQL NULL column values are returned as None, not Unit
-
-**See also:** `query_one`, `execute`, `connect`
-
-*Since v0.2.0*
-
----
-
-#### `query_one`
-
-```ntnt
-query_one(conn: Connection, sql: String, params: Array) -> Result<Map | None, String>
-```
-
-Execute a SELECT query and return a single row.
-
-Runs a parameterized SQL query expecting at most one result row. Returns the row as a map if found, or None if no rows match. Useful for lookups by primary key or unique constraint.
-
-**Parameters:**
-
-- `conn` — A connection handle obtained from connect()
-- `sql` — SQL query string with optional `?` placeholders
-- `params` — Array of parameter values to bind, or unit for no parameters
-
-**Returns:** Result containing a row Map if found, None if no match, or an error string on failure
-
-**Examples:**
-
-```ntnt
-query_one(db, "SELECT * FROM users WHERE id = ?", [1])  // => Result::Ok({...})  // Fetch single row
-query_one(db, "SELECT * FROM users WHERE id = ?", [999])  // => Result::Ok(None)  // No matching row
-```
-
-**Errors:**
-
-- **TypeError**: query_one() requires (connection, sql_string, params_array) — *Fix: Pass (connection, sql_string, params_array)*
-- **RuntimeError**: Query preparation failed: ... — *Fix: Check SQL syntax and table/column names*
-- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
-
-**Gotchas:**
-
-- SQL NULL column values are returned as None, not Unit
-- After `otherwise`, the value is a Map (row found) or None (no match). Use `is_none(user)` or `user == None` to check for no match — both work.
-
-**See also:** `query`, `execute`, `connect`
-
-*Since v0.2.0*
-
----
-
-#### `rollback`
-
-```ntnt
-rollback(conn: Connection) -> Result<Bool, String>
-```
-
-Roll back the current transaction.
-
-Discards all changes made since the last begin() call, reverting the database to the state before the transaction started. Returns true on success. Typically used in error-handling paths to undo partial changes.
-
-**Parameters:**
-
-- `conn` — A connection handle with an active transaction
-
-**Returns:** true on success, or a Result::Err with an error string on failure
-
-**Examples:**
-
-```ntnt
-rollback(db)  // => true  // Roll back the active transaction
-```
-
-**Errors:**
-
-- **RuntimeError**: ROLLBACK failed: ... — *Fix: Ensure a transaction was started with begin() before rolling back*
-- **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
-- **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
-
-**See also:** `begin`, `commit`
-
-*Since v0.2.0*
 
 ---
 

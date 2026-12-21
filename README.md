@@ -223,11 +223,11 @@ NTNT was built for human-AI collaboration. Requirements aren't separate from the
 | Feature | Description |
 |---------|-------------|
 | **Intent-Driven Development** | Write requirements in `.intent` files. Link code with `@implements`. Run `ntnt intent check` to verify. Full traceability from requirement to implementation. |
-| **Design by Contract** | `requires` and `ensures` built into function syntax. Agents read them as specs. Humans read them as docs. In HTTP routes, contract violations return 400/500 automatically. |
+| **Design by Contract** | `requires` and `ensures` are built into function syntax. An unhandled contract violation in an HTTP handler returns 500 Internal Server Error. |
 | **Agent-Native Tooling** | `ntnt inspect` outputs JSON describing every function, route, and contract. `ntnt validate` returns machine-readable errors. An agent can understand an entire codebase in one call. |
 | **Gradual Type System** | Two independent axes: `NTNT_LINT_MODE` (static) and `NTNT_TYPE_MODE` (runtime). Start untyped, add annotations where they help, enable full type checking when you want it. |
 | **Built-In Auth** | OAuth/OIDC, JWT, CSRF, session management, local credentials, password reset, TOTP, staged auth challenges, and route/API protection — all in `std/auth`. Add Google/GitHub login or local email/password auth without dependency sprawl. |
-| **Background Jobs** | Language-native job DSL with priority queues, cron, unique jobs, and dead letter handling. Memory, PostgreSQL, and Redis backends. |
+| **Background Jobs** | Language-native job DSL with priority queues, cron, unique jobs, and dead letter handling. Persistent queues use SQLite (default), Redis or Valkey. |
 | **Secure by Design** | No package manager means no supply chain attacks. Auto-escaping, SSRF protection, and security headers ship with the language. |
 | **Batteries Included** | HTTP servers, PostgreSQL, SQLite, Redis, JSON, CSV, file I/O, crypto, concurrency — all in the standard library. |
 | **Hot Reload** | HTTP servers reload automatically when you save. Edit code, refresh browser, see changes. |
@@ -235,19 +235,16 @@ NTNT was built for human-AI collaboration. Requirements aren't separate from the
 ### Design by Contract
 
 ```ntnt
-fn withdraw(amount: Int) -> Int
+fn withdraw(balance: Int, amount: Int) -> Int
     requires amount > 0
-    requires amount <= self.balance
+    requires amount <= balance
     ensures result >= 0
 {
-    self.balance = self.balance - amount
-    return self.balance
+    return balance - amount
 }
-
-// In HTTP routes:
-// - Failed requires → 400 Bad Request
-// - Failed ensures → 500 Internal Server Error
 ```
+
+In an HTTP handler, an unhandled `requires` or `ensures` failure returns 500. To return 400 for invalid input, check it before calling the function and respond explicitly, for example `return json(map { "error": "Amount must be positive" }, 400)`.
 
 ---
 
@@ -276,7 +273,7 @@ Everything's built in. No package manager needed.
 | **Data** | `std/json`, `std/csv`, `std/db/postgres`, `std/db/sqlite` | Parse/stringify; PostgreSQL and SQLite with transactions |
 | **Key-Value** | `std/kv` | Unified KV store (Redis, Valkey, DragonflyDB, SQLite, in-memory) |
 | **Auth** | `std/auth` | OAuth/OIDC, JWT, CSRF, sessions, local credentials, password reset, TOTP, staged challenges, route/API protection |
-| **Jobs** | `std/jobs` | Background job DSL with priority queues, cron, unique jobs, retry, dead letters. Memory, PostgreSQL, and Redis backends |
+| **Jobs** | `std/jobs` | Priority queues, cron, unique jobs, retries and dead letters. SQLite, Redis or Valkey for persistence; in-memory capture for tests. |
 | **Concurrency** | `std/concurrent` | Spawn, typed channels (Tx/Rx), select, parallel, race, schedule, after |
 | **Collections** | `std/collections` | push, pop, sort, reverse, keys, values, entries, map, filter, reduce, find, any, all |
 | **I/O** | `std/fs`, `std/path`, `std/env` | File operations, path manipulation, environment variables |

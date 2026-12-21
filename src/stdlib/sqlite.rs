@@ -371,7 +371,7 @@ pub fn init() -> HashMap<String, Value> {
     let mut module = HashMap::new();
 
     // @ntnt connect
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @module_description SQLite database operations
     // @signature connect(path: String, options?: Map) -> Result<Connection, String>
     // Open a connection to a SQLite database.
@@ -418,7 +418,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt query
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @signature query(conn: Connection, sql: String, params: Array) -> Result<Array<Map>, String>
     // Execute a SELECT query and return all matching rows.
     //
@@ -457,7 +457,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt query_one
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @signature query_one(conn: Connection, sql: String, params: Array) -> Result<Map | None, String>
     // Execute a SELECT query and return a single row.
     //
@@ -498,7 +498,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt execute
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @signature execute(conn: Connection, sql: String, params: Array) -> Result<Int, String>
     // Execute a SQL statement and return the number of affected rows.
     //
@@ -538,7 +538,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt close
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @signature close(conn: Connection) -> Bool
     // Close a SQLite database connection.
     //
@@ -565,7 +565,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt begin
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @signature begin(conn: Connection, options?: Map) -> Result<Connection, String>
     // Begin a database transaction.
     //
@@ -606,7 +606,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt commit
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @signature commit(conn: Connection) -> Result<Bool, String>
     // Commit the current transaction.
     //
@@ -634,7 +634,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt rollback
-    // @module std/sqlite
+    // @module std/db/sqlite
     // @signature rollback(conn: Connection) -> Result<Bool, String>
     // Roll back the current transaction.
     //

@@ -1269,7 +1269,7 @@ pub fn init() -> HashMap<String, Value> {
     let mut module = HashMap::new();
 
     // @ntnt connect
-    // @module std/postgres
+    // @module std/db/postgres
     // @module_description PostgreSQL database operations
     // @signature connect(connection_string: String) -> Result<Connection, String>
     // Open or reuse a shared connection pool to a PostgreSQL database.
@@ -1336,7 +1336,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt query
-    // @module std/postgres
+    // @module std/db/postgres
     // @signature query(conn: Connection, sql: String, params: Array | Unit) -> Result<Array<Map>, String>
     // Execute a SQL query and return all matching rows.
     //
@@ -1376,7 +1376,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt query_one
-    // @module std/postgres
+    // @module std/db/postgres
     // @signature query_one(conn: Connection, sql: String, params: Array | Unit) -> Result<Map | None, String>
     // Execute a SQL query and return at most one row.
     //
@@ -1414,7 +1414,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt execute
-    // @module std/postgres
+    // @module std/db/postgres
     // @signature execute(conn: Connection, sql: String, params: Array | Unit) -> Result<Int, String>
     // Execute a SQL statement and return the number of affected rows.
     //
@@ -1449,7 +1449,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt close
-    // @module std/postgres
+    // @module std/db/postgres
     // @signature close(conn: Connection) -> Bool
     // Close a PostgreSQL database connection handle.
     //
@@ -1478,7 +1478,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt begin
-    // @module std/postgres
+    // @module std/db/postgres
     // @signature begin(conn: Connection) -> Result<Connection, String>
     // Begin a database transaction.
     //
@@ -1505,7 +1505,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt commit
-    // @module std/postgres
+    // @module std/db/postgres
     // @signature commit(conn: Connection) -> Result<Bool, String>
     // Commit the current transaction.
     //
@@ -1531,7 +1531,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // @ntnt rollback
-    // @module std/postgres
+    // @module std/db/postgres
     // @signature rollback(conn: Connection) -> Result<Bool, String>
     // Roll back the current transaction.
     //
