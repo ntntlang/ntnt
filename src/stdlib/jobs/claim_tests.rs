@@ -17,6 +17,8 @@ job Once on default (retry: 0, concurrency: 1) {
 
 thread_local! {
     pub(super) static AFTER_CLAIM: Cell<Option<fn()>> = const { Cell::new(None) };
+    pub(super) static AFTER_STARTED: Cell<Option<fn(&str)>> = const { Cell::new(None) };
+    pub(super) static RATE_TIME: Cell<Option<i64>> = const { Cell::new(None) };
     pub(super) static ACTIVATION: Cell<Option<bool>> = const { Cell::new(None) };
 }
 

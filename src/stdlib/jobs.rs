@@ -147,6 +147,17 @@ pub(crate) fn parse_rate_limit(s: &str) -> Option<RateLimit> {
     Some(RateLimit { count, window_secs })
 }
 
+fn rate_seconds() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = claim_tests::RATE_TIME.get() {
+        return now;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 // Read the previous window before charging this attempt. A failed read is
 // not an empty window, and requeueing it must not consume current capacity.
 fn charge_rate_window(
@@ -1369,7 +1380,7 @@ fn persist_job(
     scope: &mut leases::Scope,
 ) -> bool {
     scope.detach();
-    history::worker_write(handle, key, expected, data)
+    history::worker_write(handle, key, expected, data, history::Write::Persist)
 }
 
 fn reenqueue_job(
@@ -1381,12 +1392,13 @@ fn reenqueue_job(
 ) {
     let ready = leases::ready_data(job_data);
     if let Some(Value::String(id)) = ready.get("id") {
-        persist_job(
+        scope.detach();
+        history::worker_write(
             kv_handle,
             &format!("jobs:data:{id}"),
             expected,
             &ready,
-            scope,
+            history::Write::RestoreUnstarted,
         );
     }
 }
@@ -2104,25 +2116,21 @@ fn run_worker(
             }
         }
 
+        let mut charged_window = None;
         // Rate limit: sliding window counter via kv_incr.
         // Uses weighted average of current + previous window to smooth boundary bursts.
         if let Some(JobOptionValue::String(rate_str)) = def.options.get("rate") {
             if let Some(rl) = parse_rate_limit(rate_str) {
-                let now = || {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64
-                };
-                let now_secs = now();
+                let now_secs = rate_seconds();
                 let ws = rl.window_secs as i64;
                 let window_start = now_secs - (now_secs % ws);
                 let prev_window_start = window_start - ws;
                 let rl_key = format!("jobs:ratelimit:{}:{}", job_type, window_start);
                 let prev_key = format!("jobs:ratelimit:{}:{}", job_type, prev_window_start);
-                let in_window = || now() / ws == window_start / ws;
+                let in_window = move || rate_seconds() / ws == window_start / ws;
                 match charge_rate_window(&kv_handle, &rl_key, &prev_key, ws * 2, in_window) {
                     Ok((current_count, prev_count)) => {
+                        charged_window = Some(in_window);
                         // Sliding window: weight previous window by how much of it is still relevant
                         let elapsed_pct = (now_secs % ws) as f64 / ws as f64;
                         let weighted =
@@ -2231,6 +2239,54 @@ fn run_worker(
             ],
         );
 
+        #[cfg(test)]
+        if let Some(after_output) = claim_tests::AFTER_STARTED.take() {
+            after_output(&job_id);
+        }
+
+        // Reporting job.started can block past a force-stop or expiry. A local
+        // keeper tick is not a substitute for the store's current decision.
+        let Some(active) = expected.as_ref() else {
+            continue;
+        };
+        let authorize = || {
+            retry_worker_contention(
+                || sleep_cancellable(WORKER_CONTENTION_RETRY),
+                || {
+                    kv::job_leases::authorize_invocation(
+                        &kv_handle,
+                        &job_id,
+                        &worker_id,
+                        &claim_token,
+                        active,
+                    )
+                },
+            )
+        };
+        match authorize() {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                // No body ran. Only the exact, still-owned execution can go
+                // back to ready; a revoked attempt belongs to recovery.
+                concurrency_guard.release();
+                reenqueue_job(
+                    &kv_handle,
+                    &mut expected,
+                    &job_data,
+                    &job_id,
+                    &mut _lease_scope,
+                );
+                eprintln!(
+                    "[ntnt] job '{job_id}': skipping perform; cannot confirm ownership: {error}"
+                );
+                if sleep_or_break(poll_duration) {
+                    break;
+                }
+                continue;
+            }
+        }
+
         // Track active count for stats
         band_stats
             .active
@@ -2248,8 +2304,16 @@ fn run_worker(
         CURRENT_BATCH_ID.with(|c| *c.borrow_mut() = batch_id_for_context);
         let _batch_guard = BatchIdGuard;
 
-        let (exec_result, mut decision) = _lease_scope
-            .invoke(|| outcome::perform(|| execute_in_worker(&mut interp, &def, &payload)));
+        let invocation = _lease_scope.invoke(|| {
+            // Output and the ownership check may have consumed the window.
+            // Never undo a charge on an old (possibly expired) key.
+            if charged_window.is_some_and(|current| !current()) {
+                return None;
+            }
+            Some(outcome::perform(|| {
+                execute_in_worker(&mut interp, &def, &payload)
+            }))
+        });
 
         let body_elapsed = start.elapsed();
         #[cfg(test)]
@@ -2257,6 +2321,17 @@ fn run_worker(
         band_stats
             .active
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(Some((exec_result, mut decision))) = invocation else {
+            concurrency_guard.release();
+            reenqueue_job(
+                &kv_handle,
+                &mut expected,
+                &job_data,
+                &job_id,
+                &mut _lease_scope,
+            );
+            continue;
+        };
         if _lease_scope.cancel.is_cancelled() {
             continue;
         }
@@ -2275,29 +2350,16 @@ fn run_worker(
         // can still try persisting its result under the usual commit guards.
         if decision.reason.is_none() {
             if let (Err(error), Some(_)) = (&exec_result, &def.on_failure) {
-                let Some(active) = expected.as_ref() else {
-                    continue;
-                };
-                match retry_worker_contention(
-                    || sleep_cancellable(WORKER_CONTENTION_RETRY),
-                    || {
-                        kv::job_leases::authorize_failure_handler(
-                            &kv_handle,
-                            &job_id,
-                            &claim_token,
-                            active,
-                        )
-                    },
-                ) {
+                match authorize() {
                     Ok(true) => {
-                        if _lease_scope.cancel.is_cancelled() {
-                            continue;
-                        }
-                        decision = _lease_scope.invoke(|| {
+                        let Some(handler) = _lease_scope.invoke(|| {
                             outcome::handler(|| {
                                 execute_on_failure_in_worker(&mut interp, &def, error, attempts + 1)
                             })
-                        });
+                        }) else {
+                            continue;
+                        };
+                        decision = handler;
                     }
                     Ok(false) => continue,
                     Err(error) => {

@@ -4114,6 +4114,11 @@ Workers emit structured JSON events to stderr:
 {"event":"job.outcome_unknown","job_id":"xyz","type":"SendEmail","attempt":1,"reason":"job_timeout","will_retry":false,"timestamp":"..."}
 ```
 
+`job.started` records an active attempt, not proof that `perform` ran.
+After writing the event, the worker checks the live execution lease again.
+It checks separately before `on_failure`. A stop that wins either check
+prevents that invocation. A later stop cannot retract an authorized effect.
+
 Custom event handling via `on_job_event(handler)` is planned for a future release.
 
 ---

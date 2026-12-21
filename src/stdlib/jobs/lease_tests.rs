@@ -187,31 +187,33 @@ pub(crate) fn renew_during_production(h: &Value, claim: &kv::job_leases::Claim) 
         Some("local_busy")
     );
     at += RETRY;
-    scope.invoke(|| {
-        let dispatched = at;
-        let first = attempt(&keeper, at, RETRY).unwrap_err();
-        assert_eq!(
-            kv::conditional::contention_label(&first),
-            Some("local_busy")
-        );
-        at += RETRY;
-        let result = retry_local_busy("private renewal", || {
-            let leases::Tick::Attempt { next, result } = keeper.tick(at) else {
-                panic!("expected renewal")
-            };
+    scope
+        .invoke(|| {
+            let dispatched = at;
+            let first = attempt(&keeper, at, RETRY).unwrap_err();
             assert_eq!(
-                next,
-                if result.is_ok() {
-                    dispatched + interval
-                } else {
-                    at + RETRY
-                }
+                kv::conditional::contention_label(&first),
+                Some("local_busy")
             );
-            at = next;
-            result
-        });
-        assert!(result.unwrap());
-    });
+            at += RETRY;
+            let result = retry_local_busy("private renewal", || {
+                let leases::Tick::Attempt { next, result } = keeper.tick(at) else {
+                    panic!("expected renewal")
+                };
+                assert_eq!(
+                    next,
+                    if result.is_ok() {
+                        dispatched + interval
+                    } else {
+                        at + RETRY
+                    }
+                );
+                at = next;
+                result
+            });
+            assert!(result.unwrap());
+        })
+        .expect("live renewal window");
     scope.cancel.set_test_now(
         sent + Duration::from_millis((claim.deadline_ms - claim.observed_now_ms) as u64),
     );
@@ -353,6 +355,37 @@ fn expired_child_stops_even_when_backend_cannot_renew() {
         panic!()
     };
     assert!(matches!(data.get("status"), Some(Value::String(s)) if s == "outcome_unknown"));
+}
+
+#[test]
+fn restoring_unstarted_work_requires_the_same_execution() {
+    let h = kv::open_kv(":memory:").unwrap();
+    let c = seed(&h);
+    let ready = leases::ready_data(&c.data);
+    let mut active = c.data;
+    active.insert("status".into(), Value::String("active".into()));
+    active.insert("execution_phase".into(), Value::String("executing".into()));
+    let start = history::Prepared::new(&h, PRIMARY, Some(c.snapshot), active).unwrap();
+    assert!(retrying("activate", || start.apply_owned(&h)));
+    let restore = history::Prepared::new(&h, PRIMARY, Some(start.next), ready).unwrap();
+    let key = format!("jobs:lease:{}", c.id);
+    let Value::Map(original) = kv::kv_get(&h, &key).unwrap() else {
+        panic!()
+    };
+    for (field, value) in [("owner", "other"), ("phase", "claimed")] {
+        let mut changed = original.clone();
+        changed.insert(field.into(), Value::String(value.into()));
+        kv::kv_set(&h, &key, &Value::Map(changed), None).unwrap();
+        assert!(
+            !retrying("restore", || restore.apply_owned(&h)),
+            "overwrote changed {field}"
+        );
+    }
+    kv::kv_set(&h, &key, &Value::Map(original), None).unwrap();
+    assert!(retrying("renew", || kv::job_leases::renew(
+        &h, &c.id, &c.token, 24_000
+    )));
+    assert!(retrying("restore", || restore.apply_owned(&h)));
 }
 
 #[test]

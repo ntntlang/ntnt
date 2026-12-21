@@ -1235,20 +1235,22 @@ pub(crate) fn delete_history(handle: &Value, id: &str, expected: &Snapshot) -> R
     }
 }
 
-/// Authorize the start of a failure handler, not its eventual result. A
-/// stop after this check can still race external effects, just as for perform.
-pub(crate) fn authorize_failure_handler(
+/// Fence entry to perform or on_failure. This is not a promise about later
+/// effects: revocation can still race code after this check.
+pub(crate) fn authorize_invocation(
     handle: &Value,
     id: &str,
+    owner: &str,
     token: &str,
     active: &Snapshot,
 ) -> Result<bool> {
-    transaction(handle, |store| {
+    let check = |store: &mut Store<'_>| {
         store.prefetch(&job_keys(id, None), true)?;
         let Some(lease) = store.lease(id)? else {
             return Ok(false);
         };
         if lease.phase != "executing"
+            || lease.owner != owner
             || lease.token != token
             || store.read(&data_key(id))?.as_ref() != Some(active)
             || lease.deadline_ms <= store.now()?
@@ -1260,7 +1262,13 @@ pub(crate) fn authorize_failure_handler(
         // primary together at commit, not in separate preflight reads.
         store.fence = true;
         Ok(true)
-    })
+    };
+    // No selection or queue-wide update. Do not serialize unrelated workers
+    // behind a slow Redis check on this handle.
+    match get_backend_type(handle)? {
+        KVBackend::SQLite => transaction(handle, check),
+        KVBackend::Redis => independent_redis_transaction(handle, check, Err),
+    }
 }
 
 pub(crate) fn get(handle: &Value, id: &str) -> Result<Option<Lease>> {
@@ -1663,13 +1671,17 @@ fn transition(
     };
     let next_status = text(&data, "status");
     if require_lease {
-        // Unlike an operator revocation, a worker reporting uncertainty must
-        // still own this exact execution. A claim alone never ran the body.
+        // A restore can follow an unreadable entry check. Fence it here,
+        // against the live lease, allowing a renewal of this execution.
+        if status == Some("active")
+            && (lease.phase != "executing" || text(old, "worker_id") != Some(lease.owner.as_str()))
+        {
+            return Ok(false);
+        }
+        // A claim alone never ran the body.
         if next_status == Some("outcome_unknown")
             && (status != Some("active")
                 || text(old, "execution_phase") != Some("executing")
-                || lease.phase != "executing"
-                || text(old, "worker_id") != Some(lease.owner.as_str())
                 || text(&data, "worker_id") != Some(lease.owner.as_str())
                 || text(&data, "claim_token") != expected_token
                 || text(&data, "execution_phase") != Some("outcome_unknown"))

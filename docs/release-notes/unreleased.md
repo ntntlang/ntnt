@@ -12,6 +12,12 @@ The first writer installs a persistent `jobs:format` marker only in an empty job
 
 **Rollback:** stop new writers and account for work and effects since cutover. Use the old binary with its own snapshot, never with the new queue. Restoring a backup does not reverse external effects.
 
+## Job entry
+
+A worker can block writing `job.started`. If a force-stop or lease expiry wins while the worker is waiting, it now skips `perform`. The worker verifies the current owner, attempt and active record again before `on_failure`. A queue pause still affects new activations, not an already active attempt.
+
+A worker that knows it never entered the body can return the same job to ready only while it still owns the execution. A rate charge cannot authorize a start in a later window. If the store refuses restoration, the worker leaves the record for recovery. An expired execution is still `outcome_unknown`, not proof that nothing ran. Stopping a job after the entry check cannot undo an external request. No new timeout applies.
+
 ## Queue controls and job reads
 
 A Redis or Valkey pause, resume, retry, cancellation, history deletion or resolution can commit even when its reply is lost or unusable. If `perform` fails after an unconfirmed control write, a persistent worker records `outcome_unknown` with reason `job_control_unconfirmed` instead of repeating the body. A handler interruption uses `on_failure_job_control_unconfirmed`. Check the affected queue or job and any other effects before resolving the attempt. A confirmed rejection or a matching resolution receipt is not an unconfirmed write.
