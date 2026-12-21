@@ -104,18 +104,23 @@ pub(super) fn cli_reader(configure: Option<&QueueStore>) -> Option<Result<Value>
             } else if slot.invalid {
                 return Err(IntentError::runtime_error("job queue configuration failed"));
             }
-            if slot.reader.is_none() {
+            let handle = if let Some(reader) = &slot.reader {
+                if configure.is_some() {
+                    // Matching policy permits reuse, but not a successful
+                    // selection while the reader is offline or incompatible.
+                    kv::job_leases::format::inspect(reader.value())?;
+                }
+                reader.value().clone()
+            } else {
                 let endpoint = configure.cloned().unwrap_or_default();
-                slot.reader = Some(open_reader(&endpoint)?);
+                let reader = open_reader(&endpoint)?;
+                let handle = reader.value().clone();
+                slot.reader = Some(reader);
                 slot.selected = Some(endpoint);
-            }
+                handle
+            };
             slot.invalid = false;
-            Ok(slot
-                .reader
-                .as_ref()
-                .expect("opened CLI reader")
-                .value()
-                .clone())
+            Ok(handle)
         })
         .ok()
 }

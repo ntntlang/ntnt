@@ -14,8 +14,11 @@ pub(crate) struct Connection(Session);
 // timeout drops the socket before control returns to the interpreter. A
 // separate reactor keeps I/O and timers running even in a synchronous call
 // from inside an unrelated single-thread Tokio runtime.
-fn drive<T: Send>(work: impl Future<Output = T> + Send) -> Result<T, &'static str> {
+fn drive<T: Send>(work: impl Future<Output = T> + Send) -> RedisResult<T> {
     const FAILED: &str = "Redis runtime unavailable";
+    // Failure to start the bridge cannot have polled the request. A panic
+    // joining a started thread, however, can follow a committed write.
+    let unavailable = || redis::RedisError::from((redis::ErrorKind::ClientError, FAILED));
     static RUNTIME: LazyLock<Result<Runtime, &'static str>> = LazyLock::new(|| {
         Builder::new_multi_thread()
             .worker_threads(1)
@@ -24,7 +27,7 @@ fn drive<T: Send>(work: impl Future<Output = T> + Send) -> Result<T, &'static st
             .build()
             .map_err(|_| FAILED)
     });
-    let handle = RUNTIME.as_ref().map_err(|_| FAILED)?.handle();
+    let handle = RUNTIME.as_ref().map_err(|_| unavailable())?.handle();
     #[cfg(test)]
     let clock = super::TEST_RUNTIME.with_borrow(Clone::clone);
     #[cfg(test)]
@@ -35,13 +38,31 @@ fn drive<T: Send>(work: impl Future<Output = T> + Send) -> Result<T, &'static st
     // Tokio forbids a nested block_on. Join the borrowed operation rather
     // than detaching a new owner of an unconfirmed write.
     std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("ntnt-redis-call".into())
-            .spawn_scoped(scope, || handle.block_on(work))
-            .map_err(|_| FAILED)?
+        let spawn = || {
+            std::thread::Builder::new()
+                .name("ntnt-redis-call".into())
+                .spawn_scoped(scope, || handle.block_on(work))
+        };
+        #[cfg(test)]
+        let spawn = || {
+            if super::FAIL_CALL_SPAWN.try_with(|_| ()).is_ok() {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            } else {
+                spawn()
+            }
+        };
+        spawn()
+            .map_err(|_| unavailable())?
             .join()
-            .map_err(|_| FAILED)
+            .map_err(|_| std::io::Error::other(FAILED).into())
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_started_bridge_panic_is_not_a_spawn_failure() {
+    let error = drive::<()>(async { panic!("already polled") }).unwrap_err();
+    assert_eq!(error.kind(), redis::ErrorKind::IoError);
 }
 
 // Take the invocation signal before drive() can move work to a scoped
@@ -50,12 +71,12 @@ fn drive<T: Send>(work: impl Future<Output = T> + Send) -> Result<T, &'static st
 fn drive_kv<T: Send>(
     stop: Option<Arc<CancelToken>>,
     work: impl Future<Output = T> + Send,
-) -> Result<T, &'static str> {
+) -> RedisResult<T> {
     let Some(stop) = stop else { return drive(work) };
     drive(async move {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => Err("Redis KV job cancelled"),
+            _ = stop.cancelled() => Err(std::io::Error::other("Redis KV job cancelled").into()),
             output = work => Ok(output),
         }
     })?
@@ -63,7 +84,9 @@ fn drive_kv<T: Send>(
 
 impl Connection {
     pub(crate) fn connect(url: &str, limit: Duration) -> Result<Self, String> {
-        drive(Session::connect(url, limit))?.map(Self)
+        drive(Session::connect(url, limit))
+            .map_err(|e| e.to_string())?
+            .map(Self)
     }
 
     pub(crate) fn connect_kv(
@@ -78,7 +101,7 @@ impl Connection {
             stop,
             Session::connect_for(url, limit, super::Purpose::PublicKv(policy)),
         )
-        .map_err(str::to_owned)?
+        .map_err(|e| e.to_string())?
         .map(Self)
     }
 
@@ -129,7 +152,7 @@ impl Connection {
         cmd: &Cmd,
         stop: Option<Arc<CancelToken>>,
     ) -> RedisResult<Value> {
-        drive_kv(stop, self.0.request(cmd)).map_err(std::io::Error::other)?
+        drive_kv(stop, self.0.request(cmd))?
     }
 
     // For an unfiltered read pipeline, separate draining the entire response
@@ -141,8 +164,7 @@ impl Connection {
         let replies = drive(
             self.0
                 .exchange(async |client| client.send_packed_commands(pipe, 0, pipe.len()).await),
-        )
-        .map_err(std::io::Error::other)??;
+        )??;
         redis::from_owned_redis_value(Value::Array(replies).extract_error()?)
     }
 
@@ -157,14 +179,13 @@ impl Connection {
             stop,
             self.0
                 .exchange(async |client| pipeline.query_async(client).await),
-        )
-        .map_err(std::io::Error::other)?
+        )?
     }
 }
 
 impl ConnectionLike for Connection {
     fn req_command(&mut self, cmd: &Cmd) -> RedisResult<Value> {
-        drive(self.0.request(cmd)).map_err(std::io::Error::other)?
+        drive(self.0.request(cmd))?
     }
 
     // Cmd::query and Script::invoke both enter through req_command. The

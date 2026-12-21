@@ -603,6 +603,35 @@ mod tests {
     use super::*;
     use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan};
 
+    #[test]
+    fn queue_connection_cli_reselection_checks_the_retained_reader() {
+        use crate::stdlib::jobs;
+        let server = stand_in::start(vec![Plan::Queue, Plan::StallSetup], None);
+        let url = format!("valkey://127.0.0.1:{}/7", server.port);
+        let Value::NativeFunction { func, .. } = jobs::init()["configure_queue"] else {
+            unreachable!()
+        };
+        let select = || {
+            func(&[Value::Map(HashMap::from([
+                ("store".into(), Value::String(url.clone())),
+                ("connect_timeout_ms".into(), Value::Int(u32::MAX.into())),
+            ]))])
+        };
+        jobs::with_reconciliation_config(|| {
+            select().unwrap();
+            let reader = jobs::JOB_RUNTIME.get_or_init_kv().unwrap();
+            get_redis_kv(&reader)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .conn
+                .reconnect();
+            jobs::invalidate_queue_selection();
+            assert!(select().is_err(), "still reconnecting");
+            assert!(jobs::JOB_RUNTIME.get_or_init_kv().is_err());
+        });
+    }
+
     fn ping(handle: &Value) -> std::result::Result<String, StorageFailure> {
         redis_call_raw(handle, |conn| redis::cmd("PING").query::<String>(conn))
     }

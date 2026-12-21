@@ -7,6 +7,9 @@ pub(crate) use blocking::Connection;
 mod tests;
 
 #[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_CALL_SPAWN: (); }
+
+#[cfg(test)]
 thread_local! {
     // Let a blocking store call use the same paused clock as its loopback peer.
     pub(crate) static TEST_RUNTIME: std::cell::RefCell<Option<tokio::runtime::Handle>> =
