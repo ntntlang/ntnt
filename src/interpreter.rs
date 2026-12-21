@@ -8232,11 +8232,7 @@ impl Interpreter {
                 if let Some(skipped) = self.precheck_callee(&callee)? {
                     return Ok(skipped);
                 }
-                let args: Result<Vec<Value>> = arguments
-                    .iter()
-                    .map(|arg| self.eval_expression(arg))
-                    .collect();
-                let args = args?;
+                let args = self.eval_call_args(Some(&callee), arguments)?;
 
                 self.call_function(callee, args)
             }
@@ -8820,11 +8816,8 @@ impl Interpreter {
                             if let Some(skipped) = self.precheck_callee(func)? {
                                 return Ok(skipped);
                             }
-                            let args: Result<Vec<_>> = arguments
-                                .iter()
-                                .map(|arg| self.eval_expression(arg))
-                                .collect();
-                            return self.call_function(func.clone(), args?);
+                            let args = self.eval_call_args(Some(func), arguments)?;
+                            return self.call_function(func.clone(), args);
                         } else {
                             let module_name = name
                                 .strip_prefix("module:")
@@ -8843,19 +8836,17 @@ impl Interpreter {
 
                 // Extension syntax (including aliases) supplies the receiver as
                 // the first argument. Gate the rest during replay as well.
-                if !self.has_runtime_capability(RuntimeCapability::JobEnqueue) {
-                    let method_fn = self.environment.borrow().get(method);
-                    if let Some(func) = method_fn {
-                        if let Some(skipped) = self.precheck_callee(&func)? {
-                            return Ok(skipped);
-                        }
+                let prechecked = if !self.has_runtime_capability(RuntimeCapability::JobEnqueue) {
+                    self.environment.borrow().get(method)
+                } else {
+                    None
+                };
+                if let Some(func) = &prechecked {
+                    if let Some(skipped) = self.precheck_callee(func)? {
+                        return Ok(skipped);
                     }
                 }
-                let args: Result<Vec<Value>> = arguments
-                    .iter()
-                    .map(|arg| self.eval_expression(arg))
-                    .collect();
-                let mut args = args?;
+                let mut args = self.eval_call_args(prechecked.as_ref(), arguments)?;
 
                 // Keep track of struct name for invariant checking
                 let struct_name = if let Value::Struct { name, .. } = &obj {
@@ -10406,16 +10397,29 @@ impl Interpreter {
         Ok(())
     }
 
+    fn eval_call_args(
+        &mut self,
+        callee: Option<&Value>,
+        arguments: &[Expression],
+    ) -> Result<Vec<Value>> {
+        let mut evaluate = || {
+            arguments
+                .iter()
+                .map(|arg| self.eval_expression(arg))
+                .collect()
+        };
+        match callee {
+            Some(Value::NativeFunction { name, .. }) if name == "configure_queue" => {
+                crate::stdlib::jobs::eval_queue_selection_args(evaluate)
+            }
+            _ => evaluate(),
+        }
+    }
+
     // Gate the resolved native function, not its spelling at the call site.
     // Even argument evaluation may perform I/O during source replay.
     fn precheck_callee(&mut self, callee: &Value) -> Result<Option<Value>> {
         match callee {
-            // A caught error in an argument must not silently select the
-            // previous CLI reader. Gate aliases by their resolved native name.
-            Value::NativeFunction { name, .. } if name == "configure_queue" => {
-                crate::stdlib::jobs::begin_cli_configuration();
-                Ok(None)
-            }
             Value::NativeFunction {
                 name,
                 requires: Some(cap),
@@ -10445,7 +10449,7 @@ impl Interpreter {
         // Direct dispatch may skip expression prechecks, and evaluating
         // arguments can itself select a reader. Invalidate before arity checks.
         if fn_name == "configure_queue" {
-            crate::stdlib::jobs::begin_cli_configuration();
+            crate::stdlib::jobs::invalidate_queue_selection();
         }
         // Most denied setup calls are suppressed; explicit operations below fail loudly.
         if let Some(cap) = requires {

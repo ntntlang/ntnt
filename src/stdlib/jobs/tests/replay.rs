@@ -175,6 +175,51 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
 }
 
 #[test]
+fn failed_outer_selection_cannot_admit_a_replay() {
+    with_temp_kv("replay_nested_config", |original| {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("app.tnt");
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        let host = Setup::capture().unwrap();
+        let fixture = r#"
+import { configure_queue, jobs_status } from "std/jobs"
+fn settings() {
+    unwrap(configure_queue(map { "store": "sqlite::memory:" }))
+    unwrap(Err("could not compute settings"))
+}
+let result = try { configure_queue(settings()) }
+assert(is_err(result))
+0
+"#;
+        std::fs::write(&src, fixture).unwrap();
+        let error = host
+            .evaluate()
+            .err()
+            .expect("must reject failed outer selection");
+        assert!(
+            error.to_string().contains("job queue configuration failed"),
+            "{error}"
+        );
+        std::fs::write(
+            &src,
+            format!(
+                r#"{fixture}
+assert(is_err(jobs_status()))
+unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
+assert(is_ok(jobs_status()))"#
+            ),
+        )
+        .unwrap();
+        host.evaluate().unwrap();
+        assert!(Setup::capture().unwrap() == host);
+        assert_eq!(
+            host.store.store_id,
+            extract_kv_handle_info(original).unwrap().store_id
+        );
+    });
+}
+
+#[test]
 fn imported_declarations_wait_for_admission_and_host_definitions_win() {
     with_temp_kv("replay_declarations", |original| {
         let dir = tempfile::tempdir().unwrap();

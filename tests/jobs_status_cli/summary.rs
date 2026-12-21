@@ -259,6 +259,63 @@ return Err("configuration incomplete")
 }
 
 #[test]
+fn failed_outer_queue_selection_does_not_accept_the_inner_store() {
+    let store = store();
+    initialize(&store.app);
+    job(&store.db, "original", json!({"status": "pending"}));
+    let other = store.app.with_file_name("other.db");
+    std::fs::write(
+        &store.app,
+        r#"import { configure_queue } from "std/jobs"
+unwrap(configure_queue(map {"store":"other.db"}))"#,
+    )
+    .unwrap();
+    initialize(&store.app);
+    job(&other, "one", json!({"status": "pending"}));
+    job(&other, "two", json!({"status": "pending"}));
+    let original_rows = rows(&store.db);
+    let other_rows = rows(&other);
+    for selector in [
+        "select(settings())",
+        "jobs.configure_queue(settings())",
+        "map {}.select(settings())",
+    ] {
+        let source = format!(
+            r#"
+import {{ configure_queue }} from "std/jobs"
+import "std/jobs" as jobs
+unwrap(configure_queue(map {{}}))
+let select = configure_queue
+fn settings() {{
+    unwrap(configure_queue(map {{"store":"other.db"}}))
+    unwrap(Err("could not compute settings"))
+}}
+let caught = try {{ {selector} }}
+assert(is_err(caught))
+0
+"#
+        );
+        std::fs::write(&store.app, &source).unwrap();
+        let out = summary(&store.app);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{selector}: returned the inner queue: {}",
+            String::from_utf8_lossy(&out.stdout),
+        );
+        // Verify the input itself is valid and that an intentional selection
+        // after the caught error restores the original queue.
+        std::fs::write(&store.app, source + "unwrap(configure_queue(map {}))\n").unwrap();
+        assert_eq!(
+            report(summary(&store.app))["counts"]["total"],
+            1,
+            "{selector}"
+        );
+        assert_eq!(rows(&store.db), original_rows);
+        assert_eq!(rows(&other), other_rows);
+    }
+}
+
+#[test]
 fn jobs_status_never_treats_filter_arguments_as_a_global_read() {
     let store = store();
     initialize(&store.app);

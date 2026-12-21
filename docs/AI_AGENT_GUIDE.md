@@ -3590,8 +3590,10 @@ Use a trusted configuration-only CLI file with no stdout. Both text and JSON
 status open an existing SQLite queue read-only. Neither initializes a store.
 Native calls take no arguments and use the application's configured store,
 including ordinary expiry maintenance. A cold read needs an existing default
-store. Failed explicit configuration in the read-only CLI does not select the
-default queue. Redis/Valkey need `TIME`, `SCAN`, script support, job and lease
+store. After a failed `configure_queue` call during CLI or worker setup, select
+a store explicitly before reading or operating the queue. Catching the error
+does not accept a store selected inside the failed call’s arguments.
+Redis/Valkey need `TIME`, `SCAN`, script support, job and lease
 reads with type hints and due-index reads. Allow the no-writes script on job
 and lease keys with `EVAL` or `EVAL_RO`, plus the recovery-index reads.
 CLI readers do not need the writer’s setup probe. Status does not read audit receipts.
