@@ -116,7 +116,11 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
             &src,
             format!(
                 r#"{select}
-            unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
+            fn original_settings() {{
+                assert(unwrap(jobs_status())["counts"]["total"] == 0)
+                return map {{ "store": "sqlite::memory:" }}
+            }}
+            unwrap(configure_queue(original_settings()))
             assert(unwrap(jobs_status())["counts"]["total"] == 1)"#
             ),
         )

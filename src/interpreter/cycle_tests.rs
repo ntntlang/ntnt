@@ -7,6 +7,53 @@ fn run(interpreter: &mut Interpreter, source: &str) -> Result<Value> {
 }
 
 #[test]
+fn extension_precheck_does_not_retain_the_replaced_closure() {
+    use std::sync::{mpsc, Arc};
+
+    tokio::task_local! { static RECEIVER: mpsc::Receiver<()>; }
+    let mut i = Interpreter::new();
+    i.set_execution_mode(ExecutionMode::Worker);
+    let (tx, rx) = mpsc::channel();
+    let capture = Environment::shared(Environment::new());
+    capture.borrow_mut().define(
+        "sender".into(),
+        Value::TxChannelHandle(0, ChannelSender(Arc::new(tx))),
+    );
+    i.environment
+        .borrow_mut()
+        .define("extension".into(), callback(&capture));
+    drop(capture);
+    i.environment.borrow_mut().define(
+        "sender_released".into(),
+        Value::NativeFunction {
+            name: "sender_released".into(),
+            arity: 0,
+            max_arity: 0,
+            requires: None,
+            func: |_| {
+                Ok(Value::Bool(RECEIVER.with(|rx| {
+                    rx.try_recv() == Err(mpsc::TryRecvError::Disconnected)
+                })))
+            },
+        },
+    );
+    let result = RECEIVER.sync_scope(rx, || {
+        run(
+            &mut i,
+            r#"
+fn replace_extension() {
+    extension = fn(receiver, ignored, disconnected) { disconnected }
+    0
+}
+map {}.extension(replace_extension(), sender_released())
+"#,
+        )
+    });
+    let result = result.unwrap();
+    assert!(matches!(result, Value::Bool(true)), "{result:?}");
+}
+
+#[test]
 fn reload_reclaims_unrelated_cycles_without_finalizing_native_owners() {
     let mut i = Interpreter::new();
     i.collect_after_reload = true;

@@ -73,17 +73,6 @@ pub(crate) fn invalidate_queue_selection() {
     let _ = CLI_READER.try_with(|slot| *slot.borrow_mut() = CliReader::Invalid);
 }
 
-pub(crate) fn eval_queue_selection_args<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
-    invalidate_queue_selection();
-    let result = run();
-    if result.is_err() {
-        // An inner configure_queue may have succeeded while evaluating an
-        // argument. It cannot stand in for the outer call that failed.
-        invalidate_queue_selection();
-    }
-    result
-}
-
 fn open_reader(url: &str) -> Result<kv::OwnedKvHandle> {
     let reader = kv::open_job_reader(url)?;
     kv::job_leases::format::inspect(reader.value())?;

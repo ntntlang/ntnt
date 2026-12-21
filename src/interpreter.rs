@@ -8232,7 +8232,7 @@ impl Interpreter {
                 if let Some(skipped) = self.precheck_callee(&callee)? {
                     return Ok(skipped);
                 }
-                let args = self.eval_call_args(Some(&callee), arguments)?;
+                let args = self.eval_call_args(Self::is_queue_selection(&callee), arguments)?;
 
                 self.call_function(callee, args)
             }
@@ -8816,7 +8816,8 @@ impl Interpreter {
                             if let Some(skipped) = self.precheck_callee(func)? {
                                 return Ok(skipped);
                             }
-                            let args = self.eval_call_args(Some(func), arguments)?;
+                            let args =
+                                self.eval_call_args(Self::is_queue_selection(func), arguments)?;
                             return self.call_function(func.clone(), args);
                         } else {
                             let module_name = name
@@ -8836,17 +8837,17 @@ impl Interpreter {
 
                 // Extension syntax (including aliases) supplies the receiver as
                 // the first argument. Gate the rest during replay as well.
-                let prechecked = if !self.has_runtime_capability(RuntimeCapability::JobEnqueue) {
-                    self.environment.borrow().get(method)
-                } else {
-                    None
-                };
-                if let Some(func) = &prechecked {
-                    if let Some(skipped) = self.precheck_callee(func)? {
-                        return Ok(skipped);
+                let mut selects_queue = false;
+                if !self.has_runtime_capability(RuntimeCapability::JobEnqueue) {
+                    let method_fn = self.environment.borrow().get(method);
+                    if let Some(func) = method_fn {
+                        if let Some(skipped) = self.precheck_callee(&func)? {
+                            return Ok(skipped);
+                        }
+                        selects_queue = Self::is_queue_selection(&func);
                     }
                 }
-                let mut args = self.eval_call_args(prechecked.as_ref(), arguments)?;
+                let mut args = self.eval_call_args(selects_queue, arguments)?;
 
                 // Keep track of struct name for invariant checking
                 let struct_name = if let Value::Struct { name, .. } = &obj {
@@ -10397,23 +10398,25 @@ impl Interpreter {
         Ok(())
     }
 
+    fn is_queue_selection(callee: &Value) -> bool {
+        matches!(callee, Value::NativeFunction { name, .. } if name == "configure_queue")
+    }
+
     fn eval_call_args(
         &mut self,
-        callee: Option<&Value>,
+        selects_queue: bool,
         arguments: &[Expression],
     ) -> Result<Vec<Value>> {
-        let mut evaluate = || {
-            arguments
-                .iter()
-                .map(|arg| self.eval_expression(arg))
-                .collect()
-        };
-        match callee {
-            Some(Value::NativeFunction { name, .. }) if name == "configure_queue" => {
-                crate::stdlib::jobs::eval_queue_selection_args(evaluate)
-            }
-            _ => evaluate(),
+        let args: Result<_> = arguments
+            .iter()
+            .map(|arg| self.eval_expression(arg))
+            .collect();
+        if selects_queue && args.is_err() {
+            // Keep the current queue readable while computing options. A
+            // failed outer call cannot accept a selection made by its arguments.
+            crate::stdlib::jobs::invalidate_queue_selection();
         }
+        args
     }
 
     // Gate the resolved native function, not its spelling at the call site.
