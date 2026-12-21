@@ -194,9 +194,18 @@ impl RedisSocket {
                 state: state @ (JobState::Ready(_) | JobState::Configured(_)),
                 ..
             } => Ok(state),
-            Self::Job { .. } => {
+            Self::Job { client, .. } => {
+                // A caller budget can retire the shared worker socket.
+                // Only this pre-dispatch miss can permit a fresh renewal
+                // elsewhere. All ordinary callers still fail as disconnected.
+                let limited = matches!(client.as_ref(), JobClient::Configured { policy, .. }
+                    if policy.operation.is_some() || policy.idle.is_some());
                 self.reconnect();
-                Err(StorageFailure::Connection)
+                Err(if limited {
+                    StorageFailure::CommandSocketUnavailable
+                } else {
+                    StorageFailure::Connection
+                })
             }
         }
     }

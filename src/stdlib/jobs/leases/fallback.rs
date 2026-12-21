@@ -1,6 +1,6 @@
-//! A shared worker may borrow one extra socket while a producer holds the
-//! original. Even a trickling reply on that socket cannot block the keeper,
-//! which continues probing the shared path at its normal contention cadence.
+//! A shared worker may borrow one renewal socket while a producer holds the
+//! original or a command-limited queue replaces it. The keeper keeps probing
+//! the shared path without blocking on the helper.
 use super::*;
 use std::sync::{mpsc, Weak};
 
@@ -31,6 +31,10 @@ impl Drop for Fallback {
 }
 
 impl Fallback {
+    pub(super) fn pending(&self) -> bool {
+        self.lane.as_ref().is_some_and(|lane| lane.sent.is_some())
+    }
+
     pub(super) fn expired(&self) -> bool {
         self.lane
             .as_ref()
@@ -135,8 +139,8 @@ impl Fallback {
                 else {
                     return Err(busy);
                 };
-                // Exactly one outstanding request. Setup or exchange failure
-                // preserves the shared lock miss, never a full-interval backoff.
+                // Exactly one outstanding request. Preserve the original
+                // failure and poll promptly only while a reply can still arrive.
                 if lane.sent.is_none() {
                     if lane.request.send(()).is_ok() {
                         lane.sent = Some(*sent);
@@ -148,7 +152,11 @@ impl Fallback {
                         *sent = lane.sent.take().expect("renewal reply without a request");
                         Ok(owned)
                     }
-                    Err(_) => Err(busy),
+                    Err(mpsc::TryRecvError::Empty) => Err(busy),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        lane.sent = None;
+                        Err(busy)
+                    }
                 }
             });
         if !missed || matches!(result, Ok(false)) {

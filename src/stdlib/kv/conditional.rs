@@ -47,6 +47,9 @@ pub(super) enum StorageFailure {
     MigrationBusy,
     Busy,
     Conflict,
+    // No socket at entry on a queue with caller command limits. Never
+    // inferred from a driver error, which could follow a committed write.
+    CommandSocketUnavailable,
     Connection,
     Permission,
     WrongType,
@@ -84,7 +87,7 @@ impl StorageFailure {
             Self::MigrationBusy => "migration_busy",
             Self::Busy => "busy",
             Self::Conflict => "conflict",
-            Self::Connection => "connection",
+            Self::CommandSocketUnavailable | Self::Connection => "connection",
             Self::Permission => "permission",
             Self::WrongType => "wrong_type",
             Self::Command => "command",
@@ -308,8 +311,8 @@ pub(super) fn redis_call<T>(
     redis_call_or_busy(handle, Guard::Caller, f, Err)
 }
 
-// Only the initial lock miss proves no command was attempted. A conflict or
-// BUSY followed by a lock miss must not enter a different execution path.
+// Only a miss before the first dispatch can use the renewal helper. After
+// a conflict, BUSY or an I/O failure, never switch an attempted operation.
 pub(super) fn redis_call_or_busy<T>(
     handle: &Value,
     role: Guard,
@@ -320,8 +323,10 @@ pub(super) fn redis_call_or_busy<T>(
     for attempt in 0..ATTEMPTS {
         match guarded_call(handle, role, |conn| f(conn)) {
             Ok(value) => return Ok(value),
-            Err(StorageFailure::LocalBusy) if attempt == 0 => {
-                return unavailable(StorageFailure::LocalBusy.intent());
+            Err(
+                failure @ (StorageFailure::LocalBusy | StorageFailure::CommandSocketUnavailable),
+            ) if attempt == 0 => {
+                return unavailable(failure.intent());
             }
             Err(failure) if failure.retryable() && attempt + 1 < ATTEMPTS => {
                 if failure == StorageFailure::Conflict {
@@ -692,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_initial_lock_miss_allows_a_renewal_fallback() {
+    fn only_an_initial_lock_miss_allows_a_contention_fallback() {
         let server = stand_in::start(vec![Plan::Serve], None);
         let owner = open_owned_kv(
             &format!("redis://127.0.0.1:{}/0", server.port),
@@ -823,6 +828,49 @@ mod tests {
                 perform(|| redis_call_raw::<()>(h, |_| panic!("unexpected dispatch")));
             assert_eq!(unavailable, Err(StorageFailure::Connection));
             assert_eq!(next.reason, None);
+        }
+    }
+
+    #[test]
+    fn queue_command_renewal_can_borrow_during_reconnect_only_before_dispatch() {
+        for limited in [true, false] {
+            let server = stand_in::start(vec![Plan::Serve, Plan::PauseSetup], None);
+            let owner = open_queue_reader(
+                &format!("redis://127.0.0.1:{}/7", server.port),
+                KvTimeouts {
+                    connect: Some(stand_in::HANG_GUARD),
+                    operation: limited.then_some(stand_in::HANG_GUARD),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let h = owner.value();
+            // A failure inside an exchange must never reroute that exchange.
+            let attempted = redis_call_or_busy::<()>(
+                h,
+                Guard::Coordination,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                |_| panic!("replayed an attempted renewal"),
+            );
+            assert!(attempted.unwrap_err().to_string().contains("(connection)"));
+            let mut resume = None;
+            for _ in 0..2 {
+                match server.next() {
+                    Event::Served { connection: 0, .. } => (),
+                    Event::Paused {
+                        connection: 1,
+                        resume: gate,
+                    } => resume = Some(gate),
+                    event => panic!("unexpected event: {event:?}"),
+                }
+            }
+            // Only a fresh renewal with no usable shared socket can borrow.
+            let renewed = job_leases::renew_or_busy(h, "job", "token", 10_000, |_| Ok(true));
+            assert!(kv_get(h, "key").is_err());
+            resume.unwrap().send(()).unwrap();
+            wait_for_reconnect(h);
+            assert_eq!(ping(h), Ok("PONG".into()));
+            assert_eq!(renewed.is_ok_and(|owned| owned), limited);
         }
     }
 
