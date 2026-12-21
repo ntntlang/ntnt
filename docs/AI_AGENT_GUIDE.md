@@ -3285,6 +3285,13 @@ job ProcessPayment on payments (
 }
 ```
 
+`rate` limits admission, not how long `perform` may run. The counter expires
+after two windows. If the charge reply is lost, the worker skips `perform`
+and tries to requeue the job while it still owns the lease. If the execution
+lease expires first, recovery records `outcome_unknown`. A later admission
+can consume another slot, so the counter does not tell you how many times
+the job ran.
+
 ### Public KV interruptions
 
 When a persistent worker observes cancellation or lease loss, it stops its own

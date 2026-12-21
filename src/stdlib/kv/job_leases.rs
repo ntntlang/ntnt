@@ -12,6 +12,7 @@ mod dispatch;
 pub(crate) mod format;
 pub(crate) use admission::admit;
 
+pub(crate) mod rate;
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
 
@@ -2891,6 +2892,94 @@ mod tests {
         conditional::redis_call(&handle, |conn| redis::cmd("FLUSHDB").query::<()>(conn)).unwrap();
         (url, handle)
     }
+    #[tokio::test]
+    async fn rate_charge_validates_the_integer_inside_resp3_attributes() {
+        use crate::stdlib::redis_test_server::{commands, controlled};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        controlled(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/0", listener.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || {
+                let store = open_job_reader(&url).unwrap();
+                let charge = || rate::charge(store.value(), "jobs:ratelimit:Test:0", 120);
+                [charge(), charge(), charge()]
+            });
+            let (mut peer, _) = listener.accept().await.unwrap();
+            commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+            for reply in [":2", ":0", "+2"] {
+                commands(&mut peer, &["EVALSHA"]).await;
+                let frame = format!("|1\r\n+source\r\n+primary\r\n{reply}\r\n");
+                peer.write_all(frame.as_bytes()).await.unwrap();
+            }
+            let [count, zero, text] = client.await.unwrap();
+            assert_eq!(count.unwrap(), 2);
+            assert!(zero.is_err());
+            assert!(text.is_err());
+        })
+        .await;
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_rate_charge_rejects_ambiguous_integers_without_writing() {
+        let (_, h) = redis_fixture();
+        let key = "jobs:ratelimit:Large:0";
+        for raw in [
+            "9007199254740993",
+            r#"{"__ntnt_t":"int","v":9007199254740993}"#,
+        ] {
+            conditional::redis_call(&h, |conn| conn.set::<_, _, ()>(key, raw)).unwrap();
+            let undo = rate::undo(&h, key, 120);
+            let stored: String = conditional::redis_call(&h, |conn| conn.get(key)).unwrap();
+            assert_eq!(stored, raw);
+            let message = undo.unwrap_err().to_string();
+            assert!(message.contains("undo") && message.contains(key));
+            assert!(!message.contains(raw));
+        }
+        // A successful charge must itself remain exactly reversible.
+        let max = (1_i64 << 53) - 1;
+        kv_set(&h, key, &Value::Int(max - 1), None).unwrap();
+        assert_eq!(rate::charge(&h, key, 120).unwrap(), max);
+        assert!(rate::charge(&h, key, 120).is_err());
+        rate::undo(&h, key, 120).unwrap();
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Int(n) if n == max - 1));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_rate_charge_repairs_missing_expiry_and_preserves_a_live_deadline() {
+        let (_, h) = redis_fixture();
+        let key = "jobs:ratelimit:Test:0";
+        let expiry = || {
+            conditional::redis_call(&h, |conn| {
+                redis::cmd("PEXPIRETIME").arg(key).query::<i64>(conn)
+            })
+            .unwrap()
+        };
+        // Simulate a lost acknowledgement before the old separate EXPIRE.
+        kv_set(&h, key, &Value::Int(1), None).unwrap();
+        assert_eq!(expiry(), -1);
+        assert_eq!(rate::charge(&h, key, u32::MAX.into()).unwrap(), 2);
+        let at = expiry();
+        assert!(at > 0, "charge left a persistent rate key");
+        assert_eq!(rate::charge(&h, key, 120).unwrap(), 3);
+        assert_eq!(expiry(), at);
+        rate::undo(&h, key, 120).unwrap();
+        assert_eq!(expiry(), at);
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Int(2)));
+        kv_del(&h, key).unwrap();
+        rate::undo(&h, key, 120).unwrap();
+        assert_eq!(expiry(), -2);
+        assert_eq!(rate::charge(&h, key, u32::MAX.into()).unwrap(), 1);
+        assert!(expiry() > 0);
+        kv_set(&h, key, &Value::Int(-1), None).unwrap();
+        assert!(rate::charge(&h, key, 120).is_err());
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Int(-1)));
+    }
+
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_shared_indexes_do_not_fence_unrelated_transactions() {
