@@ -1511,6 +1511,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // setup in a 10-second budget. Additional ordinary plaintext addresses
     // get fresh budgets. TLS shares one budget and uses the first TCP peer.
     // Set connect_timeout_ms to share one budget across all addresses.
+    // Timing out does not cancel a native hostname lookup already underway.
+    // Use backoff on setup failures; native lookups share bounded capacity.
     // Set operation_timeout_ms to bound each command or whole pipeline
     // through the last reply, not a lock wait or multi-command workflow.
     // Both settings apply again on reconnect. Neither is an idle timer.

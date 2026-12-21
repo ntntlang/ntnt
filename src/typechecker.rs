@@ -3880,14 +3880,12 @@ impl TypeContext {
             {
                 return Type::Any;
             }
-            // A callback parameter can shadow an import, including an alias.
-            // Do not check its calls against the hidden module signature.
-            let sig = self.functions.get(name).cloned().or_else(|| {
-                if matches!(self.lookup(name), Some(Type::Function { .. } | Type::Any)) {
-                    return None;
-                }
-                self.builtin_sigs.get(name).cloned()
-            });
+            // Look up in user-defined functions, then builtins
+            let sig = self
+                .functions
+                .get(name)
+                .cloned()
+                .or_else(|| self.builtin_sigs.get(name).cloned());
 
             if let Some(sig) = sig {
                 // Check argument count
@@ -4857,14 +4855,9 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("stringify_pretty", ["value" => Type::Any], Type::String);
         }
         "std/kv" => {
-            let options = Type::Map {
-                key_type: Box::new(Type::String),
-                value_type: Box::new(Type::Any),
-            };
-            // Existing open(cfg["url"]) calls can infer a union of every
-            // config value. Keep runtime URL validation for that dynamic input.
-            sig!("open", ["url" => Type::Any, "options" => options.clone()], Type::Generic { name: "Result".into(), args: vec![Type::Any,Type::String] }, required(1));
-            sig!("with_store", ["url" => Type::String, "callback" => Type::Any, "options" => options], Type::Any, required(2));
+            // Like open, validate the URL and options before opening at runtime:
+            // mixed configuration maps infer one union for all of their values.
+            sig!("with_store", ["url" => Type::Any, "callback" => Type::Any, "options" => Type::Any], Type::Any, required(2));
             sig!("close", ["kv" => Type::Any], Type::Generic { name: "Result".into(), args: vec![Type::Bool, Type::String] });
             sig!("get_int", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Int], Type::Int, required(2));
             sig!("get_float", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Float], Type::Float, required(2));
@@ -6571,23 +6564,46 @@ mod tests {
     }
 
     #[test]
-    fn public_kv_options_are_trailing_and_optional() {
+    fn kv_options_accept_mixed_configuration_in_strict_mode() {
         let errs = check_errors(
             r#"
             import { open, with_store } from "std/kv"
+            let cfg = map { "url": "redis://localhost", "limits": map { "operation_timeout_ms": 500 } }
+            open(cfg["url"], cfg["limits"])
+            with_store(cfg["url"], fn(kv) { true }, cfg["limits"])
+        "#,
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn an_import_after_a_local_binding_still_checks_arity() {
+        let errs = check_errors(
+            r#"
+            let split = fn() { 1 }
+            import { split } from "std/string"
+            split()
+        "#,
+        );
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].message.contains("'split' expects 2"), "{errs:?}");
+        assert_eq!(errs[0].line, 4, "{errs:?}");
+    }
+
+    #[test]
+    fn with_store_checks_arity_with_trailing_optional_options() {
+        let errs = check_errors(
+            r#"
+            import { with_store } from "std/kv"
             let opts = map { "operation_timeout_ms": 500 }
-            open(":memory:")
-            open("redis://localhost", opts)
             with_store(":memory:", fn(kv) { true })
             with_store("valkey://localhost", fn(kv) { true }, opts)
-            open("redis://localhost", 1)
-            with_store("valkey://localhost", fn(kv) { true }, false)
-            open("redis://localhost", opts, opts)
+            with_store(":memory:")
             with_store("valkey://localhost", fn(kv) { true }, opts, opts)
         "#,
         );
-        assert_eq!(errs.len(), 4, "{errs:?}");
-        for phrase in ["got Int", "got Bool", "got 3", "got 4"] {
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        for phrase in ["got 1", "got 4"] {
             assert!(errs.iter().any(|e| e.message.contains(phrase)), "{errs:?}");
         }
     }

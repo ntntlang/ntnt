@@ -98,6 +98,22 @@ fn kv_options_validate_before_open_and_keep_the_scoped_lifetime() {
         assert!(error.contains("Redis or Valkey"), "{error}");
         assert!(!file.exists());
     }
+    for call in [
+        r#"open(cfg["url"], cfg["not_limits"])"#,
+        r#"with_store(cfg["url"], fn(s) { "not called" }, cfg["not_limits"])"#,
+    ] {
+        let error = run(&format!(
+            r#"
+            import {{ open, with_store }} from "std/kv"
+            let cfg = map {{ "url": "{url}", "not_limits": 1 }}
+            {call}
+        "#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("KV options must be a map"), "{error}");
+        assert!(!file.exists());
+    }
     let server = crate::stdlib::redis_test_server::start(
         vec![crate::stdlib::redis_test_server::Plan::Serve],
         None,
@@ -105,11 +121,13 @@ fn kv_options_validate_before_open_and_keep_the_scoped_lifetime() {
     let out = run(&format!(
         r#"
         import {{ open, with_store, close }} from "std/kv"
-        let settings = map {{"connect_timeout_ms": 4294967295, "operation_timeout_ms": 4294967295}}
-        let url = "valkey://127.0.0.1:{}"
-        let scoped = with_store(url, fn(db) {{ db }}, settings)
+        let cfg = map {{
+            "url": "valkey://127.0.0.1:{}",
+            "limits": map {{ "connect_timeout_ms": 4294967295, "operation_timeout_ms": 4294967295 }}
+        }}
+        let scoped = with_store(cfg["url"], fn(db) {{ db }}, cfg["limits"])
         assert(!unwrap(close(scoped)))
-        assert(unwrap(close(unwrap(open(url, settings)))))
+        assert(unwrap(close(unwrap(open(cfg["url"], cfg["limits"])))))
         "ok"
     "#,
         server.port

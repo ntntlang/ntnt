@@ -2930,7 +2930,7 @@ unwrap(close(cache))
 let count = with_store("valkey://localhost", fn(db) { get_int(db, "count", 0) }, limits)
 ```
 
-- `connect_timeout_ms` sets a **single** budget for trust loading, DNS, all address attempts, TCP, TLS and setup. It does not limit later commands.
+- `connect_timeout_ms` sets a **single** budget for trust loading, DNS, all address attempts, TCP, TLS and setup. It does not limit later commands or stop a native DNS lookup already underway. Back off before retrying setup; native lookups share bounded process-wide capacity.
 - `operation_timeout_ms` sets a fresh budget per command or whole pipeline through the last reply byte, including `EXEC`. A partial reply does not restart it. Each `SCAN` page, script load or follow-up command has its own budget. This does not bound waiting for the shared handle, running the callback or completing a multi-command workflow.
 
 Each setting is optional. Use integer milliseconds from 1 to 4294967295. Unknown keys, invalid values and timeout settings on SQLite raise an error before opening the store. These limits do not configure job queues or authentication. Invalid settings and connection failures raise errors rather than returning `Err` from `open`. Use `try { unwrap(open(url, limits)) }` to catch them.
