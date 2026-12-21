@@ -70,7 +70,7 @@ fn adjust(handle: &Value, key: &str, ttl: i64, delta: i64) -> Result<i64> {
                 .arg(ttl)
                 .invoke::<redis::Value>(&mut db.conn)
                 .map_err(error)?;
-            match reply {
+            match job_reply_data(reply) {
                 redis::Value::Int(n) if n > 0 || (delta < 0 && n == 0) => Ok(n),
                 _ => Err(error(())),
             }

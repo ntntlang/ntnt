@@ -42,9 +42,9 @@ If a job sends a notification and then `jobs_status()` times out, retrying the j
 
 A Redis or Valkey pause, resume, retry, cancellation, history deletion or resolution can commit even when its reply is lost or unusable. If `perform` fails after an unconfirmed control write, a persistent worker records `outcome_unknown` with reason `job_control_unconfirmed` instead of repeating the body. A handler interruption uses `on_failure_job_control_unconfirmed`. Check the affected queue or job and any other effects before resolving the attempt. A confirmed rejection or a matching resolution receipt is not an unconfirmed write.
 
-If the previous rate window is unreadable, the worker requeues the job without charging the current window. A read or charge that crosses the window boundary cannot authorize a start in the next window.
+If the previous rate window is unreadable, the worker skips the current charge. A read or charge that crosses the window boundary cannot authorize a start in the next window. On either error, the worker tries to requeue the job while it owns the lease. If the execution lease expires first, recovery records `outcome_unknown`.
 
-SQLite, Redis and Valkey now store a job rate counter and its expiry together. Losing the first reply no longer leaves a permanent key. A later charge keeps the original expiry, and undoing an over-limit charge cannot recreate an expired key. A missing reply does not prove the charge failed: requeueing before the job starts can still cost another slot. This does not change job execution timeouts or public KV counters.
+SQLite, Redis and Valkey now store a job rate counter and its expiry together. Losing the first reply no longer leaves a permanent key. A later charge keeps the original expiry, and undoing an over-limit charge cannot recreate an expired key. A missing reply does not prove the charge failed: a later admission can still cost another slot. This does not change job execution timeouts or public KV counters.
 
 `list_jobs` and `ntnt jobs list` now fail on a storage read error instead of returning a partial listing. A job that disappeared since the scan is still skipped.
 
