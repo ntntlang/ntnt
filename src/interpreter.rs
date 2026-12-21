@@ -8232,7 +8232,7 @@ impl Interpreter {
                 if let Some(skipped) = self.precheck_callee(&callee)? {
                     return Ok(skipped);
                 }
-                let args = self.eval_call_args(Self::is_queue_selection(&callee), arguments)?;
+                let args = self.eval_call_args(arguments, |_| Self::is_queue_selection(&callee))?;
 
                 self.call_function(callee, args)
             }
@@ -8807,7 +8807,11 @@ impl Interpreter {
                 method,
                 arguments,
             } => {
-                let obj = self.eval_expression(object)?;
+                let obj = self.eval_expression(object).inspect_err(|_| {
+                    if self.extension_selects_queue(method) {
+                        crate::stdlib::jobs::invalidate_queue_selection();
+                    }
+                })?;
                 // Check if this is a module call (struct with function field)
                 if let Value::Struct { name, fields } = &obj {
                     if name.starts_with("module:") || name.starts_with("lib:") {
@@ -8817,7 +8821,7 @@ impl Interpreter {
                                 return Ok(skipped);
                             }
                             let args =
-                                self.eval_call_args(Self::is_queue_selection(func), arguments)?;
+                                self.eval_call_args(arguments, |_| Self::is_queue_selection(func))?;
                             return self.call_function(func.clone(), args);
                         } else {
                             let module_name = name
@@ -8837,17 +8841,16 @@ impl Interpreter {
 
                 // Extension syntax (including aliases) supplies the receiver as
                 // the first argument. Gate the rest during replay as well.
-                let mut selects_queue = false;
                 if !self.has_runtime_capability(RuntimeCapability::JobEnqueue) {
                     let method_fn = self.environment.borrow().get(method);
                     if let Some(func) = method_fn {
                         if let Some(skipped) = self.precheck_callee(&func)? {
                             return Ok(skipped);
                         }
-                        selects_queue = Self::is_queue_selection(&func);
                     }
                 }
-                let mut args = self.eval_call_args(selects_queue, arguments)?;
+                let mut args =
+                    self.eval_call_args(arguments, |this| this.extension_selects_queue(method))?;
 
                 // Keep track of struct name for invariant checking
                 let struct_name = if let Value::Struct { name, .. } = &obj {
@@ -10402,16 +10405,26 @@ impl Interpreter {
         matches!(callee, Value::NativeFunction { name, .. } if name == "configure_queue")
     }
 
+    fn extension_selects_queue(&self, method: &str) -> bool {
+        // Extension dispatch reads the binding after evaluating operands.
+        // On failure use that same lookup, not the earlier capability precheck.
+        self.environment
+            .borrow()
+            .get(method)
+            .as_ref()
+            .is_some_and(Self::is_queue_selection)
+    }
+
     fn eval_call_args(
         &mut self,
-        selects_queue: bool,
         arguments: &[Expression],
+        selects_queue: impl FnOnce(&Self) -> bool,
     ) -> Result<Vec<Value>> {
         let args: Result<_> = arguments
             .iter()
             .map(|arg| self.eval_expression(arg))
             .collect();
-        if selects_queue && args.is_err() {
+        if args.is_err() && selects_queue(self) {
             // Keep the current queue readable while computing options. A
             // failed outer call cannot accept a selection made by its arguments.
             crate::stdlib::jobs::invalidate_queue_selection();

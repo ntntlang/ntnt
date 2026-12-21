@@ -275,36 +275,61 @@ unwrap(configure_queue(map {"store":"other.db"}))"#,
     job(&other, "two", json!({"status": "pending"}));
     let original_rows = rows(&store.db);
     let other_rows = rows(&other);
-    for selector in [
-        "select(settings())",
-        "jobs.configure_queue(settings())",
-        "map {}.select(settings())",
+    for (binding, selector, rejects) in [
+        ("let select = configure_queue", "select(settings())", true),
+        ("", "jobs.configure_queue(settings())", true),
+        (
+            "let select = configure_queue",
+            "map {}.select(settings())",
+            true,
+        ),
+        ("let select = configure_queue", "settings().select()", true),
+        (
+            "let mut select = fn(x) { x }\nfn rebind() { select = configure_queue; 0 }",
+            "map {}.select(rebind(), settings())",
+            true,
+        ),
+        (
+            "let mut select = configure_queue\nfn rebind() { select = fn(x) { x }; 0 }",
+            "map {}.select(rebind(), settings())",
+            false,
+        ),
+        ("let select = fn(x) { x }", "settings().select()", false),
     ] {
         let source = format!(
             r#"
 import {{ configure_queue }} from "std/jobs"
 import "std/jobs" as jobs
 unwrap(configure_queue(map {{}}))
-let select = configure_queue
+{binding}
+let mut visited = false
 fn settings() {{
     unwrap(configure_queue(map {{"store":"other.db"}}))
+    visited = true
     unwrap(Err("could not compute settings"))
 }}
 let caught = try {{ {selector} }}
 assert(is_err(caught))
+assert(visited)
 0
 "#
         );
         std::fs::write(&store.app, &source).unwrap();
         let out = summary(&store.app);
-        assert!(
-            !out.status.success() && out.stdout.is_empty(),
-            "{selector}: returned the inner queue: {}",
-            String::from_utf8_lossy(&out.stdout),
-        );
+        if rejects {
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{selector}: returned the inner queue: {}",
+                String::from_utf8_lossy(&out.stdout),
+            );
+        } else {
+            // An unrelated call failing after a successful selection does not
+            // roll it back; method lookup uses the binding current at failure.
+            assert_eq!(report(out)["counts"]["total"], 2, "{selector}");
+        }
         // Verify the input itself is valid and that an intentional selection
         // after the caught error restores the original queue.
-        std::fs::write(&store.app, source + "unwrap(configure_queue(map {}))\n").unwrap();
+        std::fs::write(&store.app, source + "unwrap(map {}.configure_queue())\n").unwrap();
         assert_eq!(
             report(summary(&store.app))["counts"]["total"],
             1,

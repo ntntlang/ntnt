@@ -185,36 +185,43 @@ fn failed_outer_selection_cannot_admit_a_replay() {
         let src = dir.path().join("app.tnt");
         JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
         let host = Setup::capture().unwrap();
-        let fixture = r#"
-import { configure_queue, jobs_status } from "std/jobs"
-fn settings() {
-    unwrap(configure_queue(map { "store": "sqlite::memory:" }))
+        for call in [
+            "configure_queue(settings())",
+            "settings().configure_queue()",
+        ] {
+            let fixture = format!(
+                r#"
+import {{ configure_queue, jobs_status }} from "std/jobs"
+fn settings() {{
+    unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
     unwrap(Err("could not compute settings"))
-}
-let result = try { configure_queue(settings()) }
+}}
+let result = try {{ {call} }}
 assert(is_err(result))
 0
-"#;
-        std::fs::write(&src, fixture).unwrap();
-        let error = host
-            .evaluate()
-            .err()
-            .expect("must reject failed outer selection");
-        assert!(
-            error.to_string().contains("job queue configuration failed"),
-            "{error}"
-        );
-        std::fs::write(
-            &src,
-            format!(
-                r#"{fixture}
+"#
+            );
+            std::fs::write(&src, &fixture).unwrap();
+            let error = host
+                .evaluate()
+                .err()
+                .unwrap_or_else(|| panic!("{call}: accepted failed outer selection"));
+            assert!(
+                error.to_string().contains("job queue configuration failed"),
+                "{call}: {error}"
+            );
+            std::fs::write(
+                &src,
+                format!(
+                    r#"{fixture}
 assert(is_err(jobs_status()))
 unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
 assert(is_ok(jobs_status()))"#
-            ),
-        )
-        .unwrap();
-        host.evaluate().unwrap();
+                ),
+            )
+            .unwrap();
+            host.evaluate().unwrap();
+        }
         assert!(Setup::capture().unwrap() == host);
         assert_eq!(
             host.store.store_id,
