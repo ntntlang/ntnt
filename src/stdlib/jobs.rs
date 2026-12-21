@@ -9326,7 +9326,11 @@ pub(crate) mod tests {
              WHEN OLD.key = 'current' BEGIN SELECT RAISE(IGNORE); END;",
         )
         .unwrap();
-        assert!(charge().is_err());
+        let message = charge().unwrap_err().to_string();
+        assert!(
+            message.contains("charge") && message.contains("current"),
+            "{message}"
+        );
         assert!(matches!(kv::kv_get(h, "current").unwrap(), Value::Int(2)));
         assert_eq!(kv::kv_ttl(h, "current").unwrap(), Some(120));
     }

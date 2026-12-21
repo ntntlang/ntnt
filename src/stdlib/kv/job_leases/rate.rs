@@ -1,7 +1,6 @@
 //! Rate counters belong to the current and previous windows only. A charge
 //! can outlive its acknowledgement, so expiry must be part of the write.
 use super::*;
-use conditional::error;
 
 pub(crate) fn charge(handle: &Value, key: &str, ttl: i64) -> Result<i64> {
     adjust(handle, key, ttl, 1)
@@ -14,15 +13,19 @@ pub(crate) fn undo(handle: &Value, key: &str, ttl: i64) -> Result<()> {
 }
 
 fn adjust(handle: &Value, key: &str, ttl: i64, delta: i64) -> Result<i64> {
-    match get_backend_type(handle)? {
+    // The key contains only the job type and window. Never log a stored value
+    // or arbitrary backend error text in job.rate_limit_error.
+    let op = if delta > 0 { "charge" } else { "undo" };
+    let fail = |why: &str| IntentError::runtime_error(format!("job rate {op} for {key}: {why}"));
+    match get_backend_type(handle).map_err(|_| fail("invalid store"))? {
         KVBackend::SQLite => {
-            let db = get_sqlite_kv(handle)?;
-            let mut db = db.lock().map_err(error)?;
+            let db = get_sqlite_kv(handle).map_err(|_| fail("invalid SQLite store"))?;
+            let mut db = db.lock().map_err(|_| fail("SQLite lock poisoned"))?;
             let clock = db.clock;
             let tx = db
                 .conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(error)?;
+                .map_err(|_| fail("SQLite transaction failed to start"))?;
             let now = clock.now();
             let row: Option<(String, String, Option<i64>)> = tx
                 .query_row(
@@ -32,47 +35,60 @@ fn adjust(handle: &Value, key: &str, ttl: i64, delta: i64) -> Result<i64> {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
-                .map_err(error)?;
+                .map_err(|_| fail("SQLite read failed"))?;
             let (current, expires) = match row {
                 None => (0, None),
-                Some((raw, kind, expires)) if kind == "int" => {
-                    (raw.parse::<i64>().map_err(error)?, expires)
-                }
-                Some(_) => return Err(error(())),
+                Some((raw, kind, expires)) if kind == "int" => (
+                    raw.parse::<i64>().map_err(|_| fail("invalid integer"))?,
+                    expires,
+                ),
+                Some(_) => return Err(fail("wrong counter type")),
             };
             if delta < 0 && current == 0 {
                 return Ok(0);
             }
             if current < 0 {
-                return Err(error(()));
+                return Err(fail("negative counter"));
             }
-            let count = current.checked_add(delta).ok_or_else(|| error(()))?;
-            let snapshot = Snapshot::prepare(handle, &Value::Int(count))?;
-            let remaining =
-                expires.map_or(Ok(ttl), |at| at.checked_sub(now).ok_or_else(|| error(())))?;
+            let count = current
+                .checked_add(delta)
+                .ok_or_else(|| fail("counter overflow"))?;
+            let snapshot = Snapshot::prepare(handle, &Value::Int(count))
+                .map_err(|_| fail("invalid counter"))?;
+            let remaining = expires.map_or(Ok(ttl), |at| {
+                at.checked_sub(now).ok_or_else(|| fail("expiry overflow"))
+            })?;
             conditional::sql_put(
                 &tx,
                 ExpiryClock { fixed: Some(now) },
                 key,
                 &snapshot,
                 Some(remaining),
-            )?;
-            tx.commit().map_err(error)?;
+            )
+            .map_err(|_| fail("SQLite write failed"))?;
+            tx.commit().map_err(|_| fail("SQLite commit failed"))?;
             Ok(count)
         }
         KVBackend::Redis => {
-            let db = get_redis_kv(handle)?;
-            let mut db = db.lock().map_err(error)?;
-            db.conn.begin()?;
+            let db = get_redis_kv(handle).map_err(|_| fail("invalid Redis store"))?;
+            let mut db = db.lock().map_err(|_| fail("Redis lock poisoned"))?;
+            db.conn
+                .begin()
+                .map_err(|_| fail("Redis connection unavailable"))?;
             let reply = ADJUST
                 .key(key)
                 .arg(delta)
                 .arg(ttl)
                 .invoke::<redis::Value>(&mut db.conn)
-                .map_err(error)?;
+                .map_err(|e| {
+                    fail(&format!(
+                        "Redis {:?}",
+                        conditional::StorageFailure::from_redis(&e)
+                    ))
+                })?;
             match job_reply_data(reply) {
                 redis::Value::Int(n) if n > 0 || (delta < 0 && n == 0) => Ok(n),
-                _ => Err(error(())),
+                _ => Err(fail("invalid Redis counter reply")),
             }
         }
     }
@@ -96,8 +112,9 @@ static ADJUST: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| 
                     n = value.v
                 end
             end
-            -- Don't silently round a charge at the edge of Lua's exact integers.
-            if type(n) ~= 'number' or n < 0 or n % 1 ~= 0 or n > 2^53 or (n == 2^53 and delta > 0) then
+            -- Both parsers can round a larger integer to 2^53. Reject that
+            -- ambiguous input even on undo, and never charge into it.
+            if type(n) ~= 'number' or n < 0 or n % 1 ~= 0 or n >= 2^53 or n + delta >= 2^53 then
                 return redis.error_reply('ERR invalid job rate counter')
             end
         end

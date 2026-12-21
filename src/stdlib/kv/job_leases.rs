@@ -2924,6 +2924,32 @@ mod tests {
 
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_rate_charge_rejects_ambiguous_integers_without_writing() {
+        let (_, h) = redis_fixture();
+        let key = "jobs:ratelimit:Large:0";
+        for raw in [
+            "9007199254740993",
+            r#"{"__ntnt_t":"int","v":9007199254740993}"#,
+        ] {
+            conditional::redis_call(&h, |conn| conn.set::<_, _, ()>(key, raw)).unwrap();
+            let undo = rate::undo(&h, key, 120);
+            let stored: String = conditional::redis_call(&h, |conn| conn.get(key)).unwrap();
+            assert_eq!(stored, raw);
+            let message = undo.unwrap_err().to_string();
+            assert!(message.contains("undo") && message.contains(key));
+            assert!(!message.contains(raw));
+        }
+        // A successful charge must itself remain exactly reversible.
+        let max = (1_i64 << 53) - 1;
+        kv_set(&h, key, &Value::Int(max - 1), None).unwrap();
+        assert_eq!(rate::charge(&h, key, 120).unwrap(), max);
+        assert!(rate::charge(&h, key, 120).is_err());
+        rate::undo(&h, key, 120).unwrap();
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Int(n) if n == max - 1));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_rate_charge_repairs_missing_expiry_and_preserves_a_live_deadline() {
         let (_, h) = redis_fixture();
         let key = "jobs:ratelimit:Test:0";
