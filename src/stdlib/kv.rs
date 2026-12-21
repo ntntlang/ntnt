@@ -1515,16 +1515,18 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // Use backoff on setup failures; native lookups share bounded capacity.
     // Set operation_timeout_ms to bound each command or whole pipeline
     // through the last reply, not a lock wait or multi-command workflow.
-    // Both settings apply again on reconnect. Neither is an idle timer.
+    // Set idle_timeout_ms to limit silence during a command or pipeline.
+    // Redis bytes read or written restart only this limit. Time between
+    // commands does not count. All settings apply again on reconnect.
     // A rejection or partial setup response involving AUTH, HELLO or SELECT
     // stops the attempt, even if another address is available.
     // The connection budget does not limit later commands or pipelines.
-    // Without an operation limit, a stalled peer can block ordinary callers.
+    // By default a stalled peer can still block ordinary callers.
     // On connection loss the client discards the socket without resending
     // the command. A later operation can reconnect on the same handle.
     // Check the outcome before retrying a write: it may have committed.
     // @param url Connection string: file path for SQLite, redis://, rediss://, valkey:// or valkeys:// URL for Redis/Valkey
-    // @param options Optional Redis/Valkey map: connect_timeout_ms and/or operation_timeout_ms, integer milliseconds from 1 to 4294967295. Unknown keys are rejected.
+    // @param options Optional Redis/Valkey map: connect_timeout_ms, idle_timeout_ms and/or operation_timeout_ms, integer milliseconds from 1 to 4294967295. Unknown keys are rejected.
     // @returns Ok with the store handle. Invalid options and connection failures raise errors.
     // @error TypeError ~ "Invalid timeout options" fix: "Use a map of positive integer milliseconds on Redis or Valkey"
     // @error RuntimeError ~ "Connection setup failed or timed out" fix: "Use try { unwrap(open(url, limits)) } to catch the failure"
@@ -2633,6 +2635,7 @@ fn public_timeouts(url: &str, options: Option<&Value>) -> Result<KvTimeouts> {
         let budget = match key.as_str() {
             "connect_timeout_ms" => &mut policy.connect,
             "operation_timeout_ms" => &mut policy.operation,
+            "idle_timeout_ms" => &mut policy.idle,
             _ => {
                 return Err(IntentError::type_error(format!(
                     "Unknown KV timeout option '{key}'"
@@ -3338,6 +3341,9 @@ mod tests {
             ("connect_timeout_ms", Value::Int(0)),
             ("connect_timeout_ms", Value::Float(1.5)),
             ("connect_timeout_ms", Value::Int(i64::MAX)),
+            ("idle_timeout_ms", Value::Int(0)),
+            ("idle_timeout_ms", Value::Int(i64::from(u32::MAX) + 1)),
+            ("idle_timeout_ms", Value::Float(0.5)),
             ("operation_timeout_ms", Value::Int(-1)),
             ("operation_timeout_ms", Value::Int(i64::from(u32::MAX) + 1)),
             (

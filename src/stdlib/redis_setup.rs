@@ -121,6 +121,7 @@ async fn prepare(
 pub(crate) struct KvTimeouts {
     pub connect: Option<Duration>,
     pub operation: Option<Duration>,
+    pub idle: Option<Duration>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +139,35 @@ enum Failure {
     Stop(String),
 }
 
+// Only the owning exchange polls the driver. Observe Redis bytes above TLS,
+// not wakeups, TLS control traffic or bytes queued by the caller.
+struct Idle {
+    gap: Duration,
+    end: std::sync::Mutex<Instant>,
+}
+
+impl Idle {
+    fn start(&self, now: Instant) {
+        *self.end.lock().expect("Redis idle clock") = now + self.gap;
+    }
+
+    fn record(&self) {
+        // The driver can be descheduled inside poll. Late partial progress
+        // must not revive an expired wait on the next poll.
+        let mut end = self.end.lock().expect("Redis idle clock");
+        let now = Instant::now();
+        if now < *end {
+            *end = now + self.gap;
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.end.lock().expect("Redis idle clock")
+    }
+}
+
 struct Socket {
+    idle: Option<Arc<Idle>>,
     client: MultiplexedConnection,
     driver: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
@@ -155,9 +184,29 @@ async fn setup(
     // progress, not credentials or reply contents.
     let answered = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&answered);
+    let idle = match purpose {
+        Purpose::PublicKv(policy) => policy.idle.map(|gap| {
+            Arc::new(Idle {
+                gap,
+                end: std::sync::Mutex::new(Instant::now()),
+            })
+        }),
+        _ => None,
+    };
+    let reads = idle.clone();
+    let writes = idle.clone();
     let stream = tokio_util::io::InspectReader::new(stream, move |bytes: &[u8]| {
         if !bytes.is_empty() {
             seen.store(true, Ordering::Relaxed);
+            if let Some(clock) = &reads {
+                clock.record();
+            }
+        }
+    });
+    // InspectWriter reports only non-empty successful writes, including vectored I/O.
+    let stream = tokio_util::io::InspectWriter::new(stream, move |_: &[u8]| {
+        if let Some(clock) = &writes {
+            clock.record();
         }
     });
     let result = until(end, MultiplexedConnection::new(info, stream)).await;
@@ -173,6 +222,7 @@ async fn setup(
     let ambiguous = !metadata_only && answered.load(Ordering::Relaxed);
     match result {
         Some(Ok((client, driver))) => Ok(Socket {
+            idle,
             client,
             driver: Box::pin(driver),
         }),
@@ -256,27 +306,40 @@ enum CommandWait {
 }
 
 impl CommandWait {
-    async fn run<T>(self, work: impl Future<Output = T>) -> Option<T> {
-        match self {
-            Self::Internal(limit) => until(Instant::now() + limit, work).await,
-            Self::Public(None) => Some(work.await),
-            Self::Public(Some(limit)) => {
-                // Time out a pending exchange, never discard a reply that
-                // finished decoding in the same poll. Setup, auth and lease
-                // authority still require the strict post-poll check in until().
-                let end = Instant::now() + limit;
-                tokio::pin!(work);
-                let timer = tokio::time::sleep_until(end);
-                tokio::pin!(timer);
-                std::future::poll_fn(|cx| {
-                    if Instant::now() >= end || timer.as_mut().poll(cx).is_ready() {
-                        return std::task::Poll::Ready(None);
-                    }
-                    work.as_mut().poll(cx).map(Some)
-                })
-                .await
-            }
+    async fn run<T>(self, idle: Option<&Idle>, work: impl Future<Output = T>) -> Option<T> {
+        let operation = match self {
+            Self::Internal(limit) => return until(Instant::now() + limit, work).await,
+            Self::Public(None) if idle.is_none() => return Some(work.await),
+            Self::Public(limit) => limit,
+        };
+        let start = Instant::now();
+        let end = operation.map(|limit| start + limit);
+        if let Some(clock) = idle {
+            clock.start(start);
         }
+        let deadline = || match (end, idle) {
+            (Some(end), Some(clock)) => end.min(clock.deadline()),
+            (None, Some(clock)) => clock.deadline(),
+            (Some(end), None) => end,
+            (None, None) => unreachable!("unbounded exchanges do not arm a timer"),
+        };
+        tokio::pin!(work);
+        let timer = tokio::time::sleep_until(deadline());
+        tokio::pin!(timer);
+        std::future::poll_fn(|cx| {
+            // Progress in the last driver poll can make the timer wake early.
+            // Recheck before expiring it; no background task owns the socket.
+            let next = deadline();
+            if timer.deadline() != next {
+                timer.as_mut().reset(next);
+            }
+            if Instant::now() >= next || timer.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(None);
+            }
+            // Preserve a completed reply even if decoding crossed the deadline.
+            work.as_mut().poll(cx).map(Some)
+        })
+        .await
     }
 }
 
@@ -455,12 +518,16 @@ impl Session {
                 () = &mut socket.driver => (query.await, true),
             }
         };
-        let (reply, closed) = self.command_wait.run(exchange).await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Redis command timed out; outcome unconfirmed",
-            )
-        })?;
+        let (reply, closed) = self
+            .command_wait
+            .run(socket.idle.as_deref(), exchange)
+            .await
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Redis command timed out; outcome unconfirmed",
+                )
+            })?;
         let reply = reply?;
         if !closed {
             self.socket = Some(socket);

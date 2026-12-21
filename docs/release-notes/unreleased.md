@@ -14,7 +14,7 @@ The first writer installs a persistent `jobs:format` marker only in an empty job
 
 ## Optional Redis and Valkey wait limits
 
-`std/kv` accepts a trailing map on `open(url, options)` and `with_store(url, callback, options)`. Set `connect_timeout_ms` for all connection attempts together or `operation_timeout_ms` for each command or pipeline, or set both. Omitted settings preserve existing waits. The limits belong to that store and apply again after reconnect.
+`std/kv` accepts a trailing map on `open(url, options)` and `with_store(url, callback, options)`. Set `connect_timeout_ms` for all connection attempts together, `idle_timeout_ms` for silence during an exchange or `operation_timeout_ms` for each whole command or pipeline. You can combine them. Reading or writing Redis bytes restarts only the idle clock. No clock runs between commands. Omitted settings preserve existing waits. The limits belong to that store and apply again after reconnect.
 
 A timeout ends the wait, **not** a write the server already accepted. The client drops the connection without replaying the command. [Check the outcome](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) before deciding whether to retry.
 
@@ -74,7 +74,7 @@ Upgrade workers together. The stored positive limit still counts seconds and is 
 
 ## Redis and Valkey KV deadlines
 
-By default, the 10-second `std/kv` connection budget for `open()` and `with_store()` now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. This is a setup limit, not a command limit. Without `operation_timeout_ms`, ordinary established commands and pipelines can still wait indefinitely, including after reconnect.
+By default, the 10-second `std/kv` connection budget for `open()` and `with_store()` now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. This is a setup limit, not a command limit. By default ordinary established commands and pipelines can still wait indefinitely, including after reconnect.
 
 For multi-address plaintext hosts, check each endpoint before upgrading. A partial reply during setup that includes login, protocol negotiation or database selection now stops the attempt rather than risk hiding a refusal. A partial reply to metadata-only setup (RESP2 without a password on database 0) still permits failover on transport loss or timeout if the next address has budget. With `connect_timeout_ms`, all addresses share a single budget.
 
