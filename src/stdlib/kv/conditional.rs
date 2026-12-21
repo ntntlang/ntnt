@@ -267,11 +267,15 @@ pub(super) fn redis_call_raw<T>(
 ) -> std::result::Result<T, StorageFailure> {
     let shared = get_redis_kv(handle).map_err(|_| StorageFailure::Other)?;
     let mut store = lock_redis_store(&shared)?;
-    let result = store
-        .conn
-        .begin_job()?
-        .guard(true)
-        .and_then(|_| call(&mut store.conn));
+    let result = store.conn.begin_job()?.guard(true).and_then(|_| {
+        let result = call(&mut store.conn);
+        // Both drivers still have typed I/O evidence here. Connection also
+        // covers pre-dispatch failures, so don't infer a timeout from it.
+        if result.as_ref().is_err_and(redis::RedisError::is_timeout) {
+            crate::stdlib::jobs::outcome::job_store_timeout();
+        }
+        result
+    });
     // The command itself may already have retired the socket. A failure
     // restoring the ordinary wait policy must not undo a confirmed result.
     if let RedisSocket::Job { state, .. } = &mut store.conn {
@@ -743,6 +747,37 @@ mod tests {
         }
         assert!(closed);
         resume.unwrap()
+    }
+
+    #[test]
+    fn queue_timeout_keeps_specific_evidence_and_excludes_pre_dispatch_failure() {
+        use crate::stdlib::jobs::outcome::{control_unconfirmed, perform};
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+
+        for (kind, commit, expected) in [
+            (TimedOut, false, "job_store_timeout"),
+            (WouldBlock, false, "job_store_timeout"),
+            (TimedOut, true, "job_control_unconfirmed"),
+        ] {
+            let server = stand_in::start(vec![Plan::Serve, Plan::StallSetup], None);
+            let store = open_job_reader(&format!("redis://127.0.0.1:{}/7", server.port)).unwrap();
+            let h = store.value();
+            let (result, decision) = perform(|| {
+                redis_call_raw::<()>(h, |_| {
+                    if commit {
+                        // An operator commit reports its own uncertain outcome.
+                        control_unconfirmed();
+                    }
+                    Err(std::io::Error::from(kind).into())
+                })
+            });
+            assert_eq!(result, Err(StorageFailure::Connection));
+            assert_eq!(decision.reason, Some(expected));
+            let (unavailable, next) =
+                perform(|| redis_call_raw::<()>(h, |_| panic!("unexpected dispatch")));
+            assert_eq!(unavailable, Err(StorageFailure::Connection));
+            assert_eq!(next.reason, None);
+        }
     }
 
     #[test]

@@ -45,9 +45,10 @@ pub(crate) fn admit(
         Ok(Admission::Created)
     };
     let mut uncertain = false;
+    let call = StoreCall::begin();
     let outcome = guarded_write(handle, decide, &mut uncertain);
     if uncertain {
-        return confirm(handle, id, unique.map(|(name, _)| name));
+        return confirm(handle, id, unique.map(|(name, _)| name), call);
     }
     match outcome? {
         Admission::Created => Ok(None),
@@ -84,6 +85,7 @@ pub(super) fn confirm(
     handle: &Value,
     id: &str,
     reservation: Option<&str>,
+    call: StoreCall,
 ) -> Result<Option<String>> {
     // No usable connection or unreadable evidence also means unconfirmed.
     let read = |key: &str| {
@@ -96,6 +98,7 @@ pub(super) fn confirm(
         || reservation
             .is_some_and(|k| matches!(read(k), Some(Value::String(s)) if s == format!("v1:{id}")))
     {
+        call.discard_timeout();
         return Ok(None);
     }
     // Only an attempted publication with no read-only proof reaches here.

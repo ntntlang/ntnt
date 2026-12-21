@@ -1,6 +1,7 @@
 //! Durable job ownership. Ready removal, primary state, lease and due index
 //! share one transaction; expiry never makes executing work replayable.
 use super::*;
+use crate::stdlib::jobs::outcome::StoreCall;
 use conditional::{wait, wait_now, Snapshot};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -4161,17 +4162,28 @@ mod tests {
         use crate::stdlib::jobs::outcome::perform;
         let h = open_kv(":memory:").unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let (result, decision) = perform(|| admission::confirm(&h, &id, None));
+        let (result, decision) = perform(|| admission::confirm(&h, &id, None, StoreCall::begin()));
         assert!(result.is_err());
         assert_eq!(decision.reason, Some("child_admission_unconfirmed"));
         // Even if a later unrelated error occurs, confirmed proof alone
         // must not be classified as an interrupted publication.
         kv_set(&h, "receipt", &Value::String(format!("v1:{id}")), None).unwrap();
-        let (_, decision) = perform(|| {
-            admission::confirm(&h, &id, Some("receipt")).unwrap();
-            Err::<(), _>("unrelated")
-        });
-        assert_eq!(decision.reason, None);
+        for prior_timeout in [false, true] {
+            let (_, decision) = perform(|| {
+                if prior_timeout {
+                    crate::stdlib::jobs::outcome::job_store_timeout();
+                }
+                let call = StoreCall::begin();
+                // Model the lost commit reply before a successful receipt read.
+                crate::stdlib::jobs::outcome::job_store_timeout();
+                admission::confirm(&h, &id, Some("receipt"), call).unwrap();
+                Err::<(), _>("unrelated")
+            });
+            assert_eq!(
+                decision.reason,
+                prior_timeout.then_some("job_store_timeout")
+            );
+        }
     }
 
     #[test]
@@ -4221,9 +4233,12 @@ mod tests {
                 other => panic!("{stage}: {other:?}"),
             }
             conditional::wait_for_reconnect(&proxy);
-            assert_eq!(admission::confirm(&proxy, &id, Some(key)).is_ok(), provable);
+            assert_eq!(
+                admission::confirm(&proxy, &id, Some(key), StoreCall::begin()).is_ok(),
+                provable
+            );
             if stage == "claimed" {
-                assert!(admission::confirm(&proxy, &id, None).is_ok());
+                assert!(admission::confirm(&proxy, &id, None, StoreCall::begin()).is_ok());
             }
             if stage == "replaced" {
                 assert!(

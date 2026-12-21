@@ -38,6 +38,8 @@ A worker that knows it never entered the body can return the same job to ready o
 
 ## Queue controls and job reads
 
+If a job sends a notification and then `jobs_status()` times out, retrying the job could send it twice. A persistent worker now records `outcome_unknown` if `perform` fails after a Redis or Valkey job-state command timeout. A timeout in `on_failure` also stops replay. Check [the reason and earlier effects](../AI_AGENT_GUIDE.md#public-kv-interruptions) before resolving the attempt. A body that handles the timeout and returns normally still succeeds. No wait limit changed.
+
 A Redis or Valkey pause, resume, retry, cancellation, history deletion or resolution can commit even when its reply is lost or unusable. If `perform` fails after an unconfirmed control write, a persistent worker records `outcome_unknown` with reason `job_control_unconfirmed` instead of repeating the body. A handler interruption uses `on_failure_job_control_unconfirmed`. Check the affected queue or job and any other effects before resolving the attempt. A confirmed rejection or a matching resolution receipt is not an unconfirmed write.
 
 If the previous rate window is unreadable, the worker takes the rate-limit error and requeue path before charging the current window. A counter read, increment or expiry that crosses the configured window boundary cannot authorize a start in the next window. The worker requeues instead. A charge already made can still count until it ages out. This is not a new execution timeout.

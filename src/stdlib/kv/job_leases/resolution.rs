@@ -145,6 +145,7 @@ pub(crate) fn resolve(
     let job_key = data_key(id);
     let mut uncertain = false;
     let decision_id = uuid::Uuid::new_v4().to_string();
+    let call = StoreCall::begin();
     let result = guarded_write(
         handle,
         |store| {
@@ -230,6 +231,7 @@ pub(crate) fn resolve(
     if uncertain {
         // Never replay the job or infer success from terminal history.
         if let Ok(saved) = lookup(handle, id) {
+            call.discard_timeout();
             return if saved.decision == *decision {
                 Ok(saved)
             } else {
