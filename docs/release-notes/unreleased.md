@@ -16,7 +16,7 @@ The first writer installs a persistent `jobs:format` marker only in an empty job
 
 A persistent worker can now leave a Redis or Valkey `std/kv` call in `perform` or `on_failure` when it detects cancellation or lease loss. The next job can run even if the server never answers the first request. A worker waiting for a shared handle leaves the other caller's operation alone.
 
-The worker does not resend the interrupted command. A write may already have committed. [Check its effects](../AI_AGENT_GUIDE.md#public-kv-interruptions) before resolving the attempt. Ordinary callers and jobs with a live lease have no new time limit.
+The worker does not resend the interrupted command. A write or deletion can still commit after the worker stops waiting. [Check its effects](../AI_AGENT_GUIDE.md#public-kv-interruptions) before resolving the attempt. Ordinary callers and jobs with a live lease have no new time limit.
 
 ## Job entry
 

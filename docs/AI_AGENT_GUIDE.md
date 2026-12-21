@@ -3277,9 +3277,10 @@ already using the connection, an interrupted exchange drops the socket without
 resending the command. A later operation can reconnect.
 
 A remote force-stop takes effect locally when the worker detects it, not
-necessarily when the CLI returns. It cannot undo a committed write. The stored
-force-stop or lease recovery outcome still governs reconciliation. This is not
-a timeout on healthy work or a way to interrupt arbitrary code or spawned tasks.
+necessarily when the CLI returns. A command the server already accepted can
+still finish, including a bulk deletion such as `flush()`. The stored force-stop
+or lease recovery outcome still governs reconciliation. This is not a timeout
+on healthy work or a way to interrupt arbitrary code or spawned tasks.
 
 Suppose `perform` increments a counter, then loses the reply to a read. Retrying
 the **job** could increment the counter again, even though the last command was

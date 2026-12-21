@@ -107,6 +107,8 @@ fn record(conn: &rusqlite::Connection, id: &str) -> serde_json::Value {
 fn fixture(dir: &Path, pause_after_effect: bool) -> (PathBuf, PathBuf, PathBuf) {
     fixture_store(dir, pause_after_effect, None)
 }
+// Crash tests expire the reaped owner's persisted lease explicitly. Keep a
+// normal live replacement well away from expiry during the watchdog window.
 fn fixture_store(
     dir: &Path,
     pause_after_effect: bool,
@@ -137,7 +139,7 @@ import {{ configure_queue, enqueue, work_jobs }} from "std/jobs"
 import {{ write_file, append_file }} from "std/fs"
 import {{ get_env }} from "std/env"
 import {{ channel, recv }} from "std/concurrent"
-unwrap(configure_queue(map {{ "store": {}, "lease_seconds": 10 }}))
+unwrap(configure_queue(map {{ "store": {}, "lease_seconds": 86400 }}))
 job Once on default (retry: 0, unique: 3600, concurrency: 1) {{
  perform() {{ unwrap(append_file({}, "effect\n"))
  {pause} }}
@@ -185,7 +187,7 @@ fn killed_unstarted_claim_is_recovered_and_executed_once() {
     let dir = tempfile::tempdir().unwrap();
     let (file, db, effect) = fixture(dir.path(), false);
     let id = std::fs::read_to_string(dir.path().join("id.txt")).unwrap();
-    let conn = rusqlite::Connection::open(db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
     // Keep the first process behind the execution-authorization write.
     conn.execute_batch("CREATE TRIGGER block_start BEFORE INSERT ON _kv WHEN NEW.key LIKE 'jobs:data:%' AND json_extract(NEW.value,'$.status')='active' BEGIN SELECT RAISE(ABORT,'hold before execution'); END").unwrap();
     let mut first = start(&file);
@@ -194,6 +196,7 @@ fn killed_unstarted_claim_is_recovered_and_executed_once() {
     kill(&mut first);
     assert!(!effect.exists(), "claimed phase must not execute the body");
     conn.execute_batch("DROP TRIGGER block_start").unwrap();
+    expire_sqlite_lease(&db, &id);
     let mut second = start(&file);
     wait(|| record(&conn, &id)["status"] == "completed");
     kill(&mut second);
@@ -212,11 +215,12 @@ fn killed_execution_becomes_unknown_without_replaying_effect() {
     let dir = tempfile::tempdir().unwrap();
     let (file, db, effect) = fixture(dir.path(), true);
     let id = std::fs::read_to_string(dir.path().join("id.txt")).unwrap();
-    let conn = rusqlite::Connection::open(db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
     let mut first = start(&file);
     wait(|| effect_written(&effect));
     assert_eq!(record(&conn, &id)["status"], "active");
     kill(&mut first);
+    expire_sqlite_lease(&db, &id);
     let mut second = start(&file);
     wait(|| {
         assert!(effect_written(&effect), "recovery replayed the effect");
@@ -518,22 +522,23 @@ fn redis_worker_crash_does_not_replay_recorded_effect() {
     let id = std::fs::read_to_string(dir.path().join("id.txt")).unwrap();
     let client = redis::Client::open(url).unwrap();
     let mut conn = client.get_connection().unwrap();
-    let mut status = || {
+    let status = |conn: &mut redis::Connection| {
         let raw: String = redis::cmd("GET")
             .arg(format!("jobs:data:{id}"))
-            .query(&mut conn)
+            .query(conn)
             .unwrap();
         let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
         data["v"]["status"].clone()
     };
     let mut first = start(&file);
     wait(|| effect_written(&effect));
-    assert_eq!(status(), "active");
+    assert_eq!(status(&mut conn), "active");
     kill(&mut first);
+    expire_redis_lease(&mut conn, &id);
     let mut second = start(&file);
     wait(|| {
         assert!(effect_written(&effect), "recovery replayed the effect");
-        status() == "outcome_unknown"
+        status(&mut conn) == "outcome_unknown"
     });
     kill(&mut second);
     let observed = inspect_loss(&file, &id);
