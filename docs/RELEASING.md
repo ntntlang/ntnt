@@ -63,16 +63,32 @@ verify that each edit actually triggered a full setup, not just a page refresh.
 Record the initial reading and the edit count with the final reading. Stop a
 growing baseline before it exhausts the test container's memory limit.
 
-When queue ordering or lease accounting changes, check the upgrade against
-an existing queue too. In an isolated app, use the previous published binary
-to enqueue a high-priority job scheduled well in the future and a lower-priority
-job due now in the same band. Stop the producer. Create a `queue.tnt` file
-that only imports and calls `configure_queue` for the same persistent store.
-The CLI evaluates this file, so leave out startup actions. With the candidate,
-run `ntnt jobs status queue.tnt` and compare job records before and after
-inspection. Then run only the candidate worker with the app's job definitions.
-Verify the due job runs once and the scheduled job stays queued. Keep old and
-new workers separate; a fresh queue alone cannot exercise old entries.
+### Rehearse persistent queue upgrades
+
+Use isolated SQLite, Redis and Valkey stores. With the previous published
+binary, enqueue a higher-priority job scheduled well in the future and a
+lower-priority job due now in the same band. Stop the producer. Use a silent
+`queue.tnt` that only imports and calls `configure_queue` for inspection. The
+CLI evaluates that file. Keep worker definitions and startup actions separate.
+
+- **Compatible format:** run `ntnt jobs status queue.tnt` with the candidate.
+  Verify that inspection did not change records, then run the candidate worker.
+  Check an independent effect log: the due job must run once and the scheduled
+  job must stay queued.
+- **Incompatible format (0.6.10 to 0.6.11):** on a disposable copy, require the
+  candidate's status command, writer and worker to refuse the old queue. Check
+  that the records did not change and no job ran. Account for delayed work and
+  retries with the old runtime, stop all old writers and save a backup. Even a
+  drained queue can contain incompatible history or indexes. Initialize a fresh
+  store with the candidate writer, repeat the ordering check there and run a
+  tracked batch. Never copy job keys into the new store or add a format marker
+  by hand.
+
+For rollback, stop the new writers and reconcile their effects. Keep the new
+store and matching reader for inspection. Restore the old snapshot separately
+and test it with its original binary and configuration. Verify job state and
+check the effect log for duplicates. Never mix writer versions or assume that
+restoring a queue reverses an external action.
 
 ## Unix installer
 
