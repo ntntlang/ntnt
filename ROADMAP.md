@@ -1361,7 +1361,7 @@ let claims = oauth_validate_token(req.headers["authorization"], map {
 
 **Auto-Registered Routes:**
 - [x] `GET /auth/{provider}` — start OAuth flow (with OIDC nonce, PKCE)
-- [x] `GET /auth/callback` — handle callback, validate ID token
+- [x] `GET /auth/{provider}/callback` — handle the provider’s OAuth callback
 - [x] `POST /auth/logout` — clear session
 
 **Security Features:**
@@ -1692,8 +1692,7 @@ ProcessPayment.enqueue_in(3600, map { "order_id": "456", "amount": 29.99 })
 ### 10.3 Persistent Backends ✅
 
 - [x] SQLite KV backend (default — reliable, zero-config)
-- [x] PostgreSQL backend (`ntnt_jobs` table, connection pooling via deadpool-postgres)
-- [x] Redis backend (Redis Streams with XADD/XREADGROUP consumer groups)
+- [x] Redis and Valkey KV backends
 - [x] Separate worker processes: `work_jobs()` with queue/band configuration
 - [ ] Distributed locking via `SELECT FOR UPDATE SKIP LOCKED` (PostgreSQL)
 
@@ -1780,7 +1779,7 @@ Feature: Welcome Email Job
 
 - `Job`, `Chain`, `Workflow` language-level declaration syntax
 - `std/jobs` module with Queue API and worker model
-- In-memory, PostgreSQL, and Redis/Valkey backends
+- Persistent queues in SQLite (default), Redis or Valkey; in-memory capture for tests
 - Resilience: heartbeats, retries, dead letter queue, rate limiting, graceful shutdown
 - Job composition: chains (sequential), workflows (DAG), batches (parallel)
 - Native SSE and WebSocket support in two slices, with bounded process-local fan-out and worker callbacks (DD-041; SSE in v0.6.0, WebSockets in v0.6.1)
@@ -2373,7 +2372,7 @@ The HTTP server now uses Axum + Tokio for async request handling:
 ### M5: Background Processing (End of Phase 10) ✅ PARTIAL
 
 - ✅ `job` language-level declarations with perform/on_failure
-- ✅ `std/jobs` with SQLite KV, PostgreSQL, and Redis backends
+- ✅ `std/jobs` with SQLite, Redis and Valkey backends
 - ✅ Resilience: retries, rate limiting, concurrency limits, dead letter queue, pause/resume
 - ✅ Batch system with dynamic adds, callbacks, TTL expiry
 - ✅ `ntnt jobs` CLI for monitoring and management

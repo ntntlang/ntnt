@@ -12,11 +12,12 @@ Critical syntax rules and patterns for AI agents generating NTNT code. For compl
 
 ### Installation
 
+On supported macOS and Linux systems, the installer downloads a release archive, verifies its SHA-256 checksum and installs the prebuilt binary at `~/.local/bin/ntnt`. You don't need Rust.
+
 ```bash
-# One-line install (installs Rust if needed, clones repo, builds)
 curl -sSf https://raw.githubusercontent.com/ntntlang/ntnt/main/install.sh | bash
-source "$HOME/.cargo/env"
-ntnt --version  # Verify: should print ntnt 0.4.6 or later
+export PATH="$HOME/.local/bin:$PATH"  # If ~/.local/bin isn't already on PATH
+ntnt --version
 ```
 
 ### TLS Trust and Host Certificates
@@ -2833,10 +2834,11 @@ let claims = unwrap(jwt_verify(token, "secret"))
 
 ### Built-in Auth Routes
 
-`enable_auth()` automatically registers these routes:
+With the default `route_prefix` of `/auth`, `enable_auth()` registers these sign-in and sign-out routes:
+
 - `GET /auth` — Built-in sign-in page (provider chooser)
 - `GET /auth/{provider}` — Start the OAuth flow for one provider
-- `GET /auth/callback` — Handle the OAuth callback
+- `GET /auth/{provider}/callback` — Handle the OAuth callback for that provider (for example, `/auth/github/callback`)
 - `POST /auth/logout` — Clear the session and redirect to `logout_url`
 
 There is no `login_url` option. Local-only apps pass an empty provider array and mount their own login form (see the Local Auth Quickstart). Every call form (`enable_auth(providers)`, `enable_auth(providers, options)`, `enable_auth(providers, "preset")`, `enable_auth(providers, "preset", overrides)`) accepts the same option keys.
