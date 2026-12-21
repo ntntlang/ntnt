@@ -18,6 +18,10 @@ The first writer installs a persistent `jobs:format` marker only in an empty job
 
 A timeout ends the wait, **not** a write the server already accepted. The client drops the connection without replaying the command. [Check the outcome](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) before deciding whether to retry.
 
+## Queue connection setup
+
+`configure_queue` accepts an optional `connect_timeout_ms` for Redis and Valkey. It covers connection setup on each open and reconnect, including worker and CLI connections. Keep the setting consistent on repeated selections of the current URL. Omit it to keep the old behavior. Private worker attempts may have a shorter ceiling. This does not set a deadline for queue checks, ordinary commands or job code, or change lease renewal. See [queue configuration](../AI_AGENT_GUIDE.md#queue-configuration).
+
 ## Cancellation during job KV calls
 
 A persistent worker can now leave a Redis or Valkey `std/kv` call in `perform` or `on_failure` when it detects cancellation or lease loss. The next job can run even if the server never answers the first request. A worker waiting for a shared handle leaves the other caller's operation alone.

@@ -1,5 +1,6 @@
 //! The registry chooses the policy at open, never from a caller's handle.
 use super::*;
+use crate::stdlib::concurrent::CancelToken;
 use crate::stdlib::jobs::outcome::{interrupted, invocation_cancel, Issue};
 use crate::stdlib::{redis_setup, redis_tls};
 use redis::{ConnectionLike, RedisResult};
@@ -11,12 +12,79 @@ fn key_tag(key: &str) -> String {
     hex::encode(&Sha256::digest(key.as_bytes())[..8])
 }
 
+// Keep the legacy driver's per-address and socket waits for callers that
+// did not opt into a whole setup budget. Both use the same handoff below.
+pub(super) enum JobClient {
+    Default(redis::Client),
+    Configured {
+        url: String,
+        limit: Duration,
+        db: i64,
+    },
+}
+
+impl JobClient {
+    fn open_configured(
+        url: &str,
+        limit: Duration,
+        stop: Option<Arc<CancelToken>>,
+    ) -> std::result::Result<redis_setup::Connection, redis_setup::ConnectError> {
+        let policy = redis_setup::KvTimeouts {
+            connect: Some(limit),
+            idle: Some(conditional::job_socket_wait()),
+            operation: None,
+        };
+        let mut socket = redis_setup::Connection::connect_kv(url, policy, stop)?;
+        socket.guard_job_io(false);
+        Ok(socket)
+    }
+
+    fn reconnect(&self, timeout: Duration, stop: Option<Arc<CancelToken>>) -> JobState {
+        match self {
+            Self::Default(client) => redis_tls::connection(client, timeout)
+                .map(|socket| JobState::Ready(Box::new(socket)))
+                .unwrap_or(JobState::Offline),
+            Self::Configured { url, limit, .. } => Self::open_configured(url, *limit, stop)
+                .map(|socket| JobState::Configured(Box::new(socket)))
+                .unwrap_or(JobState::Offline),
+        }
+    }
+}
+
 // Keep the failed stream out of both job access paths. The connector owns
 // no commands, and only a later operation can use its replacement.
 pub(super) enum JobState {
     Ready(Box<redis::Connection>),
-    Connecting,
+    Configured(Box<redis_setup::Connection>),
+    Connecting(Option<Arc<CancelToken>>),
     Offline,
+}
+
+impl Drop for JobState {
+    fn drop(&mut self) {
+        // An explicit setup limit can be very long. A connector outliving
+        // a scoped reader or retired worker no longer has a destination.
+        if let Self::Connecting(Some(stop)) = self {
+            stop.cancel();
+        }
+    }
+}
+
+impl JobState {
+    pub(super) fn guard(&mut self, enabled: bool) -> RedisResult<()> {
+        match self {
+            Self::Ready(socket) => {
+                let wait = enabled.then(conditional::job_socket_wait);
+                socket.set_read_timeout(wait)?;
+                socket.set_write_timeout(wait)
+            }
+            Self::Configured(socket) => {
+                socket.guard_job_io(enabled);
+                Ok(())
+            }
+            Self::Offline | Self::Connecting(_) => Ok(()),
+        }
+    }
 }
 
 pub(super) fn lost_stream(e: &redis::RedisError) -> bool {
@@ -35,7 +103,7 @@ pub(super) enum RedisSocket {
     Renewal(redis_setup::Connection),
     Job {
         id: u64,
-        client: Arc<redis::Client>,
+        client: Arc<JobClient>,
         state: JobState,
     },
 }
@@ -47,6 +115,32 @@ impl RedisSocket {
                 interrupted(Issue::SetupTimeout);
             }
             IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
+        })
+    }
+
+    pub(super) fn configured_job(
+        id: u64,
+        url: &str,
+        limit: Duration,
+        ceiling: Option<Duration>,
+    ) -> Result<Self> {
+        let setup = ceiling.map_or(limit, |max| limit.min(max));
+        let connection =
+            JobClient::open_configured(url, setup, invocation_cancel()).map_err(|e| {
+                if matches!(e, redis_setup::ConnectError::Timeout(_)) {
+                    interrupted(Issue::SetupTimeout);
+                }
+                IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
+            })?;
+        let client = JobClient::Configured {
+            url: url.to_owned(),
+            limit,
+            db: connection.get_db(),
+        };
+        Ok(Self::Job {
+            id,
+            client: Arc::new(client),
+            state: JobState::Configured(Box::new(connection)),
         })
     }
 
@@ -82,14 +176,14 @@ impl RedisSocket {
 
     pub(super) fn begin_job(
         &mut self,
-    ) -> std::result::Result<&redis::Connection, conditional::StorageFailure> {
+    ) -> std::result::Result<&mut JobState, conditional::StorageFailure> {
         use conditional::StorageFailure;
         match self {
             Self::Public { .. } | Self::Renewal(_) => Err(StorageFailure::Other),
             Self::Job {
-                state: JobState::Ready(socket),
+                state: state @ (JobState::Ready(_) | JobState::Configured(_)),
                 ..
-            } => Ok(socket),
+            } => Ok(state),
             Self::Job { .. } => {
                 self.reconnect();
                 Err(StorageFailure::Connection)
@@ -103,17 +197,19 @@ impl RedisSocket {
         let Self::Job { id, client, state } = self else {
             return;
         };
-        if matches!(state, JobState::Connecting) {
+        if matches!(state, JobState::Connecting(_)) {
             return;
         }
-        *state = JobState::Connecting;
+        let stop = matches!(client.as_ref(), JobClient::Configured { .. })
+            .then(|| Arc::new(CancelToken::new()));
+        *state = JobState::Connecting(stop.clone());
         let id = *id;
         let client = Arc::clone(client);
         let timeout = conditional::job_socket_wait();
         if std::thread::Builder::new()
             .name("ntnt-redis-reconnect".into())
             .spawn(move || {
-                let result = redis_tls::connection(&client, timeout);
+                let result = client.reconnect(timeout, stop);
                 // IDs never repeat. Look up only after setup; the pending connector
                 // must neither retain nor recreate a closed store.
                 let Ok(shared) = registered_redis_kv(id) else {
@@ -123,10 +219,7 @@ impl RedisSocket {
                     .lock()
                     .expect("Redis KV lock poisoned during reconnect");
                 if let Self::Job { state, .. } = &mut store.conn {
-                    *state = match result {
-                        Ok(socket) => JobState::Ready(Box::new(socket)),
-                        Err(_) => JobState::Offline,
-                    };
+                    *state = result;
                 }
             })
             .is_err()
@@ -140,7 +233,7 @@ impl RedisSocket {
         matches!(
             self,
             Self::Job {
-                state: JobState::Connecting,
+                state: JobState::Connecting(_),
                 ..
             }
         )
@@ -182,13 +275,22 @@ impl RedisSocket {
         let result = match self {
             Self::Public { connection, .. } => connection.pipeline(pipe, invocation_cancel()),
             Self::Renewal(connection) => connection.pipeline(pipe, None),
+            Self::Job {
+                state: JobState::Configured(socket),
+                ..
+            } => socket.pipeline(pipe, None),
             Self::Job { .. } => return pipe.query(self),
         };
         self.observe(result)
     }
 
     fn observe<T>(&mut self, result: RedisResult<T>) -> RedisResult<T> {
-        if result.as_ref().is_err_and(lost_stream) {
+        // The driver may consume EOF together with a complete final reply.
+        // Keep the result but retire the closed socket before another call.
+        if matches!(self, Self::Job { state: JobState::Configured(socket), .. } if !socket.is_open())
+        {
+            self.reconnect();
+        } else if result.as_ref().is_err_and(lost_stream) {
             match self {
                 Self::Public { connection, .. } => {
                     // Session::exchange takes the socket on first poll. If it
@@ -210,6 +312,10 @@ impl RedisSocket {
             Self::Public { connection, .. } | Self::Renewal(connection) => Ok(connection),
             Self::Job {
                 state: JobState::Ready(socket),
+                ..
+            } => Ok(socket.as_mut()),
+            Self::Job {
+                state: JobState::Configured(socket),
                 ..
             } => Ok(socket.as_mut()),
             Self::Job { .. } => Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into()),
@@ -245,12 +351,21 @@ impl ConnectionLike for RedisSocket {
         self.observe(result)
     }
     fn supports_pipelining(&self) -> bool {
-        matches!(self, Self::Job { .. })
+        matches!(
+            self,
+            Self::Job {
+                state: JobState::Ready(_),
+                ..
+            }
+        )
     }
     fn get_db(&self) -> i64 {
         match self {
             Self::Public { connection, .. } | Self::Renewal(connection) => connection.get_db(),
-            Self::Job { client, .. } => client.get_connection_info().redis.db,
+            Self::Job { client, .. } => match client.as_ref() {
+                JobClient::Default(client) => client.get_connection_info().redis.db,
+                JobClient::Configured { db, .. } => *db,
+            },
         }
     }
     fn check_connection(&mut self) -> bool {
@@ -261,6 +376,10 @@ impl ConnectionLike for RedisSocket {
             Self::Public { connection, .. } | Self::Renewal(connection) => connection.is_open(),
             Self::Job {
                 state: JobState::Ready(socket),
+                ..
+            } => socket.is_open(),
+            Self::Job {
+                state: JobState::Configured(socket),
                 ..
             } => socket.is_open(),
             Self::Job { .. } => false,

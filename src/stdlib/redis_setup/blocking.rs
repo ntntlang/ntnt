@@ -82,6 +82,16 @@ impl Connection {
         .map(Self)
     }
 
+    // A queue has a setup budget, not a default command budget. Only
+    // conditional calls arm the connection's protocol-inactivity clock.
+    pub(crate) fn guard_job_io(&mut self, guarded: bool) {
+        self.0.command_wait = if guarded {
+            super::CommandWait::Public(None)
+        } else {
+            super::CommandWait::Unbounded
+        };
+    }
+
     // Only the optional lease helper uses this path. Retiring its owner
     // interrupts DNS/setup and an in-flight exchange, not just the next call.
     // Native DNS can finish later under the resolver's own permit.

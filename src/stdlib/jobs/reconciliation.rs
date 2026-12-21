@@ -12,8 +12,8 @@ const UNREADABLE: &str = "unreadable reconciliation record";
 // replay a private reader instead of publishing it as the worker's store.
 enum CliReader {
     Default,
-    Invalid,
-    Open(kv::OwnedKvHandle),
+    Invalid(Option<QueueStore>),
+    Open(QueueStore, kv::OwnedKvHandle),
 }
 
 tokio::task_local! {
@@ -70,31 +70,43 @@ pub(super) fn in_cli() -> bool {
 // code catches a validation or open error and returns a non-error value.
 pub(crate) fn invalidate_queue_selection() {
     let _ = SELECTION_PENDING.try_with(|pending| pending.set(true));
-    let _ = CLI_READER.try_with(|slot| *slot.borrow_mut() = CliReader::Invalid);
+    let _ = CLI_READER.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let previous = match &*slot {
+            CliReader::Open(endpoint, _) => Some(endpoint.clone()),
+            CliReader::Invalid(_) => return,
+            CliReader::Default => None,
+        };
+        *slot = CliReader::Invalid(previous);
+    });
 }
 
-fn open_reader(url: &str) -> Result<kv::OwnedKvHandle> {
-    let reader = kv::open_job_reader(url)?;
+fn open_reader(endpoint: &QueueStore) -> Result<kv::OwnedKvHandle> {
+    let reader = kv::open_queue_reader(&endpoint.url, endpoint.connect)?;
     kv::job_leases::format::inspect(reader.value())?;
     Ok(reader)
 }
 
-pub(super) fn cli_reader(configure: Option<&str>) -> Option<Result<Value>> {
+pub(super) fn cli_reader(configure: Option<&QueueStore>) -> Option<Result<Value>> {
     CLI_READER
         .try_with(|slot| {
             let mut slot = slot.borrow_mut();
             if configure.is_none() {
                 match &*slot {
-                    CliReader::Open(reader) => return Ok(reader.value().clone()),
-                    CliReader::Invalid => {
+                    CliReader::Open(_, reader) => return Ok(reader.value().clone()),
+                    CliReader::Invalid(_) => {
                         return Err(IntentError::runtime_error("job queue configuration failed"))
                     }
                     CliReader::Default => {}
                 }
             }
-            let reader = open_reader(configure.unwrap_or(DEFAULT_STORE))?;
+            let endpoint = configure.cloned().unwrap_or_default();
+            if let CliReader::Invalid(Some(previous)) | CliReader::Open(previous, _) = &*slot {
+                previous.matches(&endpoint)?;
+            }
+            let reader = open_reader(&endpoint)?;
             let handle = reader.value().clone();
-            *slot = CliReader::Open(reader);
+            *slot = CliReader::Open(endpoint, reader);
             Ok(handle)
         })
         .ok()
@@ -175,7 +187,7 @@ pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> Que
         match configured {
             Some(h) => h.to_value(),
             None => {
-                cold = open_reader(DEFAULT_STORE).map_err(reader_error)?;
+                cold = open_reader(&QueueStore::default()).map_err(reader_error)?;
                 cold.value().clone()
             }
         }

@@ -4098,7 +4098,7 @@ work_jobs(map { "concurrency": 10 })  // blocks until Ctrl-C
 
 ### Queue Configuration
 
-Configure the queue before starting workers. Each job worker, including one added by `scale_workers`, runs setup again to load the application's helpers. Its final store string, lease, retention and testing mode must agree with the configuration selected at startup or scale-up. A mismatch fails that worker's initialization. This pass does not reconfigure the host or clear test captures. Keep other top-level code safe to run more than once.
+Configure the queue before starting workers. Each job worker, including one added by `scale_workers`, runs setup again to load the application's helpers. Its final store string, connection limit, lease, retention and testing mode must agree with the configuration selected at startup or scale-up. A mismatch fails that worker's initialization. This pass does not reconfigure the host or clear test captures. Keep other top-level code safe to run more than once.
 
 ```ntnt
 import { configure_queue } from "std/jobs"
@@ -4106,12 +4106,16 @@ import { configure_queue } from "std/jobs"
 // SQLite (default, zero-config)
 configure_queue(map { "store": "sqlite:./jobs.db" })
 
-// Redis (production)
-configure_queue(map { "store": "redis://localhost:6379" })
+// Redis (optional setup budget)
+configure_queue(map { "store": "redis://localhost:6379", "connect_timeout_ms": 5000 })
 
 // Testing mode (in-memory, no persistence)
 configure_queue(map { "mode": "testing" })
 ```
+
+For Redis and Valkey only, `connect_timeout_ms` accepts **1–4294967295 integer milliseconds**. Each connection attempt has one budget covering host trust loading, DNS, all addresses, TCP, TLS and protocol setup. A native DNS lookup may finish later. The limit applies to the host, job CLI, worker connections and reconnects. A private worker opening or probing a replacement can still fall back to the shared connection sooner. Temporary lease-renewal connections keep their own limits.
+
+Omit the setting to keep the existing behavior. Repeat the same setting, including omission, when selecting the current store URL again. A conflicting setting fails rather than changing a connection another caller is using. This is **not** a deadline for all of `configure_queue`: checking server support and the queue format, running subsequent commands and executing a job are separate. A reconnect never resends a command.
 
 ### Lifecycle & Retry
 

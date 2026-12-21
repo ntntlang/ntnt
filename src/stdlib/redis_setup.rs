@@ -301,6 +301,7 @@ impl From<String> for ConnectError {
 
 #[derive(Clone, Copy)]
 enum CommandWait {
+    Unbounded,
     Internal(Duration),
     Public(Option<Duration>),
 }
@@ -308,6 +309,7 @@ enum CommandWait {
 impl CommandWait {
     async fn run<T>(self, idle: Option<&Idle>, work: impl Future<Output = T>) -> Option<T> {
         let operation = match self {
+            Self::Unbounded => return Some(work.await),
             Self::Internal(limit) => return until(Instant::now() + limit, work).await,
             Self::Public(None) if idle.is_none() => return Some(work.await),
             Self::Public(limit) => limit,

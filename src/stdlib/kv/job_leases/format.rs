@@ -46,7 +46,7 @@ pub(in crate::stdlib::kv) fn redis(handle: &Value, initialize: bool) -> Result<(
     let compatible = conditional::redis_call(handle, |conn| {
         let marker = |c: &mut RedisSocket| -> R<Option<bool>> {
             let (value, ttl): (Option<Vec<u8>>, i64) =
-                redis::pipe().get(MARKER).cmd("PTTL").arg(MARKER).query(c)?;
+                c.pipeline(redis::pipe().get(MARKER).cmd("PTTL").arg(MARKER))?;
             Ok(value.map(|v| v == FORMAT.as_bytes() && ttl == -1))
         };
         if let Some(valid) = marker(conn)? {
