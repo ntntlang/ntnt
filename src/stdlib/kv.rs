@@ -20,7 +20,7 @@ mod transport;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::json_to_intent_value;
-use crate::stdlib::redis_setup::KvTimeouts;
+pub(super) use crate::stdlib::redis_setup::KvTimeouts;
 use redis::Commands;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -794,22 +794,17 @@ impl RedisKV {
         })
     }
 
-    fn queue(
-        id: u64,
-        url: &str,
-        connect: Option<Duration>,
-        ceiling: Option<Duration>,
-    ) -> Result<Self> {
-        match connect {
-            None => Self::job_store_with_timeout(
+    fn queue(id: u64, url: &str, timeouts: KvTimeouts, ceiling: Option<Duration>) -> Result<Self> {
+        if timeouts == KvTimeouts::default() {
+            return Self::job_store_with_timeout(
                 id,
                 url,
                 ceiling.unwrap_or_else(crate::stdlib::redis_tls::default_connect_timeout),
-            ),
-            Some(limit) => Ok(Self {
-                conn: RedisSocket::configured_job(id, url, limit, ceiling)?,
-            }),
+            );
         }
+        Ok(Self {
+            conn: RedisSocket::configured_job(id, url, timeouts, ceiling)?,
+        })
     }
 
     fn job_store(id: u64, url: &str) -> Result<Self> {
@@ -862,12 +857,21 @@ impl RedisKV {
         }
     }
 
+    // Ordinary queue reads bypass conditional::guarded_call. Capture
+    // their typed timeout before conversion, not best-effort type cleanup.
+    fn observe_queue_read(&self, error: &redis::RedisError) {
+        if matches!(self.conn, RedisSocket::Job { .. }) && error.is_timeout() {
+            crate::stdlib::jobs::outcome::job_store_timeout();
+        }
+    }
+
     /// Get a value by key
     pub fn get(&mut self, key: &str) -> Result<Option<Value>> {
         self.conn.begin()?;
         let value: Option<String> = self
             .conn
             .get(key)
+            .inspect_err(|e| self.observe_queue_read(e))
             .map_err(|e| IntentError::runtime_error(format!("Redis get error: {}", e)))?;
 
         match value {
@@ -1053,6 +1057,7 @@ impl RedisKV {
                 .arg("COUNT")
                 .arg(100)
                 .query(&mut self.conn)
+                .inspect_err(|e| self.observe_queue_read(e))
                 .map_err(|e| IntentError::runtime_error(format!("Redis scan error: {}", e)))?;
 
             all_keys.extend(batch);
@@ -2719,16 +2724,16 @@ fn sqlite_reader_path(path: &str) -> String {
 
 #[cfg(test)]
 pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
-    open_queue_reader(url, None)
+    open_queue_reader(url, Default::default())
 }
 
 /// A cold inspection must not create an empty queue, install schema or
 /// enlist SQLite in TTL maintenance. Drop the scoped reader after use.
-pub(super) fn open_queue_reader(url: &str, connect: Option<Duration>) -> Result<OwnedKvHandle> {
+pub(super) fn open_queue_reader(url: &str, timeouts: KvTimeouts) -> Result<OwnedKvHandle> {
     let handle = open_store(
         url,
         Some(rand::random()),
-        |id, url| RedisKV::queue(id, url, connect, None),
+        |id, url| RedisKV::queue(id, url, timeouts, None),
         |url| {
             use rusqlite::OpenFlags;
             let path = url.strip_prefix("sqlite:").unwrap_or(url);
@@ -2780,28 +2785,28 @@ pub fn open_kv(url: &str) -> Result<Value> {
 
 /// Only the primary selection initializes a new namespace. Temporary worker
 /// selections verify privately and must not install a format marker.
-pub(crate) fn open_queue(url: &str, connect: Option<Duration>) -> Result<Value> {
-    select_queue(url, connect, None)
+pub(crate) fn open_queue(url: &str, timeouts: KvTimeouts) -> Result<Value> {
+    select_queue(url, timeouts, None)
 }
 
 #[cfg(test)]
 pub(crate) fn open_scoped_job_store(url: &str) -> Result<OwnedKvHandle> {
-    open_replay_queue(url, None)
+    open_replay_queue(url, Default::default())
 }
 
-pub(super) fn open_replay_queue(url: &str, connect: Option<Duration>) -> Result<OwnedKvHandle> {
+pub(super) fn open_replay_queue(url: &str, timeouts: KvTimeouts) -> Result<OwnedKvHandle> {
     Ok(OwnedKvHandle {
-        handle: select_queue(url, connect, Some(rand::random()))?,
+        handle: select_queue(url, timeouts, Some(rand::random()))?,
         owner: Owner::Scope,
     })
 }
 
-fn select_queue(url: &str, connect: Option<Duration>, close_key: Option<u128>) -> Result<Value> {
+fn select_queue(url: &str, timeouts: KvTimeouts, close_key: Option<u128>) -> Result<Value> {
     let initialize = close_key.is_none();
     let handle = open_store(
         url,
         close_key,
-        |id, url| RedisKV::queue(id, url, connect, None),
+        |id, url| RedisKV::queue(id, url, timeouts, None),
         |url| {
             let db = SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))?;
             job_leases::format::sqlite(&db.conn, initialize)?;
@@ -2856,7 +2861,7 @@ fn open_store(
 
 #[cfg(test)]
 pub(crate) fn open_owned_kv(url: &str, timeout: Duration) -> Result<OwnedKvHandle> {
-    open_private_queue(url, timeout, None)
+    open_private_queue(url, timeout, Default::default())
 }
 
 /// The optional application budget cannot extend a private attempt while
@@ -2864,7 +2869,7 @@ pub(crate) fn open_owned_kv(url: &str, timeout: Duration) -> Result<OwnedKvHandl
 pub(super) fn open_private_queue(
     url: &str,
     ceiling: Duration,
-    connect: Option<Duration>,
+    timeouts: KvTimeouts,
 ) -> Result<OwnedKvHandle> {
     if !crate::stdlib::redis_tls::is_redis_url(url) {
         return Err(IntentError::runtime_error(
@@ -2872,7 +2877,7 @@ pub(super) fn open_private_queue(
         ));
     }
     let id = next_id()?;
-    let kv = RedisKV::queue(id, url, connect, Some(ceiling))?;
+    let kv = RedisKV::queue(id, url, timeouts, Some(ceiling))?;
     register(&REDIS_KV_REGISTRY, id, kv, None);
     let backend_name = crate::stdlib::redis_tls::backend_name(url);
     let mut map = HashMap::new();

@@ -179,39 +179,49 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
 }
 
 #[test]
-fn queue_connection_options_are_checked_before_any_store_or_capture_change() {
-    with_temp_kv("queue_connect_validation", |_| {
-        let host = Setup::capture().unwrap();
+fn queue_command_options_are_validated_before_open() {
+    with_temp_kv("queue_exchange_validation", |_| {
         let module = init();
         let select = get_fn(&module, "configure_queue");
-        for invalid in [
-            Value::Int(0),
-            Value::Int(-1),
-            Value::Int(i64::from(u32::MAX) + 1),
-            Value::Float(0.5),
-            Value::String("private-value".into()),
+        let host = Setup::capture().unwrap();
+        for name in [
+            "connect_timeout_ms",
+            "operation_timeout_ms",
+            "idle_timeout_ms",
         ] {
-            let opts = Value::Map(HashMap::from([
-                (
-                    "store".into(),
-                    Value::String("valkey://invalid:port".into()),
-                ),
-                ("connect_timeout_ms".into(), invalid),
-            ]));
-            let error = select(&[opts]).unwrap_err().to_string();
-            assert!(
-                error.contains("connect_timeout_ms") && !error.contains("private-value"),
-                "{error}"
-            );
-        }
-        for (key, value) in [("mode", "testing"), ("store", "sqlite::memory:")] {
-            let error = select(&[Value::Map(HashMap::from([
-                (key.into(), Value::String(value.into())),
-                ("connect_timeout_ms".into(), Value::Int(10)),
-            ]))])
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains("connect_timeout_ms"), "{error}");
+            for invalid in [
+                Value::Int(0),
+                Value::Int(-1),
+                Value::Float(1.5),
+                Value::Int(i64::from(u32::MAX) + 1),
+                Value::String("private-value".into()),
+            ] {
+                let error = select(&[Value::Map(HashMap::from([
+                    (
+                        "store".into(),
+                        Value::String("valkey://invalid:port".into()),
+                    ),
+                    (name.into(), invalid),
+                ]))])
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains(name) && !error.contains("private-value"),
+                    "{error}"
+                );
+            }
+            for (key, value) in [("mode", "testing"), ("store", "sqlite::memory:")] {
+                let error = select(&[Value::Map(HashMap::from([
+                    (key.into(), Value::String(value.into())),
+                    (name.into(), Value::Int(1)),
+                ]))])
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains(name) && !error.contains("private-value"),
+                    "{error}"
+                );
+            }
         }
         assert!(Setup::capture().unwrap() == host);
     });
@@ -227,7 +237,11 @@ fn queue_connection_policy_survives_reselection_replay_and_inspection() {
         let entry = dir.path().join("setup.tnt");
         JOB_RUNTIME.set_source_file(entry.to_str().unwrap().to_owned());
         let configure = |ms: Option<u32>| {
-            let mut opts = HashMap::from([("store".into(), Value::String(url.clone()))]);
+            let mut opts = HashMap::from([
+                ("store".into(), Value::String(url.clone())),
+                ("idle_timeout_ms".into(), Value::Int(30000)),
+                ("operation_timeout_ms".into(), Value::Int(60000)),
+            ]);
             if let Some(n) = ms {
                 opts.insert("connect_timeout_ms".into(), Value::Int(n.into()));
             }
@@ -237,9 +251,27 @@ fn queue_connection_policy_survives_reselection_replay_and_inspection() {
         configure(limit).unwrap();
         let host = Setup::capture().unwrap();
         assert_eq!(
-            host.store.endpoint.connect,
+            host.store.endpoint.timeouts.connect,
             Some(std::time::Duration::from_millis(u32::MAX.into()))
         );
+        assert_eq!(
+            host.store.endpoint.timeouts.idle,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            host.store.endpoint.timeouts.operation,
+            Some(std::time::Duration::from_secs(60))
+        );
+        for (idle, operation) in [(30001, 60000), (30000, 60001)] {
+            let same_url = Value::Map(HashMap::from([
+                ("store".into(), Value::String(url.clone())),
+                ("connect_timeout_ms".into(), Value::Int(u32::MAX.into())),
+                ("idle_timeout_ms".into(), Value::Int(idle)),
+                ("operation_timeout_ms".into(), Value::Int(operation)),
+            ]));
+            assert!(get_fn(&init(), "configure_queue")(&[same_url]).is_err());
+            assert!(Setup::capture().unwrap() == host);
+        }
         for conflicting in [None, Some(u32::MAX - 1)] {
             configure(limit).unwrap();
             let err = configure(conflicting).unwrap_err().to_string();
@@ -247,7 +279,7 @@ fn queue_connection_policy_survives_reselection_replay_and_inspection() {
             assert!(Setup::capture().unwrap() == host);
         }
         let select = format!(
-            r#"unwrap(configure_queue(map {{"store":"{url}", "connect_timeout_ms":4294967295}}))"#
+            r#"unwrap(configure_queue(map {{"store":"{url}", "connect_timeout_ms":4294967295, "operation_timeout_ms":60000, "idle_timeout_ms":30000}}))"#
         );
         let omitted = format!(r#"unwrap(configure_queue(map {{"store":"{url}"}}))"#);
         let run = |body: &str| {
@@ -477,7 +509,7 @@ fn replay_worker_status_never_replaces_the_host_pause_cache() {
         let src = dir.path().join("pause.tnt");
         JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
         let alt = dir.path().join("private.db");
-        let store = kv::open_queue(alt.to_str().unwrap(), None).unwrap();
+        let store = kv::open_queue(alt.to_str().unwrap(), Default::default()).unwrap();
         kv::kv_set(
             &store,
             "jobs:paused:private",

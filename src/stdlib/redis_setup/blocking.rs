@@ -97,6 +97,17 @@ impl Connection {
         let limit = policy
             .connect
             .unwrap_or_else(super::redis_tls::default_connect_timeout);
+        Self::connect_with_limit(url, policy, limit, stop)
+    }
+
+    // The initial private-open ceiling is not an explicit connect_timeout_ms:
+    // the latter alone changes how setup time is shared across addresses.
+    pub(crate) fn connect_with_limit(
+        url: &str,
+        policy: super::KvTimeouts,
+        limit: Duration,
+        stop: Option<Arc<CancelToken>>,
+    ) -> Result<Self, super::ConnectError> {
         drive_kv(
             stop,
             Session::connect_for(url, limit, super::Purpose::PublicKv(policy)),
@@ -105,14 +116,8 @@ impl Connection {
         .map(Self)
     }
 
-    // A queue has a setup budget, not a default command budget. Only
-    // conditional calls arm the connection's protocol-inactivity clock.
-    pub(crate) fn guard_job_io(&mut self, guarded: bool) {
-        self.0.command_wait = if guarded {
-            super::CommandWait::Public(None)
-        } else {
-            super::CommandWait::Unbounded
-        };
+    pub(crate) fn set_queue_waits(&mut self, policy: super::KvTimeouts) {
+        self.0.command_wait = super::CommandWait::Public(policy);
     }
 
     // Only the optional lease helper uses this path. Retiring its owner

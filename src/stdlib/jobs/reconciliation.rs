@@ -83,7 +83,7 @@ pub(crate) fn invalidate_queue_selection() {
 }
 
 fn open_reader(endpoint: &QueueStore) -> Result<kv::OwnedKvHandle> {
-    let reader = kv::open_queue_reader(&endpoint.url, endpoint.connect)?;
+    let reader = kv::open_queue_reader(&endpoint.url, endpoint.timeouts)?;
     kv::job_leases::format::inspect(reader.value())?;
     Ok(reader)
 }

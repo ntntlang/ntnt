@@ -120,7 +120,7 @@ async fn prepare(
     Ok((addresses, tls))
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KvTimeouts {
     pub connect: Option<Duration>,
     pub operation: Option<Duration>,
@@ -144,28 +144,43 @@ enum Failure {
 
 // Only the owning exchange polls the driver. Observe Redis bytes above TLS,
 // not wakeups, TLS control traffic or bytes queued by the caller.
-struct Idle {
+// The same driver can alternate between a caller's idle limit and the
+// worker's coordination guard. Both start afresh with the next command.
+#[derive(Default)]
+struct Idle(std::sync::Mutex<Option<Window>>);
+
+struct Window {
     gap: Duration,
-    end: std::sync::Mutex<Instant>,
+    end: Instant,
 }
 
 impl Idle {
-    fn start(&self, now: Instant) {
-        *self.end.lock().expect("Redis idle clock") = now + self.gap;
+    fn start(&self, now: Instant, gap: Duration) {
+        *self.0.lock().expect("Redis idle clock") = Some(Window {
+            gap,
+            end: now + gap,
+        });
     }
 
     fn record(&self) {
         // The driver can be descheduled inside poll. Late partial progress
         // must not revive an expired wait on the next poll.
-        let mut end = self.end.lock().expect("Redis idle clock");
-        let now = Instant::now();
-        if now < *end {
-            *end = now + self.gap;
+        let mut window = self.0.lock().expect("Redis idle clock");
+        if let Some(window) = window.as_mut() {
+            let now = Instant::now();
+            if now < window.end {
+                window.end = now + window.gap;
+            }
         }
     }
 
     fn deadline(&self) -> Instant {
-        *self.end.lock().expect("Redis idle clock")
+        self.0
+            .lock()
+            .expect("Redis idle clock")
+            .as_ref()
+            .expect("active exchange")
+            .end
     }
 }
 
@@ -188,12 +203,7 @@ async fn setup(
     let answered = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&answered);
     let idle = match purpose {
-        Purpose::PublicKv(policy) => policy.idle.map(|gap| {
-            Arc::new(Idle {
-                gap,
-                end: std::sync::Mutex::new(Instant::now()),
-            })
-        }),
+        Purpose::PublicKv(policy) => policy.idle.map(|_| Arc::new(Idle::default())),
         _ => None,
     };
     let reads = idle.clone();
@@ -304,24 +314,26 @@ impl From<String> for ConnectError {
 
 #[derive(Clone, Copy)]
 enum CommandWait {
-    Unbounded,
     Internal(Duration),
-    Public(Option<Duration>),
+    Public(KvTimeouts),
 }
 
 impl CommandWait {
     async fn run<T>(self, idle: Option<&Idle>, work: impl Future<Output = T>) -> Option<T> {
-        let operation = match self {
-            Self::Unbounded => return Some(work.await),
+        let policy = match self {
             Self::Internal(limit) => return until(Instant::now() + limit, work).await,
-            Self::Public(None) if idle.is_none() => return Some(work.await),
-            Self::Public(limit) => limit,
+            Self::Public(policy) => policy,
         };
-        let start = Instant::now();
-        let end = operation.map(|limit| start + limit);
-        if let Some(clock) = idle {
-            clock.start(start);
+        if policy.operation.is_none() && policy.idle.is_none() {
+            return Some(work.await);
         }
+        let start = Instant::now();
+        let end = policy.operation.map(|limit| start + limit);
+        let idle = policy.idle.map(|gap| {
+            let clock = idle.expect("idle timeout requires a progress observer");
+            clock.start(start, gap);
+            clock
+        });
         let deadline = || match (end, idle) {
             (Some(end), Some(clock)) => end.min(clock.deadline()),
             (None, Some(clock)) => clock.deadline(),
@@ -444,7 +456,7 @@ impl Session {
                         command_wait: match purpose {
                             Purpose::Auth => CommandWait::Internal(limit),
                             Purpose::Renewal(wait) => CommandWait::Internal(wait),
-                            Purpose::PublicKv(policy) => CommandWait::Public(policy.operation),
+                            Purpose::PublicKv(policy) => CommandWait::Public(policy),
                         },
                     });
                 }

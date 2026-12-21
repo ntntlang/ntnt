@@ -284,7 +284,10 @@ async fn completed_kv_reply_is_not_discarded_by_a_post_poll_clock_check() {
         .unwrap();
         let mut session = Session {
             socket: Some(socket),
-            command_wait: CommandWait::Public(Some(LIMIT)),
+            command_wait: CommandWait::Public(KvTimeouts {
+                operation: Some(LIMIT),
+                ..Default::default()
+            }),
         };
         let result = session
             .exchange(async |client| {
@@ -329,7 +332,7 @@ async fn idle_pair(
     (
         Session {
             socket: Some(socket.unwrap()),
-            command_wait: CommandWait::Public(policy.operation),
+            command_wait: CommandWait::Public(policy),
         },
         peer,
     )

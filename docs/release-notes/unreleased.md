@@ -20,7 +20,7 @@ A timeout ends the wait, **not** a write the server already accepted. The client
 
 ## Queue connection setup
 
-`configure_queue` accepts an optional `connect_timeout_ms` for Redis and Valkey. It covers connection setup on each open and reconnect, including worker and CLI connections. Keep the setting consistent on repeated selections of the current URL. Omit it to keep the old behavior. Private worker attempts may have a shorter ceiling. This does not set a deadline for queue checks, ordinary commands or job code, or change lease renewal. See [queue configuration](../AI_AGENT_GUIDE.md#queue-configuration).
+`configure_queue` accepts independent Redis and Valkey wait limits. `connect_timeout_ms` covers setup on each open and reconnect. `operation_timeout_ms` covers one queue command or pipeline, and `idle_timeout_ms` limits gaps in protocol progress during it. Existing internal guards can end a wait sooner. No new default applies. Worker coordination, lease renewal and job execution keep their own policies. A timeout does not establish whether a write committed. See [queue configuration](../AI_AGENT_GUIDE.md#queue-configuration).
 
 The jobs CLI and `ntnt worker` require persistent storage. Catching a failed selection and switching to testing mode does not authorize a command on the default queue. Select a persistent store explicitly to recover.
 

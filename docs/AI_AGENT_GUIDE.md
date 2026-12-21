@@ -4123,16 +4123,27 @@ import { configure_queue } from "std/jobs"
 // SQLite (default, zero-config)
 configure_queue(map { "store": "sqlite:./jobs.db" })
 
-// Redis (optional setup budget)
-configure_queue(map { "store": "redis://localhost:6379", "connect_timeout_ms": 5000 })
+// Redis (optional, independent limits)
+configure_queue(map {
+    "store": "redis://localhost:6379",
+    "connect_timeout_ms": 5000,
+    "operation_timeout_ms": 3000,
+    "idle_timeout_ms": 750
+})
 
 // Testing mode for application tests (not ntnt worker or ntnt jobs)
 configure_queue(map { "mode": "testing" })
 ```
 
-For Redis and Valkey only, `connect_timeout_ms` accepts **1–4294967295 integer milliseconds**. Each connection attempt has one budget covering host trust loading, DNS, all addresses, TCP, TLS and protocol setup. A native DNS lookup may finish later. The limit applies to the host, job CLI, worker connections and reconnects. A private worker opening or probing a replacement can still fall back to the shared connection sooner. Temporary lease-renewal connections keep their own limits.
+Each limit is optional and accepts an integer from **1 to 4294967295 milliseconds**, only for persistent Redis and Valkey queues. Omit all three to keep the existing driver and waits. Upgrade each worker and CLI before relying on the limits: older versions may ignore the new fields.
 
-Omit the setting to keep the existing behavior. Repeat the same setting, including omission, when selecting the current store URL again. A conflicting setting fails rather than changing a connection another caller is using. This is **not** a deadline for all of `configure_queue`: checking server support and the queue format, running subsequent commands and executing a job are separate. A reconnect never resends a command.
+- `connect_timeout_ms` shares one setup budget across host trust loading, DNS, all addresses, TCP, TLS and protocol setup. A native DNS lookup may finish later. A private worker opening or probing a replacement may give up sooner.
+- `operation_timeout_ms` caps one command or pipeline through the last reply, even if data keeps arriving. `idle_timeout_ms` limits silence during that exchange. Only positive Redis protocol reads and writes reset the idle clock. Neither runs between commands.
+- The command limits apply to queue checks after connection, producer and inspection calls, controls and rate charges. Guarded operations keep their existing inactivity ceiling if it is shorter. Worker claims, execution authorization, renewal, recovery and lease-protected result writes keep their own policies, even on a shared connection.
+
+These are not deadlines for a lock, a multi-command workflow, a whole `configure_queue` call or job execution. The store retains the settings on reconnect. Repeat the same settings (including omission) when selecting the current URL again or replaying worker setup. A conflict fails rather than silently changing another caller's policy.
+
+A timeout retires the connection. It does not undo a committed write, and reconnecting does not replay the command. Check the [recorded outcome](#public-kv-interruptions) and any child admission evidence before deciding what to do. `worker_status()` remains a best-effort process snapshot; use `jobs_status()` for shared queue counts.
 
 ### Lifecycle & Retry
 
