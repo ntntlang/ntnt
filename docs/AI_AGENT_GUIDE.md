@@ -1953,7 +1953,7 @@ Each startup `PING`, `SCAN` page and legacy cleanup `DEL` has its own 10 seconds
 
 **Live sign-in storage** uses the same setup policy for individual session lookups (including refresh lookup), session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
 
-**Public `std/kv` stores** opened by `open()` or `with_store()` use the same setup budgets. On ordinary plaintext connections, a transport failure can advance to the next address even after a partial reply if setup consists only of optional client metadata (RESP2, no password, database 0). A rejected or partially answered setup involving `AUTH`, `HELLO` or `SELECT` stops the attempt. The setup limit does not apply to later commands or pipelines. [KV recovery](#redis-and-valkey-deadlines) explains how to handle an uncertain result.
+**Public `std/kv` stores** opened by `open()` or `with_store()` use the same setup budgets by default. On ordinary plaintext connections, a transport failure can advance to the next address even after a partial reply if setup consists only of optional client metadata (RESP2, no password, database 0). A rejected or partially answered setup involving `AUTH`, `HELLO` or `SELECT` stops the attempt. The setup limit does not apply to later commands or pipelines. [KV recovery](#redis-and-valkey-deadlines) explains how to handle an uncertain result.
 
 These are not deadlines for an entire request. Session listing (`user_sessions`), refresh writes, revocation, cleanup, local identity storage and job stores retain their previous timeout policy. During setup, the timeout applies to individual socket waits, not the entire attempt. The default is 10 seconds; workers use shorter budgets. For these connections each plaintext address gets a fresh TCP budget, but TLS addresses share one. DNS and slowly arriving bytes can still delay these callers (#410).
 
@@ -2918,9 +2918,24 @@ Values are automatically serialized — maps and arrays are stored as JSON.
 
 ### Redis and Valkey deadlines
 
-`open()` and `with_store()` count host trust, DNS, TCP, TLS and setup against the [connection budget](#runtime-tls-postgresql-redisvalkey). That budget ends when the connection is ready. As in 0.6.10, there is no automatic command or inactivity timeout on an established public KV connection. This includes scripts, pipelines through `EXEC`, and each `SCAN` page, also after reconnect. A silent peer can block an ordinary caller and other users of the same handle indefinitely. A [cancelled job](#public-kv-interruptions) can leave its own wait.
+`open(url)` and `with_store(url, callback)` retain the [default setup budgets](#runtime-tls-postgresql-redisvalkey). An established connection has no command or inactivity timeout by default. A silent peer can block an ordinary caller and others sharing its handle. A [cancelled job](#public-kv-interruptions) can leave its own wait.
 
-Connection loss raises a runtime error. Use `try` to catch it. The client discards the broken socket without resending the command. A later independent operation on the same handle can reconnect. A write may already have committed. When a public KV interruption escapes a persistent job, the worker [preserves the attempt for reconciliation](#public-kv-interruptions) instead of retrying the entire body. Application code can still repeat a write. Check durable effects before retrying; make repeatable work idempotent.
+Pass an optional final map to limit waits on **this Redis or Valkey store**, including after reconnect:
+
+```ntnt
+import { open, with_store, close, get_int } from "std/kv"
+let limits = map { "connect_timeout_ms": 3000, "operation_timeout_ms": 2000 }
+let cache = unwrap(open("redis://localhost", limits))
+unwrap(close(cache))
+let count = with_store("valkey://localhost", fn(db) { get_int(db, "count", 0) }, limits)
+```
+
+- `connect_timeout_ms` sets a **single** budget for trust loading, DNS, all address attempts, TCP, TLS and setup. It does not limit later commands or stop a native DNS lookup already underway. Back off before retrying setup; native lookups share bounded process-wide capacity.
+- `operation_timeout_ms` sets a fresh budget per command or whole pipeline through the last reply byte, including `EXEC`. A partial reply does not restart it. Each `SCAN` page, script load or follow-up command has its own budget. This does not bound waiting for the shared handle, running the callback or completing a multi-command workflow.
+
+Each setting is optional. Use integer milliseconds from 1 to 4294967295. Unknown keys, invalid values and timeout settings on SQLite raise an error before opening the store. These limits do not configure job queues or authentication. Invalid settings and connection failures raise errors rather than returning `Err` from `open`. Use `try { unwrap(open(url, limits)) }` to catch them.
+
+Connection loss or timeout raises a runtime error. Use `try` to catch it. The client discards the broken socket without resending the command. A later independent operation on the same handle can reconnect. A write may already have committed. When a public KV interruption escapes a persistent job, the worker [preserves the attempt for reconciliation](#public-kv-interruptions) instead of retrying the entire body. Application code can still repeat a write. Check durable effects before retrying; make repeatable work idempotent.
 
 For legacy records, a connection lost during type lookup is an error, not a string or a missing value. If a `set` or `del` error says `primary reply confirmed`, the primary command replied and the separate legacy type cleanup was interrupted. Do not repeat the primary write just to retry cleanup. These errors identify the primary key by `key_sha256` (the first 16 hex digits of its UTF-8 SHA-256 digest), not its raw text. SQLite and the internal job store have separate policies.
 

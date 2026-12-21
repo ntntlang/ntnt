@@ -430,7 +430,7 @@ fs_wrappers! {
 }
 
 fn with_store(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
-    let [Value::String(url), callback] = args else {
+    let [Value::String(url), callback, ..] = args else {
         return Err(IntentError::type_error(
             "with_store() requires a URL and callback",
         ));
@@ -440,7 +440,7 @@ fn with_store(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
             "with_store() requires a callable second argument",
         ));
     }
-    let store = crate::stdlib::kv::open_scoped_kv(url)?;
+    let store = crate::stdlib::kv::open_scoped_kv(url, args.get(2))?;
     interp.call_function(callback.clone(), vec![store.value().clone()])
 }
 

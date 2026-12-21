@@ -82,6 +82,60 @@ fn imported_definitions_shadow_builtins() {
 }
 
 #[test]
+fn kv_options_validate_before_open_and_keep_the_scoped_lifetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("must-not-create.db");
+    let url = file.to_str().unwrap().replace('\\', "/");
+    for call in [
+        format!(r#"open("{url}", map {{"operation_timeout_ms": 200}})"#),
+        format!(r#"with_store("{url}", fn(s) {{ "wrong" }}, map {{"connect_timeout_ms": 30}})"#),
+    ] {
+        let error = run(&format!(
+            "import {{ open, with_store }} from \"std/kv\"\n{call}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Redis or Valkey"), "{error}");
+        assert!(!file.exists());
+    }
+    for call in [
+        r#"open(cfg["url"], cfg["not_limits"])"#,
+        r#"with_store(cfg["url"], fn(s) { "not called" }, cfg["not_limits"])"#,
+    ] {
+        let error = run(&format!(
+            r#"
+            import {{ open, with_store }} from "std/kv"
+            let cfg = map {{ "url": "{url}", "not_limits": 1 }}
+            {call}
+        "#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("KV options must be a map"), "{error}");
+        assert!(!file.exists());
+    }
+    let server = crate::stdlib::redis_test_server::start(
+        vec![crate::stdlib::redis_test_server::Plan::Serve],
+        None,
+    );
+    let out = run(&format!(
+        r#"
+        import {{ open, with_store, close }} from "std/kv"
+        let cfg = map {{
+            "url": "valkey://127.0.0.1:{}",
+            "limits": map {{ "connect_timeout_ms": 4294967295, "operation_timeout_ms": 4294967295 }}
+        }}
+        let scoped = with_store(cfg["url"], fn(db) {{ db }}, cfg["limits"])
+        assert(!unwrap(close(scoped)))
+        assert(unwrap(close(unwrap(open(cfg["url"], cfg["limits"])))))
+        "ok"
+    "#,
+        server.port
+    ));
+    assert_eq!(text(out), "ok");
+}
+
+#[test]
 fn scoped_kv_releases_escaped_handles_on_return_and_failure() {
     let value = run(r#"
         import { with_store, close, set, get_int } from "std/kv"

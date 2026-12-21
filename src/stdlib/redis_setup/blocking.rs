@@ -68,12 +68,15 @@ impl Connection {
 
     pub(crate) fn connect_kv(
         url: &str,
-        limit: Duration,
+        policy: super::KvTimeouts,
         stop: Option<Arc<CancelToken>>,
     ) -> Result<Self, super::ConnectError> {
+        let limit = policy
+            .connect
+            .unwrap_or_else(super::redis_tls::default_connect_timeout);
         drive_kv(
             stop,
-            Session::connect_for(url, limit, super::Purpose::PublicKv),
+            Session::connect_for(url, limit, super::Purpose::PublicKv(policy)),
         )
         .map_err(str::to_owned)?
         .map(Self)

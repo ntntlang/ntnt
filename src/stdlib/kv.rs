@@ -20,6 +20,7 @@ mod transport;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::json_to_intent_value;
+use crate::stdlib::redis_setup::KvTimeouts;
 use redis::Commands;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -784,8 +785,12 @@ fn job_write_bit(value: redis::Value) -> redis::RedisResult<bool> {
 impl RedisKV {
     /// Create a new Redis/Valkey connection within the default connect deadline.
     pub fn new(url: &str) -> Result<Self> {
+        Self::with_timeouts(url, Default::default())
+    }
+
+    fn with_timeouts(url: &str, policy: KvTimeouts) -> Result<Self> {
         Ok(Self {
-            conn: RedisSocket::public(url)?,
+            conn: RedisSocket::public(url, policy)?,
         })
     }
 
@@ -1491,7 +1496,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // @ntnt open
     // @module std/kv
     // @module_description Key-value store with SQLite and Redis/Valkey backends
-    // @signature open(url: String) -> Result<KVStore, String>
+    // @signature open(url: String, options?: Map) -> Result<KVStore, String>
     // Open a KV store connection. Reuse it or call close() when finished;
     // dropping the handle alone does not release the connection.
     //
@@ -1502,18 +1507,28 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // (SSL_CERT_FILE / SSL_CERT_DIR select a private CA) and be valid for the
     // URL's host name. There is no unverified mode (#insecure is rejected) and
     // no plaintext fallback. Trust is read once per process.
-    // Redis and Valkey include host trust, lookup, TCP, TLS and setup in a
-    // 10-second connection budget. Additional ordinary plaintext addresses
+    // By default Redis and Valkey include host trust, lookup, TCP, TLS and
+    // setup in a 10-second budget. Additional ordinary plaintext addresses
     // get fresh budgets. TLS shares one budget and uses the first TCP peer.
+    // Set connect_timeout_ms to share one budget across all addresses.
+    // Timing out does not cancel a native hostname lookup already underway.
+    // Use backoff on setup failures; native lookups share bounded capacity.
+    // Set operation_timeout_ms to bound each command or whole pipeline
+    // through the last reply, not a lock wait or multi-command workflow.
+    // Both settings apply again on reconnect. Neither is an idle timer.
     // A rejection or partial setup response involving AUTH, HELLO or SELECT
     // stops the attempt, even if another address is available.
     // The connection budget does not limit later commands or pipelines.
-    // A stalled peer can block the caller and others sharing this handle.
+    // Without an operation limit, a stalled peer can block ordinary callers.
     // On connection loss the client discards the socket without resending
     // the command. A later operation can reconnect on the same handle.
     // Check the outcome before retrying a write: it may have committed.
     // @param url Connection string: file path for SQLite, redis://, rediss://, valkey:// or valkeys:// URL for Redis/Valkey
-    // @returns Result containing the KV store handle or an error message
+    // @param options Optional Redis/Valkey map: connect_timeout_ms and/or operation_timeout_ms, integer milliseconds from 1 to 4294967295. Unknown keys are rejected.
+    // @returns Ok with the store handle. Invalid options and connection failures raise errors.
+    // @error TypeError ~ "Invalid timeout options" fix: "Use a map of positive integer milliseconds on Redis or Valkey"
+    // @error RuntimeError ~ "Connection setup failed or timed out" fix: "Use try { unwrap(open(url, limits)) } to catch the failure"
+    // @example open("redis://localhost", map { "operation_timeout_ms": 2000 }) ~ "Limit each exchange"
     // @example open("cache.db") ~ "Open SQLite KV store"
     // @example open(":memory:") ~ "Open in-memory SQLite KV store"
     // @example open("redis://localhost:6379") ~ "Open Redis connection"
@@ -1524,12 +1539,12 @@ pub fn create_kv_module() -> HashMap<String, Value> {
         Value::NativeFunction {
             name: "open".to_string(),
             arity: 1,
-            max_arity: 1,
+            max_arity: 2,
             requires: None,
             func: |args| {
-                if args.len() != 1 {
+                if !(1..=2).contains(&args.len()) {
                     return Err(IntentError::type_error(
-                        "open() requires 1 argument (url)".to_string(),
+                        "open() requires a URL and accepts an optional map".to_string(),
                     ));
                 }
 
@@ -1542,7 +1557,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                 };
 
-                Ok(Value::ok(open_public_kv(url)?))
+                Ok(Value::ok(open_public_kv(url, args.get(1))?))
             },
         },
     );
@@ -1578,13 +1593,14 @@ pub fn create_kv_module() -> HashMap<String, Value> {
 
     // @ntnt with_store
     // @module std/kv
-    // @signature with_store(url: String, callback: Function) -> Any
+    // @signature with_store(url: String, callback: Function, options?: Map) -> Any
     // Run a callback with a temporary store. Return its value or propagate its
     // error unchanged. The store closes when the call returns or unwinds;
     // escaped copies are then invalid. Do not return the handle for later use.
-    // As with open(), Redis and Valkey bound connection setup, not later commands.
+    // The same optional Redis/Valkey deadlines as open() apply to this store.
     // @param url A SQLite path, :memory:, or Redis/Valkey URL as for open().
     // @param callback Function accepting one KV store handle.
+    // @param options Optional Redis/Valkey wait limits as for open().
     // @returns The callback result, without an extra Result wrapper.
     // @error RuntimeError ~ "Store open or callback failure" fix: "Check the store URL and the callback error; cleanup does not retry the call"
     // @error TypeError ~ "with_store() requires a callable second argument" fix: "Pass a function that accepts the store"
@@ -1596,7 +1612,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
         Value::NativeFunction {
             name: "with_store".into(),
             arity: 2,
-            max_arity: 2,
+            max_arity: 3,
             requires: None,
             func: |_| {
                 Err(IntentError::runtime_error(
@@ -2593,18 +2609,62 @@ pub fn create_kv_module() -> HashMap<String, Value> {
 // Public API for cross-module use (used by std/jobs)
 // ============================================================================
 
-pub(crate) fn open_scoped_kv(url: &str) -> Result<OwnedKvHandle> {
+pub(crate) fn open_scoped_kv(url: &str, options: Option<&Value>) -> Result<OwnedKvHandle> {
     Ok(OwnedKvHandle {
-        handle: open_public_kv(url)?,
+        handle: open_public_kv(url, options)?,
         owner: Owner::Scope,
     })
 }
 
-fn open_public_kv(url: &str) -> Result<Value> {
+fn public_timeouts(url: &str, options: Option<&Value>) -> Result<KvTimeouts> {
+    let mut policy = KvTimeouts::default();
+    let Some(options) = options else {
+        return Ok(policy);
+    };
+    let Value::Map(options) = options else {
+        return Err(IntentError::type_error("KV options must be a map"));
+    };
+    if !options.is_empty() && !crate::stdlib::redis_tls::is_redis_url(url) {
+        return Err(IntentError::type_error(
+            "KV timeout options require Redis or Valkey",
+        ));
+    }
+    for (key, value) in options {
+        let budget = match key.as_str() {
+            "connect_timeout_ms" => &mut policy.connect,
+            "operation_timeout_ms" => &mut policy.operation,
+            _ => {
+                return Err(IntentError::type_error(format!(
+                    "Unknown KV timeout option '{key}'"
+                )))
+            }
+        };
+        let limit = match value {
+            Value::Int(n) if (1..=i64::from(u32::MAX)).contains(n) => {
+                Duration::from_millis(*n as u64)
+            }
+            _ => {
+                return Err(IntentError::type_error(format!(
+                    "KV option '{key}' requires an integer from 1 to 4294967295 milliseconds"
+                )))
+            }
+        };
+        if std::time::Instant::now().checked_add(limit).is_none() {
+            return Err(IntentError::type_error(format!(
+                "KV option '{key}' exceeds the monotonic clock range"
+            )));
+        }
+        *budget = Some(limit);
+    }
+    Ok(policy)
+}
+
+fn open_public_kv(url: &str, options: Option<&Value>) -> Result<Value> {
+    let policy = public_timeouts(url, options)?;
     open_store(
         url,
         Some(rand::random()),
-        |_, url| RedisKV::new(url),
+        |_, url| RedisKV::with_timeouts(url, policy),
         SQLiteKV::new,
     )
 }
@@ -3225,7 +3285,7 @@ mod tests {
 
     #[test]
     fn scoped_store_releases_on_unwind() {
-        let scoped = open_scoped_kv(":memory:").unwrap();
+        let scoped = open_scoped_kv(":memory:", None).unwrap();
         let escaped = scoped.value().clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _store = scoped;
@@ -3241,10 +3301,10 @@ mod tests {
         use crate::stdlib::redis_test_server::{self, Event, Plan};
         let server = redis_test_server::start(vec![Plan::Serve, Plan::Serve], None);
         let url = format!("valkey://127.0.0.1:{}/0", server.port);
-        let store = open_public_kv(&url).unwrap();
+        let store = open_public_kv(&url, None).unwrap();
         let old = get_redis_kv(&store).unwrap();
         assert_eq!(close_public_kv(&store), Ok(true));
-        let replacement = open_public_kv(&url).unwrap();
+        let replacement = open_public_kv(&url, None).unwrap();
         assert_eq!(close_public_kv(&store), Ok(false));
         assert!(kv_get(&store, "stale").is_err());
         // A call already holding the connection can finish even after replacement.
@@ -3268,6 +3328,33 @@ mod tests {
             panic!("replacement not closed")
         };
         assert!(!commands.iter().any(|cmd| cmd == "SET"));
+    }
+
+    #[test]
+    fn kv_options_reject_unsupported_or_unrepresentable_values_before_setup() {
+        let module = create_kv_module();
+        let open = get_fn(&module, "open");
+        for (name, value) in [
+            ("connect_timeout_ms", Value::Int(0)),
+            ("connect_timeout_ms", Value::Float(1.5)),
+            ("connect_timeout_ms", Value::Int(i64::MAX)),
+            ("operation_timeout_ms", Value::Int(-1)),
+            ("operation_timeout_ms", Value::Int(i64::from(u32::MAX) + 1)),
+            (
+                "operation_timeout_ms",
+                Value::String("omitted-value".into()),
+            ),
+            ("operation_timeout", Value::Int(30)),
+        ] {
+            let options = Value::Map(HashMap::from([(name.into(), value)]));
+            let err = open(&[Value::String("redis://".into()), options])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(name) && !err.contains("omitted-value"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

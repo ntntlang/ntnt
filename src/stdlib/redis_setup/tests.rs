@@ -84,7 +84,7 @@ async fn setup_io_timeout_stays_typed_but_refusal_does_not() {
             LIMIT,
             async { Ok((vec![addr], None)) },
             &RedisConnectionInfo::default(),
-            Purpose::PublicKv,
+            Purpose::PublicKv(KvTimeouts::default()),
             |_| std::future::ready(Err(std::io::Error::from(kind))),
         )
         .await;
@@ -106,7 +106,7 @@ async fn a_later_reset_cannot_hide_a_setup_timeout_when_no_address_succeeded() {
         LIMIT,
         async { Ok((vec![first, second], None)) },
         &RedisConnectionInfo::default(),
-        Purpose::PublicKv,
+        Purpose::PublicKv(KvTimeouts::default()),
         |addr| {
             dialed.push(addr);
             let kind = if addr == first {
@@ -207,6 +207,148 @@ async fn tls_startup_cannot_skip_a_tcp_peer_that_live_auth_will_choose() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_kv_connect_budget_is_not_restarted_on_another_address() {
+    use std::io::ErrorKind;
+    let a = SocketAddr::from(([127, 0, 0, 1], 1));
+    let b = SocketAddr::from(([127, 0, 0, 2], 1));
+    for explicit in [true, false] {
+        let mut calls = Vec::new();
+        let completed = &std::cell::Cell::new(0);
+        let policy = KvTimeouts {
+            connect: explicit.then_some(LIMIT),
+            operation: None,
+        };
+        let result = Session::open_with(
+            LIMIT,
+            async { Ok((vec![a, b], None)) },
+            &RedisConnectionInfo::default(),
+            Purpose::PublicKv(policy),
+            |addr| {
+                calls.push(addr);
+                async move {
+                    tokio::time::sleep(LIMIT - SECOND).await;
+                    completed.set(completed.get() + 1);
+                    Err(std::io::Error::from(ErrorKind::ConnectionRefused))
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls, [a, b]);
+        assert_eq!(matches!(result, Err(ConnectError::Timeout(_))), explicit);
+        // With a shared budget the second attempt starts but cannot finish.
+        assert_eq!(completed.get(), if explicit { 1 } else { 2 });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_kv_setup_reports_the_address_that_stalled() {
+    controlled(async {
+        let a = listener().await;
+        let b = listener().await;
+        let first = a.local_addr().unwrap();
+        let second = b.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            Session::open(
+                LIMIT,
+                async { Ok((vec![first, second], None)) },
+                &RedisConnectionInfo::default(),
+                Purpose::PublicKv(KvTimeouts {
+                    connect: Some(LIMIT),
+                    operation: None,
+                }),
+            )
+            .await
+        });
+        let (mut peer, _) = a.accept().await.unwrap();
+        commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+        advance(LIMIT).await;
+        let error = task.await.unwrap().err().unwrap();
+        assert!(matches!(error, ConnectError::Timeout(_)));
+        assert!(error.to_string().contains(&first.to_string()), "{error}");
+        closed(&mut peer).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_kv_reply_is_not_discarded_by_a_post_poll_clock_check() {
+    let (io, mut peer) = tokio::io::duplex(1024);
+    let client = async {
+        let socket = setup(
+            io,
+            &RedisConnectionInfo::default(),
+            Instant::now() + LIMIT,
+            Purpose::PublicKv(KvTimeouts::default()),
+        )
+        .await
+        .unwrap();
+        let mut session = Session {
+            socket: Some(socket),
+            command_wait: CommandWait::Public(Some(LIMIT)),
+        };
+        let result = session
+            .exchange(async |client| {
+                let value: i64 = redis::cmd("DEL").arg("key").query_async(client).await?;
+                // Model a deschedule after decoding, without yielding this poll.
+                let _ = advance(LIMIT).now_or_never();
+                Ok(value)
+            })
+            .await;
+        assert_eq!(result.unwrap(), 1);
+    };
+    let server = async {
+        commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+        peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        commands(&mut peer, &["DEL"]).await;
+        peer.write_all(b":1\r\n").await.unwrap();
+        closed(&mut peer).await;
+    };
+    tokio::join!(client, server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn public_pipeline_progress_does_not_restart_the_operation_budget() {
+    controlled(async {
+        // Each successive write proves the client consumed the previous byte.
+        let (io, mut peer) = tokio::io::duplex(1);
+        let client = async {
+            let socket = setup(
+                io,
+                &RedisConnectionInfo::default(),
+                Instant::now() + LIMIT,
+                Purpose::PublicKv(KvTimeouts::default()),
+            )
+            .await
+            .unwrap();
+            let mut session = Session {
+                socket: Some(socket),
+                command_wait: CommandWait::Public(Some(LIMIT)),
+            };
+            let mut pipe = redis::pipe();
+            pipe.atomic().cmd("DEL").arg("key");
+            let reply: redis::RedisResult<(i64,)> = session
+                .exchange(async |client| pipe.query_async(client).await)
+                .await;
+            assert!(reply.unwrap_err().is_timeout());
+            assert!(session.socket.is_none());
+        };
+        let server = async {
+            commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+            commands(&mut peer, &["MULTI", "DEL", "EXEC"]).await;
+            advance(LIMIT / 2).await;
+            peer.write_all(b"+OK\r\n+QUEUED\r\n*1\r\n:1\r")
+                .await
+                .unwrap();
+            advance(LIMIT / 2).await;
+            closed(&mut peer).await;
+        };
+        tokio::join!(client, server);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn plaintext_failover_and_the_next_command_get_fresh_budgets() {
     controlled(async {
         let a = listener().await;
@@ -257,7 +399,7 @@ async fn kv_can_move_past_partial_client_metadata_but_not_a_database_reply() {
                     LIMIT,
                     async { Ok((addresses, None)) },
                     &info,
-                    Purpose::PublicKv,
+                    Purpose::PublicKv(KvTimeouts::default()),
                 )
                 .await
             });
@@ -293,7 +435,10 @@ async fn kv_can_move_past_partial_client_metadata_but_not_a_database_reply() {
 #[tokio::test(start_paused = true)]
 async fn only_partial_client_metadata_can_time_out_as_a_transport_failure() {
     controlled(async {
-        for (purpose, retry) in [(Purpose::PublicKv, true), (Purpose::Auth, false)] {
+        for (purpose, retry) in [
+            (Purpose::PublicKv(KvTimeouts::default()), true),
+            (Purpose::Auth, false),
+        ] {
             let (io, mut peer) = tokio::io::duplex(1);
             let task = tokio::spawn(async move {
                 setup(
@@ -415,7 +560,7 @@ async fn a_rejected_database_does_not_try_another_address_or_echo_server_text() 
 
 #[tokio::test(start_paused = true)]
 async fn a_login_rejection_is_final_even_when_the_peer_closes() {
-    for purpose in [Purpose::Auth, Purpose::PublicKv] {
+    for purpose in [Purpose::Auth, Purpose::PublicKv(KvTimeouts::default())] {
         let (io, mut peer) = tokio::io::duplex(1024);
         let info = RedisConnectionInfo {
             password: Some("fixture".into()),
@@ -450,7 +595,7 @@ async fn preserve_a_complete_final_reply_when_the_driver_also_observes_eof() {
             .unwrap();
             let mut session = Session {
                 socket: Some(socket),
-                command_timeout: Some(LIMIT),
+                command_wait: CommandWait::Internal(LIMIT),
             };
             let result = session.query::<usize>(redis::cmd("DEL").arg("old")).await;
             assert!(session.query::<String>(&redis::cmd("PING")).await.is_err());
@@ -491,7 +636,7 @@ async fn trickled_reply_and_blocked_write_retire_the_driver_at_the_original_dead
                 .unwrap();
                 let mut session = Session {
                     socket: Some(socket),
-                    command_timeout: Some(LIMIT),
+                    command_wait: CommandWait::Internal(LIMIT),
                 };
                 let mut cmd = redis::cmd("PING");
                 if blocked_write {

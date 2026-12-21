@@ -4855,7 +4855,9 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("stringify_pretty", ["value" => Type::Any], Type::String);
         }
         "std/kv" => {
-            sig!("with_store", ["url" => Type::String, "callback" => Type::Any], Type::Any);
+            // Like open, validate the URL and options before opening at runtime:
+            // mixed configuration maps infer one union for all of their values.
+            sig!("with_store", ["url" => Type::Any, "callback" => Type::Any, "options" => Type::Any], Type::Any, required(2));
             sig!("close", ["kv" => Type::Any], Type::Generic { name: "Result".into(), args: vec![Type::Bool, Type::String] });
             sig!("get_int", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Int], Type::Int, required(2));
             sig!("get_float", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Float], Type::Float, required(2));
@@ -6545,6 +6547,65 @@ mod tests {
         assert!(errs[0].message.contains("Type mismatch"));
         assert!(errs[0].message.contains("String"));
         assert!(errs[0].message.contains("Result"));
+    }
+
+    #[test]
+    fn kv_open_preserves_dynamic_urls_and_shadowed_callbacks() {
+        let errs = check_errors(
+            r#"
+            import { open, open as start } from "std/kv"
+            fn invoke(open: () -> Int) -> Int { return open() }
+            fn invoke_alias(start) { return start() }
+            let cfg = map { "url": ":memory:", "ttl": 60 }
+            open(cfg["url"])
+        "#,
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn kv_options_accept_mixed_configuration_in_strict_mode() {
+        let errs = check_errors(
+            r#"
+            import { open, with_store } from "std/kv"
+            let cfg = map { "url": "redis://localhost", "limits": map { "operation_timeout_ms": 500 } }
+            open(cfg["url"], cfg["limits"])
+            with_store(cfg["url"], fn(kv) { true }, cfg["limits"])
+        "#,
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn an_import_after_a_local_binding_still_checks_arity() {
+        let errs = check_errors(
+            r#"
+            let split = fn() { 1 }
+            import { split } from "std/string"
+            split()
+        "#,
+        );
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].message.contains("'split' expects 2"), "{errs:?}");
+        assert_eq!(errs[0].line, 4, "{errs:?}");
+    }
+
+    #[test]
+    fn with_store_checks_arity_with_trailing_optional_options() {
+        let errs = check_errors(
+            r#"
+            import { with_store } from "std/kv"
+            let opts = map { "operation_timeout_ms": 500 }
+            with_store(":memory:", fn(kv) { true })
+            with_store("valkey://localhost", fn(kv) { true }, opts)
+            with_store(":memory:")
+            with_store("valkey://localhost", fn(kv) { true }, opts, opts)
+        "#,
+        );
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        for phrase in ["got 1", "got 4"] {
+            assert!(errs.iter().any(|e| e.message.contains(phrase)), "{errs:?}");
+        }
     }
 
     #[test]
