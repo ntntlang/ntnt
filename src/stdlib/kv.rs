@@ -794,6 +794,24 @@ impl RedisKV {
         })
     }
 
+    fn queue(
+        id: u64,
+        url: &str,
+        connect: Option<Duration>,
+        ceiling: Option<Duration>,
+    ) -> Result<Self> {
+        match connect {
+            None => Self::job_store_with_timeout(
+                id,
+                url,
+                ceiling.unwrap_or_else(crate::stdlib::redis_tls::default_connect_timeout),
+            ),
+            Some(limit) => Ok(Self {
+                conn: RedisSocket::configured_job(id, url, limit, ceiling)?,
+            }),
+        }
+    }
+
     fn job_store(id: u64, url: &str) -> Result<Self> {
         Self::job_store_with_timeout(id, url, crate::stdlib::redis_tls::default_connect_timeout())
     }
@@ -827,7 +845,7 @@ impl RedisKV {
         Ok(RedisKV {
             conn: RedisSocket::Job {
                 id,
-                client: Arc::new(client),
+                client: Arc::new(transport::JobClient::Default(client)),
                 state: transport::JobState::Ready(Box::new(conn)),
             },
         })
@@ -2618,6 +2636,23 @@ pub(crate) fn open_scoped_kv(url: &str, options: Option<&Value>) -> Result<Owned
     })
 }
 
+pub(super) fn timeout_ms(key: &str, value: &Value) -> Result<Duration> {
+    let limit = match value {
+        Value::Int(n) if (1..=i64::from(u32::MAX)).contains(n) => Duration::from_millis(*n as u64),
+        _ => {
+            return Err(IntentError::type_error(format!(
+                "KV option '{key}' requires an integer from 1 to 4294967295 milliseconds"
+            )))
+        }
+    };
+    if std::time::Instant::now().checked_add(limit).is_none() {
+        return Err(IntentError::type_error(format!(
+            "KV option '{key}' exceeds the monotonic clock range"
+        )));
+    }
+    Ok(limit)
+}
+
 fn public_timeouts(url: &str, options: Option<&Value>) -> Result<KvTimeouts> {
     let mut policy = KvTimeouts::default();
     let Some(options) = options else {
@@ -2642,22 +2677,7 @@ fn public_timeouts(url: &str, options: Option<&Value>) -> Result<KvTimeouts> {
                 )))
             }
         };
-        let limit = match value {
-            Value::Int(n) if (1..=i64::from(u32::MAX)).contains(n) => {
-                Duration::from_millis(*n as u64)
-            }
-            _ => {
-                return Err(IntentError::type_error(format!(
-                    "KV option '{key}' requires an integer from 1 to 4294967295 milliseconds"
-                )))
-            }
-        };
-        if std::time::Instant::now().checked_add(limit).is_none() {
-            return Err(IntentError::type_error(format!(
-                "KV option '{key}' exceeds the monotonic clock range"
-            )));
-        }
-        *budget = Some(limit);
+        *budget = Some(timeout_ms(key, value)?);
     }
     Ok(policy)
 }
@@ -2697,23 +2717,36 @@ fn sqlite_reader_path(path: &str) -> String {
     format!("{file}?{options}{suffix}")
 }
 
+#[cfg(test)]
+pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
+    open_queue_reader(url, None)
+}
+
 /// A cold inspection must not create an empty queue, install schema or
 /// enlist SQLite in TTL maintenance. Drop the scoped reader after use.
-pub(crate) fn open_job_reader(url: &str) -> Result<OwnedKvHandle> {
-    let handle = open_store(url, Some(rand::random()), RedisKV::job_store, |url| {
-        use rusqlite::OpenFlags;
-        let path = url.strip_prefix("sqlite:").unwrap_or(url);
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI;
-        let conn = Connection::open_with_flags(sqlite_reader_path(path), flags).map_err(|_| {
-            IntentError::runtime_error("Cannot open the existing SQLite job store for inspection")
-        })?;
-        Ok(SQLiteKV {
-            conn,
-            clock: ExpiryClock::default(),
-        })
-    })?;
+pub(super) fn open_queue_reader(url: &str, connect: Option<Duration>) -> Result<OwnedKvHandle> {
+    let handle = open_store(
+        url,
+        Some(rand::random()),
+        |id, url| RedisKV::queue(id, url, connect, None),
+        |url| {
+            use rusqlite::OpenFlags;
+            let path = url.strip_prefix("sqlite:").unwrap_or(url);
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI;
+            let conn =
+                Connection::open_with_flags(sqlite_reader_path(path), flags).map_err(|_| {
+                    IntentError::runtime_error(
+                        "Cannot open the existing SQLite job store for inspection",
+                    )
+                })?;
+            Ok(SQLiteKV {
+                conn,
+                clock: ExpiryClock::default(),
+            })
+        },
+    )?;
     Ok(OwnedKvHandle {
         handle,
         owner: Owner::Scope,
@@ -2747,24 +2780,34 @@ pub fn open_kv(url: &str) -> Result<Value> {
 
 /// Only the primary selection initializes a new namespace. Temporary worker
 /// selections verify privately and must not install a format marker.
-pub(crate) fn open_queue(url: &str) -> Result<Value> {
-    select_queue(url, None)
+pub(crate) fn open_queue(url: &str, connect: Option<Duration>) -> Result<Value> {
+    select_queue(url, connect, None)
 }
 
+#[cfg(test)]
 pub(crate) fn open_scoped_job_store(url: &str) -> Result<OwnedKvHandle> {
+    open_replay_queue(url, None)
+}
+
+pub(super) fn open_replay_queue(url: &str, connect: Option<Duration>) -> Result<OwnedKvHandle> {
     Ok(OwnedKvHandle {
-        handle: select_queue(url, Some(rand::random()))?,
+        handle: select_queue(url, connect, Some(rand::random()))?,
         owner: Owner::Scope,
     })
 }
 
-fn select_queue(url: &str, close_key: Option<u128>) -> Result<Value> {
+fn select_queue(url: &str, connect: Option<Duration>, close_key: Option<u128>) -> Result<Value> {
     let initialize = close_key.is_none();
-    let handle = open_store(url, close_key, RedisKV::job_store, |url| {
-        let db = SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))?;
-        job_leases::format::sqlite(&db.conn, initialize)?;
-        Ok(db)
-    })?;
+    let handle = open_store(
+        url,
+        close_key,
+        |id, url| RedisKV::queue(id, url, connect, None),
+        |url| {
+            let db = SQLiteKV::new(url.strip_prefix("sqlite:").unwrap_or(url))?;
+            job_leases::format::sqlite(&db.conn, initialize)?;
+            Ok(db)
+        },
+    )?;
     if get_backend_type(&handle)? == KVBackend::Redis {
         let checked = job_leases::require_supported_server(&handle)
             .and_then(|_| job_leases::format::redis(&handle, initialize));
@@ -2811,15 +2854,25 @@ fn open_store(
     Ok(Value::Map(map))
 }
 
-/// Open an owned Redis/Valkey connection without allowing connect to stall a worker.
-pub(crate) fn open_owned_kv(url: &str, timeout: std::time::Duration) -> Result<OwnedKvHandle> {
+#[cfg(test)]
+pub(crate) fn open_owned_kv(url: &str, timeout: Duration) -> Result<OwnedKvHandle> {
+    open_private_queue(url, timeout, None)
+}
+
+/// The optional application budget cannot extend a private attempt while
+/// the worker could instead fall back to its shared connection.
+pub(super) fn open_private_queue(
+    url: &str,
+    ceiling: Duration,
+    connect: Option<Duration>,
+) -> Result<OwnedKvHandle> {
     if !crate::stdlib::redis_tls::is_redis_url(url) {
         return Err(IntentError::runtime_error(
             "Bounded owned connections require Redis or Valkey",
         ));
     }
     let id = next_id()?;
-    let kv = RedisKV::job_store_with_timeout(id, url, timeout)?;
+    let kv = RedisKV::queue(id, url, connect, Some(ceiling))?;
     register(&REDIS_KV_REGISTRY, id, kv, None);
     let backend_name = crate::stdlib::redis_tls::backend_name(url);
     let mut map = HashMap::new();

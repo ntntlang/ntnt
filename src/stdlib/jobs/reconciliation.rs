@@ -10,10 +10,11 @@ const UNREADABLE: &str = "unreadable reconciliation record";
 
 // The CLI evaluates configure_queue before inspecting. Give that synchronous
 // replay a private reader instead of publishing it as the worker's store.
-enum CliReader {
-    Default,
-    Invalid,
-    Open(kv::OwnedKvHandle),
+#[derive(Default)]
+struct CliReader {
+    selected: Option<QueueStore>,
+    reader: Option<kv::OwnedKvHandle>,
+    invalid: bool,
 }
 
 tokio::task_local! {
@@ -59,42 +60,66 @@ pub(super) fn configured() -> Result<Value> {
 /// configuration is not replaced, including when loading the file fails.
 #[doc(hidden)]
 pub fn with_reconciliation_config<T>(run: impl FnOnce() -> T) -> T {
-    CLI_READER.sync_scope(RefCell::new(CliReader::Default), run)
+    CLI_READER.sync_scope(RefCell::default(), run)
 }
 
 pub(super) fn in_cli() -> bool {
     CLI_READER.try_with(|_| ()).is_ok()
 }
 
+// The first worker/CLI pass needs a persistent selection. A private replay
+// of an already admitted testing host handles capture separately.
+pub(super) fn needs_persistent_store() -> bool {
+    in_cli() || SELECTION_PENDING.try_with(|_| ()).is_ok()
+}
+
 // An explicitly requested store must open successfully, even if source
 // code catches a validation or open error and returns a non-error value.
 pub(crate) fn invalidate_queue_selection() {
     let _ = SELECTION_PENDING.try_with(|pending| pending.set(true));
-    let _ = CLI_READER.try_with(|slot| *slot.borrow_mut() = CliReader::Invalid);
+    // Revoke access, not ownership. A repeated selection of the same
+    // endpoint must not require a second handshake to the same store.
+    let _ = CLI_READER.try_with(|slot| slot.borrow_mut().invalid = true);
 }
 
-fn open_reader(url: &str) -> Result<kv::OwnedKvHandle> {
-    let reader = kv::open_job_reader(url)?;
+fn open_reader(endpoint: &QueueStore) -> Result<kv::OwnedKvHandle> {
+    let reader = kv::open_queue_reader(&endpoint.url, endpoint.connect)?;
     kv::job_leases::format::inspect(reader.value())?;
     Ok(reader)
 }
 
-pub(super) fn cli_reader(configure: Option<&str>) -> Option<Result<Value>> {
+pub(super) fn cli_reader(configure: Option<&QueueStore>) -> Option<Result<Value>> {
     CLI_READER
         .try_with(|slot| {
             let mut slot = slot.borrow_mut();
-            if configure.is_none() {
-                match &*slot {
-                    CliReader::Open(reader) => return Ok(reader.value().clone()),
-                    CliReader::Invalid => {
-                        return Err(IntentError::runtime_error("job queue configuration failed"))
+            if let Some(endpoint) = configure {
+                slot.invalid = true;
+                if let Some(previous) = &slot.selected {
+                    if !previous.matches(endpoint)? {
+                        // Release the old connection before opening a different
+                        // endpoint, including for client-limited servers.
+                        slot.reader = None;
                     }
-                    CliReader::Default => {}
                 }
+            } else if slot.invalid {
+                return Err(IntentError::runtime_error("job queue configuration failed"));
             }
-            let reader = open_reader(configure.unwrap_or(DEFAULT_STORE))?;
-            let handle = reader.value().clone();
-            *slot = CliReader::Open(reader);
+            let handle = if let Some(reader) = &slot.reader {
+                if configure.is_some() {
+                    // Matching policy permits reuse, but not a successful
+                    // selection while the reader is offline or incompatible.
+                    kv::job_leases::format::inspect(reader.value())?;
+                }
+                reader.value().clone()
+            } else {
+                let endpoint = configure.cloned().unwrap_or_default();
+                let reader = open_reader(&endpoint)?;
+                let handle = reader.value().clone();
+                slot.reader = Some(reader);
+                slot.selected = Some(endpoint);
+                handle
+            };
+            slot.invalid = false;
             Ok(handle)
         })
         .ok()
@@ -175,7 +200,7 @@ pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> Que
         match configured {
             Some(h) => h.to_value(),
             None => {
-                cold = open_reader(DEFAULT_STORE).map_err(reader_error)?;
+                cold = open_reader(&QueueStore::default()).map_err(reader_error)?;
                 cold.value().clone()
             }
         }

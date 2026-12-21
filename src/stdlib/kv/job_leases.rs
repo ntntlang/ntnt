@@ -692,7 +692,7 @@ impl<'a> Store<'a> {
         if time {
             pipe.cmd("TIME");
         }
-        let mut values: Vec<redis::Value> = conn.pipeline(&pipe)?;
+        let mut values: Vec<redis::Value> = conn.read_pipeline(&pipe)?;
         if time {
             let (sec, micros): (i64, i64) =
                 redis::from_redis_value(&values.pop().ok_or_else(|| err(()))?)?;
@@ -1006,28 +1006,28 @@ impl<'a> Store<'a> {
         // Script::invoke also reports transport errors from SCRIPT LOAD.
         // Only an executing EVALSHA can publish. Retry solely after a
         // definitive NOSCRIPT, never after losing an execution reply.
-        let execute = |conn: &mut RedisSocket| {
+        let mut execute = |conn: &mut RedisSocket| {
             if !live() {
                 return Err(err(()));
             }
-            commit.query::<redis::Value>(conn).and_then(job_write_bit)
+            // A complete prefetch or SCRIPT LOAD can arrive with EOF. No
+            // publication was attempted if its socket was already retired.
+            if !redis::ConnectionLike::is_open(conn) {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+            }
+            let result = commit.query::<redis::Value>(conn).and_then(job_write_bit);
+            // A duplicate's read-only fence cannot publish its unused candidate.
+            *uncertain =
+                !self.writes.is_empty() && result.as_ref().is_err_and(transport::lost_stream);
+            result
         };
-        let result = match execute(conn) {
+        match execute(conn) {
             Err(e) if e.kind() == redis::ErrorKind::NoScriptError && live() => {
                 COMMIT.prepare_invoke().load(conn)?;
                 execute(conn)
             }
             other => other,
-        };
-        // A duplicate's read-only fence cannot publish its unused candidate.
-        *uncertain = !self.writes.is_empty()
-            && result.as_ref().is_err_and(|e| {
-                matches!(
-                    e.kind(),
-                    redis::ErrorKind::IoError | redis::ErrorKind::ParseError
-                )
-            });
-        result
+        }
     }
 }
 
@@ -1854,6 +1854,57 @@ mod tests {
     mod batch_commits;
     mod dispatch_tests;
     mod resolution_tests;
+
+    #[tokio::test]
+    async fn queue_connection_spawn_failure_does_not_publish_or_retire() {
+        use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan};
+        let server = stand_in::start(vec![Plan::Serve], None);
+        let url = format!("redis://127.0.0.1:{}/7", server.port);
+        let owner = open_queue_reader(&url, Some(HANG_GUARD)).unwrap();
+        let mut uncertain = false;
+        let result = conditional::redis_call_raw(owner.value(), |conn| {
+            let mut store = Store::redis(conn);
+            store.writes.set("pending", "value");
+            crate::stdlib::redis_setup::FAIL_CALL_SPAWN
+                .sync_scope((), || store.try_commit(&mut uncertain))
+        });
+        assert!(result.is_err());
+        assert!(!uncertain, "spawn failed before the command was polled");
+        assert!(matches!(
+            kv_get(owner.value(), "probe").unwrap(),
+            Value::Unit
+        ));
+        drop(owner);
+        let Event::Served {
+            connection: 0,
+            commands,
+        } = server.next()
+        else {
+            panic!("original socket not retained")
+        };
+        assert!(!commands.iter().any(|cmd| cmd == "EVALSHA"));
+        assert_eq!(commands.last().unwrap(), "GET");
+    }
+
+    #[test]
+    fn retired_connection_before_commit_is_not_an_unconfirmed_write() {
+        use crate::stdlib::redis_test_server::{self as stand_in, Plan};
+        let server = stand_in::start(vec![Plan::Serve], None);
+        let url = format!("redis://127.0.0.1:{}/7", server.port);
+        let owner = open_queue_reader(&url, Some(HANG_GUARD)).unwrap();
+        let shared = get_redis_kv(owner.value()).unwrap();
+        let mut guard = shared.lock().unwrap();
+        let conn = &mut guard.conn;
+        let mut store = Store::redis(conn);
+        store.prefetch(&["pending".into()], false).unwrap();
+        store.writes.set("pending", "value");
+        // Model a complete prefetch and EOF observed in the same driver
+        // poll. Reconnection cannot install a socket under the held lock.
+        store.redis.as_deref_mut().unwrap().reconnect();
+        let mut uncertain = false;
+        assert!(store.try_commit(&mut uncertain).is_err());
+        assert!(!uncertain, "no EVALSHA was dispatched");
+    }
 
     tokio::task_local! {
         // Only the transaction's sampled time. Redis enforces PXAT and checks

@@ -91,7 +91,7 @@ impl Setup {
     pub(super) fn evaluate(&self) -> Result<(crate::interpreter::Interpreter, Vec<JobDefinition>)> {
         let replay = Replay {
             setup: self.clone(),
-            alternate: RefCell::new(None),
+            selection: RefCell::new(None),
             policies_match: std::cell::Cell::new(true),
             paused: RwLock::default(),
             test: Arc::new(Mutex::new(self.testing.then(TestQueue::default))),
@@ -105,7 +105,11 @@ impl Setup {
                     .lock()
                     .expect("private replay test queue")
                     .is_some();
-                if state.alternate.borrow().is_some()
+                if state
+                    .selection
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(_, other)| other.is_some())
                     || !state.policies_match.get()
                     || testing != self.testing
                 {
@@ -168,7 +172,7 @@ impl Additions {
 
 struct Replay {
     setup: Setup,
-    alternate: RefCell<Option<(String, kv::OwnedKvHandle)>>,
+    selection: RefCell<Option<(QueueStore, Option<kv::OwnedKvHandle>)>>,
     policies_match: std::cell::Cell<bool>,
     paused: RwLock<HashSet<String>>,
     test: Arc<Mutex<Option<TestQueue>>>,
@@ -185,9 +189,9 @@ pub(super) fn active() -> bool {
 
 pub(super) fn handle() -> Option<Value> {
     REPLAY
-        .try_with(|state| match state.alternate.borrow().as_ref() {
-            Some((_, store)) => store.value().clone(),
-            None => state.setup.store.to_value(),
+        .try_with(|state| match state.selection.borrow().as_ref() {
+            Some((_, Some(store))) => store.value().clone(),
+            _ => state.setup.store.to_value(),
         })
         .ok()
 }
@@ -208,28 +212,35 @@ pub(super) fn stage(def: JobDefinition) -> Result<()> {
 // select B instead. Never report a successful selection until it is usable.
 // Returning to the admitted store must reuse the actual handle (e.g. :memory:).
 pub(super) fn configure(
-    url: &str,
+    endpoint: &QueueStore,
     retention: HistoryRetention,
     lease: leases::Policy,
 ) -> Option<Result<Value>> {
     REPLAY
         .try_with(|state| {
-            let mut alternate = state.alternate.borrow_mut();
-            let current = alternate
-                .as_ref()
-                .map_or(&state.setup.store.url, |(current, _)| current);
-            if current != url {
-                *alternate = if state.setup.store.url == url {
+            let mut selection = state.selection.borrow_mut();
+            let reuse = match selection.as_ref() {
+                Some((current, _)) => current.matches(endpoint)?,
+                None => false,
+            };
+            if !reuse {
+                // Compare repeated calls in source order. The first selection
+                // need not match the host's final selection (A -> B -> A).
+                let other = if &state.setup.store.endpoint == endpoint {
                     None
                 } else {
-                    let store = kv::open_scoped_job_store(url)?;
-                    Some((url.to_owned(), store))
+                    Some(kv::open_replay_queue(&endpoint.url, endpoint.connect)?)
                 };
-                state
-                    .paused
-                    .write()
-                    .expect("private replay pause cache")
-                    .clear();
+                // Before the first explicit call the captured store is
+                // already active and may have populated this private cache.
+                if selection.is_some() || other.is_some() {
+                    state
+                        .paused
+                        .write()
+                        .expect("private replay pause cache")
+                        .clear();
+                }
+                *selection = Some((endpoint.clone(), other));
             }
             state
                 .policies_match

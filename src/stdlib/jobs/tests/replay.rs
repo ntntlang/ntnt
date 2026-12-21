@@ -179,6 +179,122 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
 }
 
 #[test]
+fn queue_connection_options_are_checked_before_any_store_or_capture_change() {
+    with_temp_kv("queue_connect_validation", |_| {
+        let host = Setup::capture().unwrap();
+        let module = init();
+        let select = get_fn(&module, "configure_queue");
+        for invalid in [
+            Value::Int(0),
+            Value::Int(-1),
+            Value::Int(i64::from(u32::MAX) + 1),
+            Value::Float(0.5),
+            Value::String("private-value".into()),
+        ] {
+            let opts = Value::Map(HashMap::from([
+                (
+                    "store".into(),
+                    Value::String("valkey://invalid:port".into()),
+                ),
+                ("connect_timeout_ms".into(), invalid),
+            ]));
+            let error = select(&[opts]).unwrap_err().to_string();
+            assert!(
+                error.contains("connect_timeout_ms") && !error.contains("private-value"),
+                "{error}"
+            );
+        }
+        for (key, value) in [("mode", "testing"), ("store", "sqlite::memory:")] {
+            let error = select(&[Value::Map(HashMap::from([
+                (key.into(), Value::String(value.into())),
+                ("connect_timeout_ms".into(), Value::Int(10)),
+            ]))])
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("connect_timeout_ms"), "{error}");
+        }
+        assert!(Setup::capture().unwrap() == host);
+    });
+}
+
+#[test]
+fn queue_connection_policy_survives_reselection_replay_and_inspection() {
+    use crate::stdlib::redis_test_server::{self as stand_in, Plan};
+    with_clean_runtime(|| {
+        let server = stand_in::start(vec![Plan::Queue], None);
+        let url = format!("valkey://127.0.0.1:{}/4", server.port);
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("setup.tnt");
+        JOB_RUNTIME.set_source_file(entry.to_str().unwrap().to_owned());
+        let configure = |ms: Option<u32>| {
+            let mut opts = HashMap::from([("store".into(), Value::String(url.clone()))]);
+            if let Some(n) = ms {
+                opts.insert("connect_timeout_ms".into(), Value::Int(n.into()));
+            }
+            get_fn(&init(), "configure_queue")(&[Value::Map(opts)])
+        };
+        let limit = Some(u32::MAX);
+        configure(limit).unwrap();
+        let host = Setup::capture().unwrap();
+        assert_eq!(
+            host.store.endpoint.connect,
+            Some(std::time::Duration::from_millis(u32::MAX.into()))
+        );
+        for conflicting in [None, Some(u32::MAX - 1)] {
+            configure(limit).unwrap();
+            let err = configure(conflicting).unwrap_err().to_string();
+            assert!(err.contains("connect_timeout_ms") && !err.contains(&url));
+            assert!(Setup::capture().unwrap() == host);
+        }
+        let select = format!(
+            r#"unwrap(configure_queue(map {{"store":"{url}", "connect_timeout_ms":4294967295}}))"#
+        );
+        let omitted = format!(r#"unwrap(configure_queue(map {{"store":"{url}"}}))"#);
+        let run = |body: &str| {
+            std::fs::write(
+                &entry,
+                format!("import {{ configure_queue }} from \"std/jobs\"\n{body}\n0"),
+            )
+            .unwrap();
+            host.evaluate()
+        };
+        run(&format!("{select}\n{select}")).unwrap();
+        let err = run(&omitted).err().expect("mismatched replay accepted");
+        assert!(err.to_string().contains("differs from the host"), "{err}");
+        let conflict =
+            format!("{select}\nlet caught = try {{ {omitted} }}\nassert(is_err(caught))");
+        for recovered in [false, true] {
+            let body = if recovered {
+                format!("{conflict}\n{select}")
+            } else {
+                conflict.clone()
+            };
+            assert_eq!(run(&body).is_ok(), recovered);
+            let result = with_reconciliation_config(|| create_job_interpreter(entry.to_str()));
+            assert_eq!(result.is_ok(), recovered);
+        }
+        assert!(Setup::capture().unwrap() == host);
+        with_reconciliation_config(|| {
+            configure(limit).unwrap();
+            let reader_id = || {
+                extract_kv_handle_info(&JOB_RUNTIME.get_or_init_kv().unwrap())
+                    .unwrap()
+                    .store_id
+            };
+            let original = reader_id();
+            invalidate_queue_selection();
+            assert!(JOB_RUNTIME.get_or_init_kv().is_err());
+            configure(limit).unwrap();
+            assert_eq!(
+                reader_id(),
+                original,
+                "identical CLI setup opened another connection"
+            );
+        });
+    });
+}
+
+#[test]
 fn failed_outer_selection_cannot_admit_a_replay() {
     with_temp_kv("replay_nested_config", |original| {
         let dir = tempfile::tempdir().unwrap();
@@ -361,7 +477,7 @@ fn replay_worker_status_never_replaces_the_host_pause_cache() {
         let src = dir.path().join("pause.tnt");
         JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
         let alt = dir.path().join("private.db");
-        let store = kv::open_queue(alt.to_str().unwrap()).unwrap();
+        let store = kv::open_queue(alt.to_str().unwrap(), None).unwrap();
         kv::kv_set(
             &store,
             "jobs:paused:private",
@@ -370,6 +486,20 @@ fn replay_worker_status_never_replaces_the_host_pause_cache() {
         )
         .unwrap();
         let setup = Setup::capture().unwrap();
+        // An unavailable refresh exposes the last successful snapshot. The
+        // first explicit selection here still uses the captured memory store.
+        std::fs::write(
+            &src,
+            r#"import {configure_queue, worker_status} from "std/jobs"
+            assert(worker_status()["paused_queues"][0] == "host")
+            unwrap(configure_queue(map {"store":"sqlite::memory:"}))
+            let failed = try { configure_queue(map {"lease_seconds":1}) }
+            assert(is_err(failed))
+            assert(worker_status()["paused_queues"][0] == "host")
+            unwrap(configure_queue(map {"store":"sqlite::memory:"}))"#,
+        )
+        .unwrap();
+        setup.evaluate().unwrap();
         let select = format!(
             r#"import {{ configure_queue, worker_status }} from "std/jobs"
             unwrap(configure_queue(map {{ "store": {} }}))

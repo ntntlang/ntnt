@@ -4,6 +4,7 @@
 
 - **Breaking: [use a fresh job store for 0.6.11](docs/release-notes/unreleased.md#breaking-change-persistent-job-stores).** One transaction now owns batch membership, outcomes and notifications. Old queues are rejected, not converted.
 - Add [optional connection, inactivity and command limits](docs/release-notes/unreleased.md#optional-redis-and-valkey-wait-limits) for Redis and Valkey `std/kv` stores. Existing calls keep their wait policy.
+- Add an [optional connection setup timeout](docs/release-notes/unreleased.md#queue-connection-setup) for Redis and Valkey job queues, including workers and CLI inspection.
 - [Release a cancelled job’s worker](docs/release-notes/unreleased.md#cancellation-during-job-kv-calls) from a blocked Redis or Valkey call without replaying it or shortening ordinary waits.
 - [Recheck the execution lease](docs/release-notes/unreleased.md#job-entry) after `job.started` so a force-stop or lease expiry during logging prevents `perform` from starting.
 - [Keep a failed queue configuration from selecting the wrong store](docs/release-notes/unreleased.md#queue-controls-and-job-reads) during CLI and worker setup, even if an argument selected another queue before failing.

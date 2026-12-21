@@ -164,7 +164,7 @@ impl Keeper {
                     let mut sent = started;
                     let mut renew = || {
                         if let Some(lane) = &mut fallback {
-                            return lane.renew(&handle, &info.url, &assignment, &mut sent);
+                            return lane.renew(&handle, &info.endpoint.url, &assignment, &mut sent);
                         }
                         kv::job_leases::renew(
                             &handle,

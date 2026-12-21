@@ -267,23 +267,15 @@ pub(super) fn redis_call_raw<T>(
 ) -> std::result::Result<T, StorageFailure> {
     let shared = get_redis_kv(handle).map_err(|_| StorageFailure::Other)?;
     let mut store = lock_redis_store(&shared)?;
-    let socket = store.conn.begin_job()?;
-    let timeout = Some(job_socket_wait());
-    let result = socket
-        .set_read_timeout(timeout)
-        .and_then(|_| socket.set_write_timeout(timeout))
+    let result = store
+        .conn
+        .begin_job()?
+        .guard(true)
         .and_then(|_| call(&mut store.conn));
     // The command itself may already have retired the socket. A failure
     // restoring the ordinary wait policy must not undo a confirmed result.
-    if let RedisSocket::Job {
-        state: transport::JobState::Ready(socket),
-        ..
-    } = &store.conn
-    {
-        if result.as_ref().is_err_and(transport::lost_stream)
-            || socket.set_read_timeout(None).is_err()
-            || socket.set_write_timeout(None).is_err()
-        {
+    if let RedisSocket::Job { state, .. } = &mut store.conn {
+        if result.as_ref().is_err_and(transport::lost_stream) || state.guard(false).is_err() {
             store.conn.reconnect();
         }
     }
@@ -611,6 +603,35 @@ mod tests {
     use super::*;
     use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan};
 
+    #[test]
+    fn queue_connection_cli_reselection_checks_the_retained_reader() {
+        use crate::stdlib::jobs;
+        let server = stand_in::start(vec![Plan::Queue, Plan::StallSetup], None);
+        let url = format!("valkey://127.0.0.1:{}/7", server.port);
+        let Value::NativeFunction { func, .. } = jobs::init()["configure_queue"] else {
+            unreachable!()
+        };
+        let select = || {
+            func(&[Value::Map(HashMap::from([
+                ("store".into(), Value::String(url.clone())),
+                ("connect_timeout_ms".into(), Value::Int(u32::MAX.into())),
+            ]))])
+        };
+        jobs::with_reconciliation_config(|| {
+            select().unwrap();
+            let reader = jobs::JOB_RUNTIME.get_or_init_kv().unwrap();
+            get_redis_kv(&reader)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .conn
+                .reconnect();
+            jobs::invalidate_queue_selection();
+            assert!(select().is_err(), "still reconnecting");
+            assert!(jobs::JOB_RUNTIME.get_or_init_kv().is_err());
+        });
+    }
+
     fn ping(handle: &Value) -> std::result::Result<String, StorageFailure> {
         redis_call_raw(handle, |conn| redis::cmd("PING").query::<String>(conn))
     }
@@ -872,6 +893,39 @@ mod tests {
             assert_selected_database(&commands);
             assert!(!commands.iter().any(|name| name == "SET"));
         }
+    }
+
+    #[test]
+    fn queue_connection_retirement_interrupts_configured_reconnect_without_resending() {
+        let server = stand_in::start(vec![Plan::LoseSetReply, Plan::StallSetup], None);
+        let url = format!("valkey://127.0.0.1:{}/7", server.port);
+        let owner = open_queue_reader(&url, Some(Duration::from_millis(u32::MAX.into()))).unwrap();
+        let handle = owner.value().clone();
+        let err = kv_set(&handle, "key", &Value::Int(1), None).unwrap_err();
+        assert!(!err.to_string().contains(&url));
+        let mut seen = false;
+        let mut stalled = false;
+        for _ in 0..2 {
+            match server.next() {
+                Event::Served {
+                    connection: 0,
+                    commands,
+                } => {
+                    assert_eq!(commands.iter().filter(|name| *name == "SET").count(), 1);
+                    seen = true;
+                }
+                Event::Stalled { connection: 1, .. } => stalled = true,
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
+        assert!(seen && stalled);
+        assert_eq!(ping(&handle), Err(StorageFailure::Connection));
+        drop(owner);
+        assert!(matches!(
+            server.next(),
+            Event::ClosedByClient { connection: 1 }
+        ));
+        assert!(get_redis_kv(&handle).is_err());
     }
 
     #[test]

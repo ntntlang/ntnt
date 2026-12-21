@@ -307,6 +307,42 @@ let cfg=configure_queue(map {{"store":"old.db"}}) otherwise {{ {exit} }}"#
 }
 
 #[test]
+fn testing_capture_cannot_authorize_a_persistent_command_after_failed_setup() {
+    let store = store();
+    initialize(&store.app);
+    job(&store.db, "keep", serde_json::json!({"status":"completed"}));
+    let before = rows(&store.db);
+    let source = r#"import { configure_queue } from "std/jobs"
+let failed = try { configure_queue(map {"store":"redis://invalid:port", "connect_timeout_ms":500}) }
+assert(is_err(failed))
+let capture = try { configure_queue(map {"mode":"testing"}) }
+0
+"#;
+    let clear = || {
+        Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .current_dir(store.app.parent().unwrap())
+            .args(["jobs", "clear"])
+            .arg(&store.app)
+            .args(["--status", "completed", "--yes"])
+            .bounded_output()
+    };
+    std::fs::write(&store.app, source).unwrap();
+    let out = clear();
+    assert!(
+        !out.status.success(),
+        "testing mode authorized a clear of jobs.db"
+    );
+    assert_eq!(rows(&store.db), before);
+    std::fs::write(
+        &store.app,
+        format!("{source}unwrap(configure_queue(map {{}}))\n"),
+    )
+    .unwrap();
+    assert!(clear().status.success());
+    assert!(!rows(&store.db).iter().any(|row| row.0 == "jobs:data:keep"));
+}
+
+#[test]
 fn inspect_an_existing_queue_with_the_writers_sqlite_uri() {
     let store = store();
     let source = std::fs::read_to_string(&store.app).unwrap();

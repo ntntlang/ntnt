@@ -155,6 +155,72 @@ async fn check_stop(exchange: Exchange, revoked: bool) {
     closed(&mut next).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn queue_connection_setup_is_one_budget_with_a_private_worker_ceiling() {
+    controlled(async {
+        for (limit, ceiling) in [
+            (LIMIT, None),
+            (LIMIT, Some(LIMIT / 2)),
+            (LIMIT / 2, Some(LIMIT)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/7", listener.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || {
+                TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let result = match ceiling {
+                    Some(max) => open_private_queue(&url, max, Some(limit)),
+                    None => open_queue_reader(&url, Some(limit)),
+                };
+                TEST_RUNTIME.take();
+                result
+                    .err()
+                    .expect("setup succeeded with a partial reply")
+                    .to_string()
+            });
+            let (mut peer, _) = listener.accept().await.unwrap();
+            commands(&mut peer, &["SELECT", "CLIENT", "CLIENT"]).await;
+            let budget = limit.min(ceiling.unwrap_or(limit));
+            advance(budget / 2).await;
+            peer.write_all(b"+OK\r\n+OK\r\n+OK\r").await.unwrap();
+            advance(budget / 2).await;
+            let err = client.await.unwrap();
+            assert!(err.contains("timed out"), "{err}");
+            closed(&mut peer).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_connection_setup_does_not_limit_an_ordinary_command_after_guarded_io() {
+    controlled(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("valkey://{}/0", listener.local_addr().unwrap());
+        let client = tokio::task::spawn_blocking(move || {
+            TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+            let owner = open_queue_reader(&url, Some(LIMIT)).unwrap();
+            let handle = owner.value();
+            job_leases::format::inspect(handle).unwrap();
+            assert!(matches!(kv_get(handle, "missing").unwrap(), Value::Unit));
+            assert!(conditional::read(handle, "missing").is_err());
+            TEST_RUNTIME.take();
+        });
+        let mut peer = accept(&listener).await;
+        commands(&mut peer, &["GET", "PTTL"]).await;
+        peer.write_all(b"$12\r\nntnt-jobs-v1\r\n:-1\r\n")
+            .await
+            .unwrap();
+        commands(&mut peer, &["GET"]).await;
+        advance(LIMIT * 2).await;
+        peer.write_all(b"$-1\r\n").await.unwrap();
+        commands(&mut peer, &["MGET"]).await;
+        advance(conditional::job_socket_wait()).await;
+        closed(&mut peer).await;
+        client.await.unwrap();
+    })
+    .await;
+}
+
 #[test]
 fn revoked_job_can_leave_a_handle_held_by_an_unrelated_caller() {
     check_contended(|h| native_counter_delta(h, "effect", 1).map(|_| ()));

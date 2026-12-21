@@ -55,6 +55,8 @@ pub(crate) enum Plan {
     /// Answer commands: PING, GET (always nil), SCAN (always empty), QUIT
     /// (then close) and `+OK` for anything else.
     Serve,
+    /// A compatible, marked queue during configuration.
+    Queue,
     /// Record the first SET but close instead of acknowledging it.
     LoseSetReply,
     /// A malformed frame is a transport failure; a complete error is not.
@@ -254,6 +256,9 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
             "PING" => b"+PONG\r\n",
             "TYPE" if matches!(plan, Plan::LoseSetReply | Plan::RejectSetLoseExec) => b"+none\r\n",
             "SET" if matches!(plan, Plan::RejectSetLoseExec) => b"-ERR queue rejected\r\n",
+            "EVAL" if matches!(plan, Plan::Queue) => b":1\r\n",
+            "GET" if matches!(plan, Plan::Queue) => b"$12\r\nntnt-jobs-v1\r\n",
+            "PTTL" if matches!(plan, Plan::Queue) => b":-1\r\n",
             "GET" if std::mem::take(&mut deny) => b"-NOPERM denied\r\n",
             "TIME" if matches!(plan, Plan::DenyFirstRead) => b"*2\r\n$3\r\n100\r\n$1\r\n0\r\n",
             "GET" if matches!(plan, Plan::MalformedGet) => b"?invalid\r\n",
