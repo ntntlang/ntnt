@@ -93,7 +93,7 @@ fn run_fixture(
     // App handles use wall time. Their TTL sweeper must never see the queue's
     // frozen-clock reservations or history as already expired.
     let effects_path = dir.path().join("effects.db");
-    let effects = kv::open_scoped_kv(effects_path.to_str().unwrap()).unwrap();
+    let effects = kv::open_scoped_kv(effects_path.to_str().unwrap(), None).unwrap();
     let path_literal = serde_json::to_string(effects_path.to_str().unwrap()).unwrap();
     use crate::stdlib::redis_test_server::{start, Event, Plan};
     let bulk = matches!(

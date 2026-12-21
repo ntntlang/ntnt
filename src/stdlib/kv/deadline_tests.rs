@@ -44,7 +44,7 @@ async fn check_stop(exchange: Exchange, revoked: bool) {
     let (done, result) = tokio::sync::oneshot::channel();
     let client = tokio::task::spawn_blocking(move || {
         TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
-        let store = open_scoped_kv(&url).unwrap();
+        let store = open_scoped_kv(&url, None).unwrap();
         let h = store.value();
         CURRENT_CANCEL_TOKEN.set(revoked.then_some(invocation));
         let (first, decision) = perform(|| match exchange {
@@ -168,7 +168,7 @@ fn revoked_job_can_leave_a_contended_set_nx() {
 fn check_contended(call: impl FnOnce(&Value) -> Result<()>) {
     use crate::stdlib::redis_test_server as peer;
     let server = peer::start(vec![peer::Plan::Serve], None);
-    let store = open_scoped_kv(&format!("redis://127.0.0.1:{}", server.port)).unwrap();
+    let store = open_scoped_kv(&format!("redis://127.0.0.1:{}", server.port), None).unwrap();
     let shared = get_redis_kv(store.value()).unwrap();
     let (held, locked) = std::sync::mpsc::channel();
     let (resume, gate) = std::sync::mpsc::channel();
@@ -263,7 +263,7 @@ async fn revoked_job_interrupts_scoped_setup_before_any_application_command() {
             let token = Arc::new(CancelToken::with_parent_deadline(Some(parent), now + LIMIT));
             token.set_test_now(now);
             CURRENT_CANCEL_TOKEN.set(Some(token));
-            let (result, decision) = perform(|| open_scoped_kv(&url));
+            let (result, decision) = perform(|| open_scoped_kv(&url, None));
             CURRENT_CANCEL_TOKEN.take();
             TEST_RUNTIME.take();
             assert!(result.is_err());
@@ -307,7 +307,7 @@ fn revoked_before_dispatch_does_not_report_a_lost_reply() {
 fn revoked_job_does_not_send_a_command_on_an_idle_shared_handle() {
     use crate::stdlib::redis_test_server as peer;
     let server = peer::start(vec![peer::Plan::Serve], None);
-    let store = open_scoped_kv(&format!("redis://127.0.0.1:{}", server.port)).unwrap();
+    let store = open_scoped_kv(&format!("redis://127.0.0.1:{}", server.port), None).unwrap();
     let stop = Arc::new(CancelToken::new());
     stop.cancel();
     CURRENT_CANCEL_TOKEN.set(Some(stop));
@@ -387,6 +387,79 @@ async fn interrupted_cleanup_preserves_the_confirmed_delete() {
 #[tokio::test(start_paused = true)]
 async fn interrupted_cleanup_preserves_the_confirmed_set() {
     controlled(check(Exchange::SetCleanup)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_options_apply_to_the_whole_pipeline_and_survive_reconnection() {
+    controlled(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let client = tokio::task::spawn_blocking(move || {
+            TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+            let module = create_kv_module();
+            let Value::NativeFunction { func, .. } = module["open"] else {
+                unreachable!()
+            };
+            let options = Value::Map(HashMap::from([
+                ("operation_timeout_ms".into(), Value::Int(2000)),
+                ("connect_timeout_ms".into(), Value::Int(1000)),
+            ]));
+            let Value::EnumValue { mut values, .. } = func(&[Value::String(url), options]).unwrap()
+            else {
+                unreachable!()
+            };
+            let mut h = values.remove(0);
+            // Edits to a copied map must not change the registered budgets.
+            if let Value::Map(m) = &mut h {
+                m.insert("operation_timeout_ms".into(), Value::Int(1));
+            }
+            let (result, decision) =
+                perform(|| kv_set(&h, "jobs:pending:03:1:id", &Value::Int(1), None));
+            assert!(result.unwrap_err().to_string().contains("timed out"));
+            assert_eq!(decision.reason, Some("kv_reply_lost"));
+            let (result, decision) = perform(|| kv_get(&h, "other"));
+            assert!(result.is_err());
+            assert_eq!(decision.reason, Some("kv_setup_timeout"));
+            assert!(matches!(kv_get(&h, "healthy").unwrap(), Value::Unit));
+            let (result, decision) = perform(|| kv_del(&h, PRIMARY));
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("primary reply confirmed"));
+            assert_eq!(decision.reason, Some("kv_cleanup_interrupted"));
+            assert!(close_public_kv(&h).unwrap());
+            TEST_RUNTIME.take();
+        });
+        let ms = Duration::from_millis;
+        let (mut peer, _) = listener.accept().await.unwrap();
+        commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+        advance(ms(999)).await;
+        peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        commands(&mut peer, &["TYPE"]).await;
+        advance(ms(1999)).await;
+        peer.write_all(b"+none\r\n").await.unwrap();
+        commands(&mut peer, &["MULTI", "SET", "DEL", "ZADD", "EXEC"]).await;
+        // The duplex test separately drives partial EXEC progress byte by byte.
+        advance(ms(2000)).await;
+        closed(&mut peer).await;
+        let (mut next, _) = listener.accept().await.unwrap();
+        commands(&mut next, &["CLIENT", "CLIENT"]).await;
+        advance(ms(1000)).await;
+        closed(&mut next).await;
+        let (mut healthy, _) = listener.accept().await.unwrap();
+        commands(&mut healthy, &["CLIENT", "CLIENT"]).await;
+        healthy.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        commands(&mut healthy, &["GET"]).await;
+        advance(ms(1999)).await;
+        healthy.write_all(b"$-1\r\n").await.unwrap();
+        commands(&mut healthy, &["DEL"]).await;
+        healthy.write_all(b":1\r\n").await.unwrap();
+        commands(&mut healthy, &["DEL"]).await;
+        advance(ms(2000)).await;
+        closed(&mut healthy).await;
+        client.await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

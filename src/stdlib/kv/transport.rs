@@ -29,6 +29,7 @@ pub(super) fn lost_stream(e: &redis::RedisError) -> bool {
 pub(super) enum RedisSocket {
     Public {
         url: String,
+        policy: redis_setup::KvTimeouts,
         connection: redis_setup::Connection,
     },
     Renewal(redis_setup::Connection),
@@ -40,13 +41,8 @@ pub(super) enum RedisSocket {
 }
 
 impl RedisSocket {
-    fn connect(url: &str) -> Result<redis_setup::Connection> {
-        redis_setup::Connection::connect_kv(
-            url,
-            redis_tls::default_connect_timeout(),
-            invocation_cancel(),
-        )
-        .map_err(|e| {
+    fn connect(url: &str, policy: redis_setup::KvTimeouts) -> Result<redis_setup::Connection> {
+        redis_setup::Connection::connect_kv(url, policy, invocation_cancel()).map_err(|e| {
             if matches!(e, redis_setup::ConnectError::Timeout(_)) {
                 interrupted(Issue::SetupTimeout);
             }
@@ -54,10 +50,11 @@ impl RedisSocket {
         })
     }
 
-    pub(super) fn public(url: &str) -> Result<Self> {
+    pub(super) fn public(url: &str, policy: redis_setup::KvTimeouts) -> Result<Self> {
         Ok(Self::Public {
             url: url.into(),
-            connection: Self::connect(url)?,
+            policy,
+            connection: Self::connect(url, policy)?,
         })
     }
 
@@ -65,9 +62,13 @@ impl RedisSocket {
     // executed operation on a second socket, even for a legacy side key.
     pub(super) fn begin(&mut self) -> Result<()> {
         match self {
-            Self::Public { url, connection } => {
+            Self::Public {
+                url,
+                policy,
+                connection,
+            } => {
                 if !connection.is_open() {
-                    *connection = Self::connect(url)?;
+                    *connection = Self::connect(url, *policy)?;
                 }
                 Ok(())
             }

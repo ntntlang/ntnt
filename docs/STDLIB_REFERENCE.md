@@ -9954,7 +9954,7 @@ import { open, close, with_store } from "std/kv"
 | [`set`](#set) | Set a key-value pair in the KV store. |
 | [`set_nx`](#set_nx) | Set a key only if it doesn't already exist (atomic NX operation). |
 | [`ttl`](#ttl) | Get the remaining TTL (time-to-live) for a key in seconds. |
-| [`with_store`](#with_store) | Run a callback with a temporary store. Return its value or propagate its error unchanged. The store closes when the call returns or unwinds; escaped copies are then invalid. Do not return the handle for later use. As with open(), Redis and Valkey bound connection setup, not later commands. |
+| [`with_store`](#with_store) | Run a callback with a temporary store. Return its value or propagate its error unchanged. The store closes when the call returns or unwinds; escaped copies are then invalid. Do not return the handle for later use. The same optional Redis/Valkey deadlines as open() apply to this store. |
 
 #### `close`
 
@@ -10374,28 +10374,35 @@ list(cache)  // List all keys
 #### `open`
 
 ```ntnt
-open(url: String) -> Result<KVStore, String>
+open(url: String, options?: Map) -> Result<KVStore, String>
 ```
 
 Open a KV store connection. Reuse it or call close() when finished; dropping the handle alone does not release the connection.
 
-For SQLite (bundled, zero-config), pass a file path or ":memory:". For Redis/Valkey (production), pass a URL like "redis://host:6379". redis:// and valkey:// connect in plaintext. rediss:// and valkeys:// connect over TLS: the server certificate must chain to the host CA store (SSL_CERT_FILE / SSL_CERT_DIR select a private CA) and be valid for the URL's host name. There is no unverified mode (#insecure is rejected) and no plaintext fallback. Trust is read once per process. Redis and Valkey include host trust, lookup, TCP, TLS and setup in a 10-second connection budget. Additional ordinary plaintext addresses get fresh budgets. TLS shares one budget and uses the first TCP peer. A rejection or partial setup response involving AUTH, HELLO or SELECT stops the attempt, even if another address is available. The connection budget does not limit later commands or pipelines. A stalled peer can block the caller and others sharing this handle. On connection loss the client discards the socket without resending the command. A later operation can reconnect on the same handle. Check the outcome before retrying a write: it may have committed.
+For SQLite (bundled, zero-config), pass a file path or ":memory:". For Redis/Valkey (production), pass a URL like "redis://host:6379". redis:// and valkey:// connect in plaintext. rediss:// and valkeys:// connect over TLS: the server certificate must chain to the host CA store (SSL_CERT_FILE / SSL_CERT_DIR select a private CA) and be valid for the URL's host name. There is no unverified mode (#insecure is rejected) and no plaintext fallback. Trust is read once per process. By default Redis and Valkey include host trust, lookup, TCP, TLS and setup in a 10-second budget. Additional ordinary plaintext addresses get fresh budgets. TLS shares one budget and uses the first TCP peer. Set connect_timeout_ms to share one budget across all addresses. Set operation_timeout_ms to bound each command or whole pipeline through the last reply, not a lock wait or multi-command workflow. Both settings apply again on reconnect. Neither is an idle timer. A rejection or partial setup response involving AUTH, HELLO or SELECT stops the attempt, even if another address is available. The connection budget does not limit later commands or pipelines. Without an operation limit, a stalled peer can block ordinary callers. On connection loss the client discards the socket without resending the command. A later operation can reconnect on the same handle. Check the outcome before retrying a write: it may have committed.
 
 **Parameters:**
 
 - `url` — Connection string: file path for SQLite, redis://, rediss://, valkey:// or valkeys:// URL for Redis/Valkey
+- `options` — Optional Redis/Valkey map: connect_timeout_ms and/or operation_timeout_ms, integer milliseconds from 1 to 4294967295. Unknown keys are rejected.
 
-**Returns:** Result containing the KV store handle or an error message
+**Returns:** Ok with the store handle. Invalid options and connection failures raise errors.
 
 **Examples:**
 
 ```ntnt
+open("redis://localhost", map { "operation_timeout_ms": 2000 })  // Limit each exchange
 open("cache.db")  // Open SQLite KV store
 open(":memory:")  // Open in-memory SQLite KV store
 open("redis://localhost:6379")  // Open Redis connection
 open("valkey://localhost:6379/0")  // Open Valkey connection with database 0
 open("rediss://:secret@cache.example.com:6380/0")  // Open Redis over verified TLS
 ```
+
+**Errors:**
+
+- **TypeError**: Invalid timeout options — *Fix: Use a map of positive integer milliseconds on Redis or Valkey*
+- **RuntimeError**: Connection setup failed or timed out — *Fix: Use try { unwrap(open(url, limits)) } to catch the failure*
 
 ---
 
@@ -10486,15 +10493,16 @@ ttl(cache, "session:abc")  // Get remaining TTL
 #### `with_store`
 
 ```ntnt
-with_store(url: String, callback: Function) -> Any
+with_store(url: String, callback: Function, options?: Map) -> Any
 ```
 
-Run a callback with a temporary store. Return its value or propagate its error unchanged. The store closes when the call returns or unwinds; escaped copies are then invalid. Do not return the handle for later use. As with open(), Redis and Valkey bound connection setup, not later commands.
+Run a callback with a temporary store. Return its value or propagate its error unchanged. The store closes when the call returns or unwinds; escaped copies are then invalid. Do not return the handle for later use. The same optional Redis/Valkey deadlines as open() apply to this store.
 
 **Parameters:**
 
 - `url` — A SQLite path, :memory:, or Redis/Valkey URL as for open().
 - `callback` — Function accepting one KV store handle.
+- `options` — Optional Redis/Valkey wait limits as for open().
 
 **Returns:** The callback result, without an extra Result wrapper.
 

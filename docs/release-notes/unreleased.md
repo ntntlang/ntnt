@@ -12,11 +12,17 @@ The first writer installs a persistent `jobs:format` marker only in an empty job
 
 **Rollback:** stop new writers and account for work and effects since cutover. Use the old binary with its own snapshot, never with the new queue. Restoring a backup does not reverse external effects.
 
+## Optional Redis and Valkey wait limits
+
+`std/kv` accepts a trailing map on `open(url, options)` and `with_store(url, callback, options)`. Set `connect_timeout_ms` for all connection attempts together or `operation_timeout_ms` for each command or pipeline, or set both. Omitted settings preserve existing waits. The limits belong to that store and apply again after reconnect.
+
+A timeout ends the wait, **not** a write the server already accepted. The client drops the connection without replaying the command. [Check the outcome](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) before deciding whether to retry.
+
 ## Cancellation during job KV calls
 
 A persistent worker can now leave a Redis or Valkey `std/kv` call in `perform` or `on_failure` when it detects cancellation or lease loss. The next job can run even if the server never answers the first request. A worker waiting for a shared handle leaves the other caller's operation alone.
 
-The worker does not resend the interrupted command. A write or deletion can still commit after the worker stops waiting. [Check its effects](../AI_AGENT_GUIDE.md#public-kv-interruptions) before resolving the attempt. Ordinary callers and jobs with a live lease have no new time limit.
+The worker does not resend the interrupted command. A write or deletion can still commit after the worker stops waiting. [Check its effects](../AI_AGENT_GUIDE.md#public-kv-interruptions) before resolving the attempt. Ordinary callers and jobs with a live lease have no new default time limit.
 
 ## Job entry
 
@@ -68,9 +74,9 @@ Upgrade workers together. The stored positive limit still counts seconds and is 
 
 ## Redis and Valkey KV deadlines
 
-For `std/kv` stores opened with `open()` or `with_store()`, the 10-second connection budget now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. This is a setup limit, not a command limit. As in 0.6.10, an established public KV command or pipeline can wait indefinitely, including after reconnect.
+By default, the 10-second `std/kv` connection budget for `open()` and `with_store()` now includes host trust, DNS, TCP, TLS and setup. Ordinary plaintext connections get a fresh budget per additional address. TLS shares one budget across addresses. This is a setup limit, not a command limit. Without `operation_timeout_ms`, ordinary established commands and pipelines can still wait indefinitely, including after reconnect.
 
-For multi-address plaintext hosts, check each endpoint before upgrading. A partial reply during setup that includes login, protocol negotiation or database selection now stops the attempt rather than risk hiding a refusal. A partial reply to metadata-only setup (RESP2 without a password on database 0) still permits failover on transport loss or timeout.
+For multi-address plaintext hosts, check each endpoint before upgrading. A partial reply during setup that includes login, protocol negotiation or database selection now stops the attempt rather than risk hiding a refusal. A partial reply to metadata-only setup (RESP2 without a password on database 0) still permits failover on transport loss or timeout if the next address has budget. With `connect_timeout_ms`, all addresses share a single budget.
 
 Test connection setup before upgrading: separate waits that each fit in 10 seconds may now exceed the combined budget. On connection loss, the client discards the socket without resending a command. A later call can reconnect. A write may already have committed; check its outcome before repeating it. See [KV recovery](../AI_AGENT_GUIDE.md#redis-and-valkey-deadlines) for legacy type lookups and cleanup after a confirmed write. No data migration is required. SQLite and internal job stores retain their existing timeout policies.
 

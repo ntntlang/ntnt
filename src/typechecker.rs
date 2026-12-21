@@ -3880,12 +3880,14 @@ impl TypeContext {
             {
                 return Type::Any;
             }
-            // Look up in user-defined functions, then builtins
-            let sig = self
-                .functions
-                .get(name)
-                .cloned()
-                .or_else(|| self.builtin_sigs.get(name).cloned());
+            // A callback parameter can shadow an import, including an alias.
+            // Do not check its calls against the hidden module signature.
+            let sig = self.functions.get(name).cloned().or_else(|| {
+                if matches!(self.lookup(name), Some(Type::Function { .. } | Type::Any)) {
+                    return None;
+                }
+                self.builtin_sigs.get(name).cloned()
+            });
 
             if let Some(sig) = sig {
                 // Check argument count
@@ -4855,7 +4857,14 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("stringify_pretty", ["value" => Type::Any], Type::String);
         }
         "std/kv" => {
-            sig!("with_store", ["url" => Type::String, "callback" => Type::Any], Type::Any);
+            let options = Type::Map {
+                key_type: Box::new(Type::String),
+                value_type: Box::new(Type::Any),
+            };
+            // Existing open(cfg["url"]) calls can infer a union of every
+            // config value. Keep runtime URL validation for that dynamic input.
+            sig!("open", ["url" => Type::Any, "options" => options.clone()], Type::Generic { name: "Result".into(), args: vec![Type::Any,Type::String] }, required(1));
+            sig!("with_store", ["url" => Type::String, "callback" => Type::Any, "options" => options], Type::Any, required(2));
             sig!("close", ["kv" => Type::Any], Type::Generic { name: "Result".into(), args: vec![Type::Bool, Type::String] });
             sig!("get_int", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Int], Type::Int, required(2));
             sig!("get_float", ["kv" => Type::Any, "key" => Type::String, "default" => Type::Float], Type::Float, required(2));
@@ -6545,6 +6554,42 @@ mod tests {
         assert!(errs[0].message.contains("Type mismatch"));
         assert!(errs[0].message.contains("String"));
         assert!(errs[0].message.contains("Result"));
+    }
+
+    #[test]
+    fn kv_open_preserves_dynamic_urls_and_shadowed_callbacks() {
+        let errs = check_errors(
+            r#"
+            import { open, open as start } from "std/kv"
+            fn invoke(open: () -> Int) -> Int { return open() }
+            fn invoke_alias(start) { return start() }
+            let cfg = map { "url": ":memory:", "ttl": 60 }
+            open(cfg["url"])
+        "#,
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn public_kv_options_are_trailing_and_optional() {
+        let errs = check_errors(
+            r#"
+            import { open, with_store } from "std/kv"
+            let opts = map { "operation_timeout_ms": 500 }
+            open(":memory:")
+            open("redis://localhost", opts)
+            with_store(":memory:", fn(kv) { true })
+            with_store("valkey://localhost", fn(kv) { true }, opts)
+            open("redis://localhost", 1)
+            with_store("valkey://localhost", fn(kv) { true }, false)
+            open("redis://localhost", opts, opts)
+            with_store("valkey://localhost", fn(kv) { true }, opts, opts)
+        "#,
+        );
+        assert_eq!(errs.len(), 4, "{errs:?}");
+        for phrase in ["got Int", "got Bool", "got 3", "got 4"] {
+            assert!(errs.iter().any(|e| e.message.contains(phrase)), "{errs:?}");
+        }
     }
 
     #[test]

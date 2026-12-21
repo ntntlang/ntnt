@@ -117,10 +117,16 @@ async fn prepare(
     Ok((addresses, tls))
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KvTimeouts {
+    pub connect: Option<Duration>,
+    pub operation: Option<Duration>,
+}
+
 #[derive(Clone, Copy)]
 enum Purpose {
     Auth,
-    PublicKv,
+    PublicKv(KvTimeouts),
     Renewal(Duration),
 }
 
@@ -160,7 +166,7 @@ async fn setup(
     // mask a refused login or database, so public KV can still fail over.
     // Keep the auth store's stricter policy and never infer success from
     // partial replies to HELLO, AUTH or SELECT.
-    let metadata_only = matches!(purpose, Purpose::PublicKv)
+    let metadata_only = matches!(purpose, Purpose::PublicKv(_))
         && info.protocol == redis::ProtocolVersion::RESP2
         && info.password.is_none()
         && info.db == 0;
@@ -243,9 +249,40 @@ impl From<String> for ConnectError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CommandWait {
+    Internal(Duration),
+    Public(Option<Duration>),
+}
+
+impl CommandWait {
+    async fn run<T>(self, work: impl Future<Output = T>) -> Option<T> {
+        match self {
+            Self::Internal(limit) => until(Instant::now() + limit, work).await,
+            Self::Public(None) => Some(work.await),
+            Self::Public(Some(limit)) => {
+                // Time out a pending exchange, never discard a reply that
+                // finished decoding in the same poll. Setup, auth and lease
+                // authority still require the strict post-poll check in until().
+                let end = Instant::now() + limit;
+                tokio::pin!(work);
+                let timer = tokio::time::sleep_until(end);
+                tokio::pin!(timer);
+                std::future::poll_fn(|cx| {
+                    if Instant::now() >= end || timer.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    work.as_mut().poll(cx).map(Some)
+                })
+                .await
+            }
+        }
+    }
+}
+
 pub(crate) struct Session {
     socket: Option<Socket>,
-    command_timeout: Option<Duration>,
+    command_wait: CommandWait,
 }
 
 impl Session {
@@ -303,11 +340,14 @@ impl Session {
         // commits to the first TCP peer. Skipping that peer after a handshake
         // stall would certify a store the live client cannot reach.
         let independent = tls.is_none() && redis_tls::pinnable(&addresses);
+        // Explicit setup time covers the full address list. Without it,
+        // preserve the existing per-address plaintext fallback.
+        let shared = matches!(purpose, Purpose::PublicKv(policy) if policy.connect.is_some());
         let mut last = ConnectError::Other("Redis host has no addresses".into());
         let mut prior_timeout = false;
         for (index, addr) in addresses.into_iter().enumerate() {
             prior_timeout |= matches!(last, ConnectError::Timeout(_));
-            let end = if independent && index > 0 {
+            let end = if independent && index > 0 && !shared {
                 Instant::now() + limit
             } else {
                 first
@@ -320,7 +360,7 @@ impl Session {
                 }
                 None => {
                     last = ConnectError::Timeout(format!("{} at {addr}", timeout()));
-                    if !independent {
+                    if !independent || shared {
                         break;
                     }
                     continue;
@@ -333,10 +373,10 @@ impl Session {
                         // Setup is bounded for all callers. A public KV command
                         // does not inherit that limit: a slow reply can otherwise
                         // turn a committed write into a retry of the entire job.
-                        command_timeout: match purpose {
-                            Purpose::Auth => Some(limit),
-                            Purpose::Renewal(wait) => Some(wait),
-                            Purpose::PublicKv => None,
+                        command_wait: match purpose {
+                            Purpose::Auth => CommandWait::Internal(limit),
+                            Purpose::Renewal(wait) => CommandWait::Internal(wait),
+                            Purpose::PublicKv(policy) => CommandWait::Public(policy.operation),
                         },
                     });
                 }
@@ -356,7 +396,9 @@ impl Session {
                     last = ConnectError::Timeout(format!("{} at {addr}", timeout()))
                 }
             }
-            if !independent {
+            if !independent
+                || (shared && matches!(last, ConnectError::Timeout(_)) && Instant::now() >= end)
+            {
                 break;
             }
         }
@@ -376,8 +418,8 @@ impl Session {
             .and_then(redis::from_owned_redis_value);
         result.map_err(|error| {
             self.socket = None;
-            match self.command_timeout {
-                Some(limit) if error.is_timeout() => {
+            match self.command_wait {
+                CommandWait::Internal(limit) if error.is_timeout() => {
                     format!("Redis command timed out after {limit:?}; outcome unconfirmed")
                 }
                 _ => format!("Redis command failed ({:?})", error.kind()),
@@ -413,17 +455,12 @@ impl Session {
                 () = &mut socket.driver => (query.await, true),
             }
         };
-        let (reply, closed) = match self.command_timeout {
-            None => exchange.await,
-            Some(limit) => until(Instant::now() + limit, exchange)
-                .await
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Redis command timed out; outcome unconfirmed",
-                    )
-                })?,
-        };
+        let (reply, closed) = self.command_wait.run(exchange).await.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Redis command timed out; outcome unconfirmed",
+            )
+        })?;
         let reply = reply?;
         if !closed {
             self.socket = Some(socket);
