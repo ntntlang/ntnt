@@ -20,7 +20,7 @@ A timeout ends the wait, **not** a write the server already accepted. The client
 
 ## Queue connection setup
 
-`configure_queue` accepts an optional `connect_timeout_ms` for Redis and Valkey. It covers connection setup on each open and reconnect, including worker and CLI connections. Keep the setting consistent on repeated selections of the current URL. Omit it to keep the old behavior. Private worker attempts may have a shorter ceiling. This does not set a deadline for queue checks, ordinary commands or job code, or change lease renewal. See [queue configuration](../AI_AGENT_GUIDE.md#queue-configuration).
+`configure_queue` accepts independent Redis and Valkey wait limits. `connect_timeout_ms` covers setup on each open and reconnect. `operation_timeout_ms` covers one queue command or pipeline, and `idle_timeout_ms` limits gaps in protocol progress during it. Existing internal guards can end a wait sooner. No new default applies. Worker coordination, lease renewal and job execution keep their own policies. A timeout does not establish whether a write committed. See [queue configuration](../AI_AGENT_GUIDE.md#queue-configuration).
 
 The jobs CLI and `ntnt worker` require persistent storage. Catching a failed selection and switching to testing mode does not authorize a command on the default queue. Select a persistent store explicitly to recover.
 
@@ -54,7 +54,7 @@ CLI and worker setup do not accept a queue selected inside a failed `configure_q
 
 Redis and Valkey workers normally use a private connection. If that connection cannot open, a worker can run on the same connection producers use. A slow enqueue could then prevent a running job from renewing its lease, even after the server could accept another connection.
 
-If the supervisor cannot acquire that shared connection during `perform` or `on_failure`, it can try one temporary connection per job attempt. The temporary connection handles only renewal for that invocation. Setup and renewal run in the background so a stalled reply cannot delay the supervisor’s next shared attempt. Ending the invocation or returning to the shared connection cancels temporary setup and outstanding I/O. The temporary socket uses bounded setup and command exchanges, with no automatic reconnect. A native DNS lookup may finish later without holding a renewal slot. At most 32 of these optional helpers can run concurrently per process.
+During `perform` or `on_failure`, the supervisor can try one temporary connection per job attempt if it cannot acquire the shared lock. On queues with a command or inactivity limit, it can also do so while the shared socket is being replaced. This is only for a renewal that has not yet been sent. The temporary connection handles only renewal for that invocation. Setup and renewal run in the background so a stalled reply cannot delay the supervisor’s next shared attempt. Ending the invocation or returning to the shared connection cancels temporary setup and outstanding I/O. The temporary socket uses bounded setup and command exchanges, with no automatic reconnect. A native DNS lookup may finish later without holding a renewal slot. At most 32 of these optional helpers can run concurrently per process.
 
 No new deadline applies to the producer or job. If neither connection can confirm renewal before expiry, the existing `outcome_unknown` rules still apply to an authorized execution. Cancellation cannot interrupt arbitrary application I/O. SQLite and workers with private connections are unchanged.
 

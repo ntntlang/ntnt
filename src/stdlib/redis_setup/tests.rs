@@ -13,6 +13,15 @@ async fn listener() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
+async fn setup(
+    io: tokio::io::DuplexStream,
+    info: &RedisConnectionInfo,
+    end: Instant,
+    purpose: Purpose,
+) -> Result<Socket, Failure> {
+    finish_connection(io, None, info, end, purpose).await
+}
+
 #[tokio::test(start_paused = true)]
 async fn retiring_renewal_drops_the_driver_during_an_unanswered_pipeline() {
     controlled(async {
@@ -126,6 +135,71 @@ async fn a_later_reset_cannot_hide_a_setup_timeout_when_no_address_succeeded() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn queue_command_only_setup_preserves_plaintext_lookup_time() {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    let policy = KvTimeouts {
+        operation: Some(SECOND),
+        ..Default::default()
+    };
+    for (purpose, should_dial) in [
+        (Purpose::Queue(policy), true),
+        (Purpose::PublicKv(policy), false),
+        (
+            Purpose::Queue(KvTimeouts {
+                connect: Some(LIMIT),
+                ..policy
+            }),
+            false,
+        ),
+    ] {
+        let mut dialed = false;
+        let result = Session::open_with(
+            LIMIT,
+            async {
+                advance(2 * LIMIT).await;
+                Ok((vec![addr], None))
+            },
+            &RedisConnectionInfo::default(),
+            purpose,
+            |_| {
+                dialed = true;
+                std::future::ready(Err(std::io::ErrorKind::ConnectionRefused.into()))
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(dialed, should_dial);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_command_only_setup_allows_progress_across_socket_waits() {
+    controlled(async {
+        let (io, mut peer) = tokio::io::duplex(1);
+        let info = RedisConnectionInfo::default();
+        let policy = KvTimeouts {
+            idle: Some(SECOND),
+            ..Default::default()
+        };
+        let (result, ()) = tokio::join!(
+            setup(io, &info, Instant::now() + LIMIT, Purpose::Queue(policy)),
+            async {
+                commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+                advance(LIMIT * 3 / 4).await;
+                peer.write_all(b"+OK\r\n").await.unwrap();
+                advance(LIMIT * 3 / 4).await;
+                let _ = peer.write_all(b"+OK\r\n").await;
+            }
+        );
+        assert!(
+            result.is_ok(),
+            "a progressing setup hit a whole-exchange cutoff"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_lookup_cannot_dial_even_the_second_address() {
     controlled(async {
         let server = listener().await;
@@ -158,6 +232,86 @@ fn tls_pair() -> (tokio_rustls::TlsAcceptor, Tls) {
         tokio_rustls::TlsAcceptor::from(config),
         (TlsConnector::from(Arc::new(tls)), name),
     )
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_command_only_setup_counts_progress_inside_a_tls_record() {
+    controlled(async {
+        let (accept, tls) = tls_pair();
+        let (io, wire) = tokio::io::duplex(4096);
+        let policy = KvTimeouts {
+            idle: Some(SECOND),
+            ..Default::default()
+        };
+        let info = RedisConnectionInfo::default();
+        let connect = finish_connection(
+            io,
+            Some(&tls),
+            &info,
+            Instant::now() + LIMIT,
+            Purpose::Queue(policy),
+        );
+        tokio::pin!(connect);
+        let server = async {
+            let mut peer = accept.accept(wire).await.unwrap();
+            commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            peer
+        };
+        let mut peer = tokio::select! {
+            _ = &mut connect => panic!("setup returned before CLIENT replies"),
+            peer = server => peer,
+        };
+        let (wire, tls) = peer.get_mut();
+        std::io::Write::write_all(&mut tls.writer(), b"+OK\r\n+OK\r\n").unwrap();
+        let mut record = Vec::new();
+        tls.write_tls(&mut record).unwrap();
+        advance(LIMIT * 3 / 4).await;
+        wire.write_all(&record[..3]).await.unwrap();
+        // Poll the client to consume the incomplete TLS header, not a Redis byte.
+        assert!(connect.as_mut().now_or_never().is_none());
+        advance(LIMIT * 3 / 4).await;
+        wire.write_all(&record[3..]).await.unwrap();
+        assert!(connect.await.is_ok());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_command_only_tls_setup_uses_the_gap_left_after_lookup_and_dial() {
+    controlled(async {
+        let (accept, tls) = tls_pair();
+        let server = listener().await;
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let prepare = async {
+                advance(3 * SECOND).await;
+                Ok((vec![addr], Some(tls)))
+            };
+            let policy = KvTimeouts {
+                operation: Some(SECOND),
+                ..Default::default()
+            };
+            Session::open(
+                LIMIT,
+                prepare,
+                &RedisConnectionInfo::default(),
+                Purpose::Queue(policy),
+            )
+            .await
+        });
+        let (first, _) = server.accept().await.unwrap();
+        let mut hello = [0];
+        assert_eq!(first.peek(&mut hello).await.unwrap(), 1);
+        advance(4 * SECOND).await;
+        let mut peer = accept.accept(first).await.unwrap();
+        commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+        // The original deadline and the command limit have both passed,
+        // but neither socket wait consumed the seven seconds left at TCP.
+        advance(4 * SECOND).await;
+        let _ = peer.write_all(b"+OK\r\n+OK\r\n").await;
+        assert!(task.await.unwrap().is_ok());
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -284,7 +438,10 @@ async fn completed_kv_reply_is_not_discarded_by_a_post_poll_clock_check() {
         .unwrap();
         let mut session = Session {
             socket: Some(socket),
-            command_wait: CommandWait::Public(Some(LIMIT)),
+            command_wait: CommandWait::Public(KvTimeouts {
+                operation: Some(LIMIT),
+                ..Default::default()
+            }),
         };
         let result = session
             .exchange(async |client| {
@@ -329,7 +486,7 @@ async fn idle_pair(
     (
         Session {
             socket: Some(socket.unwrap()),
-            command_wait: CommandWait::Public(policy.operation),
+            command_wait: CommandWait::Public(policy),
         },
         peer,
     )

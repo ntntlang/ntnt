@@ -198,7 +198,10 @@ impl Keeper {
                         }
                         // Contention is momentary: retry soon instead of losing a
                         // whole renewal interval (three misses expire the lease).
-                        Err(error) if kv::conditional::is_contention_error(error) => {
+                        Err(error)
+                            if kv::conditional::is_contention_error(error)
+                                || fallback.as_ref().is_some_and(fallback::Fallback::pending) =>
+                        {
                             CONTENTION_RETRY
                         }
                         // Other failures: the independent monotonic deadline

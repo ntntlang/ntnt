@@ -229,7 +229,7 @@ pub(super) fn configure(
                 let other = if &state.setup.store.endpoint == endpoint {
                     None
                 } else {
-                    Some(kv::open_replay_queue(&endpoint.url, endpoint.connect)?)
+                    Some(kv::open_replay_queue(&endpoint.url, endpoint.timeouts)?)
                 };
                 // Before the first explicit call the captured store is
                 // already active and may have populated this private cache.

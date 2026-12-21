@@ -595,8 +595,17 @@ fn paused_exact_claim_never_widens_to_another_job() {
 fn redis_malformed_legacy_pairs_do_not_block_other_bands() {
     for configured in [false, true] {
         let (url, h) = redis_fixture();
-        let owned =
-            configured.then(|| open_private_queue(&url, HANG_GUARD, Some(HANG_GUARD)).unwrap());
+        let owned = configured.then(|| {
+            open_private_queue(
+                &url,
+                HANG_GUARD,
+                KvTimeouts {
+                    connect: Some(HANG_GUARD),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        });
         let worker = owned.as_ref().map_or(&h, OwnedKvHandle::value);
         malformed_legacy_pairs(&h, worker);
     }

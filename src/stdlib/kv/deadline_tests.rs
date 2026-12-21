@@ -167,9 +167,13 @@ async fn queue_connection_setup_is_one_budget_with_a_private_worker_ceiling() {
             let url = format!("redis://{}/7", listener.local_addr().unwrap());
             let client = tokio::task::spawn_blocking(move || {
                 TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let policy = KvTimeouts {
+                    connect: Some(limit),
+                    ..Default::default()
+                };
                 let result = match ceiling {
-                    Some(max) => open_private_queue(&url, max, Some(limit)),
-                    None => open_queue_reader(&url, Some(limit)),
+                    Some(max) => open_private_queue(&url, max, policy),
+                    None => open_queue_reader(&url, policy),
                 };
                 TEST_RUNTIME.take();
                 result
@@ -192,13 +196,167 @@ async fn queue_connection_setup_is_one_budget_with_a_private_worker_ceiling() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn queue_command_limits_survive_coordination_on_the_same_socket() {
+    controlled(async {
+        let short = conditional::job_socket_wait() / 4;
+        for policy in [
+            KvTimeouts {
+                operation: Some(short),
+                ..Default::default()
+            },
+            KvTimeouts {
+                idle: Some(short),
+                ..Default::default()
+            },
+        ] {
+            for scan in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("valkey://{}/0", listener.local_addr().unwrap());
+                let client = tokio::task::spawn_blocking(move || {
+                    TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                    let owner = open_queue_reader(&url, policy).unwrap();
+                    let h = owner.value();
+                    // The keeper uses a guarded call even on a caller's socket.
+                    assert!(!job_leases::renew(h, "missing", "token", 30_000).unwrap());
+                    let (result, decision) = perform(|| {
+                        if scan {
+                            kv_list(h, Some("jobs:data:")).map(drop)
+                        } else {
+                            kv_get(h, "jobs:data:test").map(drop)
+                        }
+                    });
+                    TEST_RUNTIME.take();
+                    assert!(result.is_err());
+                    assert_eq!(decision.reason, Some("job_store_timeout"));
+                });
+                let mut peer = accept(&listener).await;
+                commands(&mut peer, &["GET", "GET", "GET", "GET", "GET", "TIME"]).await;
+                advance(short * 2).await;
+                peer.write_all(b"$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n*2\r\n$1\r\n1\r\n$1\r\n0\r\n")
+                    .await
+                    .unwrap();
+                commands(&mut peer, &[if scan { "SCAN" } else { "GET" }]).await;
+                advance(short).await;
+                closed(&mut peer).await;
+                client.await.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_command_hint_timeout_blocks_retry_but_confirmed_cleanup_does_not() {
+    controlled(async {
+        for read in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/0", listener.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || {
+                TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let owner = open_queue_reader(
+                    &url,
+                    KvTimeouts {
+                        operation: Some(LIMIT),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let h = owner.value();
+                let (_, decision) = perform(|| {
+                    let key = "jobs:paused:demo";
+                    if read {
+                        assert!(kv_get(h, key).is_err());
+                    } else {
+                        kv_set(h, key, &Value::String("1".into()), None).unwrap();
+                    }
+                    Err::<(), _>("translated")
+                });
+                TEST_RUNTIME.take();
+                decision.reason
+            });
+            let mut peer = accept(&listener).await;
+            if read {
+                commands(&mut peer, &["GET"]).await;
+                peer.write_all(b"$1\r\n1\r\n").await.unwrap();
+                commands(&mut peer, &["GET"]).await;
+            } else {
+                commands(&mut peer, &["SET"]).await;
+                peer.write_all(b"+OK\r\n").await.unwrap();
+                commands(&mut peer, &["DEL"]).await;
+            }
+            advance(LIMIT).await;
+            closed(&mut peer).await;
+            assert_eq!(client.await.unwrap(), read.then_some("job_store_timeout"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_command_guard_can_shorten_but_not_extend_internal_waits() {
+    controlled(async {
+        let guard = conditional::job_socket_wait();
+        for (idle, total, cutoff) in [
+            (guard * 3, guard * 4, guard),
+            (guard / 2, guard * 2, guard / 2),
+            (guard * 2, guard / 4, guard / 4),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/0", listener.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || {
+                TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let owner = open_private_queue(
+                    &url,
+                    LIMIT,
+                    KvTimeouts {
+                        connect: Some(LIMIT),
+                        operation: Some(total),
+                        idle: Some(idle),
+                    },
+                )
+                .unwrap();
+                let h = owner.value();
+                // The same guarded read has different callers.
+                assert!(conditional::read_for_settlement(h, "primary")
+                    .unwrap()
+                    .is_none());
+                assert!(conditional::read(h, "primary").unwrap().is_none());
+                let (result, decision) = perform(|| conditional::read(h, "primary"));
+                TEST_RUNTIME.take();
+                assert!(result.is_err());
+                assert_eq!(decision.reason, Some("job_store_timeout"));
+            });
+            let mut peer = accept(&listener).await;
+            commands(&mut peer, &["MGET"]).await;
+            advance(guard * 3 / 4).await;
+            peer.write_all(b"*2\r\n$-1\r\n$-1\r\n").await.unwrap();
+            commands(&mut peer, &["MGET"]).await;
+            advance(cutoff - Duration::from_millis(1)).await;
+            peer.write_all(b"*2\r\n$-1\r\n$-1\r\n").await.unwrap();
+            commands(&mut peer, &["MGET"]).await;
+            advance(cutoff).await;
+            closed(&mut peer).await;
+            client.await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn queue_connection_setup_does_not_limit_an_ordinary_command_after_guarded_io() {
     controlled(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("valkey://{}/0", listener.local_addr().unwrap());
         let client = tokio::task::spawn_blocking(move || {
             TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
-            let owner = open_queue_reader(&url, Some(LIMIT)).unwrap();
+            let owner = open_queue_reader(
+                &url,
+                KvTimeouts {
+                    connect: Some(LIMIT),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let handle = owner.value();
             job_leases::format::inspect(handle).unwrap();
             assert!(matches!(kv_get(handle, "missing").unwrap(), Value::Unit));

@@ -85,25 +85,20 @@ async fn native<T: Send + 'static>(
 
 type Tls = (TlsConnector, ServerName<'static>);
 
-async fn prepare(
-    host: String,
-    port: u16,
-    secure: bool,
-) -> Result<(Vec<SocketAddr>, Option<Tls>), ConnectError> {
+async fn prepare_tls(host: &str) -> Result<Tls, ConnectError> {
     static ROOTS: Semaphore = Semaphore::const_new(1);
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|_| "Invalid Redis TLS host name".to_owned())?;
+    let roots = native(&ROOTS, || tls_trust::host_trust().map(|t| t.roots.clone())).await?;
+    tls_trust::ensure_default_rustls_provider();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok((TlsConnector::from(Arc::new(config)), name))
+}
+
+async fn resolve(host: String, port: u16) -> Result<Vec<SocketAddr>, ConnectError> {
     static DNS: Semaphore = Semaphore::const_new(32);
-    let tls = if secure {
-        let name = ServerName::try_from(host.clone())
-            .map_err(|_| "Invalid Redis TLS host name".to_owned())?;
-        let roots = native(&ROOTS, || tls_trust::host_trust().map(|t| t.roots.clone())).await?;
-        tls_trust::ensure_default_rustls_provider();
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Some((TlsConnector::from(Arc::new(config)), name))
-    } else {
-        None
-    };
     let addresses = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => {
@@ -117,10 +112,10 @@ async fn prepare(
             .map_err(|e| ConnectError::io(format!("Redis lookup for {endpoint}"), e))?
         }
     };
-    Ok((addresses, tls))
+    Ok(addresses)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KvTimeouts {
     pub connect: Option<Duration>,
     pub operation: Option<Duration>,
@@ -131,7 +126,15 @@ pub(crate) struct KvTimeouts {
 enum Purpose {
     Auth,
     PublicKv(KvTimeouts),
+    Queue(KvTimeouts),
     Renewal(Duration),
+}
+
+impl Purpose {
+    // A command limit does not opt a queue into a whole setup deadline.
+    fn socket_waits(self) -> bool {
+        matches!(self, Self::Queue(policy) if policy.connect.is_none())
+    }
 }
 
 #[derive(Debug)]
@@ -144,28 +147,43 @@ enum Failure {
 
 // Only the owning exchange polls the driver. Observe Redis bytes above TLS,
 // not wakeups, TLS control traffic or bytes queued by the caller.
-struct Idle {
+// The same driver can alternate between a caller's idle limit and the
+// worker's coordination guard. Both start afresh with the next command.
+#[derive(Default)]
+struct Idle(std::sync::Mutex<Option<Window>>);
+
+struct Window {
     gap: Duration,
-    end: std::sync::Mutex<Instant>,
+    end: Instant,
 }
 
 impl Idle {
-    fn start(&self, now: Instant) {
-        *self.end.lock().expect("Redis idle clock") = now + self.gap;
+    fn start(&self, now: Instant, gap: Duration) {
+        *self.0.lock().expect("Redis idle clock") = Some(Window {
+            gap,
+            end: now + gap,
+        });
     }
 
     fn record(&self) {
         // The driver can be descheduled inside poll. Late partial progress
         // must not revive an expired wait on the next poll.
-        let mut end = self.end.lock().expect("Redis idle clock");
-        let now = Instant::now();
-        if now < *end {
-            *end = now + self.gap;
+        let mut window = self.0.lock().expect("Redis idle clock");
+        if let Some(window) = window.as_mut() {
+            let now = Instant::now();
+            if now < window.end {
+                window.end = now + window.gap;
+            }
         }
     }
 
     fn deadline(&self) -> Instant {
-        *self.end.lock().expect("Redis idle clock")
+        self.0
+            .lock()
+            .expect("Redis idle clock")
+            .as_ref()
+            .expect("active exchange")
+            .end
     }
 }
 
@@ -175,10 +193,25 @@ struct Socket {
     driver: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
-async fn setup(
+#[derive(Clone, Copy)]
+enum SetupWait<'a> {
+    Deadline(Instant),
+    Socket(Duration, &'a Idle),
+}
+
+impl SetupWait<'_> {
+    async fn run<T>(self, work: impl Future<Output = T>) -> Option<T> {
+        match self {
+            Self::Deadline(end) => until(end, work).await,
+            Self::Socket(gap, clock) => CommandWait::inactivity(gap).run(Some(clock), work).await,
+        }
+    }
+}
+
+async fn protocol_setup(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     info: &RedisConnectionInfo,
-    end: Instant,
+    wait: SetupWait<'_>,
     purpose: Purpose,
 ) -> Result<Socket, Failure> {
     // redis 0.29 pipelines login, SELECT and CLIENT SETINFO. If the peer
@@ -188,12 +221,9 @@ async fn setup(
     let answered = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&answered);
     let idle = match purpose {
-        Purpose::PublicKv(policy) => policy.idle.map(|gap| {
-            Arc::new(Idle {
-                gap,
-                end: std::sync::Mutex::new(Instant::now()),
-            })
-        }),
+        // A worker can arm its own guard even on a total-only queue.
+        Purpose::Queue(_) => Some(Arc::new(Idle::default())),
+        Purpose::PublicKv(policy) => policy.idle.map(|_| Arc::new(Idle::default())),
         _ => None,
     };
     let reads = idle.clone();
@@ -212,13 +242,13 @@ async fn setup(
             clock.record();
         }
     });
-    let result = until(end, MultiplexedConnection::new(info, stream)).await;
+    let result = wait.run(MultiplexedConnection::new(info, stream)).await;
     // With redis 0.29, default RESP2 without AUTH or SELECT sends only
     // optional CLIENT SETINFO commands. Losing part of that exchange cannot
     // mask a refused login or database, so public KV can still fail over.
     // Keep the auth store's stricter policy and never infer success from
     // partial replies to HELLO, AUTH or SELECT.
-    let metadata_only = matches!(purpose, Purpose::PublicKv(_))
+    let metadata_only = matches!(purpose, Purpose::PublicKv(_) | Purpose::Queue(_))
         && info.protocol == redis::ProtocolVersion::RESP2
         && info.password.is_none()
         && info.db == 0;
@@ -244,15 +274,48 @@ async fn setup(
 }
 
 async fn finish_connection(
-    stream: TcpStream,
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     tls: Option<&Tls>,
     info: &RedisConnectionInfo,
     end: Instant,
     purpose: Purpose,
 ) -> Result<Socket, Failure> {
+    if !purpose.socket_waits() {
+        return handshake(stream, tls, info, SetupWait::Deadline(end), purpose).await;
+    }
+    // Match the synchronous driver's socket waits through TLS and Redis
+    // setup. Only this scope owns the raw byte clock. After setup even
+    // partial TLS records must not count as Redis command progress.
+    let gap = end.saturating_duration_since(Instant::now());
+    let clock = Arc::new(Idle::default());
+    let reads = Arc::downgrade(&clock);
+    let writes = reads.clone();
+    let stream = tokio_util::io::InspectReader::new(stream, move |bytes: &[u8]| {
+        if !bytes.is_empty() {
+            if let Some(clock) = reads.upgrade() {
+                clock.record();
+            }
+        }
+    });
+    let stream = tokio_util::io::InspectWriter::new(stream, move |_: &[u8]| {
+        if let Some(clock) = writes.upgrade() {
+            clock.record();
+        }
+    });
+    handshake(stream, tls, info, SetupWait::Socket(gap, &clock), purpose).await
+}
+
+async fn handshake(
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    tls: Option<&Tls>,
+    info: &RedisConnectionInfo,
+    wait: SetupWait<'_>,
+    purpose: Purpose,
+) -> Result<Socket, Failure> {
     if let Some((connector, name)) = tls {
         // Pin only the TCP endpoint. SNI and verification always use the URL.
-        let stream = until(end, connector.connect(name.clone(), stream))
+        let stream = wait
+            .run(connector.connect(name.clone(), stream))
             .await
             .ok_or(Failure::Timeout)?
             .map_err(|e| {
@@ -269,9 +332,9 @@ async fn finish_connection(
                     Failure::Transport(format!("Redis TLS handshake failed ({:?})", e.kind()))
                 }
             })?;
-        setup(stream, info, end, purpose).await
+        protocol_setup(stream, info, wait, purpose).await
     } else {
-        setup(stream, info, end, purpose).await
+        protocol_setup(stream, info, wait, purpose).await
     }
 }
 
@@ -304,24 +367,33 @@ impl From<String> for ConnectError {
 
 #[derive(Clone, Copy)]
 enum CommandWait {
-    Unbounded,
     Internal(Duration),
-    Public(Option<Duration>),
+    Public(KvTimeouts),
 }
 
 impl CommandWait {
+    fn inactivity(gap: Duration) -> Self {
+        Self::Public(KvTimeouts {
+            idle: Some(gap),
+            ..Default::default()
+        })
+    }
+
     async fn run<T>(self, idle: Option<&Idle>, work: impl Future<Output = T>) -> Option<T> {
-        let operation = match self {
-            Self::Unbounded => return Some(work.await),
+        let policy = match self {
             Self::Internal(limit) => return until(Instant::now() + limit, work).await,
-            Self::Public(None) if idle.is_none() => return Some(work.await),
-            Self::Public(limit) => limit,
+            Self::Public(policy) => policy,
         };
-        let start = Instant::now();
-        let end = operation.map(|limit| start + limit);
-        if let Some(clock) = idle {
-            clock.start(start);
+        if policy.operation.is_none() && policy.idle.is_none() {
+            return Some(work.await);
         }
+        let start = Instant::now();
+        let end = policy.operation.map(|limit| start + limit);
+        let idle = policy.idle.map(|gap| {
+            let clock = idle.expect("idle timeout requires a progress observer");
+            clock.start(start, gap);
+            clock
+        });
         let deadline = || match (end, idle) {
             (Some(end), Some(clock)) => end.min(clock.deadline()),
             (None, Some(clock)) => clock.deadline(),
@@ -375,7 +447,23 @@ impl Session {
                 ))
             }
         };
-        Self::open(limit, prepare(host, port, secure), &info.redis, purpose).await
+        // The synchronous queue client loads trust before connecting. An
+        // explicit budget, public KV and worker helpers include it instead.
+        let socket_waits = purpose.socket_waits();
+        let tls = if secure && socket_waits {
+            Some(prepare_tls(&host).await?)
+        } else {
+            None
+        };
+        let prepare = async move {
+            let tls = if secure && !socket_waits {
+                Some(prepare_tls(&host).await?)
+            } else {
+                tls
+            };
+            Ok((resolve(host, port).await?, tls))
+        };
+        Self::open(limit, prepare, &info.redis, purpose).await
     }
 
     async fn open(
@@ -400,9 +488,13 @@ impl Session {
                 "connection timed out: no answer within {limit:?} during Redis connection setup"
             )
         };
-        let (addresses, tls) = until(first, prepare)
-            .await
-            .ok_or_else(|| ConnectError::Timeout(timeout()))??;
+        let (addresses, tls) = if purpose.socket_waits() {
+            prepare.await?
+        } else {
+            until(first, prepare)
+                .await
+                .ok_or_else(|| ConnectError::Timeout(timeout()))??
+        };
         // Match the live connector. It can pin ordinary plaintext addresses
         // independently. For TLS (and scoped IPv6) it shares the budget and
         // commits to the first TCP peer. Skipping that peer after a handshake
@@ -410,12 +502,14 @@ impl Session {
         let independent = tls.is_none() && redis_tls::pinnable(&addresses);
         // Explicit setup time covers the full address list. Without it,
         // preserve the existing per-address plaintext fallback.
-        let shared = matches!(purpose, Purpose::PublicKv(policy) if policy.connect.is_some());
+        let shared = matches!(purpose, Purpose::PublicKv(policy) | Purpose::Queue(policy) if policy.connect.is_some());
         let mut last = ConnectError::Other("Redis host has no addresses".into());
         let mut prior_timeout = false;
         for (index, addr) in addresses.into_iter().enumerate() {
             prior_timeout |= matches!(last, ConnectError::Timeout(_));
-            let end = if independent && index > 0 && !shared {
+            // As in redis_tls::connection, resolve ordinary plaintext names
+            // before starting even the first per-address socket budget.
+            let end = if independent && !shared && (index > 0 || purpose.socket_waits()) {
                 Instant::now() + limit
             } else {
                 first
@@ -444,7 +538,9 @@ impl Session {
                         command_wait: match purpose {
                             Purpose::Auth => CommandWait::Internal(limit),
                             Purpose::Renewal(wait) => CommandWait::Internal(wait),
-                            Purpose::PublicKv(policy) => CommandWait::Public(policy.operation),
+                            Purpose::PublicKv(policy) | Purpose::Queue(policy) => {
+                                CommandWait::Public(policy)
+                            }
                         },
                     });
                 }

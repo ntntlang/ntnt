@@ -12,41 +12,31 @@ fn key_tag(key: &str) -> String {
     hex::encode(&Sha256::digest(key.as_bytes())[..8])
 }
 
-// Keep the legacy driver's per-address and socket waits for callers that
-// did not opt into a whole setup budget. Both use the same handoff below.
+// With no options, keep the original driver. A configured client owns
+// its policy across the initial open and every replacement socket.
 pub(super) enum JobClient {
     Default(redis::Client),
     Configured {
         url: String,
-        limit: Duration,
+        policy: KvTimeouts,
         db: i64,
     },
 }
 
 impl JobClient {
-    fn open_configured(
-        url: &str,
-        limit: Duration,
-        stop: Option<Arc<CancelToken>>,
-    ) -> std::result::Result<redis_setup::Connection, redis_setup::ConnectError> {
-        let policy = redis_setup::KvTimeouts {
-            connect: Some(limit),
-            idle: Some(conditional::job_socket_wait()),
-            operation: None,
-        };
-        let mut socket = redis_setup::Connection::connect_kv(url, policy, stop)?;
-        socket.guard_job_io(false);
-        Ok(socket)
-    }
-
     fn reconnect(&self, timeout: Duration, stop: Option<Arc<CancelToken>>) -> JobState {
         match self {
             Self::Default(client) => redis_tls::connection(client, timeout)
                 .map(|socket| JobState::Ready(Box::new(socket)))
                 .unwrap_or(JobState::Offline),
-            Self::Configured { url, limit, .. } => Self::open_configured(url, *limit, stop)
-                .map(|socket| JobState::Configured(Box::new(socket)))
-                .unwrap_or(JobState::Offline),
+            Self::Configured { url, policy, .. } => redis_setup::Connection::connect_queue(
+                url,
+                *policy,
+                policy.connect.unwrap_or(timeout),
+                stop,
+            )
+            .map(|socket| JobState::Configured(Box::new(socket)))
+            .unwrap_or(JobState::Offline),
         }
     }
 }
@@ -70,19 +60,35 @@ impl Drop for JobState {
     }
 }
 
-impl JobState {
-    pub(super) fn guard(&mut self, enabled: bool) -> RedisResult<()> {
-        match self {
-            Self::Ready(socket) => {
-                let wait = enabled.then(conditional::job_socket_wait);
+impl RedisSocket {
+    // Selected while holding the store lock; restoring None returns the
+    // connection to ordinary queue reads, controls and rate charges.
+    pub(super) fn guard(&mut self, role: Option<conditional::Guard>) -> RedisResult<()> {
+        let Self::Job { state, client, .. } = self else {
+            unreachable!()
+        };
+        match state {
+            JobState::Ready(socket) => {
+                let wait = role.map(|_| conditional::job_socket_wait());
                 socket.set_read_timeout(wait)?;
                 socket.set_write_timeout(wait)
             }
-            Self::Configured(socket) => {
-                socket.guard_job_io(enabled);
+            JobState::Configured(socket) => {
+                let JobClient::Configured { policy, .. } = client.as_ref() else {
+                    unreachable!()
+                };
+                let mut waits = *policy;
+                if let Some(guard) = role {
+                    if matches!(guard, conditional::Guard::Coordination) {
+                        waits = KvTimeouts::default();
+                    }
+                    let max = conditional::job_socket_wait();
+                    waits.idle = Some(waits.idle.map_or(max, |gap| gap.min(max)));
+                }
+                socket.set_queue_waits(waits);
                 Ok(())
             }
-            Self::Offline | Self::Connecting(_) => Ok(()),
+            JobState::Offline | JobState::Connecting(_) => Ok(()),
         }
     }
 }
@@ -121,20 +127,24 @@ impl RedisSocket {
     pub(super) fn configured_job(
         id: u64,
         url: &str,
-        limit: Duration,
+        policy: KvTimeouts,
         ceiling: Option<Duration>,
     ) -> Result<Self> {
+        let limit = policy
+            .connect
+            .unwrap_or_else(redis_tls::default_connect_timeout);
         let setup = ceiling.map_or(limit, |max| limit.min(max));
         let connection =
-            JobClient::open_configured(url, setup, invocation_cancel()).map_err(|e| {
-                if matches!(e, redis_setup::ConnectError::Timeout(_)) {
-                    interrupted(Issue::SetupTimeout);
-                }
-                IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
-            })?;
+            redis_setup::Connection::connect_queue(url, policy, setup, invocation_cancel())
+                .map_err(|e| {
+                    if matches!(e, redis_setup::ConnectError::Timeout(_)) {
+                        interrupted(Issue::SetupTimeout);
+                    }
+                    IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
+                })?;
         let client = JobClient::Configured {
             url: url.to_owned(),
-            limit,
+            policy,
             db: connection.get_db(),
         };
         Ok(Self::Job {
@@ -184,9 +194,18 @@ impl RedisSocket {
                 state: state @ (JobState::Ready(_) | JobState::Configured(_)),
                 ..
             } => Ok(state),
-            Self::Job { .. } => {
+            Self::Job { client, .. } => {
+                // A caller budget can retire the shared worker socket.
+                // Only this pre-dispatch miss can permit a fresh renewal
+                // elsewhere. All ordinary callers still fail as disconnected.
+                let limited = matches!(client.as_ref(), JobClient::Configured { policy, .. }
+                    if policy.operation.is_some() || policy.idle.is_some());
                 self.reconnect();
-                Err(StorageFailure::Connection)
+                Err(if limited {
+                    StorageFailure::CommandSocketUnavailable
+                } else {
+                    StorageFailure::Connection
+                })
             }
         }
     }
@@ -239,19 +258,30 @@ impl RedisSocket {
         )
     }
 
-    // Keep legacy hints best-effort on job stores and on definite server
-    // errors. A lost reply on a public store must surface. Classify the reply,
+    // A lost reply on a public store must surface. Classify the reply,
     // not socket liveness: EOF can arrive with a complete server error.
     fn interrupted(&self, error: &redis::RedisError) -> bool {
         matches!(self, Self::Public { .. }) && lost_stream(error)
     }
 
+    // Ordinary queue reads bypass conditional::guarded_call. Capture their
+    // typed timeout before conversion, including a raw value's type lookup.
+    pub(super) fn observe_queue_read(&self, error: &redis::RedisError) -> bool {
+        let timed_out = matches!(self, Self::Job { .. }) && error.is_timeout();
+        if timed_out {
+            crate::stdlib::jobs::outcome::job_store_timeout();
+        }
+        timed_out
+    }
+
     pub(super) fn legacy_hint(&mut self, key: &str) -> Result<Option<String>> {
         match self.get(format!("{key}:__type")) {
-            Err(e) if self.interrupted(&e) => Err(IntentError::runtime_error(format!(
-                "Redis get (key_sha256={}): legacy type lookup failed: {e}",
-                key_tag(key)
-            ))),
+            Err(e) if self.observe_queue_read(&e) || self.interrupted(&e) => {
+                Err(IntentError::runtime_error(format!(
+                    "Redis get (key_sha256={}): legacy type lookup failed: {e}",
+                    key_tag(key)
+                )))
+            }
             result => Ok(result.unwrap_or(None)),
         }
     }

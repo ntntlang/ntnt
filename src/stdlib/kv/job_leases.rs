@@ -1082,6 +1082,7 @@ fn independent_redis_transaction<T>(
 ) -> Result<T> {
     conditional::redis_call_or_busy(
         handle,
+        conditional::Guard::Coordination,
         |conn| {
             let mut store = Store::redis(conn);
             let result = call(&mut store)?;
@@ -1094,7 +1095,15 @@ fn independent_redis_transaction<T>(
 
 /// Redis handle ownership waits are bounded; SQLite restores the original
 /// connection busy timeout on every normal/error exit after the transaction.
-fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) -> Result<T> {
+fn transaction<T>(handle: &Value, call: impl FnMut(&mut Store<'_>) -> R<T>) -> Result<T> {
+    transaction_with_guard(handle, conditional::Guard::Coordination, call)
+}
+
+fn transaction_with_guard<T>(
+    handle: &Value,
+    guard: conditional::Guard,
+    mut call: impl FnMut(&mut Store<'_>) -> R<T>,
+) -> Result<T> {
     match get_backend_type(handle)? {
         KVBackend::SQLite => {
             let Value::Map(map) = handle else {
@@ -1163,7 +1172,7 @@ fn transaction<T>(handle: &Value, mut call: impl FnMut(&mut Store<'_>) -> R<T>) 
                 let transaction_guard = REDIS_TRANSACTION_GATE
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let result = conditional::redis_call_raw(handle, |conn| {
+                let result = conditional::guarded_call(handle, guard, |conn| {
                     let mut store = Store::redis(conn);
                     call(&mut store).and_then(|value| {
                         store.commit()?;
@@ -1274,7 +1283,7 @@ pub(crate) fn authorize_invocation(
 }
 
 pub(crate) fn get(handle: &Value, id: &str) -> Result<Option<Lease>> {
-    transaction(handle, |store| store.lease(id))
+    transaction_with_guard(handle, conditional::Guard::Caller, |store| store.lease(id))
 }
 #[cfg(test)]
 pub(crate) fn claim(
@@ -1306,7 +1315,12 @@ pub(crate) fn claim_for_queues(
             let _gate = REDIS_TRANSACTION_GATE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            conditional::redis_call(handle, ready_index_initialized)?
+            conditional::redis_call_or_busy(
+                handle,
+                conditional::Guard::Coordination,
+                ready_index_initialized,
+                Err,
+            )?
         };
         if !initialized {
             migrate_ready(|build| conditional::redis_call_raw(handle, |conn| build.step(conn)))
@@ -1862,7 +1876,14 @@ mod tests {
         use crate::stdlib::redis_test_server::{self as stand_in, Event, Plan};
         let server = stand_in::start(vec![Plan::Serve], None);
         let url = format!("redis://127.0.0.1:{}/7", server.port);
-        let owner = open_queue_reader(&url, Some(HANG_GUARD)).unwrap();
+        let owner = open_queue_reader(
+            &url,
+            KvTimeouts {
+                connect: Some(HANG_GUARD),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut uncertain = false;
         let result = conditional::redis_call_raw(owner.value(), |conn| {
             let mut store = Store::redis(conn);
@@ -1893,7 +1914,14 @@ mod tests {
         use crate::stdlib::redis_test_server::{self as stand_in, Plan};
         let server = stand_in::start(vec![Plan::Serve], None);
         let url = format!("redis://127.0.0.1:{}/7", server.port);
-        let owner = open_queue_reader(&url, Some(HANG_GUARD)).unwrap();
+        let owner = open_queue_reader(
+            &url,
+            KvTimeouts {
+                connect: Some(HANG_GUARD),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let shared = get_redis_kv(owner.value()).unwrap();
         let mut guard = shared.lock().unwrap();
         let conn = &mut guard.conn;

@@ -359,14 +359,14 @@ struct TestQueue {
 #[derive(Clone, Debug, PartialEq)]
 struct QueueStore {
     url: String,
-    connect: Option<std::time::Duration>,
+    timeouts: kv::KvTimeouts,
 }
 
 impl Default for QueueStore {
     fn default() -> Self {
         Self {
             url: DEFAULT_STORE.to_owned(),
-            connect: None,
+            timeouts: Default::default(),
         }
     }
 }
@@ -376,16 +376,16 @@ impl QueueStore {
         if self.url != next.url {
             return Ok(false);
         }
-        if self.connect != next.connect {
+        if self.timeouts != next.timeouts {
             return Err(IntentError::runtime_error(
-                "configure_queue cannot change connect_timeout_ms for the selected store; use the same setting on repeated calls",
+                "configure_queue cannot change connect_timeout_ms, idle_timeout_ms or operation_timeout_ms for the selected store; repeat the same settings",
             ));
         }
         Ok(true)
     }
 
     fn private(&self, ceiling: std::time::Duration) -> Result<kv::OwnedKvHandle> {
-        kv::open_private_queue(&self.url, ceiling, self.connect)
+        kv::open_private_queue(&self.url, ceiling, self.timeouts)
     }
 }
 
@@ -662,7 +662,7 @@ impl JobRuntime {
 
         // Open KV connection (holds kv_handle_info lock during I/O —
         // acceptable because this only happens once per URL change)
-        let kv_handle_value = kv::open_queue(&url, None)?;
+        let kv_handle_value = kv::open_queue(&url, Default::default())?;
         let handle_info = extract_kv_handle_info(&kv_handle_value)?;
 
         // Store result (still under same lock — no race window)
@@ -841,7 +841,10 @@ fn extract_kv_handle_info(handle: &Value) -> Result<KvHandleInfo> {
             };
             Ok(KvHandleInfo {
                 backend,
-                endpoint: QueueStore { url, connect: None },
+                endpoint: QueueStore {
+                    url,
+                    timeouts: Default::default(),
+                },
                 store_id,
             })
         }
@@ -2399,7 +2402,7 @@ fn run_worker(
                         eprintln!("[ntnt] job '{job_id}': skipping on_failure; cannot confirm ownership: {error}");
                     }
                 }
-            } else if let Ok(fresh) = kv::conditional::read(&kv_handle, &data_key) {
+            } else if let Ok(fresh) = kv::conditional::read_for_settlement(&kv_handle, &data_key) {
                 if fresh != expected {
                     continue;
                 }
@@ -3734,6 +3737,9 @@ pub(crate) fn list_batches_impl(status: Option<&str>, limit: usize) -> Result<Va
 /// Same logic as the `worker_status` NativeFunction; extracted so the control
 /// socket can call it directly without going through the stdlib function table.
 pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
+    // This best-effort snapshot has always handled unavailable scans locally.
+    // Don't make a failed refresh change the enclosing job's retry policy.
+    let sample = outcome::StoreCall::begin();
     let pending_count = JOB_RUNTIME
         .get_or_init_kv()
         .and_then(|kv| kv::kv_list(&kv, Some("jobs:pending:")))
@@ -3750,6 +3756,7 @@ pub(crate) fn worker_status_impl() -> crate::error::Result<Value> {
         }
         read_paused_cache(cache)
     });
+    sample.discard_timeout();
     let paused_queue_names: Vec<Value> = paused.into_iter().map(Value::String).collect();
 
     result.insert("pending".to_string(), Value::Int(pending_count));
@@ -4080,15 +4087,17 @@ pub fn init() -> HashMap<String, Value> {
     // A worker sharing the Redis/Valkey producer connection can try a
     // temporary connection for renewal during perform or on_failure. This
     // does not change the lease policy or retry the producer command.
-    // Redis/Valkey only: optional connect_timeout_ms (integer 1..4294967295)
-    // covers trust, DNS, all addresses, TCP, TLS and protocol setup together
-    // on each open or reconnect. It does not bound later commands, queue
-    // checks, lease renewal or jobs. Private worker opens can give up sooner.
-    // Omission keeps the existing waits. Repeated configuration of the
-    // selected URL must agree, including whether this option is present.
+    // Redis/Valkey only: optional limits in integer milliseconds (1..4294967295).
+    // connect_timeout_ms covers trust, DNS, addresses, TCP, TLS and protocol
+    // setup per open or reconnect. Private worker opens can give up sooner.
+    // operation_timeout_ms caps one queue command or pipeline through its last
+    // reply. idle_timeout_ms limits gaps in Redis protocol progress during it.
+    // Neither extends internal guards nor limits lease renewal or job runtime.
+    // A timed-out write may have committed; inspect before retrying. Omission
+    // keeps existing waits. Repeat the same settings for the selected URL.
     // Job CLI commands and ntnt worker require a persistent store. Testing
     // mode cannot recover a failed persistent selection for those commands.
-    // On worker reload, the final store string, connection limit, lease,
+    // On worker reload, the final store string, timeout settings, lease,
     // retention and testing mode must match the setup selected at startup or
     // scale-up. A mismatch fails initialization without reconfiguring the host.
     // Expired unstarted claims recover automatically; authorized executions
@@ -4105,7 +4114,7 @@ pub fn init() -> HashMap<String, Value> {
     // A Redis/Valkey store uses the std/kv open() URL rules: redis:// and
     // valkey:// are plaintext; rediss:// and valkeys:// use TLS verified against
     // the host CA store (chain and host name), with no plaintext fallback.
-    // @param opts Map with optional store, connect_timeout_ms, retention, lease_seconds and testing-mode options
+    // @param opts Map with optional store, connect_timeout_ms, idle_timeout_ms, operation_timeout_ms, retention, lease_seconds and testing-mode options
     // @returns Result indicating success or error
     // @example configure_queue(map { "store": "sqlite:./jobs.db" }) ~ "Use SQLite for job storage"
     // @example configure_queue(map { "store": "redis://localhost:6379" }) ~ "Use Redis for job storage"
@@ -4133,13 +4142,16 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
-                let connect = opts.get("connect_timeout_ms")
-                    .map(|v| kv::timeout_ms("connect_timeout_ms", v))
-                    .transpose()?;
-                if connect.is_some() && (matches!(opts.get("mode"), Some(Value::String(s)) if s == "testing")
+                let timeout = |name: &str| opts.get(name).map(|v| kv::timeout_ms(name, v)).transpose();
+                let timeouts = kv::KvTimeouts {
+                    connect: timeout("connect_timeout_ms")?,
+                    idle: timeout("idle_timeout_ms")?,
+                    operation: timeout("operation_timeout_ms")?,
+                };
+                if timeouts != kv::KvTimeouts::default() && (matches!(opts.get("mode"), Some(Value::String(s)) if s == "testing")
                     || !matches!(opts.get("store"), Some(Value::String(s)) if crate::stdlib::redis_tls::is_redis_url(s))) {
                     return Err(IntentError::type_error(
-                        "configure_queue connect_timeout_ms requires a persistent Redis or Valkey store",
+                        "configure_queue connect_timeout_ms, idle_timeout_ms and operation_timeout_ms require a persistent Redis or Valkey store",
                     ));
                 }
                 let retention = HistoryRetention::parse(opts.get("retention"))?;
@@ -4183,7 +4195,7 @@ pub fn init() -> HashMap<String, Value> {
                     ));
                 }
 
-                let endpoint = QueueStore { url: store_url, connect };
+                let endpoint = QueueStore { url: store_url, timeouts };
                 if let Some(result) = bootstrap::configure(&endpoint, retention, lease_policy) {
                     result?;
                     return reconciliation::configured();
@@ -4199,7 +4211,7 @@ pub fn init() -> HashMap<String, Value> {
                 let next = match info.as_ref() {
                     Some(h) if h.endpoint.matches(&endpoint)? => h.clone(),
                     _ => {
-                        let handle = kv::open_queue(&endpoint.url, endpoint.connect)?;
+                        let handle = kv::open_queue(&endpoint.url, endpoint.timeouts)?;
                         let mut next = extract_kv_handle_info(&handle)?;
                         next.endpoint = endpoint;
                         next

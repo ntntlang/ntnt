@@ -47,6 +47,9 @@ pub(super) enum StorageFailure {
     MigrationBusy,
     Busy,
     Conflict,
+    // No socket at entry on a queue with caller command limits. Never
+    // inferred from a driver error, which could follow a committed write.
+    CommandSocketUnavailable,
     Connection,
     Permission,
     WrongType,
@@ -84,7 +87,7 @@ impl StorageFailure {
             Self::MigrationBusy => "migration_busy",
             Self::Busy => "busy",
             Self::Conflict => "conflict",
-            Self::Connection => "connection",
+            Self::CommandSocketUnavailable | Self::Connection => "connection",
             Self::Permission => "permission",
             Self::WrongType => "wrong_type",
             Self::Command => "command",
@@ -261,13 +264,30 @@ pub(in crate::stdlib) fn job_socket_wait() -> Duration {
     timeout
 }
 
+// A worker may share this socket with application calls. Determine the
+// budget from the operation, never from whether the handle is private.
+#[derive(Clone, Copy)]
+pub(super) enum Guard {
+    Caller,
+    Coordination,
+}
+
 pub(super) fn redis_call_raw<T>(
     handle: &Value,
     call: impl FnOnce(&mut RedisSocket) -> redis::RedisResult<T>,
 ) -> std::result::Result<T, StorageFailure> {
+    guarded_call(handle, Guard::Coordination, call)
+}
+
+pub(super) fn guarded_call<T>(
+    handle: &Value,
+    role: Guard,
+    call: impl FnOnce(&mut RedisSocket) -> redis::RedisResult<T>,
+) -> std::result::Result<T, StorageFailure> {
     let shared = get_redis_kv(handle).map_err(|_| StorageFailure::Other)?;
     let mut store = lock_redis_store(&shared)?;
-    let result = store.conn.begin_job()?.guard(true).and_then(|_| {
+    store.conn.begin_job()?;
+    let result = store.conn.guard(Some(role)).and_then(|_| {
         let result = call(&mut store.conn);
         // Both drivers still have typed I/O evidence here. Connection also
         // covers pre-dispatch failures, so don't infer a timeout from it.
@@ -278,10 +298,8 @@ pub(super) fn redis_call_raw<T>(
     });
     // The command itself may already have retired the socket. A failure
     // restoring the ordinary wait policy must not undo a confirmed result.
-    if let RedisSocket::Job { state, .. } = &mut store.conn {
-        if result.as_ref().is_err_and(transport::lost_stream) || state.guard(false).is_err() {
-            store.conn.reconnect();
-        }
+    if result.as_ref().is_err_and(transport::lost_stream) || store.conn.guard(None).is_err() {
+        store.conn.reconnect();
     }
     result.map_err(|error| StorageFailure::from_redis(&error))
 }
@@ -290,22 +308,25 @@ pub(super) fn redis_call<T>(
     handle: &Value,
     f: impl FnMut(&mut RedisSocket) -> redis::RedisResult<T>,
 ) -> Result<T> {
-    redis_call_or_busy(handle, f, Err)
+    redis_call_or_busy(handle, Guard::Caller, f, Err)
 }
 
-// Only the initial lock miss proves no command was attempted. A conflict or
-// BUSY followed by a lock miss must not enter a different execution path.
+// Only a miss before the first dispatch can use the renewal helper. After
+// a conflict, BUSY or an I/O failure, never switch an attempted operation.
 pub(super) fn redis_call_or_busy<T>(
     handle: &Value,
+    role: Guard,
     mut f: impl FnMut(&mut RedisSocket) -> redis::RedisResult<T>,
     unavailable: impl FnOnce(IntentError) -> Result<T>,
 ) -> Result<T> {
     const ATTEMPTS: usize = 32;
     for attempt in 0..ATTEMPTS {
-        match redis_call_raw(handle, |conn| f(conn)) {
+        match guarded_call(handle, role, |conn| f(conn)) {
             Ok(value) => return Ok(value),
-            Err(StorageFailure::LocalBusy) if attempt == 0 => {
-                return unavailable(StorageFailure::LocalBusy.intent());
+            Err(
+                failure @ (StorageFailure::LocalBusy | StorageFailure::CommandSocketUnavailable),
+            ) if attempt == 0 => {
+                return unavailable(failure.intent());
             }
             Err(failure) if failure.retryable() && attempt + 1 < ATTEMPTS => {
                 if failure == StorageFailure::Conflict {
@@ -328,23 +349,36 @@ pub(super) fn redis_call_or_busy<T>(
     unreachable!()
 }
 pub(crate) fn read(handle: &Value, key: &str) -> Result<Option<Snapshot>> {
+    read_with_guard(handle, key, Guard::Caller)
+}
+
+pub(crate) fn read_for_settlement(handle: &Value, key: &str) -> Result<Option<Snapshot>> {
+    read_with_guard(handle, key, Guard::Coordination)
+}
+
+fn read_with_guard(handle: &Value, key: &str, guard: Guard) -> Result<Option<Snapshot>> {
     match get_backend_type(handle)? {
         KVBackend::SQLite => {
             let store = get_sqlite_kv(handle)?;
             let store = store.lock().map_err(error)?;
             sql_read(&store.conn, key, store.clock)
         }
-        KVBackend::Redis => redis_call(handle, |conn| {
-            let (raw, kind): (Option<String>, Option<String>) = redis::cmd("MGET")
-                .arg(key)
-                .arg(format!("{key}:__type"))
-                .query(conn)?;
-            Ok(raw.map(|raw| Snapshot {
-                raw,
-                kind,
-                redis: true,
-            }))
-        }),
+        KVBackend::Redis => redis_call_or_busy(
+            handle,
+            guard,
+            |conn| {
+                let (raw, kind): (Option<String>, Option<String>) = redis::cmd("MGET")
+                    .arg(key)
+                    .arg(format!("{key}:__type"))
+                    .query(conn)?;
+                Ok(raw.map(|raw| Snapshot {
+                    raw,
+                    kind,
+                    redis: true,
+                }))
+            },
+            Err,
+        ),
     }
 }
 
@@ -434,20 +468,29 @@ pub(crate) fn write(
             tx.commit().map_err(error)?;
             Ok(true)
         }
-        KVBackend::Redis => redis_call(handle, |conn| {
-            job_leases::redis_write(
-                conn,
-                key,
-                expected,
-                next,
-                ttl,
-                owner,
-                remove,
-                pending,
-                require_lease,
-                execution_receipt,
-            )
-        }),
+        KVBackend::Redis => redis_call_or_busy(
+            handle,
+            if require_lease {
+                Guard::Coordination
+            } else {
+                Guard::Caller
+            },
+            |conn| {
+                job_leases::redis_write(
+                    conn,
+                    key,
+                    expected,
+                    next,
+                    ttl,
+                    owner,
+                    remove,
+                    pending,
+                    require_lease,
+                    execution_receipt,
+                )
+            },
+            Err,
+        ),
     }
 }
 
@@ -654,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_initial_lock_miss_allows_a_renewal_fallback() {
+    fn only_an_initial_lock_miss_allows_a_contention_fallback() {
         let server = stand_in::start(vec![Plan::Serve], None);
         let owner = open_owned_kv(
             &format!("redis://127.0.0.1:{}/0", server.port),
@@ -666,7 +709,14 @@ mod tests {
         let held = store.lock().unwrap();
         let result = timing::controlled(
             |_, _| {},
-            || redis_call_or_busy(handle, |_| panic!("entered a locked socket"), |_| Ok(true)),
+            || {
+                redis_call_or_busy(
+                    handle,
+                    Guard::Coordination,
+                    |_| panic!("entered a locked socket"),
+                    |_| Ok(true),
+                )
+            },
         );
         assert!(result.unwrap());
         drop(held);
@@ -693,6 +743,7 @@ mod tests {
             || {
                 redis_call_or_busy::<()>(
                     handle,
+                    Guard::Coordination,
                     |_| {
                         Err(redis::RedisError::from((
                             redis::ErrorKind::ResponseError,
@@ -777,6 +828,49 @@ mod tests {
                 perform(|| redis_call_raw::<()>(h, |_| panic!("unexpected dispatch")));
             assert_eq!(unavailable, Err(StorageFailure::Connection));
             assert_eq!(next.reason, None);
+        }
+    }
+
+    #[test]
+    fn queue_command_renewal_can_borrow_during_reconnect_only_before_dispatch() {
+        for limited in [true, false] {
+            let server = stand_in::start(vec![Plan::Serve, Plan::PauseSetup], None);
+            let owner = open_queue_reader(
+                &format!("redis://127.0.0.1:{}/7", server.port),
+                KvTimeouts {
+                    connect: Some(stand_in::HANG_GUARD),
+                    operation: limited.then_some(stand_in::HANG_GUARD),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let h = owner.value();
+            // A failure inside an exchange must never reroute that exchange.
+            let attempted = redis_call_or_busy::<()>(
+                h,
+                Guard::Coordination,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                |_| panic!("replayed an attempted renewal"),
+            );
+            assert!(attempted.unwrap_err().to_string().contains("(connection)"));
+            let mut resume = None;
+            for _ in 0..2 {
+                match server.next() {
+                    Event::Served { connection: 0, .. } => (),
+                    Event::Paused {
+                        connection: 1,
+                        resume: gate,
+                    } => resume = Some(gate),
+                    event => panic!("unexpected event: {event:?}"),
+                }
+            }
+            // Only a fresh renewal with no usable shared socket can borrow.
+            let renewed = job_leases::renew_or_busy(h, "job", "token", 10_000, |_| Ok(true));
+            assert!(kv_get(h, "key").is_err());
+            resume.unwrap().send(()).unwrap();
+            wait_for_reconnect(h);
+            assert_eq!(ping(h), Ok("PONG".into()));
+            assert_eq!(renewed.is_ok_and(|owned| owned), limited);
         }
     }
 
@@ -934,7 +1028,14 @@ mod tests {
     fn queue_connection_retirement_interrupts_configured_reconnect_without_resending() {
         let server = stand_in::start(vec![Plan::LoseSetReply, Plan::StallSetup], None);
         let url = format!("valkey://127.0.0.1:{}/7", server.port);
-        let owner = open_queue_reader(&url, Some(Duration::from_millis(u32::MAX.into()))).unwrap();
+        let owner = open_queue_reader(
+            &url,
+            KvTimeouts {
+                connect: Some(Duration::from_millis(u32::MAX.into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let handle = owner.value().clone();
         let err = kv_set(&handle, "key", &Value::Int(1), None).unwrap_err();
         assert!(!err.to_string().contains(&url));

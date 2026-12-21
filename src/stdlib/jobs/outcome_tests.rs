@@ -81,9 +81,14 @@ async fn queue_timeout_blocks_body_and_handler_replay_but_not_a_handled_return()
             let url = format!("redis://{}/0", listener.local_addr().unwrap());
             let client = tokio::task::spawn_blocking(move || {
                 TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
-                let store =
-                    kv::open_queue_reader(&url, Some(crate::stdlib::redis_tls::CONNECT_TIMEOUT))
-                        .unwrap();
+                let store = kv::open_queue_reader(
+                    &url,
+                    kv::KvTimeouts {
+                        connect: Some(crate::stdlib::redis_tls::CONNECT_TIMEOUT),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
                 let sample = || {
                     if case == "report" {
                         let data = HashMap::from([("batch_id".into(), Value::String("b".into()))]);
