@@ -68,7 +68,7 @@ pub(super) fn in_cli() -> bool {
 
 // An explicitly requested store must open successfully, even if source
 // code catches a validation or open error and returns a non-error value.
-pub(crate) fn begin_cli_configuration() {
+pub(crate) fn invalidate_queue_selection() {
     let _ = SELECTION_PENDING.try_with(|pending| pending.set(true));
     let _ = CLI_READER.try_with(|slot| *slot.borrow_mut() = CliReader::Invalid);
 }
@@ -158,6 +158,7 @@ fn reader_error(e: IntentError) -> &'static str {
 }
 
 pub(super) fn with_reader<T>(read: impl FnOnce(&Value) -> QueryResult<T>) -> QueryResult<T> {
+    require_selection().map_err(reader_error)?;
     // Application code may already have an open store (including an
     // in-memory queue). Do not initialize a writable default on a cold read.
     let cold;

@@ -8232,11 +8232,7 @@ impl Interpreter {
                 if let Some(skipped) = self.precheck_callee(&callee)? {
                     return Ok(skipped);
                 }
-                let args: Result<Vec<Value>> = arguments
-                    .iter()
-                    .map(|arg| self.eval_expression(arg))
-                    .collect();
-                let args = args?;
+                let args = self.eval_call_args(arguments, |_| Self::is_queue_selection(&callee))?;
 
                 self.call_function(callee, args)
             }
@@ -8811,7 +8807,11 @@ impl Interpreter {
                 method,
                 arguments,
             } => {
-                let obj = self.eval_expression(object)?;
+                let obj = self.eval_expression(object).inspect_err(|_| {
+                    if self.extension_selects_queue(method) {
+                        crate::stdlib::jobs::invalidate_queue_selection();
+                    }
+                })?;
                 // Check if this is a module call (struct with function field)
                 if let Value::Struct { name, fields } = &obj {
                     if name.starts_with("module:") || name.starts_with("lib:") {
@@ -8820,11 +8820,9 @@ impl Interpreter {
                             if let Some(skipped) = self.precheck_callee(func)? {
                                 return Ok(skipped);
                             }
-                            let args: Result<Vec<_>> = arguments
-                                .iter()
-                                .map(|arg| self.eval_expression(arg))
-                                .collect();
-                            return self.call_function(func.clone(), args?);
+                            let args =
+                                self.eval_call_args(arguments, |_| Self::is_queue_selection(func))?;
+                            return self.call_function(func.clone(), args);
                         } else {
                             let module_name = name
                                 .strip_prefix("module:")
@@ -8851,11 +8849,8 @@ impl Interpreter {
                         }
                     }
                 }
-                let args: Result<Vec<Value>> = arguments
-                    .iter()
-                    .map(|arg| self.eval_expression(arg))
-                    .collect();
-                let mut args = args?;
+                let mut args =
+                    self.eval_call_args(arguments, |this| this.extension_selects_queue(method))?;
 
                 // Keep track of struct name for invariant checking
                 let struct_name = if let Value::Struct { name, .. } = &obj {
@@ -10406,16 +10401,41 @@ impl Interpreter {
         Ok(())
     }
 
+    fn is_queue_selection(callee: &Value) -> bool {
+        matches!(callee, Value::NativeFunction { name, .. } if name == "configure_queue")
+    }
+
+    fn extension_selects_queue(&self, method: &str) -> bool {
+        // Extension dispatch reads the binding after evaluating operands.
+        // On failure use that same lookup, not the earlier capability precheck.
+        self.environment
+            .borrow()
+            .get(method)
+            .as_ref()
+            .is_some_and(Self::is_queue_selection)
+    }
+
+    fn eval_call_args(
+        &mut self,
+        arguments: &[Expression],
+        selects_queue: impl FnOnce(&Self) -> bool,
+    ) -> Result<Vec<Value>> {
+        let args: Result<_> = arguments
+            .iter()
+            .map(|arg| self.eval_expression(arg))
+            .collect();
+        if args.is_err() && selects_queue(self) {
+            // Keep the current queue readable while computing options. A
+            // failed outer call cannot accept a selection made by its arguments.
+            crate::stdlib::jobs::invalidate_queue_selection();
+        }
+        args
+    }
+
     // Gate the resolved native function, not its spelling at the call site.
     // Even argument evaluation may perform I/O during source replay.
     fn precheck_callee(&mut self, callee: &Value) -> Result<Option<Value>> {
         match callee {
-            // A caught error in an argument must not silently select the
-            // previous CLI reader. Gate aliases by their resolved native name.
-            Value::NativeFunction { name, .. } if name == "configure_queue" => {
-                crate::stdlib::jobs::begin_cli_configuration();
-                Ok(None)
-            }
             Value::NativeFunction {
                 name,
                 requires: Some(cap),
@@ -10445,7 +10465,7 @@ impl Interpreter {
         // Direct dispatch may skip expression prechecks, and evaluating
         // arguments can itself select a reader. Invalidate before arity checks.
         if fn_name == "configure_queue" {
-            crate::stdlib::jobs::begin_cli_configuration();
+            crate::stdlib::jobs::invalidate_queue_selection();
         }
         // Most denied setup calls are suppressed; explicit operations below fail loudly.
         if let Some(cap) = requires {

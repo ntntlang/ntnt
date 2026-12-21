@@ -38,6 +38,8 @@ If the previous rate window is unreadable, the worker takes the rate-limit error
 
 `list_jobs` and `ntnt jobs list` now fail on a storage read error instead of returning a partial listing. A job that disappeared since the scan is still skipped.
 
+CLI and worker setup do not accept a queue selected inside a failed `configure_queue` call’s arguments. If setup catches the error, explicitly select the intended store before continuing.
+
 ## Lease renewal on a shared connection
 
 Redis and Valkey workers normally use a private connection. If that connection cannot open, a worker can run on the same connection producers use. A slow enqueue could then prevent a running job from renewing its lease, even after the server could accept another connection.

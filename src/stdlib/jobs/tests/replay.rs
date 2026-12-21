@@ -116,7 +116,11 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
             &src,
             format!(
                 r#"{select}
-            unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
+            fn original_settings() {{
+                assert(unwrap(jobs_status())["counts"]["total"] == 0)
+                return map {{ "store": "sqlite::memory:" }}
+            }}
+            unwrap(configure_queue(original_settings()))
             assert(unwrap(jobs_status())["counts"]["total"] == 1)"#
             ),
         )
@@ -171,6 +175,58 @@ fn only_final_selection_must_match_and_replay_keeps_memory_identity() {
             Setup::capture().unwrap().store.store_id
         );
         assert!(JOB_RUNTIME.test_queue.lock().unwrap().is_none());
+    });
+}
+
+#[test]
+fn failed_outer_selection_cannot_admit_a_replay() {
+    with_temp_kv("replay_nested_config", |original| {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("app.tnt");
+        JOB_RUNTIME.set_source_file(src.to_str().unwrap().into());
+        let host = Setup::capture().unwrap();
+        for call in [
+            "configure_queue(settings())",
+            "settings().configure_queue()",
+        ] {
+            let fixture = format!(
+                r#"
+import {{ configure_queue, jobs_status }} from "std/jobs"
+fn settings() {{
+    unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
+    unwrap(Err("could not compute settings"))
+}}
+let result = try {{ {call} }}
+assert(is_err(result))
+0
+"#
+            );
+            std::fs::write(&src, &fixture).unwrap();
+            let error = host
+                .evaluate()
+                .err()
+                .unwrap_or_else(|| panic!("{call}: accepted failed outer selection"));
+            assert!(
+                error.to_string().contains("job queue configuration failed"),
+                "{call}: {error}"
+            );
+            std::fs::write(
+                &src,
+                format!(
+                    r#"{fixture}
+assert(is_err(jobs_status()))
+unwrap(configure_queue(map {{ "store": "sqlite::memory:" }}))
+assert(is_ok(jobs_status()))"#
+                ),
+            )
+            .unwrap();
+            host.evaluate().unwrap();
+        }
+        assert!(Setup::capture().unwrap() == host);
+        assert_eq!(
+            host.store.store_id,
+            extract_kv_handle_info(original).unwrap().store_id
+        );
     });
 }
 

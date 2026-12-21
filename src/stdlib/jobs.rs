@@ -72,7 +72,7 @@ mod pool;
 pub(crate) use pool::Pool;
 mod reconciliation;
 mod resolution;
-pub(crate) use reconciliation::begin_cli_configuration;
+pub(crate) use reconciliation::invalidate_queue_selection;
 pub use reconciliation::{eval_queue_setup, job_reconciliation, with_reconciliation_config};
 pub use resolution::{job_resolution, resolve_job};
 mod startup;
