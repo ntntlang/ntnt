@@ -857,21 +857,15 @@ impl RedisKV {
         }
     }
 
-    // Ordinary queue reads bypass conditional::guarded_call. Capture
-    // their typed timeout before conversion, not best-effort type cleanup.
-    fn observe_queue_read(&self, error: &redis::RedisError) {
-        if matches!(self.conn, RedisSocket::Job { .. }) && error.is_timeout() {
-            crate::stdlib::jobs::outcome::job_store_timeout();
-        }
-    }
-
     /// Get a value by key
     pub fn get(&mut self, key: &str) -> Result<Option<Value>> {
         self.conn.begin()?;
         let value: Option<String> = self
             .conn
             .get(key)
-            .inspect_err(|e| self.observe_queue_read(e))
+            .inspect_err(|e| {
+                self.conn.observe_queue_read(e);
+            })
             .map_err(|e| IntentError::runtime_error(format!("Redis get error: {}", e)))?;
 
         match value {
@@ -1057,7 +1051,9 @@ impl RedisKV {
                 .arg("COUNT")
                 .arg(100)
                 .query(&mut self.conn)
-                .inspect_err(|e| self.observe_queue_read(e))
+                .inspect_err(|e| {
+                    self.conn.observe_queue_read(e);
+                })
                 .map_err(|e| IntentError::runtime_error(format!("Redis scan error: {}", e)))?;
 
             all_keys.extend(batch);

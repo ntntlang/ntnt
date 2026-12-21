@@ -246,6 +246,53 @@ async fn queue_command_limits_survive_coordination_on_the_same_socket() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn queue_command_hint_timeout_blocks_retry_but_confirmed_cleanup_does_not() {
+    controlled(async {
+        for read in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/0", listener.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || {
+                TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let owner = open_queue_reader(
+                    &url,
+                    KvTimeouts {
+                        operation: Some(LIMIT),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let h = owner.value();
+                let (_, decision) = perform(|| {
+                    let key = "jobs:paused:demo";
+                    if read {
+                        assert!(kv_get(h, key).is_err());
+                    } else {
+                        kv_set(h, key, &Value::String("1".into()), None).unwrap();
+                    }
+                    Err::<(), _>("translated")
+                });
+                TEST_RUNTIME.take();
+                decision.reason
+            });
+            let mut peer = accept(&listener).await;
+            if read {
+                commands(&mut peer, &["GET"]).await;
+                peer.write_all(b"$1\r\n1\r\n").await.unwrap();
+                commands(&mut peer, &["GET"]).await;
+            } else {
+                commands(&mut peer, &["SET"]).await;
+                peer.write_all(b"+OK\r\n").await.unwrap();
+                commands(&mut peer, &["DEL"]).await;
+            }
+            advance(LIMIT).await;
+            closed(&mut peer).await;
+            assert_eq!(client.await.unwrap(), read.then_some("job_store_timeout"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn queue_command_guard_can_shorten_but_not_extend_internal_waits() {
     controlled(async {
         let guard = conditional::job_socket_wait();

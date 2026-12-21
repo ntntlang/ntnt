@@ -4137,7 +4137,7 @@ configure_queue(map { "mode": "testing" })
 
 Each limit is optional and accepts an integer from **1 to 4294967295 milliseconds**, only for persistent Redis and Valkey queues. Omit all three to keep the existing driver and waits. Upgrade each worker and CLI before relying on the limits: older versions may ignore the new fields.
 
-- `connect_timeout_ms` shares one setup budget across host trust loading, DNS, all addresses, TCP, TLS and protocol setup. A native DNS lookup may finish later. A private worker opening or probing a replacement may give up sooner.
+- `connect_timeout_ms` shares one setup budget across host trust loading, DNS, all addresses, TCP, TLS and protocol setup. A native DNS lookup may finish later. A private worker opening or probing a replacement may give up sooner. Setting only command limits keeps the existing setup waits: ordinary plaintext names resolve before each address gets its own budget, and the time left after connecting bounds individual socket waits, not their sum.
 - `operation_timeout_ms` caps one command or pipeline through the last reply, even if data keeps arriving. `idle_timeout_ms` limits silence during that exchange. Only positive Redis protocol reads and writes reset the idle clock. Neither runs between commands.
 - The command limits apply to queue checks after connection, producer and inspection calls, controls and rate charges. Guarded operations keep their existing inactivity ceiling if it is shorter. Worker claims, execution authorization, renewal, recovery and lease-protected result writes keep their own policies, even on a shared connection.
 

@@ -97,12 +97,17 @@ impl Connection {
         let limit = policy
             .connect
             .unwrap_or_else(super::redis_tls::default_connect_timeout);
-        Self::connect_with_limit(url, policy, limit, stop)
+        drive_kv(
+            stop,
+            Session::connect_for(url, limit, super::Purpose::PublicKv(policy)),
+        )
+        .map_err(|e| e.to_string())?
+        .map(Self)
     }
 
     // The initial private-open ceiling is not an explicit connect_timeout_ms:
     // the latter alone changes how setup time is shared across addresses.
-    pub(crate) fn connect_with_limit(
+    pub(crate) fn connect_queue(
         url: &str,
         policy: super::KvTimeouts,
         limit: Duration,
@@ -110,7 +115,7 @@ impl Connection {
     ) -> Result<Self, super::ConnectError> {
         drive_kv(
             stop,
-            Session::connect_for(url, limit, super::Purpose::PublicKv(policy)),
+            Session::connect_for(url, limit, super::Purpose::Queue(policy)),
         )
         .map_err(|e| e.to_string())?
         .map(Self)

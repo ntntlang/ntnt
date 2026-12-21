@@ -24,33 +24,19 @@ pub(super) enum JobClient {
 }
 
 impl JobClient {
-    fn open_configured(
-        url: &str,
-        policy: KvTimeouts,
-        limit: Duration,
-        stop: Option<Arc<CancelToken>>,
-    ) -> std::result::Result<redis_setup::Connection, redis_setup::ConnectError> {
-        // Even a connection with no caller idle limit needs to monitor
-        // progress during guarded exchanges. Setup uses only its own clock.
-        let observed = KvTimeouts {
-            idle: Some(conditional::job_socket_wait()),
-            ..policy
-        };
-        let mut socket = redis_setup::Connection::connect_with_limit(url, observed, limit, stop)?;
-        socket.set_queue_waits(policy);
-        Ok(socket)
-    }
-
     fn reconnect(&self, timeout: Duration, stop: Option<Arc<CancelToken>>) -> JobState {
         match self {
             Self::Default(client) => redis_tls::connection(client, timeout)
                 .map(|socket| JobState::Ready(Box::new(socket)))
                 .unwrap_or(JobState::Offline),
-            Self::Configured { url, policy, .. } => {
-                Self::open_configured(url, *policy, policy.connect.unwrap_or(timeout), stop)
-                    .map(|socket| JobState::Configured(Box::new(socket)))
-                    .unwrap_or(JobState::Offline)
-            }
+            Self::Configured { url, policy, .. } => redis_setup::Connection::connect_queue(
+                url,
+                *policy,
+                policy.connect.unwrap_or(timeout),
+                stop,
+            )
+            .map(|socket| JobState::Configured(Box::new(socket)))
+            .unwrap_or(JobState::Offline),
         }
     }
 }
@@ -148,13 +134,14 @@ impl RedisSocket {
             .connect
             .unwrap_or_else(redis_tls::default_connect_timeout);
         let setup = ceiling.map_or(limit, |max| limit.min(max));
-        let connection = JobClient::open_configured(url, policy, setup, invocation_cancel())
-            .map_err(|e| {
-                if matches!(e, redis_setup::ConnectError::Timeout(_)) {
-                    interrupted(Issue::SetupTimeout);
-                }
-                IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
-            })?;
+        let connection =
+            redis_setup::Connection::connect_queue(url, policy, setup, invocation_cancel())
+                .map_err(|e| {
+                    if matches!(e, redis_setup::ConnectError::Timeout(_)) {
+                        interrupted(Issue::SetupTimeout);
+                    }
+                    IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
+                })?;
         let client = JobClient::Configured {
             url: url.to_owned(),
             policy,
@@ -262,19 +249,30 @@ impl RedisSocket {
         )
     }
 
-    // Keep legacy hints best-effort on job stores and on definite server
-    // errors. A lost reply on a public store must surface. Classify the reply,
+    // A lost reply on a public store must surface. Classify the reply,
     // not socket liveness: EOF can arrive with a complete server error.
     fn interrupted(&self, error: &redis::RedisError) -> bool {
         matches!(self, Self::Public { .. }) && lost_stream(error)
     }
 
+    // Ordinary queue reads bypass conditional::guarded_call. Capture their
+    // typed timeout before conversion, including a raw value's type lookup.
+    pub(super) fn observe_queue_read(&self, error: &redis::RedisError) -> bool {
+        let timed_out = matches!(self, Self::Job { .. }) && error.is_timeout();
+        if timed_out {
+            crate::stdlib::jobs::outcome::job_store_timeout();
+        }
+        timed_out
+    }
+
     pub(super) fn legacy_hint(&mut self, key: &str) -> Result<Option<String>> {
         match self.get(format!("{key}:__type")) {
-            Err(e) if self.interrupted(&e) => Err(IntentError::runtime_error(format!(
-                "Redis get (key_sha256={}): legacy type lookup failed: {e}",
-                key_tag(key)
-            ))),
+            Err(e) if self.observe_queue_read(&e) || self.interrupted(&e) => {
+                Err(IntentError::runtime_error(format!(
+                    "Redis get (key_sha256={}): legacy type lookup failed: {e}",
+                    key_tag(key)
+                )))
+            }
             result => Ok(result.unwrap_or(None)),
         }
     }
