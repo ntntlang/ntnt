@@ -12,6 +12,7 @@ mod dispatch;
 pub(crate) mod format;
 pub(crate) use admission::admit;
 
+pub(crate) mod rate;
 mod slots;
 pub(crate) use slots::{acquire_slot, release_slot, Slot};
 
@@ -2891,6 +2892,38 @@ mod tests {
         conditional::redis_call(&handle, |conn| redis::cmd("FLUSHDB").query::<()>(conn)).unwrap();
         (url, handle)
     }
+    #[test]
+    #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
+    fn redis_rate_charge_repairs_missing_expiry_and_preserves_a_live_deadline() {
+        let (_, h) = redis_fixture();
+        let key = "jobs:ratelimit:Test:0";
+        let expiry = || {
+            conditional::redis_call(&h, |conn| {
+                redis::cmd("PEXPIRETIME").arg(key).query::<i64>(conn)
+            })
+            .unwrap()
+        };
+        // Simulate a lost acknowledgement before the old separate EXPIRE.
+        kv_set(&h, key, &Value::Int(1), None).unwrap();
+        assert_eq!(expiry(), -1);
+        assert_eq!(rate::charge(&h, key, u32::MAX.into()).unwrap(), 2);
+        let at = expiry();
+        assert!(at > 0, "charge left a persistent rate key");
+        assert_eq!(rate::charge(&h, key, 120).unwrap(), 3);
+        assert_eq!(expiry(), at);
+        rate::undo(&h, key, 120).unwrap();
+        assert_eq!(expiry(), at);
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Int(2)));
+        kv_del(&h, key).unwrap();
+        rate::undo(&h, key, 120).unwrap();
+        assert_eq!(expiry(), -2);
+        assert_eq!(rate::charge(&h, key, u32::MAX.into()).unwrap(), 1);
+        assert!(expiry() > 0);
+        kv_set(&h, key, &Value::Int(-1), None).unwrap();
+        assert!(rate::charge(&h, key, 120).is_err());
+        assert!(matches!(kv_get(&h, key).unwrap(), Value::Int(-1)));
+    }
+
     #[test]
     #[ignore = "requires a disposable Redis database via NTNT_RETENTION_TEST_REDIS"]
     fn redis_shared_indexes_do_not_fence_unrelated_transactions() {

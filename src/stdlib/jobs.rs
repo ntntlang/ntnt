@@ -178,17 +178,13 @@ fn charge_rate_window(
         return Err(invalid());
     }
     // Do not grant a start in a window that changed while reading the
-    // previous counter, or while awaiting the charge and its cleanup. Never
-    // compensate a late charge against a key that may have expired already.
+    // previous counter or awaiting the charge. A late or unconfirmed charge
+    // can still count against the old window. Never guess at a refund.
     let stale = || IntentError::runtime_error("job rate window changed during admission");
     if !in_window() {
         return Err(stale());
     }
-    let count = kv::kv_incr(handle, current, 1)?;
-    if count == 1 {
-        // Best-effort TTL. Deleting the key on error would reset the window.
-        let _ = kv::kv_expire(handle, current, ttl);
-    }
+    let count = kv::job_leases::rate::charge(handle, current, ttl)?;
     if !in_window() {
         return Err(stale());
     }
@@ -2152,8 +2148,7 @@ fn run_worker(
         }
 
         let mut charged_window = None;
-        // Rate limit: sliding window counter via kv_incr.
-        // Uses weighted average of current + previous window to smooth boundary bursts.
+        // Weight the previous window to smooth boundary bursts.
         if let Some(JobOptionValue::String(rate_str)) = def.options.get("rate") {
             if let Some(rl) = parse_rate_limit(rate_str) {
                 let now_secs = rate_seconds();
@@ -2163,7 +2158,8 @@ fn run_worker(
                 let rl_key = format!("jobs:ratelimit:{}:{}", job_type, window_start);
                 let prev_key = format!("jobs:ratelimit:{}:{}", job_type, prev_window_start);
                 let in_window = move || rate_seconds() / ws == window_start / ws;
-                match charge_rate_window(&kv_handle, &rl_key, &prev_key, ws * 2, in_window) {
+                let ttl = ws * 2;
+                match charge_rate_window(&kv_handle, &rl_key, &prev_key, ttl, in_window) {
                     Ok((current_count, prev_count)) => {
                         charged_window = Some(in_window);
                         // Sliding window: weight previous window by how much of it is still relevant
@@ -2171,7 +2167,9 @@ fn run_worker(
                         let weighted =
                             current_count as f64 + prev_count as f64 * (1.0 - elapsed_pct);
                         if weighted > rl.count as f64 {
-                            let _ = kv::kv_incr(&kv_handle, &rl_key, -1);
+                            // A failed refund can cost capacity until expiry. Retrying
+                            // an unacknowledged refund could admit excess work.
+                            let _ = kv::job_leases::rate::undo(&kv_handle, &rl_key, ttl);
                             concurrency_guard.release();
                             reenqueue_job(
                                 &kv_handle,
@@ -9267,6 +9265,70 @@ pub(crate) mod tests {
         ] {
             assert!(parse_rate_limit(input).is_none(), "{}", reason);
         }
+    }
+
+    #[test]
+    fn rate_charge_stores_expiry_with_the_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rate.db");
+        let store = kv::open_scoped_job_store(path.to_str().unwrap()).unwrap();
+        let h = store.value();
+        kv::set_sqlite_test_time(h, 100);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER require_expiry BEFORE INSERT ON _kv
+             WHEN NEW.key = 'current' AND NEW.expires_at IS NULL
+             BEGIN SELECT RAISE(ABORT, 'charge without expiry'); END;",
+        )
+        .unwrap();
+        let charge = || charge_rate_window(h, "current", "previous", 120, || true);
+        assert_eq!(charge().unwrap(), (1, 0));
+        assert_eq!(kv::kv_ttl(h, "current").unwrap(), Some(120));
+        kv::set_sqlite_test_time(h, 150);
+        assert_eq!(charge().unwrap(), (2, 0));
+        assert_eq!(kv::kv_ttl(h, "current").unwrap(), Some(70));
+        kv::set_sqlite_test_time(h, 220);
+        assert!(kv::kv_get_optional(h, "current").unwrap().is_none());
+        assert_eq!(charge().unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn rate_charge_undo_cannot_recreate_an_expired_counter() {
+        let store = kv::open_scoped_job_store("sqlite::memory:").unwrap();
+        let h = store.value();
+        kv::set_sqlite_test_time(h, 100);
+        let charge = || charge_rate_window(h, "current", "previous", 120, || true);
+        assert_eq!(charge().unwrap(), (1, 0));
+        assert_eq!(charge().unwrap(), (2, 0));
+        kv::set_sqlite_test_time(h, 150);
+        kv::job_leases::rate::undo(h, "current", 120).unwrap();
+        assert!(matches!(kv::kv_get(h, "current").unwrap(), Value::Int(1)));
+        assert_eq!(kv::kv_ttl(h, "current").unwrap(), Some(70));
+        kv::set_sqlite_test_time(h, 220);
+        kv::job_leases::rate::undo(h, "current", 120).unwrap();
+        assert!(kv::kv_get_optional(h, "current").unwrap().is_none());
+    }
+
+    #[test]
+    fn rate_charge_rejection_cannot_authorize_work_or_erase_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rate.db");
+        let store = kv::open_scoped_job_store(path.to_str().unwrap()).unwrap();
+        let h = store.value();
+        kv::set_sqlite_test_time(h, 100);
+        kv::kv_set(h, "current", &Value::Int(1), None).unwrap();
+        let charge = || charge_rate_window(h, "current", "previous", 120, || true);
+        assert_eq!(charge().unwrap(), (2, 0));
+        assert_eq!(kv::kv_ttl(h, "current").unwrap(), Some(120));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_update BEFORE UPDATE ON _kv
+             WHEN OLD.key = 'current' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        assert!(charge().is_err());
+        assert!(matches!(kv::kv_get(h, "current").unwrap(), Value::Int(2)));
+        assert_eq!(kv::kv_ttl(h, "current").unwrap(), Some(120));
     }
 
     #[test]

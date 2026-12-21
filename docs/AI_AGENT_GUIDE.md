@@ -3285,6 +3285,11 @@ job ProcessPayment on payments (
 }
 ```
 
+`rate` limits admission, not how long `perform` may run. The counter expires
+after two windows. If a charge commits but its reply is lost, the worker
+requeues the unstarted job. Another attempt can consume another slot. A
+rate count is not proof of how many times the job ran.
+
 ### Public KV interruptions
 
 When a persistent worker observes cancellation or lease loss, it stops its own
