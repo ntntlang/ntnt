@@ -61,6 +61,86 @@ fn queue_control_rejection_and_confirmed_primary_are_not_uncertain() {
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn queue_timeout_blocks_body_and_handler_replay_but_not_a_handled_return() {
+    use crate::stdlib::redis_setup::TEST_RUNTIME;
+    use crate::stdlib::redis_test_server::{closed, commands, controlled};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::time::advance;
+
+    controlled(async {
+        for (case, expected) in [
+            ("raise", Some("job_store_timeout")),
+            ("catch", None),
+            ("handler", Some("on_failure_job_store_timeout")),
+            ("refusal", None),
+            ("report", None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/0", listener.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || {
+                TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+                let store =
+                    kv::open_queue_reader(&url, Some(crate::stdlib::redis_tls::CONNECT_TIMEOUT))
+                        .unwrap();
+                let sample = || {
+                    if case == "report" {
+                        let data = HashMap::from([("batch_id".into(), Value::String("b".into()))]);
+                        batch::report_terminal(store.value(), &data, "cancelled");
+                    } else {
+                        assert!(kv::job_leases::status::store_now_ns(store.value()).is_err());
+                    }
+                };
+                let decision = if matches!(case, "handler" | "report") {
+                    handler(|| {
+                        sample();
+                        false
+                    })
+                } else {
+                    perform(|| {
+                        sample();
+                        if case == "catch" {
+                            Ok(())
+                        } else {
+                            Err("translated")
+                        }
+                    })
+                    .1
+                };
+                TEST_RUNTIME.take();
+                decision.reason
+            });
+            let (mut peer, _) = listener.accept().await.unwrap();
+            commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+            let command = if case == "report" { "MGET" } else { "TIME" };
+            commands(&mut peer, &[command]).await;
+            if case == "refusal" {
+                peer.write_all(b"-ERR timed out\r\n").await.unwrap();
+            } else {
+                advance(kv::conditional::job_socket_wait()).await;
+            }
+            closed(&mut peer).await;
+            assert_eq!(client.await.unwrap(), expected, "{case}");
+            assert_eq!(expected.and_then(outcome::known_reason), expected);
+        }
+    })
+    .await;
+}
+
+#[test]
+fn queue_timeout_in_defer_yields_to_specific_control_evidence() {
+    let (_, decision) = perform(|| {
+        outcome::job_store_timeout();
+        outcome::defer_failed();
+        outcome::control_unconfirmed();
+        outcome::defer_failed();
+        Ok::<(), ()>(())
+    });
+    assert_eq!(decision.reason, Some("job_control_unconfirmed"));
+}
+
 #[test]
 fn listing_distinguishes_a_vanished_job_from_a_failed_read() {
     use crate::stdlib::redis_test_server::Plan;

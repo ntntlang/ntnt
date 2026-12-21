@@ -59,6 +59,7 @@ pub(crate) fn seal(
 ) -> Result<()> {
     let key = format!("jobs:batch:{id}");
     let keys: Vec<_> = members.iter().flat_map(Member::keys).collect();
+    let call = StoreCall::begin();
     let result = guarded_write(
         handle,
         |store| {
@@ -80,6 +81,7 @@ pub(crate) fn seal(
         // workers have already advanced the summary past its first version.
         if matches!(conditional::read(handle,&key),Ok(Some(s)) if matches!(s.value(),Value::Map(ref m) if text(m,"id")==Some(id) && current(m)))
         {
+            call.discard_timeout();
             return Ok(());
         }
         crate::stdlib::jobs::outcome::seal_unconfirmed(id);
@@ -138,6 +140,7 @@ fn change(meta: &mut Map, field: &str, delta: i64) -> R<i64> {
 
 pub(crate) fn add(handle: &Value, id: &str, member: &Member) -> Result<Option<String>> {
     let mut uncertain = false;
+    let call = StoreCall::begin();
     let key = format!("jobs:batch:{id}");
     let result = guarded_write(
         handle,
@@ -173,6 +176,7 @@ pub(crate) fn add(handle: &Value, id: &str, member: &Member) -> Result<Option<St
             handle,
             &member.id,
             member.unique.as_ref().map(|(k, _)| k.as_str()),
+            call,
         );
     }
     result?.map_err(|why| IntentError::runtime_error(format!("{why}: {id}")))

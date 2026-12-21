@@ -8,7 +8,7 @@
 - [Release a cancelled job’s worker](docs/release-notes/unreleased.md#cancellation-during-job-kv-calls) from a blocked Redis or Valkey call without replaying it or shortening ordinary waits.
 - [Recheck the execution lease](docs/release-notes/unreleased.md#job-entry) after `job.started` so a force-stop or lease expiry during logging prevents `perform` from starting.
 - [Keep a failed queue configuration from selecting the wrong store](docs/release-notes/unreleased.md#queue-controls-and-job-reads) during CLI and worker setup, even if an argument selected another queue before failing.
-- Prevent automatic replay after [unconfirmed job-control writes](docs/release-notes/unreleased.md#queue-controls-and-job-reads). Surface failed rate-window and job-list reads instead of assuming missing data.
+- Prevent automatic replay after [a job-state command timeout or unconfirmed job-control write](docs/release-notes/unreleased.md#queue-controls-and-job-reads). Surface failed rate-window and job-list reads instead of assuming missing data.
 - Let a [Redis or Valkey worker on a shared connection](docs/release-notes/unreleased.md#lease-renewal-on-a-shared-connection) renew a running job while a producer waits for a reply.
 - Stop only the [running worker pool](docs/release-notes/unreleased.md#running-worker-pools) owned by a cancelled `work_jobs()` caller, including its scaled workers. Do not stop a replacement or wait for it to finish setup.
 - Wait for [all initial job workers](docs/release-notes/unreleased.md#job-worker-initialization) to load the application before claiming jobs, without imposing a startup deadline. A cancelled or failed start cannot claim jobs.

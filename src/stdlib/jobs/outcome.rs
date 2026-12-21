@@ -94,6 +94,7 @@ pub(super) fn projection(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Issue {
     SetupTimeout,
+    JobStoreTimeout,
     ReplyLost,
     CleanupInterrupted,
     ControlUnconfirmed,
@@ -122,6 +123,7 @@ impl Issue {
                 "on_failure_child_seal_unconfirmed",
             ],
             Self::SetupTimeout => ["kv_setup_timeout", "on_failure_kv_setup_timeout"],
+            Self::JobStoreTimeout => ["job_store_timeout", "on_failure_job_store_timeout"],
             Self::ReplyLost => ["kv_reply_lost", "on_failure_kv_reply_lost"],
             Self::CleanupInterrupted => [
                 "kv_cleanup_interrupted",
@@ -134,6 +136,7 @@ impl Issue {
 pub(super) fn known_reason(reason: &str) -> Option<&'static str> {
     [
         Issue::SetupTimeout,
+        Issue::JobStoreTimeout,
         Issue::ReplyLost,
         Issue::CleanupInterrupted,
         Issue::ControlUnconfirmed,
@@ -197,7 +200,9 @@ pub(crate) fn interrupted(issue: Issue) {
 pub(crate) fn defer_failed() {
     ACTIVE.with_borrow_mut(|active| {
         if let Some(evidence) = active {
-            evidence.deferred = evidence.deferred.or(evidence.last);
+            if matches!(evidence.deferred, None | Some(Issue::JobStoreTimeout)) {
+                evidence.deferred = evidence.last;
+            }
         }
     });
 }
@@ -216,6 +221,44 @@ fn admission(issue: Issue, build: impl FnOnce() -> Admission) {
         } else {
             record
         });
+    });
+}
+
+// A guarded write can time out and still be proved by its own receipt.
+// Only discard a fallback reason added during that synchronous operation,
+// never a prior timeout or more specific evidence. No user callbacks here.
+pub(crate) struct StoreCall {
+    started_clean: bool,
+}
+
+impl StoreCall {
+    pub(crate) fn begin() -> Self {
+        Self {
+            started_clean: ACTIVE.with_borrow(|a| a.as_ref().is_some_and(|e| e.last.is_none())),
+        }
+    }
+
+    pub(crate) fn discard_timeout(self) {
+        if !self.started_clean {
+            return;
+        }
+        ACTIVE.with_borrow_mut(|active| {
+            if let Some(evidence) = active {
+                evidence
+                    .last
+                    .take_if(|issue| *issue == Issue::JobStoreTimeout);
+            }
+        });
+    }
+}
+
+// A timeout even on a read can follow an external effect. Keep any more
+// specific evidence (e.g. a control write whose reply did not arrive).
+pub(crate) fn job_store_timeout() {
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(evidence) = active {
+            evidence.last.get_or_insert(Issue::JobStoreTimeout);
+        }
     });
 }
 

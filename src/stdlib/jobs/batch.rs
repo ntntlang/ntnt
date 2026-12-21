@@ -93,7 +93,10 @@ pub(super) fn add(h: &Value, id: &str, def: &JobDefinition, payload: Value) -> R
 
 pub(super) fn report_terminal(h: &Value, data: &HashMap<String, Value>, job: &str) {
     if let Some(Value::String(id)) = data.get("batch_id") {
+        // Settlement is already durable. Reporting cannot change its outcome.
+        let call = outcome::StoreCall::begin();
         if let Err(e) = report(h, id, job) {
+            call.discard_timeout();
             eprintln!("[ntnt] batch {id:?} event unavailable for job {job:?}: {e}");
         }
     }

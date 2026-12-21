@@ -3312,6 +3312,16 @@ read-only. For synchronous public Redis/Valkey calls through `open()` or
   timed out. The new command did not start. Earlier effects may still need
   verification. Successful failover does not count as a setup failure.
 
+A Redis or Valkey queue command can time out inside a job, even during a
+read such as `jobs_status()`. If `perform` then fails, the worker records
+`outcome_unknown` instead of running the handler or repeating the job.
+`job_store_timeout` identifies the wait, not a failed write or an expired
+job lease. Check earlier effects too. A timeout in `on_failure` blocks replay
+even if caught there (`on_failure_job_store_timeout`). More specific evidence,
+such as an unconfirmed child admission, takes precedence over this reason.
+A receipt that settles the same operation clears only that timeout. A failed
+batch event report after a confirmed cancellation does not block retry.
+
 A lost Redis or Valkey job-control write reply can also make replay unsafe.
 `job_control_unconfirmed` or `on_failure_job_control_unconfirmed` means a
 pause, resume, retry, cancellation, history deletion or resolution may have

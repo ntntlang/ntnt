@@ -4446,7 +4446,9 @@ pub fn init() -> HashMap<String, Value> {
     // Read only. Uses the configured queue or an existing default store, not test capture.
     // job_timeout means perform reached its configured limit. Public Redis/Valkey
     // reasons distinguish kv_setup_timeout, kv_reply_lost and kv_cleanup_interrupted
-    // (primary confirmed). job_control_unconfirmed means a job-control write
+    // (primary confirmed). job_store_timeout means a Redis/Valkey job-state command
+    // timed out, possibly a read. Verify earlier effects before resolving.
+    // job_control_unconfirmed means a job-control write
     // may have committed; inspect the target. The on_failure_ prefix identifies the handler;
     // on_failure_panic means the handler panicked. unknown_since_ms records
     // when uncertainty was observed, not when the external effect occurred.
