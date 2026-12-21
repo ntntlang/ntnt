@@ -123,7 +123,7 @@ fn kv_options_validate_before_open_and_keep_the_scoped_lifetime() {
         import {{ open, with_store, close }} from "std/kv"
         let cfg = map {{
             "url": "valkey://127.0.0.1:{}",
-            "limits": map {{ "connect_timeout_ms": 4294967295, "operation_timeout_ms": 4294967295 }}
+            "limits": map {{ "connect_timeout_ms": 4294967295, "operation_timeout_ms": 4294967295, "idle_timeout_ms": 4294967295 }}
         }}
         let scoped = with_store(cfg["url"], fn(db) {{ db }}, cfg["limits"])
         assert(!unwrap(close(scoped)))

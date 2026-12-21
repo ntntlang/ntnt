@@ -216,7 +216,7 @@ async fn explicit_kv_connect_budget_is_not_restarted_on_another_address() {
         let completed = &std::cell::Cell::new(0);
         let policy = KvTimeouts {
             connect: explicit.then_some(LIMIT),
-            operation: None,
+            ..Default::default()
         };
         let result = Session::open_with(
             LIMIT,
@@ -254,7 +254,7 @@ async fn exhausted_kv_setup_reports_the_address_that_stalled() {
                 &RedisConnectionInfo::default(),
                 Purpose::PublicKv(KvTimeouts {
                     connect: Some(LIMIT),
-                    operation: None,
+                    ..Default::default()
                 }),
             )
             .await
@@ -306,6 +306,160 @@ async fn completed_kv_reply_is_not_discarded_by_a_post_poll_clock_check() {
     tokio::join!(client, server);
 }
 
+async fn idle_pair() -> (Session, tokio::io::DuplexStream) {
+    let (io, mut peer) = tokio::io::duplex(1);
+    let info = RedisConnectionInfo::default();
+    let policy = KvTimeouts {
+        idle: Some(2 * SECOND),
+        ..Default::default()
+    };
+    let (socket, ()) = tokio::join!(
+        setup(io, &info, Instant::now() + LIMIT, Purpose::PublicKv(policy)),
+        async {
+            commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+            // The idle limit belongs to commands, not connection setup.
+            advance(3 * SECOND).await;
+            peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        }
+    );
+    (
+        Session {
+            socket: Some(socket.unwrap()),
+            command_wait: CommandWait::Public(None),
+        },
+        peer,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_idle_progress_can_outlive_multiple_windows() {
+    controlled(async {
+        let (mut session, mut peer) = idle_pair().await;
+        for _ in 0..2 {
+            advance(LIMIT).await; // No idle timer between commands.
+            let cmd = redis::cmd("PING");
+            let (reply, ()) = tokio::join!(session.request(&cmd), async {
+                commands(&mut peer, &["PING"]).await;
+                for part in [b"+P", b"ON", b"G\r"] {
+                    advance(Duration::from_millis(1999)).await;
+                    // One byte of capacity proves the client took the preceding byte.
+                    peer.write_all(part).await.unwrap();
+                }
+                peer.write_all(b"\n").await.unwrap();
+            });
+            assert_eq!(reply.unwrap(), redis::Value::SimpleString("PONG".into()));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_idle_expires_on_silence_not_wakes_or_operation_age() {
+    controlled(async {
+        for blocked_write in [false, true] {
+            let (mut session, mut peer) = idle_pair().await;
+            let mut cmd = redis::cmd("PING");
+            if blocked_write {
+                cmd.arg(vec![0u8; 1024]);
+            }
+            {
+                let mut op = std::pin::pin!(session.request(&cmd));
+                // Drive to a known byte boundary; later polls without bytes
+                // must not move the idle deadline.
+                if blocked_write {
+                    for _ in 0..4 {
+                        tokio::select! {
+                            biased;
+                            byte = peer.read_u8() => { byte.unwrap(); }
+                            reply = &mut op => panic!("unexpected early reply {reply:?}"),
+                        }
+                        advance(SECOND).await;
+                    }
+                } else {
+                    tokio::select! {
+                        reply = &mut op => panic!("unexpected early reply {reply:?}"),
+                        () = commands(&mut peer, &["PING"]) => (),
+                    }
+                    advance(SECOND).await;
+                    peer.write_all(b"+").await.unwrap();
+                }
+                assert!(op.as_mut().now_or_never().is_none());
+                advance(SECOND).await;
+                assert!(op.as_mut().now_or_never().is_none());
+                advance(SECOND).await;
+                let error = op
+                    .as_mut()
+                    .now_or_never()
+                    .expect("idle cutoff")
+                    .unwrap_err();
+                assert!(error.is_timeout(), "{error}");
+            }
+            assert!(session.socket.is_none());
+            if blocked_write {
+                peer.read_u8().await.unwrap();
+            }
+            closed(&mut peer).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_idle_late_progress_in_a_pending_poll_cannot_revive_the_exchange() {
+    let (session, _peer) = idle_pair().await;
+    let idle = session.socket.as_ref().unwrap().idle.as_deref().unwrap();
+    for delay in [2 * SECOND, 3 * SECOND] {
+        let work = async {
+            // The driver was descheduled after the pre-poll check. A partial
+            // write on resumption isn't a completed reply.
+            let _ = advance(delay).now_or_never();
+            idle.record();
+            std::future::pending::<()>().await
+        };
+        let mut op = std::pin::pin!(session.command_wait.run(Some(idle), work));
+        assert!(op.as_mut().now_or_never().is_none());
+        assert_eq!(op.as_mut().now_or_never(), Some(None));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_idle_timer_wakes_a_silent_tls_exchange_before_the_total_limit() {
+    controlled(async {
+        let (accept, tls) = tls_pair();
+        let server = listener().await;
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut session = Session::open(
+                LIMIT,
+                async { Ok((vec![addr], Some(tls))) },
+                &RedisConnectionInfo::default(),
+                Purpose::PublicKv(KvTimeouts {
+                    idle: Some(SECOND),
+                    operation: Some(LIMIT),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let error = session.request(&redis::cmd("PING")).await.unwrap_err();
+            assert!(error.is_timeout(), "{error}");
+            assert!(session.socket.is_none());
+        });
+        let mut peer = accept
+            .accept(server.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        commands(&mut peer, &["CLIENT", "CLIENT"]).await;
+        peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        peer.flush().await.unwrap();
+        commands(&mut peer, &["PING"]).await;
+        advance(SECOND).await;
+        closed(&mut peer).await;
+        task.await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn public_pipeline_progress_does_not_restart_the_operation_budget() {
     controlled(async {
@@ -316,7 +470,11 @@ async fn public_pipeline_progress_does_not_restart_the_operation_budget() {
                 io,
                 &RedisConnectionInfo::default(),
                 Instant::now() + LIMIT,
-                Purpose::PublicKv(KvTimeouts::default()),
+                Purpose::PublicKv(KvTimeouts {
+                    idle: Some(6 * SECOND),
+                    operation: Some(LIMIT),
+                    ..Default::default()
+                }),
             )
             .await
             .unwrap();

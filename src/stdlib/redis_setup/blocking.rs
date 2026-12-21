@@ -97,17 +97,18 @@ impl Connection {
                 _ = stop.changed() => return None,
                 result = Session::connect_for(url, setup, super::Purpose::Renewal(wait)) => result.ok()?,
             };
-            let super::Socket { client, driver } = session.socket.take()?;
+            let mut socket = session.socket.take()?;
+            let driver = socket.driver;
             // The driver owns the stream. Dropping it also finishes a pending
             // query with a closed connection; no independent task survives.
-            let driver = Box::pin(async move {
+            socket.driver = Box::pin(async move {
                 tokio::select! {
                     biased;
                     _ = stop.changed() => (),
                     () = driver => (),
                 }
             });
-            session.socket = Some(super::Socket { client, driver });
+            session.socket = Some(socket);
             Some(Self(session))
         })
         .ok()?

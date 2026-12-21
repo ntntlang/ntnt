@@ -2924,14 +2924,17 @@ Pass an optional final map to limit waits on **this Redis or Valkey store**, inc
 
 ```ntnt
 import { open, with_store, close, get_int } from "std/kv"
-let limits = map { "connect_timeout_ms": 3000, "operation_timeout_ms": 2000 }
+let limits = map { "connect_timeout_ms": 3000, "idle_timeout_ms": 500, "operation_timeout_ms": 2000 }
 let cache = unwrap(open("redis://localhost", limits))
 unwrap(close(cache))
 let count = with_store("valkey://localhost", fn(db) { get_int(db, "count", 0) }, limits)
 ```
 
 - `connect_timeout_ms` sets a **single** budget for trust loading, DNS, all address attempts, TCP, TLS and setup. It does not limit later commands or stop a native DNS lookup already underway. Back off before retrying setup; native lookups share bounded process-wide capacity.
+- `idle_timeout_ms` limits the gap between Redis reads or writes during a command or pipeline, starting when the exchange begins. Only bytes transferred at the Redis protocol layer restart this clock. It does not close an unused connection. A slow stream can keep going indefinitely with this setting alone.
 - `operation_timeout_ms` sets a fresh budget per command or whole pipeline through the last reply byte, including `EXEC`. A partial reply does not restart it. Each `SCAN` page, script load or follow-up command has its own budget. This does not bound waiting for the shared handle, running the callback or completing a multi-command workflow.
+
+In this example, a 500 ms pause ends the exchange. Even if bytes keep arriving, the entire exchange still has to finish within 2000 ms.
 
 Each setting is optional. Use integer milliseconds from 1 to 4294967295. Unknown keys, invalid values and timeout settings on SQLite raise an error before opening the store. These limits do not configure job queues or authentication. Invalid settings and connection failures raise errors rather than returning `Err` from `open`. Use `try { unwrap(open(url, limits)) }` to catch them.
 
