@@ -1,9 +1,10 @@
 //! Sync adapter for typed commands, scripts and pipelines. Only the I/O
 //! reactor is shared; the caller owns the session and its driver.
 use super::Session;
+use crate::stdlib::concurrent::CancelToken;
 use redis::{Cmd, ConnectionLike, RedisResult, Value};
 use std::future::Future;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -43,15 +44,39 @@ fn drive<T: Send>(work: impl Future<Output = T> + Send) -> Result<T, &'static st
     })
 }
 
+// Take the invocation signal before drive() can move work to a scoped
+// thread. Dropping a polled exchange drops its driver and stream together;
+// the next independent caller may reconnect, never resume this command.
+fn drive_kv<T: Send>(
+    stop: Option<Arc<CancelToken>>,
+    work: impl Future<Output = T> + Send,
+) -> Result<T, &'static str> {
+    let Some(stop) = stop else { return drive(work) };
+    drive(async move {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err("Redis KV job cancelled"),
+            output = work => Ok(output),
+        }
+    })?
+}
+
 impl Connection {
     pub(crate) fn connect(url: &str, limit: Duration) -> Result<Self, String> {
         drive(Session::connect(url, limit))?.map(Self)
     }
 
-    pub(crate) fn connect_kv(url: &str, limit: Duration) -> Result<Self, super::ConnectError> {
-        drive(Session::connect_for(url, limit, super::Purpose::PublicKv))
-            .map_err(str::to_owned)?
-            .map(Self)
+    pub(crate) fn connect_kv(
+        url: &str,
+        limit: Duration,
+        stop: Option<Arc<CancelToken>>,
+    ) -> Result<Self, super::ConnectError> {
+        drive_kv(
+            stop,
+            Session::connect_for(url, limit, super::Purpose::PublicKv),
+        )
+        .map_err(str::to_owned)?
+        .map(Self)
     }
 
     // Only the optional lease helper uses this path. Retiring its owner
@@ -85,13 +110,23 @@ impl Connection {
         .ok()?
     }
 
+    pub(crate) fn kv_command(
+        &mut self,
+        cmd: &Cmd,
+        stop: Option<Arc<CancelToken>>,
+    ) -> RedisResult<Value> {
+        drive_kv(stop, self.0.request(cmd)).map_err(std::io::Error::other)?
+    }
+
     // Pass the typed pipeline to redis-rs, which knows how to frame MULTI/EXEC,
     // check queued errors and filter ignored replies in a single exchange.
     pub(crate) fn pipeline<T: redis::FromRedisValue + Send>(
         &mut self,
         pipeline: &redis::Pipeline,
+        stop: Option<Arc<CancelToken>>,
     ) -> RedisResult<T> {
-        drive(
+        drive_kv(
+            stop,
             self.0
                 .exchange(async |client| pipeline.query_async(client).await),
         )

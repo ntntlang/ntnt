@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Breaking: [use a fresh job store for 0.6.11](docs/release-notes/unreleased.md#breaking-change-persistent-job-stores).** One transaction now owns batch membership, outcomes and notifications. Old queues are rejected, not converted.
+- [Release a cancelled job’s worker](docs/release-notes/unreleased.md#cancellation-during-job-kv-calls) from a blocked Redis or Valkey call without replaying it or shortening ordinary waits.
 - [Recheck the execution lease](docs/release-notes/unreleased.md#job-entry) after `job.started` so a force-stop or lease expiry during logging prevents `perform` from starting.
 - Prevent automatic replay after [unconfirmed job-control writes](docs/release-notes/unreleased.md#queue-controls-and-job-reads). Surface failed rate-window and job-list reads instead of assuming missing data.
 - Let a [Redis or Valkey worker on a shared connection](docs/release-notes/unreleased.md#lease-renewal-on-a-shared-connection) renew a running job while a producer waits for a reply.

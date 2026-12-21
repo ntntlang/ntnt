@@ -1,4 +1,6 @@
 use super::*;
+use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
+use crate::stdlib::jobs::outcome::perform;
 use crate::stdlib::redis_setup::TEST_RUNTIME;
 use crate::stdlib::redis_test_server::{closed, commands, controlled, HANG_GUARD};
 use crate::stdlib::redis_tls::CONNECT_TIMEOUT as LIMIT;
@@ -27,6 +29,13 @@ enum Exchange {
 }
 
 async fn check(exchange: Exchange) {
+    check_stop(exchange, false).await;
+}
+
+async fn check_stop(exchange: Exchange, revoked: bool) {
+    let now = tokio::time::Instant::now().into_std();
+    let stop = Arc::new(CancelToken::with_parent_deadline(None, now + LIMIT * 2));
+    let invocation = stop.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("valkey://{}/0", listener.local_addr().unwrap());
     // Keep the handle alive across failure. No second operation is allowed
@@ -37,7 +46,8 @@ async fn check(exchange: Exchange) {
         TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
         let store = open_scoped_kv(&url).unwrap();
         let h = store.value();
-        let (first, decision) = crate::stdlib::jobs::outcome::perform(|| match exchange {
+        CURRENT_CANCEL_TOKEN.set(revoked.then_some(invocation));
+        let (first, decision) = perform(|| match exchange {
             Exchange::Read | Exchange::Hint => kv_get(h, PRIMARY).map(|_| ()),
             Exchange::Write => kv_set_nx(h, "key", &Value::Int(1), None).map(|_| ()),
             Exchange::Transaction => kv_set(h, "jobs:pending:03:1:id", &Value::Int(1), None),
@@ -49,6 +59,7 @@ async fn check(exchange: Exchange) {
         } else {
             "kv_reply_lost"
         };
+        CURRENT_CANCEL_TOKEN.take();
         assert_eq!(decision.reason, Some(expected));
         done.send(first.map_err(|e| e.to_string())).unwrap();
         if gate.recv_timeout(HANG_GUARD).is_ok() {
@@ -97,9 +108,18 @@ async fn check(exchange: Exchange) {
         }
     };
     peer.write_all(partial).await.unwrap();
-    // A transport failure, not elapsed time, makes this reply incomplete.
-    // The client must retire this socket before the next operation.
-    peer.shutdown().await.unwrap();
+    if revoked {
+        // Leave the peer open and withhold the final byte until the caller
+        // returns. A socket close from the server would mask the regression.
+        if matches!(exchange, Exchange::Read) {
+            // No cancel or clock notification: the lease timer must wake this read.
+            advance(LIMIT * 2).await;
+        } else {
+            stop.cancel();
+        }
+    } else {
+        peer.shutdown().await.unwrap();
+    }
     let error = result.await.unwrap().unwrap_err();
     if matches!(
         exchange,
@@ -133,6 +153,180 @@ async fn check(exchange: Exchange) {
     }
     client.await.unwrap();
     closed(&mut next).await;
+}
+
+#[test]
+fn revoked_job_can_leave_a_handle_held_by_an_unrelated_caller() {
+    check_contended(|h| native_counter_delta(h, "effect", 1).map(|_| ()));
+}
+
+#[test]
+fn revoked_job_can_leave_a_contended_set_nx() {
+    check_contended(|h| kv_set_nx(h, "effect", &Value::Int(1), None).map(|_| ()));
+}
+
+fn check_contended(call: impl FnOnce(&Value) -> Result<()>) {
+    use crate::stdlib::redis_test_server as peer;
+    let server = peer::start(vec![peer::Plan::Serve], None);
+    let store = open_scoped_kv(&format!("redis://127.0.0.1:{}", server.port)).unwrap();
+    let shared = get_redis_kv(store.value()).unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        let mut owner = shared.lock().unwrap();
+        held.send(()).unwrap();
+        gate.recv_timeout(HANG_GUARD)
+            .expect("cancelled waiter stuck");
+        assert!(owner.get("owner").unwrap().is_none());
+    });
+    locked.recv_timeout(HANG_GUARD).unwrap();
+    let token = Arc::new(CancelToken::new());
+    CURRENT_CANCEL_TOKEN.set(Some(token.clone()));
+    CANCEL_ON_CONTENTION.set(true);
+    let (result, decision) = perform(|| call(store.value()));
+    CURRENT_CANCEL_TOKEN.take();
+    resume.send(()).unwrap();
+    owner.join().unwrap();
+    assert!(token.is_cancelled() && result.is_err());
+    assert_eq!(decision.reason, None);
+    drop(store);
+    let peer::Event::Served { commands, .. } = server.next() else {
+        panic!()
+    };
+    assert_eq!(commands, ["CLIENT", "CLIENT", "GET"]);
+}
+
+thread_local! {
+    pub(super) static CANCEL_ON_CONTENTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewed_job_finishes_the_same_request_after_its_original_deadline() {
+    controlled(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}/0", listener.local_addr().unwrap());
+        let now = tokio::time::Instant::now().into_std();
+        let stop = Arc::new(CancelToken::with_parent_deadline(None, now + LIMIT));
+        let invocation = stop.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+            let mut kv = RedisKV::new(&url).unwrap();
+            CURRENT_CANCEL_TOKEN.set(Some(invocation));
+            let (result, decision) = perform(|| kv.incr("effect", 1));
+            CURRENT_CANCEL_TOKEN.take();
+            TEST_RUNTIME.take();
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(decision.reason, None);
+        });
+        let mut peer = accept(&listener).await;
+        commands(&mut peer, &["EVALSHA"]).await;
+        assert!(stop.renew_deadline(now + LIMIT * 2));
+        advance(LIMIT).await;
+        assert!(!stop.is_cancelled());
+        peer.write_all(b":1\r\n").await.unwrap();
+        client.await.unwrap();
+        closed(&mut peer).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn job_expiry_releases_a_pending_read_without_an_explicit_stop() {
+    controlled(check_stop(Exchange::Read, true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoked_job_retires_its_own_silent_command() {
+    controlled(check_stop(Exchange::Write, true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoked_job_retires_its_own_silent_pipeline() {
+    controlled(check_stop(Exchange::Transaction, true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoked_job_keeps_confirmed_primary_evidence() {
+    controlled(check_stop(Exchange::Cleanup, true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoked_job_interrupts_scoped_setup_before_any_application_command() {
+    controlled(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("valkey://{}/2", listener.local_addr().unwrap());
+        let stop = Arc::new(CancelToken::new());
+        let parent = stop.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            TEST_RUNTIME.set(Some(tokio::runtime::Handle::current()));
+            let now = std::time::Instant::now();
+            let token = Arc::new(CancelToken::with_parent_deadline(Some(parent), now + LIMIT));
+            token.set_test_now(now);
+            CURRENT_CANCEL_TOKEN.set(Some(token));
+            let (result, decision) = perform(|| open_scoped_kv(&url));
+            CURRENT_CANCEL_TOKEN.take();
+            TEST_RUNTIME.take();
+            assert!(result.is_err());
+            assert_eq!(decision.reason, None);
+        });
+        let (mut peer, _) = listener.accept().await.unwrap();
+        commands(&mut peer, &["SELECT", "CLIENT", "CLIENT"]).await;
+        stop.cancel();
+        closed(&mut peer).await;
+        client.await.unwrap();
+    })
+    .await;
+}
+
+#[test]
+fn revoked_before_dispatch_does_not_report_a_lost_reply() {
+    use crate::stdlib::redis_test_server as peer;
+    let server = peer::start(vec![peer::Plan::Serve], None);
+    let mut kv = RedisKV::new(&format!("redis://127.0.0.1:{}", server.port)).unwrap();
+    // Cancellation wins after handle acquisition, before polling a command.
+    let stop = Arc::new(CancelToken::new());
+    stop.cancel();
+    CURRENT_CANCEL_TOKEN.set(Some(stop));
+    let (set, command) = perform(|| kv.set_nx("key", &Value::Int(1), None));
+    let (pipe, transaction) = perform(|| kv.conn.pipeline::<()>(redis::pipe().del("key")));
+    let (cleanup, confirmed) = perform(|| kv.conn.cleanup_hint(PRIMARY, "del"));
+    CURRENT_CANCEL_TOKEN.take();
+    assert!(set.is_err() && pipe.is_err() && cleanup.is_err());
+    assert!(kv.get("other").unwrap().is_none());
+    drop(kv);
+    let peer::Event::Served { commands, .. } = server.next() else {
+        panic!()
+    };
+    assert_eq!(commands, ["CLIENT", "CLIENT", "GET"]);
+    assert_eq!(command.reason, None);
+    assert_eq!(transaction.reason, None);
+    assert_eq!(confirmed.reason, Some("kv_cleanup_interrupted"));
+}
+
+#[test]
+fn revoked_job_does_not_send_a_command_on_an_idle_shared_handle() {
+    use crate::stdlib::redis_test_server as peer;
+    let server = peer::start(vec![peer::Plan::Serve], None);
+    let store = open_scoped_kv(&format!("redis://127.0.0.1:{}", server.port)).unwrap();
+    let stop = Arc::new(CancelToken::new());
+    stop.cancel();
+    CURRENT_CANCEL_TOKEN.set(Some(stop));
+    let (result, decision) = perform(|| native_counter_delta(store.value(), "effect", 1));
+    // Same thread, same live handle, no job invocation. The task token must
+    // not leak into ordinary application operations.
+    assert!(matches!(
+        kv_get(store.value(), "other").unwrap(),
+        Value::Unit
+    ));
+    CURRENT_CANCEL_TOKEN.take();
+    assert!(result.is_err());
+    assert_eq!(decision.reason, None);
+    drop(store);
+    let peer::Event::Served { commands, .. } = server.next() else {
+        panic!()
+    };
+    assert!(!commands.iter().any(|s| s == "EVALSHA"), "{commands:?}");
+    assert!(commands.iter().any(|s| s == "GET"));
 }
 
 #[tokio::test(start_paused = true)]

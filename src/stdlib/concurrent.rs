@@ -86,6 +86,7 @@ use retention::*;
 pub struct CancelToken {
     inner: Mutex<CancelState>,
     condvar: Condvar,
+    changed: tokio::sync::Notify,
     parent: Option<Arc<CancelToken>>,
 }
 
@@ -99,9 +100,12 @@ struct CancelState {
 impl CancelState {
     fn now(&self) -> Instant {
         #[cfg(test)]
-        if let Some(now) = self.test_now {
-            return now;
+        {
+            // A paused reactor must advance lease observation and its timer together.
+            self.test_now
+                .unwrap_or_else(|| tokio::time::Instant::now().into_std())
         }
+        #[cfg(not(test))]
         Instant::now()
     }
 
@@ -129,6 +133,7 @@ impl CancelToken {
                 test_now: None,
             }),
             condvar: Condvar::new(),
+            changed: tokio::sync::Notify::new(),
             parent: None,
         }
     }
@@ -147,6 +152,7 @@ impl CancelToken {
                 test_now: None,
             }),
             condvar: Condvar::new(),
+            changed: tokio::sync::Notify::new(),
             parent,
         }
     }
@@ -154,7 +160,7 @@ impl CancelToken {
     #[cfg(test)]
     pub(crate) fn set_test_now(&self, now: Instant) {
         self.inner.lock().unwrap().test_now = Some(now);
-        self.condvar.notify_all();
+        self.wake_waiters();
     }
 
     /// Replace a live child's deadline and wake waiters to recalculate it.
@@ -173,8 +179,54 @@ impl CancelToken {
             return false;
         }
         state.deadline = Some(deadline);
-        self.condvar.notify_all();
+        drop(state);
+        self.wake_waiters();
         true
+    }
+
+    fn wake_waiters(&self) {
+        self.condvar.notify_all();
+        self.changed.notify_waiters();
+    }
+
+    /// Async counterpart of wait_timeout with no caller deadline. No polling
+    /// thread owns the operation. A renewal only schedules a fresh check.
+    pub(crate) async fn cancelled(&self) {
+        if let Some(parent) = &self.parent {
+            tokio::select! {
+                _ = Box::pin(parent.cancelled()) => (),
+                _ = self.cancelled_here() => (),
+            }
+        } else {
+            self.cancelled_here().await;
+        }
+    }
+
+    async fn cancelled_here(&self) {
+        loop {
+            // Observe notify_waiters' generation before the state check so a
+            // signal between releasing the lock and polling cannot be lost.
+            let changed = self.changed.notified();
+            let deadline = {
+                let Ok(mut state) = self.inner.lock() else {
+                    return;
+                };
+                if state.observe_cancellation(false) {
+                    return;
+                }
+                let deadline = state.deadline;
+                #[cfg(test)]
+                let deadline = deadline.filter(|_| state.test_now.is_none());
+                deadline
+            };
+            match deadline {
+                Some(at) => tokio::select! {
+                    _ = changed => (),
+                    _ = tokio::time::sleep_until(at.into()) => (),
+                },
+                None => changed.await,
+            }
+        }
     }
 
     // Never hold our state lock while entering a parent: no nested token locks.
@@ -188,7 +240,8 @@ impl CancelToken {
     pub fn cancel(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.cancelled = true;
-        self.condvar.notify_all();
+        drop(guard);
+        self.wake_waiters();
     }
 
     /// Returns true if cancelled, expired, parent-cancelled or mutex-poisoned.

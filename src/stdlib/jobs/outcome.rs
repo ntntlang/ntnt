@@ -1,8 +1,10 @@
 //! Evidence belongs to one synchronous worker invocation, not to a Redis
 //! connection, a reusable interpreter or the error string an application sees.
 use super::{kv, Value};
+use crate::stdlib::concurrent::{CancelToken, CURRENT_CANCEL_TOKEN};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // One failing bulk call can have 9,999 confirmed creations and an
 // unconfirmed final candidate. Bound repeated caught failures as well.
@@ -147,6 +149,7 @@ pub(super) fn known_reason(reason: &str) -> Option<&'static str> {
 
 #[derive(Default)]
 struct Evidence {
+    cancel: Option<Arc<CancelToken>>,
     admissions: Vec<Admission>,
     ids: usize,
     last: Option<Issue>,
@@ -157,6 +160,12 @@ thread_local! {
     static ACTIVE: RefCell<Option<Evidence>> = const { RefCell::new(None) };
 }
 
+// Capture on the invoking thread, never on a shared connection or a
+// blocking bridge thread. Queue maintenance has no application scope.
+pub(crate) fn invocation_cancel() -> Option<Arc<CancelToken>> {
+    ACTIVE.with_borrow(|active| active.as_ref()?.cancel.clone())
+}
+
 struct Scope(Option<Evidence>);
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -165,7 +174,10 @@ impl Drop for Scope {
 }
 
 fn observe<T>(run: impl FnOnce() -> T) -> (T, Evidence) {
-    let _scope = Scope(ACTIVE.replace(Some(Evidence::default())));
+    let _scope = Scope(ACTIVE.replace(Some(Evidence {
+        cancel: CURRENT_CANCEL_TOKEN.with_borrow(Clone::clone),
+        ..Evidence::default()
+    })));
     let result = run();
     (result, ACTIVE.take().expect("worker invocation"))
 }

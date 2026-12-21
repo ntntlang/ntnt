@@ -2918,7 +2918,7 @@ Values are automatically serialized — maps and arrays are stored as JSON.
 
 ### Redis and Valkey deadlines
 
-`open()` and `with_store()` count host trust, DNS, TCP, TLS and setup against the [connection budget](#runtime-tls-postgresql-redisvalkey). That budget ends when the connection is ready. As in 0.6.10, there is no automatic command or inactivity timeout on an established public KV connection. This includes scripts, pipelines through `EXEC`, and each `SCAN` page, also after reconnect. A silent peer can block the caller and other users of the same handle indefinitely.
+`open()` and `with_store()` count host trust, DNS, TCP, TLS and setup against the [connection budget](#runtime-tls-postgresql-redisvalkey). That budget ends when the connection is ready. As in 0.6.10, there is no automatic command or inactivity timeout on an established public KV connection. This includes scripts, pipelines through `EXEC`, and each `SCAN` page, also after reconnect. A silent peer can block an ordinary caller and other users of the same handle indefinitely. A [cancelled job](#public-kv-interruptions) can leave its own wait.
 
 Connection loss raises a runtime error. Use `try` to catch it. The client discards the broken socket without resending the command. A later independent operation on the same handle can reconnect. A write may already have committed. When a public KV interruption escapes a persistent job, the worker [preserves the attempt for reconciliation](#public-kv-interruptions) instead of retrying the entire body. Application code can still repeat a write. Check durable effects before retrying; make repeatable work idempotent.
 
@@ -3268,6 +3268,18 @@ job ProcessPayment on payments (
 ```
 
 ### Public KV interruptions
+
+When a persistent worker observes cancellation or lease loss, it stops its own
+synchronous Redis/Valkey wait in `perform` or `on_failure`. This applies to
+`open()`, `with_store()`, waiting for a shared handle and commands in progress.
+A cancelled waiter leaves the current owner's connection alone. If the job was
+already using the connection, an interrupted exchange drops the socket without
+resending the command. A later operation can reconnect.
+
+A remote force-stop takes effect locally when the worker detects it, not
+necessarily when the CLI returns. It cannot undo a committed write. The stored
+force-stop or lease recovery outcome still governs reconciliation. This is not
+a timeout on healthy work or a way to interrupt arbitrary code or spawned tasks.
 
 Suppose `perform` increments a counter, then loses the reply to a read. Retrying
 the **job** could increment the counter again, even though the last command was

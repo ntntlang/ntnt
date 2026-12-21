@@ -1,6 +1,6 @@
 //! The registry chooses the policy at open, never from a caller's handle.
 use super::*;
-use crate::stdlib::jobs::outcome::{interrupted, Issue};
+use crate::stdlib::jobs::outcome::{interrupted, invocation_cancel, Issue};
 use crate::stdlib::{redis_setup, redis_tls};
 use redis::{ConnectionLike, RedisResult};
 use sha2::{Digest, Sha256};
@@ -41,14 +41,17 @@ pub(super) enum RedisSocket {
 
 impl RedisSocket {
     fn connect(url: &str) -> Result<redis_setup::Connection> {
-        redis_setup::Connection::connect_kv(url, redis_tls::default_connect_timeout()).map_err(
-            |e| {
-                if matches!(e, redis_setup::ConnectError::Timeout(_)) {
-                    interrupted(Issue::SetupTimeout);
-                }
-                IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
-            },
+        redis_setup::Connection::connect_kv(
+            url,
+            redis_tls::default_connect_timeout(),
+            invocation_cancel(),
         )
+        .map_err(|e| {
+            if matches!(e, redis_setup::ConnectError::Timeout(_)) {
+                interrupted(Issue::SetupTimeout);
+            }
+            IntentError::runtime_error(format!("Failed to connect to Redis: {e}"))
+        })
     }
 
     pub(super) fn public(url: &str) -> Result<Self> {
@@ -176,9 +179,8 @@ impl RedisSocket {
         pipe: &redis::Pipeline,
     ) -> RedisResult<T> {
         let result = match self {
-            Self::Public { connection, .. } | Self::Renewal(connection) => {
-                connection.pipeline(pipe)
-            }
+            Self::Public { connection, .. } => connection.pipeline(pipe, invocation_cancel()),
+            Self::Renewal(connection) => connection.pipeline(pipe, None),
             Self::Job { .. } => return pipe.query(self),
         };
         self.observe(result)
@@ -187,7 +189,14 @@ impl RedisSocket {
     fn observe<T>(&mut self, result: RedisResult<T>) -> RedisResult<T> {
         if result.as_ref().is_err_and(lost_stream) {
             match self {
-                Self::Public { .. } => interrupted(Issue::ReplyLost),
+                Self::Public { connection, .. } => {
+                    // Session::exchange takes the socket on first poll. If it
+                    // is still installed on an I/O error, the bridge stopped
+                    // before dispatch. Cleanup still reports its confirmed primary.
+                    if !connection.is_open() {
+                        interrupted(Issue::ReplyLost);
+                    }
+                }
                 Self::Job { .. } => self.reconnect(),
                 Self::Renewal(_) => {}
             }
@@ -209,7 +218,10 @@ impl RedisSocket {
 
 impl ConnectionLike for RedisSocket {
     fn req_command(&mut self, cmd: &redis::Cmd) -> RedisResult<redis::Value> {
-        let result = self.inner()?.req_command(cmd);
+        let result = match self {
+            Self::Public { connection, .. } => connection.kv_command(cmd, invocation_cancel()),
+            _ => self.inner()?.req_command(cmd),
+        };
         self.observe(result)
     }
     fn req_packed_command(&mut self, cmd: &[u8]) -> RedisResult<redis::Value> {

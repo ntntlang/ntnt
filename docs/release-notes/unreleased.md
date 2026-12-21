@@ -12,6 +12,12 @@ The first writer installs a persistent `jobs:format` marker only in an empty job
 
 **Rollback:** stop new writers and account for work and effects since cutover. Use the old binary with its own snapshot, never with the new queue. Restoring a backup does not reverse external effects.
 
+## Cancellation during job KV calls
+
+A persistent worker can now leave a Redis or Valkey `std/kv` call in `perform` or `on_failure` when it detects cancellation or lease loss. The next job can run even if the server never answers the first request. A worker waiting for a shared handle leaves the other caller's operation alone.
+
+The worker does not resend the interrupted command. A write may already have committed. [Check its effects](../AI_AGENT_GUIDE.md#public-kv-interruptions) before resolving the attempt. Ordinary callers and jobs with a live lease have no new time limit.
+
 ## Job entry
 
 A worker can block writing `job.started`. If a force-stop or lease expiry wins while the worker is waiting, it now skips `perform`. The worker verifies the current owner, attempt and active record again before `on_failure`. A queue pause still affects new activations, not an already active attempt.
