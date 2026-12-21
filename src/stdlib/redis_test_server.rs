@@ -60,6 +60,7 @@ pub(crate) enum Plan {
     /// A malformed frame is a transport failure; a complete error is not.
     MalformedGet,
     RejectGet,
+    DenyFirstRead,
     /// Queueing error hides the subsequent loss of the EXEC reply in redis-rs.
     RejectSetLoseExec,
     LoseDelReply,
@@ -247,11 +248,14 @@ fn run(
 /// Answer RESP commands until disconnect, QUIT or the selected reply loss.
 fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> {
     let mut commands = Vec::new();
+    let mut deny = matches!(plan, Plan::DenyFirstRead);
     while let Some(name) = read_command(reader) {
         let reply: &[u8] = match name.as_str() {
             "PING" => b"+PONG\r\n",
             "TYPE" if matches!(plan, Plan::LoseSetReply | Plan::RejectSetLoseExec) => b"+none\r\n",
             "SET" if matches!(plan, Plan::RejectSetLoseExec) => b"-ERR queue rejected\r\n",
+            "GET" if std::mem::take(&mut deny) => b"-NOPERM denied\r\n",
+            "TIME" if matches!(plan, Plan::DenyFirstRead) => b"*2\r\n$3\r\n100\r\n$1\r\n0\r\n",
             "GET" if matches!(plan, Plan::MalformedGet) => b"?invalid\r\n",
             "GET" if matches!(plan, Plan::RejectGet) => b"-WRONGTYPE expected a string\r\n",
             "SET" | "DEL" if matches!(plan, Plan::InvalidControlReply) => b"+unexpected\r\n",

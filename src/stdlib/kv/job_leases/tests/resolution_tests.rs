@@ -20,7 +20,7 @@ fn lost(h: &Value) -> (String, Claim, Decision) {
     let claim = active(h);
     let allowed = || {
         retry_test_contention(HANG_GUARD, || {
-            authorize_failure_handler(h, &claim.id, &claim.token, &claim.snapshot)
+            authorize_invocation(h, &claim.id, "worker", &claim.token, &claim.snapshot)
         })
         .unwrap()
     };
@@ -45,15 +45,14 @@ fn lost(h: &Value) -> (String, Claim, Decision) {
 fn non_success(h: &Value, bid: &str, claim: &Claim, d: &Decision) {
     let id = &claim.id;
     let saved = resolution::lookup(h, id).unwrap();
-    assert!(
-        !retry_test_contention(HANG_GUARD, || authorize_failure_handler(
-            h,
-            id,
-            &claim.token,
-            &claim.snapshot
-        ))
-        .unwrap()
-    );
+    assert!(!retry_test_contention(HANG_GUARD, || authorize_invocation(
+        h,
+        id,
+        "worker",
+        &claim.token,
+        &claim.snapshot
+    ))
+    .unwrap());
     assert_eq!(saved.decision, *d);
     assert_eq!(text(&state(h, id), "status"), Some("resolved_non_success"));
     let summary_key = format!("jobs:batch:{bid}");

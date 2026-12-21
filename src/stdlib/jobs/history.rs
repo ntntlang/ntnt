@@ -235,10 +235,14 @@ impl Prepared {
             true,
         )
     }
-    /// Retry the prepared write, never perform or on_failure. An unstarted
-    /// batch claim must not renew forever on a definitive permission denial.
-    /// After body entry, keep trying to preserve the actual result as before.
     pub fn retry(&self, handle: &Value) -> Result<bool> {
+        self.retry_write(handle, Write::Persist)
+    }
+
+    // Retry a prepared write, never perform or on_failure. A definitive
+    // denial may strand an unstarted job for recovery, but must not strand
+    // its worker. After entry, keep trying to preserve the actual result.
+    fn retry_write(&self, handle: &Value, kind: Write) -> Result<bool> {
         let id = &self.owner;
         let mut warned = false;
         loop {
@@ -249,9 +253,10 @@ impl Prepared {
             #[cfg(test)]
             super::persistence_tests::rejected(&self.next);
             if kv::conditional::is_permission_error(&error)
-                && matches!(self.expected.as_ref().map(kv::conditional::Snapshot::value),
+                && (matches!(kind, Write::RestoreUnstarted)
+                    || matches!(self.expected.as_ref().map(kv::conditional::Snapshot::value),
                     Some(Value::Map(ref old)) if kv::job_leases::batch::current(old)
-                        && matches!(old.get("status"), Some(Value::String(s)) if s == "claimed"))
+                        && matches!(old.get("status"), Some(Value::String(s)) if s == "claimed")))
             {
                 return Err(error);
             }
@@ -267,15 +272,21 @@ impl Prepared {
     }
 }
 
+pub(super) enum Write {
+    Persist,
+    RestoreUnstarted,
+}
+
 pub(super) fn worker_write(
     handle: &Value,
     key: &str,
     expected: &mut Option<kv::conditional::Snapshot>,
     data: &HashMap<String, Value>,
+    kind: Write,
 ) -> bool {
     let result: Result<bool> = (|| {
         let prepared = Prepared::new(handle, key, expected.clone(), data.clone())?;
-        if prepared.retry(handle)? {
+        if prepared.retry_write(handle, kind)? {
             *expected = Some(prepared.next);
             Ok(true)
         } else {
@@ -289,4 +300,32 @@ pub(super) fn worker_write(
             false
         }
     }
+}
+
+#[test]
+fn denied_unstarted_restore_releases_worker_but_result_persistence_retries() {
+    use crate::stdlib::redis_test_server as peer;
+    // Deny the first read, then report a missing primary. An extra try
+    // changes the result to Ok(false); no elapsed-time assertion is needed.
+    let run = |kind| {
+        let server = peer::start(vec![peer::Plan::DenyFirstRead], None);
+        let store = kv::open_job_reader(&format!("redis://127.0.0.1:{}", server.port)).unwrap();
+        let h = store.value();
+        let mut job = HashMap::from([
+            ("id".into(), Value::String("x".into())),
+            ("status".into(), Value::String("active".into())),
+            (
+                "pending_key".into(),
+                Value::String("jobs:pending:50:0:x".into()),
+            ),
+        ]);
+        let before = kv::conditional::Snapshot::prepare(h, &Value::Map(job.clone())).unwrap();
+        job.insert("status".into(), Value::String("retrying".into()));
+        let prepared = Prepared::new(h, "jobs:data:x", Some(before), job).unwrap();
+        prepared.retry_write(h, kind)
+    };
+    assert!(kv::conditional::is_permission_error(
+        &run(Write::RestoreUnstarted).unwrap_err()
+    ));
+    assert!(!run(Write::Persist).unwrap());
 }

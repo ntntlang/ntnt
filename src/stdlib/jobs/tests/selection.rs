@@ -94,6 +94,142 @@ fn paused_expiry_reports_batch_outcome_behind_a_live_head() {
     });
 }
 
+// Stop after one committed activation. Both local clocks are frozen by
+// AFTER_CLAIM, so revocation at the end of job.started cannot be hidden by
+// a convenient keeper tick. Observe the real body effect, not just its status.
+fn after_started(intervene: fn(&str), expected: &str) {
+    with_clean_runtime(|| {
+        let module = init();
+        configure_in_memory(&module);
+        let handle = runtime_kv();
+        kv::set_sqlite_test_time(&handle, 100);
+        let dir = tempfile::tempdir().unwrap();
+        let effect = dir.path().join("effect");
+        parse_job_def(
+            r#"job Entry on mail (retry: 0, rate: "1/second") {
+            perform(path) {
+                import { append_file } from "std/fs"
+                unwrap(append_file(path, "ran"))
+            }
+        }"#,
+        );
+        let id = enqueue_job(
+            &module,
+            "Entry",
+            HashMap::from([(
+                "path".into(),
+                Value::String(effect.to_str().unwrap().to_owned()),
+            )]),
+        );
+        claim_tests::AFTER_CLAIM.set(Some(|| {}));
+        claim_tests::RATE_TIME.set(Some(100));
+        claim_tests::AFTER_STARTED.set(Some(intervene));
+        run_worker(
+            extract_kv_handle_info(&handle).unwrap(),
+            BandConfig {
+                name: "entry".into(),
+                min_priority: 0,
+                max_priority: 99,
+                concurrency: 1,
+                poll_interval_ms: 1,
+            },
+            None,
+            create_job_interpreter(None).unwrap(),
+            leases::Policy {
+                duration_ms: 10_000,
+            },
+        );
+        assert_eq!(claim_tests::ACTIVATION.take(), Some(true));
+        assert!(claim_tests::AFTER_STARTED.take().is_none());
+        if claim_tests::RATE_TIME.take() == Some(102) {
+            assert!(matches!(
+                kv::kv_get(&handle, "jobs:ratelimit:Entry:100").unwrap(),
+                Value::Int(1)
+            ));
+        }
+        assert!(!is_current_task_cancelled());
+        assert_eq!(
+            JOB_RUNTIME
+                .get_or_create_band_stats("entry")
+                .active
+                .load(AtomicOrdering::Relaxed),
+            0
+        );
+        let counts =
+            lease_tests::retry_local_busy("recover", || kv::job_leases::recover(&handle, 10))
+                .unwrap();
+        assert_eq!(
+            counts.unknown,
+            usize::from(expected == "execution_lease_expired")
+        );
+        if expected == "completed" {
+            assert_eq!(std::fs::read_to_string(&effect).unwrap(), "ran");
+            assert_status(&job_record(&module, &id), expected);
+        } else {
+            assert!(
+                !effect.try_exists().unwrap(),
+                "entered perform after {expected}"
+            );
+            if expected == "pending" {
+                assert_still_queued(&module, &id, expected);
+            } else {
+                let state = job_record(&module, &id);
+                assert_status(&state, "outcome_unknown");
+                assert!(
+                    matches!(state.get("recovery_reason"), Some(Value::String(s)) if s==expected)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn force_stop_during_started_output_blocks_body() {
+    after_started(
+        |id| {
+            let result =
+                lease_tests::retry_local_busy("force-stop", || cancel_job_by_id(id, true)).unwrap();
+            assert!(matches!(
+                result,
+                CancelResult::Cancelled { was_active: true }
+            ));
+            assert!(!is_current_task_cancelled());
+        },
+        "operator_force_stop",
+    );
+}
+
+#[test]
+fn server_expiry_during_started_output_blocks_body() {
+    after_started(
+        |_| kv::set_sqlite_test_time(&runtime_kv(), 110),
+        "execution_lease_expired",
+    );
+}
+
+#[test]
+fn local_stop_during_started_output_restores_unstarted_job() {
+    after_started(
+        |_| CURRENT_CANCEL_TOKEN.with_borrow(|token| token.as_ref().unwrap().cancel()),
+        "pending",
+    );
+}
+
+#[test]
+fn rate_window_rollover_during_started_output_restores_unstarted_job() {
+    after_started(|_| claim_tests::RATE_TIME.set(Some(102)), "pending");
+}
+
+#[test]
+fn later_pause_during_started_output_does_not_revoke_activation() {
+    after_started(
+        |_| {
+            pause_queue_impl("mail").unwrap();
+        },
+        "completed",
+    );
+}
+
 #[test]
 fn pause_after_claim_returns_the_same_ready_entry_until_resume() {
     with_clean_runtime(|| {

@@ -350,26 +350,29 @@ impl Drop for Invocation<'_> {
     }
 }
 impl Scope {
-    pub fn invoke<T>(&self, f: impl FnOnce() -> T) -> T {
-        if !self.shared_redis {
-            return f();
-        }
-        let window = Arc::new(Window::new(()));
-        {
+    // A shared fallback may have waited for the keeper. Check cancellation
+    // after that wait, and never hold its lock while running application code.
+    pub fn invoke<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let _guard = if self.shared_redis {
+            let window = Arc::new(Window::new(()));
             let mut state = self
                 .shared
                 .0
                 .lock()
                 .expect("lease state poisoned before user invocation");
-            if let Some(a) = state.assignment.as_mut().filter(|a| a.token == self.token) {
-                a.window = Arc::downgrade(&window);
-            }
-        }
-        let _guard = Invocation {
-            scope: self,
-            window: Some(window),
+            let assignment = state
+                .assignment
+                .as_mut()
+                .filter(|a| a.token == self.token)?;
+            assignment.window = Arc::downgrade(&window);
+            Some(Invocation {
+                scope: self,
+                window: Some(window),
+            })
+        } else {
+            None
         };
-        f()
+        (!self.cancel.is_cancelled()).then(f)
     }
 
     pub fn detach(&mut self) {
