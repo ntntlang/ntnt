@@ -1381,6 +1381,38 @@ fn get_redis_kv(handle: &Value) -> Result<Arc<Mutex<RedisKV>>> {
     }
 }
 
+// Only the caller waiting for this handle may leave. In particular, a
+// cancelled job must not shut down the connection another caller owns.
+fn lock_public_redis(store: &Mutex<RedisKV>) -> Result<std::sync::MutexGuard<'_, RedisKV>> {
+    use std::sync::TryLockError;
+    let Some(stop) = crate::stdlib::jobs::outcome::invocation_cancel() else {
+        return store
+            .lock()
+            .map_err(|e| IntentError::runtime_error(format!("KV lock error: {e}")));
+    };
+    while !stop.is_cancelled() {
+        match store.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(e)) => {
+                return Err(IntentError::runtime_error(format!("KV lock error: {e}")))
+            }
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if deadline_tests::CANCEL_ON_CONTENTION.take() {
+                    stop.cancel();
+                }
+                // A contention retry, not a budget for the operation.
+                if stop.wait_timeout(Duration::from_millis(1)) {
+                    break;
+                }
+            }
+        }
+    }
+    Err(IntentError::runtime_error(
+        "job cancelled before acquiring Redis KV store",
+    ))
+}
+
 /// Apply an atomic counter delta for native std/kv counter helpers.
 fn native_counter_delta(handle: &Value, key: &str, amount: i64) -> Result<Value> {
     let backend = get_backend_type(handle)?;
@@ -1394,9 +1426,7 @@ fn native_counter_delta(handle: &Value, key: &str, amount: i64) -> Result<Value>
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = lock_public_redis(&kv_arc)?;
             kv.incr(key, amount)
         }
     };
@@ -1622,9 +1652,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.get(&key)?
                     }
                 };
@@ -1699,9 +1727,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.get(&key)?
                     }
                 };
@@ -1784,9 +1810,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.get(&key)?
                     }
                 };
@@ -1861,9 +1885,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.get(&key)?
                     }
                 };
@@ -1958,9 +1980,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.get(&key)?
                     }
                 };
@@ -2041,9 +2061,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.set(&key, value, ttl)?;
                     }
                 }
@@ -2165,9 +2183,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.del(&key)?
                     }
                 };
@@ -2221,9 +2237,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.has(&key)?
                     }
                 };
@@ -2284,9 +2298,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.list(prefix.as_deref())?
                     }
                 };
@@ -2352,9 +2364,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.expire(&key, seconds)?
                     }
                 };
@@ -2408,9 +2418,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.ttl(&key)?
                     }
                 };
@@ -2459,9 +2467,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     }
                     KVBackend::Redis => {
                         let kv_arc = get_redis_kv(&args[0])?;
-                        let mut kv = kv_arc.lock().map_err(|e| {
-                            IntentError::runtime_error(format!("KV lock error: {}", e))
-                        })?;
+                        let mut kv = lock_public_redis(&kv_arc)?;
                         kv.flush()?;
                     }
                 }
@@ -2909,9 +2915,7 @@ pub fn kv_set_nx(handle: &Value, key: &str, value: &Value, ttl: Option<i64>) -> 
         }
         KVBackend::Redis => {
             let kv_arc = get_redis_kv(handle)?;
-            let mut kv = kv_arc
-                .lock()
-                .map_err(|e| IntentError::runtime_error(format!("KV lock error: {}", e)))?;
+            let mut kv = lock_public_redis(&kv_arc)?;
             kv.set_nx(key, value, ttl)
         }
     }

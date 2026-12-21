@@ -137,6 +137,44 @@ fn recovery_fixture_handles_transient_sqlite_writer_contention() {
     );
 }
 
+#[test]
+fn live_invocation_retries_sqlite_entry_contention_without_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entry.db");
+    let h = kv::open_kv(path.to_str().unwrap()).unwrap();
+    let c = seed(&h);
+    let mut active = c.data;
+    active.insert("status".into(), Value::String("active".into()));
+    active.insert("execution_phase".into(), Value::String("executing".into()));
+    let start = history::Prepared::new(&h, PRIMARY, Some(c.snapshot), active).unwrap();
+    assert!(retrying("activate", || start.apply_owned(&h)));
+    let locked = rusqlite::Connection::open(path).unwrap();
+    locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let authorize =
+        || kv::job_leases::authorize_invocation(&h, &c.id, "keeper", &c.token, &start.next);
+    let saw_busy = std::cell::Cell::new(false);
+    let authorized = retry_worker_contention(
+        || {
+            if !saw_busy.get() {
+                locked.execute_batch("ROLLBACK").unwrap();
+                saw_busy.set(true);
+            }
+            false
+        },
+        || {
+            let result = retry_local_busy("entry", authorize);
+            if !saw_busy.get() {
+                assert!(
+                    matches!(&result, Err(e) if kv::conditional::contention_label(e) == Some("busy"))
+                );
+            }
+            result
+        },
+    );
+    assert!(saw_busy.get());
+    assert!(authorized.unwrap());
+}
+
 const PRIMARY: &str = "jobs:data:lease-fixture";
 const POLICY: leases::Policy = leases::Policy {
     duration_ms: 12_000,

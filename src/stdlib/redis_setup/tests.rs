@@ -23,8 +23,10 @@ async fn retiring_renewal_drops_the_driver_during_an_unanswered_pipeline() {
         let helper = tokio::task::spawn_blocking(move || {
             TEST_RUNTIME.with_borrow_mut(|runtime| *runtime = Some(clock));
             let mut connection = Connection::connect_renewal(&url, LIMIT, SECOND, stop).unwrap();
-            let result = connection
-                .pipeline::<Vec<redis::Value>>(redis::pipe().cmd("GET").arg("lease").cmd("TIME"));
+            let result = connection.pipeline::<Vec<redis::Value>>(
+                redis::pipe().cmd("GET").arg("lease").cmd("TIME"),
+                None,
+            );
             TEST_RUNTIME.with_borrow_mut(|runtime| *runtime = None);
             assert!(result.is_err());
         });
