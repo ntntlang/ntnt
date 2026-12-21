@@ -231,12 +231,16 @@ pub(super) fn configure(
                 } else {
                     Some(kv::open_replay_queue(&endpoint.url, endpoint.connect)?)
                 };
+                // Before the first explicit call the captured store is
+                // already active and may have populated this private cache.
+                if selection.is_some() || other.is_some() {
+                    state
+                        .paused
+                        .write()
+                        .expect("private replay pause cache")
+                        .clear();
+                }
                 *selection = Some((endpoint.clone(), other));
-                state
-                    .paused
-                    .write()
-                    .expect("private replay pause cache")
-                    .clear();
             }
             state
                 .policies_match

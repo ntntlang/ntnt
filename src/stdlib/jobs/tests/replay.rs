@@ -274,6 +274,23 @@ fn queue_connection_policy_survives_reselection_replay_and_inspection() {
             assert_eq!(result.is_ok(), recovered);
         }
         assert!(Setup::capture().unwrap() == host);
+        with_reconciliation_config(|| {
+            configure(limit).unwrap();
+            let reader_id = || {
+                extract_kv_handle_info(&JOB_RUNTIME.get_or_init_kv().unwrap())
+                    .unwrap()
+                    .store_id
+            };
+            let original = reader_id();
+            invalidate_queue_selection();
+            assert!(JOB_RUNTIME.get_or_init_kv().is_err());
+            configure(limit).unwrap();
+            assert_eq!(
+                reader_id(),
+                original,
+                "identical CLI setup opened another connection"
+            );
+        });
     });
 }
 
@@ -469,6 +486,20 @@ fn replay_worker_status_never_replaces_the_host_pause_cache() {
         )
         .unwrap();
         let setup = Setup::capture().unwrap();
+        // An unavailable refresh exposes the last successful snapshot. The
+        // first explicit selection here still uses the captured memory store.
+        std::fs::write(
+            &src,
+            r#"import {configure_queue, worker_status} from "std/jobs"
+            assert(worker_status()["paused_queues"][0] == "host")
+            unwrap(configure_queue(map {"store":"sqlite::memory:"}))
+            let failed = try { configure_queue(map {"lease_seconds":1}) }
+            assert(is_err(failed))
+            assert(worker_status()["paused_queues"][0] == "host")
+            unwrap(configure_queue(map {"store":"sqlite::memory:"}))"#,
+        )
+        .unwrap();
+        setup.evaluate().unwrap();
         let select = format!(
             r#"import {{ configure_queue, worker_status }} from "std/jobs"
             unwrap(configure_queue(map {{ "store": {} }}))

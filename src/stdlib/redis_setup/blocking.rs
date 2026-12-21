@@ -132,6 +132,20 @@ impl Connection {
         drive_kv(stop, self.0.request(cmd)).map_err(std::io::Error::other)?
     }
 
+    // For an unfiltered read pipeline, separate draining the entire response
+    // from interpreting its values. A server error is data until that point.
+    pub(crate) fn read_pipeline<T: redis::FromRedisValue>(
+        &mut self,
+        pipe: &redis::Pipeline,
+    ) -> RedisResult<T> {
+        let replies = drive(
+            self.0
+                .exchange(async |client| client.send_packed_commands(pipe, 0, pipe.len()).await),
+        )
+        .map_err(std::io::Error::other)??;
+        redis::from_owned_redis_value(Value::Array(replies).extract_error()?)
+    }
+
     // Pass the typed pipeline to redis-rs, which knows how to frame MULTI/EXEC,
     // check queued errors and filter ignored replies in a single exchange.
     pub(crate) fn pipeline<T: redis::FromRedisValue + Send>(

@@ -4086,8 +4086,10 @@ pub fn init() -> HashMap<String, Value> {
     // covers trust, DNS, all addresses, TCP, TLS and protocol setup together
     // on each open or reconnect. It does not bound later commands, queue
     // checks, lease renewal or jobs. Private worker opens can give up sooner.
-    // Omission keeps the existing behavior. Repeated configuration of the
+    // Omission keeps the existing waits. Repeated configuration of the
     // selected URL must agree, including whether this option is present.
+    // Job CLI commands and ntnt worker require a persistent store. Testing
+    // mode cannot recover a failed persistent selection for those commands.
     // On worker reload, the final store string, connection limit, lease,
     // retention and testing mode must match the setup selected at startup or
     // scale-up. A mismatch fails initialization without reconfiguring the host.
@@ -4151,8 +4153,8 @@ pub fn init() -> HashMap<String, Value> {
                         if bootstrap::configure_testing() {
                             return reconciliation::configured();
                         }
-                        if reconciliation::in_cli() {
-                            return Err(IntentError::runtime_error("Reconciliation requires a persistent queue, not testing mode"));
+                        if reconciliation::needs_persistent_store() {
+                            return Err(IntentError::runtime_error("Job commands and worker startup require a persistent queue, not testing mode"));
                         }
                         let mut tq = JOB_RUNTIME.test_queue.lock().map_err(|e| {
                             IntentError::runtime_error(format!("Lock error: {}", e))

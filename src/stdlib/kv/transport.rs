@@ -268,6 +268,23 @@ impl RedisSocket {
         Ok(())
     }
 
+    // Only for non-atomic reads with one reply per command. A fully drained
+    // WRONGTYPE must leave the socket usable to isolate malformed records.
+    pub(super) fn read_pipeline<T: redis::FromRedisValue + Send>(
+        &mut self,
+        pipe: &redis::Pipeline,
+    ) -> RedisResult<T> {
+        if let Self::Job {
+            state: JobState::Configured(socket),
+            ..
+        } = self
+        {
+            let result = socket.read_pipeline(pipe);
+            return self.observe(result);
+        }
+        self.pipeline(pipe)
+    }
+
     pub(super) fn pipeline<T: redis::FromRedisValue + Send>(
         &mut self,
         pipe: &redis::Pipeline,

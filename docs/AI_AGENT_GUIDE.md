@@ -4109,7 +4109,7 @@ configure_queue(map { "store": "sqlite:./jobs.db" })
 // Redis (optional setup budget)
 configure_queue(map { "store": "redis://localhost:6379", "connect_timeout_ms": 5000 })
 
-// Testing mode (in-memory, no persistence)
+// Testing mode for application tests (not ntnt worker or ntnt jobs)
 configure_queue(map { "mode": "testing" })
 ```
 

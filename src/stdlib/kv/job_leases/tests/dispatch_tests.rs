@@ -593,12 +593,21 @@ fn paused_exact_claim_never_widens_to_another_job() {
 #[test]
 #[ignore = "requires disposable NTNT_RETENTION_TEST_REDIS"]
 fn redis_malformed_legacy_pairs_do_not_block_other_bands() {
-    let (_, h) = redis_fixture();
+    for configured in [false, true] {
+        let (url, h) = redis_fixture();
+        let owned =
+            configured.then(|| open_private_queue(&url, HANG_GUARD, Some(HANG_GUARD)).unwrap());
+        let worker = owned.as_ref().map_or(&h, OwnedKvHandle::value);
+        malformed_legacy_pairs(&h, worker);
+    }
+}
+
+fn malformed_legacy_pairs(h: &Value, worker: &Value) {
     let bad = "jobs:pending:01:00000000000000000000:broken";
     let wrong = "jobs:pending:01:00000000000000000001:wrong";
-    let healthy = put(&h, "good", "mail", 50, 3, false, false);
-    kv_set(&h, bad, &Value::String("broken".into()), None).unwrap();
-    conditional::redis_call(&h, |conn| {
+    let healthy = put(h, "good", "mail", 50, 3, false, false);
+    kv_set(h, bad, &Value::String("broken".into()), None).unwrap();
+    conditional::redis_call(h, |conn| {
         redis::pipe()
             .cmd("RPUSH")
             .arg("jobs:data:broken")
@@ -613,13 +622,19 @@ fn redis_malformed_legacy_pairs_do_not_block_other_bands() {
             .query::<()>(conn)
     })
     .unwrap();
-    let claimed = claim(&h, "jobs:pending:50:", "jobs:pending:50:~", "slot", 60_000)
-        .unwrap()
-        .unwrap();
+    let claimed = claim(
+        worker,
+        "jobs:pending:50:",
+        "jobs:pending:50:~",
+        "slot",
+        60_000,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(claimed.id, "good");
-    assert!(matches!(kv_get(&h, &healthy).unwrap(), Value::Unit));
-    assert!(matches!(kv_get(&h,bad).unwrap(),Value::String(s) if s=="broken"));
-    conditional::redis_call(&h, |conn| {
+    assert!(matches!(kv_get(h, &healthy).unwrap(), Value::Unit));
+    assert!(matches!(kv_get(h,bad).unwrap(),Value::String(s) if s=="broken"));
+    conditional::redis_call(h, |conn| {
         for key in ["jobs:data:broken", wrong] {
             assert_eq!(
                 redis::cmd("LINDEX").arg(key).arg(0).query::<String>(conn)?,

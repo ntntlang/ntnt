@@ -10,10 +10,11 @@ const UNREADABLE: &str = "unreadable reconciliation record";
 
 // The CLI evaluates configure_queue before inspecting. Give that synchronous
 // replay a private reader instead of publishing it as the worker's store.
-enum CliReader {
-    Default,
-    Invalid(Option<QueueStore>),
-    Open(QueueStore, kv::OwnedKvHandle),
+#[derive(Default)]
+struct CliReader {
+    selected: Option<QueueStore>,
+    reader: Option<kv::OwnedKvHandle>,
+    invalid: bool,
 }
 
 tokio::task_local! {
@@ -59,26 +60,26 @@ pub(super) fn configured() -> Result<Value> {
 /// configuration is not replaced, including when loading the file fails.
 #[doc(hidden)]
 pub fn with_reconciliation_config<T>(run: impl FnOnce() -> T) -> T {
-    CLI_READER.sync_scope(RefCell::new(CliReader::Default), run)
+    CLI_READER.sync_scope(RefCell::default(), run)
 }
 
 pub(super) fn in_cli() -> bool {
     CLI_READER.try_with(|_| ()).is_ok()
 }
 
+// The first worker/CLI pass needs a persistent selection. A private replay
+// of an already admitted testing host handles capture separately.
+pub(super) fn needs_persistent_store() -> bool {
+    in_cli() || SELECTION_PENDING.try_with(|_| ()).is_ok()
+}
+
 // An explicitly requested store must open successfully, even if source
 // code catches a validation or open error and returns a non-error value.
 pub(crate) fn invalidate_queue_selection() {
     let _ = SELECTION_PENDING.try_with(|pending| pending.set(true));
-    let _ = CLI_READER.try_with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let previous = match &*slot {
-            CliReader::Open(endpoint, _) => Some(endpoint.clone()),
-            CliReader::Invalid(_) => return,
-            CliReader::Default => None,
-        };
-        *slot = CliReader::Invalid(previous);
-    });
+    // Revoke access, not ownership. A repeated selection of the same
+    // endpoint must not require a second handshake to the same store.
+    let _ = CLI_READER.try_with(|slot| slot.borrow_mut().invalid = true);
 }
 
 fn open_reader(endpoint: &QueueStore) -> Result<kv::OwnedKvHandle> {
@@ -91,23 +92,30 @@ pub(super) fn cli_reader(configure: Option<&QueueStore>) -> Option<Result<Value>
     CLI_READER
         .try_with(|slot| {
             let mut slot = slot.borrow_mut();
-            if configure.is_none() {
-                match &*slot {
-                    CliReader::Open(_, reader) => return Ok(reader.value().clone()),
-                    CliReader::Invalid(_) => {
-                        return Err(IntentError::runtime_error("job queue configuration failed"))
+            if let Some(endpoint) = configure {
+                slot.invalid = true;
+                if let Some(previous) = &slot.selected {
+                    if !previous.matches(endpoint)? {
+                        // Release the old connection before opening a different
+                        // endpoint, including for client-limited servers.
+                        slot.reader = None;
                     }
-                    CliReader::Default => {}
                 }
+            } else if slot.invalid {
+                return Err(IntentError::runtime_error("job queue configuration failed"));
             }
-            let endpoint = configure.cloned().unwrap_or_default();
-            if let CliReader::Invalid(Some(previous)) | CliReader::Open(previous, _) = &*slot {
-                previous.matches(&endpoint)?;
+            if slot.reader.is_none() {
+                let endpoint = configure.cloned().unwrap_or_default();
+                slot.reader = Some(open_reader(&endpoint)?);
+                slot.selected = Some(endpoint);
             }
-            let reader = open_reader(&endpoint)?;
-            let handle = reader.value().clone();
-            *slot = CliReader::Open(endpoint, reader);
-            Ok(handle)
+            slot.invalid = false;
+            Ok(slot
+                .reader
+                .as_ref()
+                .expect("opened CLI reader")
+                .value()
+                .clone())
         })
         .ok()
 }
