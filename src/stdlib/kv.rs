@@ -184,9 +184,6 @@ pub(crate) fn set_sqlite_test_time(handle: &Value, now: i64) {
 /// Wrapper for Redis connection
 pub struct RedisKV {
     conn: RedisSocket,
-    // At most one pending reconnect per store; a stalled AUTH/SELECT handshake
-    // must not block workers or spawn another connector on every retry.
-    reconnecting: bool,
 }
 
 /// Get current Unix timestamp
@@ -789,12 +786,11 @@ impl RedisKV {
     pub fn new(url: &str) -> Result<Self> {
         Ok(Self {
             conn: RedisSocket::public(url)?,
-            reconnecting: false,
         })
     }
 
-    fn job_store(url: &str) -> Result<Self> {
-        Self::job_store_with_timeout(url, crate::stdlib::redis_tls::default_connect_timeout())
+    fn job_store(id: u64, url: &str) -> Result<Self> {
+        Self::job_store_with_timeout(id, url, crate::stdlib::redis_tls::default_connect_timeout())
     }
 
     // Temporary, never registered. It cannot reconnect or be shared with a producer.
@@ -808,12 +804,11 @@ impl RedisKV {
             crate::stdlib::redis_setup::Connection::connect_renewal(url, setup, wait, stop)?;
         Some(Self {
             conn: RedisSocket::Renewal(connection),
-            reconnecting: false,
         })
     }
 
     /// Job workers supply their own setup budget and own reconnects.
-    fn job_store_with_timeout(url: &str, timeout: std::time::Duration) -> Result<Self> {
+    fn job_store_with_timeout(id: u64, url: &str, timeout: std::time::Duration) -> Result<Self> {
         // valkey:// and valkeys:// map to the redis crate's redis:// and rediss://;
         // TLS URLs verify the server against the host CA store.
         let client = crate::stdlib::redis_tls::client(url).map_err(|e| {
@@ -826,10 +821,10 @@ impl RedisKV {
 
         Ok(RedisKV {
             conn: RedisSocket::Job {
+                id,
                 client: Arc::new(client),
-                socket: Box::new(conn),
+                state: transport::JobState::Ready(Box::new(conn)),
             },
-            reconnecting: false,
         })
     }
 
@@ -2600,7 +2595,12 @@ pub(crate) fn open_scoped_kv(url: &str) -> Result<OwnedKvHandle> {
 }
 
 fn open_public_kv(url: &str) -> Result<Value> {
-    open_store(url, Some(rand::random()), RedisKV::new, SQLiteKV::new)
+    open_store(
+        url,
+        Some(rand::random()),
+        |_, url| RedisKV::new(url),
+        SQLiteKV::new,
+    )
 }
 
 // SQLite rejects mode=rw/rwc with SQLITE_OPEN_READ_ONLY. Narrow only that
@@ -2720,12 +2720,12 @@ fn open_job_store(url: &str, close_key: Option<u128>) -> Result<Value> {
 fn open_store(
     url: &str,
     close_key: Option<u128>,
-    redis: impl FnOnce(&str) -> Result<RedisKV>,
+    redis: impl FnOnce(u64, &str) -> Result<RedisKV>,
     sqlite: impl FnOnce(&str) -> Result<SQLiteKV>,
 ) -> Result<Value> {
     let id = next_id()?;
     let backend = if crate::stdlib::redis_tls::is_redis_url(url) {
-        register(&REDIS_KV_REGISTRY, id, redis(url)?, close_key);
+        register(&REDIS_KV_REGISTRY, id, redis(id, url)?, close_key);
         crate::stdlib::redis_tls::backend_name(url)
     } else {
         register(&SQLITE_KV_REGISTRY, id, sqlite(url)?, close_key);
@@ -2750,7 +2750,7 @@ pub(crate) fn open_owned_kv(url: &str, timeout: std::time::Duration) -> Result<O
         ));
     }
     let id = next_id()?;
-    let kv = RedisKV::job_store_with_timeout(url, timeout)?;
+    let kv = RedisKV::job_store_with_timeout(id, url, timeout)?;
     register(&REDIS_KV_REGISTRY, id, kv, None);
     let backend_name = crate::stdlib::redis_tls::backend_name(url);
     let mut map = HashMap::new();

@@ -57,6 +57,11 @@ pub(crate) enum Plan {
     Serve,
     /// Record the first SET but close instead of acknowledging it.
     LoseSetReply,
+    /// A malformed frame is a transport failure; a complete error is not.
+    MalformedGet,
+    RejectGet,
+    /// Queueing error hides the subsequent loss of the EXEC reply in redis-rs.
+    RejectSetLoseExec,
     LoseDelReply,
     RejectSet,
     InvalidControlReply,
@@ -90,7 +95,7 @@ pub(crate) enum Event {
         connection: usize,
         resume: mpsc::Sender<()>,
     },
-    /// Served connection `connection` ended after these commands (upper case).
+    /// Uppercase commands on the closed connection, including the database for SELECT.
     Served {
         connection: usize,
         commands: Vec<String>,
@@ -245,6 +250,10 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
     while let Some(name) = read_command(reader) {
         let reply: &[u8] = match name.as_str() {
             "PING" => b"+PONG\r\n",
+            "TYPE" if matches!(plan, Plan::LoseSetReply | Plan::RejectSetLoseExec) => b"+none\r\n",
+            "SET" if matches!(plan, Plan::RejectSetLoseExec) => b"-ERR queue rejected\r\n",
+            "GET" if matches!(plan, Plan::MalformedGet) => b"?invalid\r\n",
+            "GET" if matches!(plan, Plan::RejectGet) => b"-WRONGTYPE expected a string\r\n",
             "SET" | "DEL" if matches!(plan, Plan::InvalidControlReply) => b"+unexpected\r\n",
             "SET" if matches!(plan, Plan::RejectSet) => b"-NOPERM denied\r\n",
             "SCAN" if matches!(plan, Plan::ListKey { .. }) => {
@@ -258,6 +267,7 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
         let lose_reply = matches!(
             (plan, name.as_str()),
             (Plan::LoseSetReply, "SET")
+                | (Plan::RejectSetLoseExec, "EXEC")
                 | (Plan::LoseDelReply, "DEL")
                 | (Plan::ListKey { lose: true }, "GET")
         );
@@ -272,20 +282,26 @@ fn serve(reader: &mut BufReader<Box<dyn Transport>>, plan: Plan) -> Vec<String> 
     commands
 }
 
-/// The name of the next RESP command, upper case; `None` at the end of input.
+/// Trace only the command name and, for SELECT, its numeric database.
+/// Never record credentials, keys or values from other commands.
 pub(crate) fn read_command(reader: &mut impl BufRead) -> Option<String> {
     let mut line = String::new();
     reader.read_line(&mut line).ok().filter(|n| *n > 0)?;
     let count: usize = line.trim_end().strip_prefix('*')?.parse().ok()?;
     let mut name = None;
-    for _ in 0..count {
+    for index in 0..count {
         line.clear();
         reader.read_line(&mut line).ok()?;
         let length: usize = line.trim_end().strip_prefix('$')?.parse().ok()?;
         let mut word = vec![0u8; length + 2];
         reader.read_exact(&mut word).ok()?;
         word.truncate(length);
-        name.get_or_insert_with(|| String::from_utf8_lossy(&word).to_ascii_uppercase());
+        if index == 0 {
+            name = Some(String::from_utf8_lossy(&word).to_ascii_uppercase());
+        } else if index == 1 && count == 2 && name.as_deref() == Some("SELECT") {
+            let db = std::str::from_utf8(&word).ok()?.parse::<u32>().ok()?;
+            name = Some(format!("SELECT {db}"));
+        }
     }
     name
 }
