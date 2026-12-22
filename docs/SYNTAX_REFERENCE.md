@@ -2,7 +2,7 @@
 
 > **Auto-generated from [syntax.toml](syntax.toml)** - Do not edit directly.
 >
-> Last updated: v0.6.11
+> Last updated: v0.6.12
 
 ## Table of Contents
 
