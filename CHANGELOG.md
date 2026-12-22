@@ -2,35 +2,42 @@
 
 ## Unreleased
 
-- **Breaking: [use a fresh job store for 0.6.11](docs/release-notes/unreleased.md#breaking-change-persistent-job-stores).** One transaction now owns batch membership, outcomes and notifications. Old queues are rejected, not converted.
-- Add [optional connection, inactivity and command limits](docs/release-notes/unreleased.md#optional-redis-and-valkey-wait-limits) for Redis and Valkey `std/kv` stores. Existing calls keep their wait policy.
-- Add [optional connection, inactivity and command limits](docs/release-notes/unreleased.md#queue-connection-setup) for Redis and Valkey job queues, including workers and CLI inspection.
-- [Release a cancelled job’s worker](docs/release-notes/unreleased.md#cancellation-during-job-kv-calls) from a blocked Redis or Valkey call without replaying it or shortening ordinary waits.
-- [Recheck the execution lease](docs/release-notes/unreleased.md#job-entry) after `job.started` so a force-stop or lease expiry during logging prevents `perform` from starting.
-- [Keep a failed queue configuration from selecting the wrong store](docs/release-notes/unreleased.md#queue-controls-and-job-reads) during CLI and worker setup, even if an argument selected another queue before failing.
-- Prevent automatic replay after [a job-state command timeout or unconfirmed job-control write](docs/release-notes/unreleased.md#queue-controls-and-job-reads). Surface failed rate-window and job-list reads instead of assuming missing data.
-- [Expire job rate counters with the first charge](docs/release-notes/unreleased.md#queue-controls-and-job-reads), even when the worker never receives the reply.
-- Let a [Redis or Valkey worker on a shared connection](docs/release-notes/unreleased.md#lease-renewal-on-a-shared-connection) renew a running job while a producer waits for a reply.
-- Stop only the [running worker pool](docs/release-notes/unreleased.md#running-worker-pools) owned by a cancelled `work_jobs()` caller, including its scaled workers. Do not stop a replacement or wait for it to finish setup.
-- Wait for [all initial job workers](docs/release-notes/unreleased.md#job-worker-initialization) to load the application before claiming jobs, without imposing a startup deadline. A cancelled or failed start cannot claim jobs.
-- Keep late [job worker initialization](docs/release-notes/unreleased.md#job-worker-initialization) from redirecting the application's subsequent enqueues or clearing its test captures.
-- Preserve [uncertain child admissions](docs/release-notes/unreleased.md#job-admission) and partially published bulk jobs for reconciliation without automatic parent replay.
-- Keep [public KV interruptions](docs/release-notes/unreleased.md#public-kv-interruptions-in-jobs) in job bodies and failure handlers from triggering unsafe whole-job retries. Inspect the specific reason with `jobs reconciliation`.
-- Record [explicit job timeouts](docs/release-notes/unreleased.md#explicit-job-timeouts) as `outcome_unknown` instead of retrying potentially completed work or running its failure handler.
-- Bound [public Redis and Valkey KV connection setup](docs/release-notes/unreleased.md#redis-and-valkey-kv-deadlines) without imposing that deadline on later commands. A new operation can reconnect after a lost reply.
-- Retire broken [Redis and Valkey job-store connections](docs/release-notes/unreleased.md#redis-and-valkey-job-store-reconnects) before another call can use them. Reconnect to the original store without repeating the failed command.
-- Bound [Redis and Valkey sign-in storage](docs/release-notes/unreleased.md#redis-and-valkey-sign-in-deadlines) through the last byte of each command reply.
-- Require [Redis and Valkey sign-in storage confirmation](docs/release-notes/unreleased.md#redis-and-valkey-auth-storage) when configured.
-- [Bound Redis and Valkey auth startup](docs/release-notes/unreleased.md#redis-and-valkey-auth-startup) through connection setup, the health check and each legacy cleanup command.
+No changes recorded since 0.6.11.
+
+## 0.6.11
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.11.md).
+
+- **Breaking: [use a fresh job store for 0.6.11](docs/release-notes/v0.6.11.md#breaking-change-persistent-job-stores).** One transaction now owns batch membership, outcomes and notifications. Old queues are rejected, not converted.
+- Add [optional connection, inactivity and command limits](docs/release-notes/v0.6.11.md#optional-redis-and-valkey-wait-limits) for Redis and Valkey `std/kv` stores. Existing calls keep their wait policy.
+- Add [optional connection, inactivity and command limits](docs/release-notes/v0.6.11.md#queue-connection-setup) for Redis and Valkey job queues, including workers and CLI inspection.
+- [Release a cancelled job’s worker](docs/release-notes/v0.6.11.md#cancellation-during-job-kv-calls) from a blocked Redis or Valkey call without replaying it or shortening ordinary waits.
+- [Recheck the execution lease](docs/release-notes/v0.6.11.md#job-entry) after `job.started` so a force-stop or lease expiry during logging prevents `perform` from starting.
+- [Keep a failed queue configuration from selecting the wrong store](docs/release-notes/v0.6.11.md#queue-controls-and-job-reads) during CLI and worker setup, even if an argument selected another queue before failing.
+- Prevent automatic replay after [a job-state command timeout or unconfirmed job-control write](docs/release-notes/v0.6.11.md#queue-controls-and-job-reads). Surface failed rate-window and job-list reads instead of assuming missing data.
+- [Expire job rate counters with the first charge](docs/release-notes/v0.6.11.md#queue-controls-and-job-reads), even when the worker never receives the reply.
+- Let a [Redis or Valkey worker on a shared connection](docs/release-notes/v0.6.11.md#lease-renewal-on-a-shared-connection) renew a running job while a producer waits for a reply.
+- Stop only the [running worker pool](docs/release-notes/v0.6.11.md#running-worker-pools) owned by a cancelled `work_jobs()` caller, including its scaled workers. Do not stop a replacement or wait for it to finish setup.
+- Wait for [all initial job workers](docs/release-notes/v0.6.11.md#job-worker-initialization) to load the application before claiming jobs, without imposing a startup deadline. A cancelled or failed start cannot claim jobs.
+- Keep late [job worker initialization](docs/release-notes/v0.6.11.md#job-worker-initialization) from redirecting the application's subsequent enqueues or clearing its test captures.
+- Preserve [uncertain child admissions](docs/release-notes/v0.6.11.md#job-admission) and partially published bulk jobs for reconciliation without automatic parent replay.
+- Keep [public KV interruptions](docs/release-notes/v0.6.11.md#public-kv-interruptions-in-jobs) in job bodies and failure handlers from triggering unsafe whole-job retries. Inspect the specific reason with `jobs reconciliation`.
+- Record [explicit job timeouts](docs/release-notes/v0.6.11.md#explicit-job-timeouts) as `outcome_unknown` instead of retrying potentially completed work or running its failure handler.
+- Bound [public Redis and Valkey KV connection setup](docs/release-notes/v0.6.11.md#redis-and-valkey-kv-deadlines) without imposing that deadline on later commands. A new operation can reconnect after a lost reply.
+- Retire broken [Redis and Valkey job-store connections](docs/release-notes/v0.6.11.md#redis-and-valkey-job-store-reconnects) before another call can use them. Reconnect to the original store without repeating the failed command.
+- Bound [Redis and Valkey sign-in storage](docs/release-notes/v0.6.11.md#redis-and-valkey-sign-in-deadlines) through the last byte of each command reply.
+- Require [Redis and Valkey sign-in storage confirmation](docs/release-notes/v0.6.11.md#redis-and-valkey-auth-storage) when configured.
+- [Bound Redis and Valkey auth startup](docs/release-notes/v0.6.11.md#redis-and-valkey-auth-startup) through connection setup, the health check and each legacy cleanup command.
 - Let Redis and Valkey workers renew job leases while a claim or recovery waits on another connection.
 - Read [shared queue status](docs/AI_AGENT_GUIDE.md#shared-queue-status) through `jobs_status()` or `ntnt jobs status --json`. Each metric distinguishes a complete count from a lower bound, unknown or unavailable.
 - [Resolve an inspected job outcome](docs/AI_AGENT_GUIDE.md#resolving-an-uncertain-attempt) without replay through `std/jobs` or the CLI. Decision receipts expire independently of job history.
 - Inspect unresolved job attempts without returning payloads or replaying work via `job_reconciliation()` in `std/jobs` and `ntnt jobs reconciliation`.
-- Let workers reach eligible jobs behind excluded or paused queues. [Upgrade queue writers together](docs/release-notes/unreleased.md#worker-queue-selection).
-- Commit new tracked batches, dynamic adds and member outcomes against one summary. Check [batch size, retention and upgrade requirements](docs/release-notes/unreleased.md#tracked-batches) before switching writers.
-- Protect runnable jobs and unknown outcomes from history cleanup. Forced stops of active work now preserve uncertainty. [Move operator calls out of replayed setup](docs/release-notes/unreleased.md#queue-operations).
-- Commit ordinary job enqueue, readiness and uniqueness together. Upgrade all queue writers together; [check rollback constraints](docs/release-notes/unreleased.md) before downgrading.
+- Let workers reach eligible jobs behind excluded or paused queues. [Upgrade queue writers together](docs/release-notes/v0.6.11.md#worker-queue-selection).
+- Commit new tracked batches, dynamic adds and member outcomes against one summary. Check [batch size, retention and upgrade requirements](docs/release-notes/v0.6.11.md#tracked-batches) before switching writers.
+- Protect runnable jobs and unknown outcomes from history cleanup. Forced stops of active work now preserve uncertainty. [Move operator calls out of replayed setup](docs/release-notes/v0.6.11.md#queue-operations).
+- Commit ordinary job enqueue, readiness and uniqueness together. Upgrade all queue writers together; [check rollback constraints](docs/release-notes/v0.6.11.md) before downgrading.
 - Read live worker counts and execution statistics per process with `ntnt workers status --json` on Unix, without adding shared queue counts across workers.
+- Correct the database module paths in `ntnt docs` and the standard library reference, plus HTTP, OAuth, job store and installer guidance.
 
 ## 0.6.10
 
