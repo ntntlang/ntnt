@@ -13,7 +13,8 @@ use std::cell::RefCell;
 pub(crate) trait OpenTransaction {
     /// False once it has ended, however that happened.
     fn is_open(&self) -> bool;
-    /// Roll it back, unless it has ended. Returns whether it was still open.
+    /// Give it up, unless it has ended: roll it back, or leave that to a task
+    /// still using it. Returns whether it was open.
     fn roll_back(&self) -> bool;
 }
 
@@ -51,7 +52,7 @@ impl Drop for UnitOfWork {
         for transaction in unit.iter().rev() {
             if transaction.roll_back() {
                 eprintln!(
-                    "[WARN] {} | ended with an open database transaction, which was rolled back. Call commit() or rollback() on every path.",
+                    "[WARN] {} | ended with an open database transaction. Unfinished transactions are rolled back: call commit() or rollback() on every path.",
                     self.0
                 );
             }

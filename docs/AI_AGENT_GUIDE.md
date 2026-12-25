@@ -1906,7 +1906,7 @@ Unknown options, non-map options, unknown modes, and invalid timeout values retu
 
 A request, task, job or WebSocket callback that ends with a transaction still open rolls it back, whether it failed or just missed a `commit()`. This applies to `begin()` on SQLite and PostgreSQL, and to SQLite transactions started with SQL such as `execute(db, "BEGIN")`. The server logs a warning that names the request or job. The response is unchanged, so a handler that forgets `commit()` can still report success: check the log.
 
-Finish each transaction in the request, task or job that opened it. Transactions opened in startup code are left alone.
+Finish each transaction in the request, task or job that opened it. If tasks share it, wait for them first: once it ends, their later statements on that handle are ordinary, separate ones. Transactions opened in startup code are left alone.
 
 ### PostgreSQL (Connection Pooled)
 

@@ -103,6 +103,10 @@ impl unit_of_work::OpenTransaction for OpenedTransaction {
     }
 
     fn roll_back(&self) -> bool {
+        // Don't wait for whoever uses the connection now if ours has ended.
+        if !self.is_open() {
+            return false;
+        }
         let Some(connection) = self.connection.upgrade() else {
             return false;
         };

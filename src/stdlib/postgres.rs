@@ -78,7 +78,34 @@ impl TransactionEntry {
         }
     }
 
-    /// Roll back a transaction already taken out of the registry.
+    /// The connection, for work inside the transaction. It may have ended while
+    /// this waited, and SQL sent now would commit by itself.
+    async fn lock_open(&self) -> Result<tokio::sync::MutexGuard<'_, TransactionClient>> {
+        let client = self.client.lock().await;
+        if client.ended {
+            return Err(IntentError::runtime_error(
+                "The transaction has already ended".to_string(),
+            ));
+        }
+        Ok(client)
+    }
+
+    /// Take the transaction off its handle. False if the handle no longer has
+    /// it: by now it may have a newer one.
+    fn detach(self: &Arc<Self>, conn_id: u64) -> bool {
+        let Ok(mut registry) = TXN_REGISTRY.lock() else {
+            return false;
+        };
+        let current = registry
+            .get(&conn_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, self));
+        if current {
+            registry.remove(&conn_id);
+        }
+        current
+    }
+
+    /// Roll back a transaction already taken off its handle.
     fn roll_back(&self) {
         // If a task on another thread is mid-query, don't wait for it: whoever
         // drops the entry last closes the connection, which rolls back too.
@@ -158,21 +185,11 @@ impl crate::stdlib::unit_of_work::OpenTransaction for OpenedTransaction {
         let Some(entry) = self.entry.upgrade() else {
             return false;
         };
-        {
-            let Ok(mut registry) = TXN_REGISTRY.lock() else {
-                return false;
-            };
-            // The handle may have a newer transaction that is not ours.
-            if !registry
-                .get(&self.conn_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &entry))
-            {
-                return false;
-            }
-            registry.remove(&self.conn_id);
+        let open = entry.detach(self.conn_id);
+        if open {
+            entry.roll_back();
         }
-        entry.roll_back();
-        true
+        open
     }
 }
 
@@ -1075,7 +1092,7 @@ fn pg_query<'a>(
                 })
             }?;
 
-            let client = txn_client.lock().await;
+            let client = txn_client.lock_open().await?;
             // Do not use cached statements inside an explicit transaction: if a
             // stale plan fails, Postgres aborts the transaction before retry is
             // possible. Direct query preserves the pre-cache transaction path.
@@ -1130,7 +1147,7 @@ fn pg_query_one<'a>(
                 })
             }?;
 
-            let client = txn_client.lock().await;
+            let client = txn_client.lock_open().await?;
             pg_query_one_direct(&client, sql, &param_refs).await
         })
     } else {
@@ -1181,7 +1198,7 @@ fn pg_execute<'a>(
                 })
             }?;
 
-            let client = txn_client.lock().await;
+            let client = txn_client.lock_open().await?;
             pg_execute_direct(&client, sql, &param_refs).await
         })
     } else {
@@ -1318,7 +1335,7 @@ fn pg_commit(conn: &Value) -> Result<Value> {
             })
         }?;
 
-        let mut client = txn_client.lock().await;
+        let mut client = txn_client.lock_open().await?;
         let result = match client.end("COMMIT").await {
             Ok(_) => Ok(Value::ok(Value::Bool(true))),
             Err(e) => Ok(Value::err(Value::String(format!("COMMIT failed: {}", e)))),
@@ -1326,9 +1343,7 @@ fn pg_commit(conn: &Value) -> Result<Value> {
 
         // Remove the transaction client regardless of outcome
         drop(client);
-        if let Ok(mut registry) = TXN_REGISTRY.lock() {
-            registry.remove(&conn_id);
-        }
+        txn_client.detach(conn_id);
 
         result
     })
@@ -1348,7 +1363,7 @@ fn pg_rollback(conn: &Value) -> Result<Value> {
             })
         }?;
 
-        let mut client = txn_client.lock().await;
+        let mut client = txn_client.lock_open().await?;
         let result = match client.end("ROLLBACK").await {
             Ok(_) => Ok(Value::ok(Value::Bool(true))),
             Err(e) => Ok(Value::err(Value::String(format!("ROLLBACK failed: {}", e)))),
@@ -1356,9 +1371,7 @@ fn pg_rollback(conn: &Value) -> Result<Value> {
 
         // Remove the transaction client regardless of outcome
         drop(client);
-        if let Ok(mut registry) = TXN_REGISTRY.lock() {
-            registry.remove(&conn_id);
-        }
+        txn_client.detach(conn_id);
 
         result
     })
@@ -1802,6 +1815,106 @@ mod tests {
             ))
             .unwrap_err()
             .contains("factory ran"));
+    }
+
+    /// Run `work` on another thread until it waits for the transaction's client.
+    fn while_client_is_held<T: Send + 'static>(
+        entry: &Arc<TransactionEntry>,
+        conn: &Value,
+        work: impl FnOnce(&Value) -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        let Value::Map(map) = conn else {
+            panic!("expected handle")
+        };
+        let (Value::Int(id), Value::String(token)) =
+            (&map["_pg_connection_id"], &map["_pg_handle_token"])
+        else {
+            panic!("expected handle")
+        };
+        let (id, token) = (*id, token.clone());
+        let holders = Arc::strong_count(entry);
+        let worker = std::thread::spawn(move || {
+            work(&Value::Map(HashMap::from([
+                ("_pg_connection_id".into(), Value::Int(id)),
+                ("_pg_handle_token".into(), Value::String(token)),
+            ])))
+        });
+        // The worker has looked the transaction up once it holds it as well.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while Arc::strong_count(entry) == holders {
+            assert!(std::time::Instant::now() < deadline, "worker never started");
+            std::thread::yield_now();
+        }
+        worker
+    }
+
+    fn pooled_handle(size: usize) -> Value {
+        let url = std::env::var("NTNT_POSTGRES_TEST_URL").expect("test database URL required");
+        let pool = Arc::new(SharedPool(create_verified_pool(&url).unwrap()));
+        pool.resize(size);
+        let Value::EnumValue { mut values, .. } = register_pool_handle(pool).unwrap() else {
+            panic!("expected handle result")
+        };
+        values.remove(0)
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn a_waiting_query_does_not_run_after_its_transaction_ends() {
+        let conn = pooled_handle(1);
+        let id = get_connection_id(&conn).unwrap();
+        pg_begin(&conn).unwrap();
+        let entry = TXN_REGISTRY.lock().unwrap().get(&id).unwrap().clone();
+        let statements: [fn(&Value) -> Result<Value>; 3] = [
+            |conn| pg_execute(conn, "SELECT 1", std::iter::empty::<&Value>()),
+            |conn| pg_query(conn, "SELECT 1", std::iter::empty::<&Value>()),
+            |conn| pg_query_one(conn, "SELECT 1", std::iter::empty::<&Value>()),
+        ];
+        for run in statements {
+            let mut client = DB_RUNTIME.block_on(entry.lock());
+            let waiting = while_client_is_held(&entry, &conn, move |conn| {
+                run(conn).map(|_| ()).map_err(|e| e.to_string())
+            });
+            client.ended = true;
+            drop(client);
+            let error = waiting.join().unwrap().unwrap_err();
+            assert!(error.contains("already ended"), "{error}");
+            DB_RUNTIME.block_on(entry.lock()).ended = false;
+        }
+        pg_close(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn a_slow_commit_leaves_a_newer_transaction_alone() {
+        use crate::stdlib::unit_of_work::OpenTransaction as _;
+        let conn = pooled_handle(2);
+        let id = get_connection_id(&conn).unwrap();
+        pg_begin(&conn).unwrap();
+        let first = TXN_REGISTRY.lock().unwrap().get(&id).unwrap().clone();
+        let client = DB_RUNTIME.block_on(first.lock());
+        let commit = while_client_is_held(&first, &conn, |conn| pg_commit(conn).is_ok());
+        // The work that opened it ends while a task is committing it.
+        let opened = OpenedTransaction {
+            conn_id: id,
+            entry: Arc::downgrade(&first),
+        };
+        assert!(opened.roll_back());
+        pg_begin(&conn).unwrap();
+        let second = TXN_REGISTRY.lock().unwrap().get(&id).unwrap().clone();
+        assert!(!Arc::ptr_eq(&first, &second));
+        drop(client);
+        assert!(commit.join().unwrap());
+        assert!(
+            has_active_txn(&conn),
+            "the commit removed a newer transaction"
+        );
+        assert!(!opened.roll_back());
+        assert!(
+            has_active_txn(&conn),
+            "stale cleanup removed a newer transaction"
+        );
+        pg_close(&conn).unwrap();
     }
 
     /// Without a finished COMMIT or ROLLBACK, the connection must not be pooled.
