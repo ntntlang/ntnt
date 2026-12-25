@@ -228,6 +228,46 @@ async fn application_close_and_callback_error_close_the_socket() {
 }
 
 #[tokio::test]
+async fn a_failed_callback_leaves_no_transaction_for_the_next_one() {
+    let mut server = fixture::Fixture::start(
+        r#"
+import { websocket, ws_endpoint, ws_send } from "std/http/server"
+import { begin, connect, rollback } from "std/db/sqlite"
+let db = unwrap(connect(":memory:"))
+let endpoint = ws_endpoint("db", fn(conn, message, state) {
+    unwrap(begin(db))
+    if message["data"] == "fail" { unwrap(Err("boom")) }
+    rollback(db)
+    ws_send(conn, "began")
+    return state
+})
+get("/ws", fn(req) { websocket(endpoint) })
+listen(0, map { "readiness": "json", "host": "127.0.0.1" })
+"#,
+        &["run"],
+        &[("NTNT_WORKERS", "1")],
+    );
+    let addr = server.ready();
+    let origin = origin(addr);
+    let mut failing = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    failing.send(Message::Text("fail".into())).await.unwrap();
+    assert_eq!(
+        close_frame(&mut failing).await.map(|(code, _)| code),
+        Some(CloseCode::Error)
+    );
+    let mut next = connect(addr, "/ws", Some(&origin)).await.unwrap();
+    next.send(Message::Text("ok".into())).await.unwrap();
+    assert_eq!(next_data(&mut next).await, Message::Text("began".into()));
+    assert!(
+        server
+            .stderr()
+            .contains("[WARN] websocket db | ended with an open database transaction"),
+        "{}",
+        server.stderr()
+    );
+}
+
+#[tokio::test]
 async fn denials_foreign_origins_and_late_registration_open_nothing() {
     let (server, addr) = start(&[]);
     let origin = origin(addr);

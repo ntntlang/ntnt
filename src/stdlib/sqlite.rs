@@ -16,17 +16,103 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
+use crate::stdlib::unit_of_work;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 type Result<T> = std::result::Result<T, IntentError>;
 
 /// Thread-safe connection registry (same pattern as postgres.rs)
-static CONNECTION_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, Arc<Mutex<Connection>>>>> =
+static CONNECTION_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, SharedConnection>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static CONNECTION_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type SharedConnection = Arc<Mutex<TrackedConnection>>;
+
+/// A connection and the transaction open on it, if any. SQL such as
+/// `execute(db, "BEGIN")` opens one as well as `begin()`, so this follows the
+/// connection's own state.
+struct TrackedConnection {
+    connection: Connection,
+    transaction: Option<Arc<()>>,
+}
+
+impl TrackedConnection {
+    fn share(connection: Connection) -> SharedConnection {
+        Arc::new(Mutex::new(Self {
+            connection,
+            transaction: None,
+        }))
+    }
+}
+
+impl std::ops::Deref for TrackedConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+/// Exclusive use of a connection. Notes on release whether a transaction was
+/// opened or ended meanwhile.
+struct LockedConnection<'a> {
+    guard: MutexGuard<'a, TrackedConnection>,
+    shared: &'a SharedConnection,
+}
+
+fn lock(shared: &SharedConnection) -> Result<LockedConnection<'_>> {
+    let guard = shared
+        .lock()
+        .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
+    Ok(LockedConnection { guard, shared })
+}
+
+impl std::ops::Deref for LockedConnection<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard.connection
+    }
+}
+
+impl Drop for LockedConnection<'_> {
+    fn drop(&mut self) {
+        if self.guard.is_autocommit() {
+            self.guard.transaction = None;
+        } else if self.guard.transaction.is_none() {
+            let transaction = Arc::new(());
+            unit_of_work::opened(Box::new(OpenedTransaction {
+                connection: Arc::downgrade(self.shared),
+                transaction: Arc::downgrade(&transaction),
+            }));
+            self.guard.transaction = Some(transaction);
+        }
+    }
+}
+
+/// A transaction as the request, task or job that opened it sees it.
+struct OpenedTransaction {
+    connection: Weak<Mutex<TrackedConnection>>,
+    transaction: Weak<()>,
+}
+
+impl unit_of_work::OpenTransaction for OpenedTransaction {
+    fn is_open(&self) -> bool {
+        self.transaction.strong_count() > 0
+    }
+
+    fn roll_back(&self) -> bool {
+        let Some(connection) = self.connection.upgrade() else {
+            return false;
+        };
+        let Ok(connection) = lock(&connection) else {
+            return false;
+        };
+        // Checked under the lock: a later transaction is not ours.
+        self.is_open() && connection.execute_batch("ROLLBACK").is_ok()
+    }
+}
 
 /// Convert an Intent Value to a rusqlite Value
 fn value_to_sqlite(value: &Value) -> Result<rusqlite::types::Value> {
@@ -126,7 +212,7 @@ fn sqlite_connect_with_options(path: &str, options: Option<&Value>) -> Result<Va
             }
 
             let id = CONNECTION_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let wrapped = Arc::new(Mutex::new(conn));
+            let wrapped = TrackedConnection::share(conn);
 
             if let Ok(mut registry) = CONNECTION_REGISTRY.lock() {
                 registry.insert(id, wrapped);
@@ -146,7 +232,7 @@ fn sqlite_connect_with_options(path: &str, options: Option<&Value>) -> Result<Va
 }
 
 /// Get a connection from the registry by handle
-fn get_connection(conn: &Value) -> Result<Arc<Mutex<Connection>>> {
+fn get_connection(conn: &Value) -> Result<SharedConnection> {
     match conn {
         Value::Map(map) => {
             if let Some(Value::Int(id)) = map.get("_sqlite_connection_id") {
@@ -177,9 +263,7 @@ fn sqlite_query<'a>(
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
-    let conn_guard = conn_arc
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
+    let conn_guard = lock(&conn_arc)?;
 
     let sqlite_params: Vec<rusqlite::types::Value> = params
         .into_iter()
@@ -224,9 +308,7 @@ fn sqlite_query_one<'a>(
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
-    let conn_guard = conn_arc
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
+    let conn_guard = lock(&conn_arc)?;
 
     let sqlite_params: Vec<rusqlite::types::Value> = params
         .into_iter()
@@ -261,9 +343,7 @@ fn sqlite_execute<'a>(
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
-    let conn_guard = conn_arc
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
+    let conn_guard = lock(&conn_arc)?;
 
     let sqlite_params: Vec<rusqlite::types::Value> = params
         .into_iter()
@@ -330,9 +410,7 @@ fn sqlite_begin_with_options(conn: &Value, options: Option<&Value>) -> Result<Va
     };
 
     let conn_arc = get_connection(conn)?;
-    let conn_guard = conn_arc
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
+    let conn_guard = lock(&conn_arc)?;
 
     match conn_guard.execute_batch(begin_sql) {
         Ok(_) => Ok(Value::ok(conn.clone())),
@@ -343,9 +421,7 @@ fn sqlite_begin_with_options(conn: &Value, options: Option<&Value>) -> Result<Va
 /// Commit a transaction
 fn sqlite_commit(conn: &Value) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
-    let conn_guard = conn_arc
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
+    let conn_guard = lock(&conn_arc)?;
 
     match conn_guard.execute_batch("COMMIT") {
         Ok(_) => Ok(Value::Bool(true)),
@@ -356,9 +432,7 @@ fn sqlite_commit(conn: &Value) -> Result<Value> {
 /// Rollback a transaction
 fn sqlite_rollback(conn: &Value) -> Result<Value> {
     let conn_arc = get_connection(conn)?;
-    let conn_guard = conn_arc
-        .lock()
-        .map_err(|e| IntentError::runtime_error(format!("Failed to lock connection: {}", e)))?;
+    let conn_guard = lock(&conn_arc)?;
 
     match conn_guard.execute_batch("ROLLBACK") {
         Ok(_) => Ok(Value::Bool(true)),
@@ -572,7 +646,8 @@ pub fn init() -> HashMap<String, Value> {
     // Starts a new SQLite transaction on the given connection. All subsequent
     // execute and query calls on this connection will be part of the transaction
     // until commit() or rollback() is called. Returns the same connection handle
-    // wrapped in a Result for chaining.
+    // wrapped in a Result for chaining. If a request, task, job or WebSocket
+    // callback opens a transaction and ends without finishing it, it is rolled back.
     // Omitting options or passing map {} starts a deferred transaction, as does
     // mode: "deferred". Use mode: "immediate" to reserve the writer at BEGIN,
     // before any read-modify-write work; competing writers may return Result::Err

@@ -2849,7 +2849,9 @@ fn run_task_body(
     let scopes = TaskScopeCleanup(rebuild_scopes(&mut interp, capture));
     let global = interp.snapshot_env();
     interp.restore_env(std::rc::Rc::clone(&scopes.0[capture.body_scope]));
+    let unit = crate::stdlib::unit_of_work::UnitOfWork::enter("task".into());
     let result = interp.eval_block(body);
+    drop(unit);
     interp.restore_env(global);
     // The guard runs here and on unwind, before the outer task panic handler.
     let weak = scopes.0.iter().map(std::rc::Rc::downgrade).collect();

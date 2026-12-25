@@ -62,14 +62,117 @@ static TXN_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, Arc<TransactionEntry
 
 struct TransactionEntry {
     // Drop the checked-out client before releasing the registry-level lease.
-    client: tokio::sync::Mutex<Client>,
+    client: tokio::sync::Mutex<TransactionClient>,
     _pool: Arc<SharedPool>,
 }
 
+impl TransactionEntry {
+    /// `client` must have run BEGIN.
+    fn new(client: Client, pool: Arc<SharedPool>) -> Self {
+        Self {
+            client: tokio::sync::Mutex::new(TransactionClient {
+                client: Some(client),
+                ended: false,
+            }),
+            _pool: pool,
+        }
+    }
+
+    /// Roll back a transaction already taken out of the registry.
+    fn roll_back(&self) {
+        // If a task on another thread is mid-query, don't wait for it: whoever
+        // drops the entry last closes the connection, which rolls back too.
+        let Ok(mut client) = self.client.try_lock() else {
+            return;
+        };
+        if !client.ended {
+            let _ = DB_RUNTIME.block_on(async {
+                tokio::time::timeout(ROLLBACK_LIMIT, client.end("ROLLBACK")).await
+            });
+        }
+    }
+}
+
 impl std::ops::Deref for TransactionEntry {
-    type Target = tokio::sync::Mutex<Client>;
+    type Target = tokio::sync::Mutex<TransactionClient>;
     fn deref(&self) -> &Self::Target {
         &self.client
+    }
+}
+
+/// How long cleanup waits for a ROLLBACK before it closes the connection instead.
+const ROLLBACK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The connection a transaction runs on. It goes back to the shared pool only
+/// after the transaction has ended: the pool resets nothing, so its next user
+/// would otherwise continue inside this transaction.
+struct TransactionClient {
+    /// Always present until drop.
+    client: Option<Client>,
+    ended: bool,
+}
+
+impl TransactionClient {
+    /// Run COMMIT or ROLLBACK.
+    async fn end(&mut self, sql: &str) -> std::result::Result<(), tokio_postgres::Error> {
+        let result = self.execute(sql, &[]).await.map(|_| ());
+        self.ended = match &result {
+            Ok(()) => true,
+            // The server refused the commit, for example over a deferred
+            // constraint, and rolled back. Any other error proves nothing.
+            Err(error) => sql == "COMMIT" && error.as_db_error().is_some(),
+        };
+        result
+    }
+}
+
+impl std::ops::Deref for TransactionClient {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        self.client.as_ref().expect("transaction client")
+    }
+}
+
+impl Drop for TransactionClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take().filter(|_| !self.ended) {
+            // Detached from the pool, the connection closes and the server
+            // rolls back.
+            drop(Client::take(client));
+        }
+    }
+}
+
+/// A transaction as the request, task or job that opened it sees it.
+struct OpenedTransaction {
+    conn_id: u64,
+    entry: std::sync::Weak<TransactionEntry>,
+}
+
+impl crate::stdlib::unit_of_work::OpenTransaction for OpenedTransaction {
+    fn is_open(&self) -> bool {
+        self.entry.strong_count() > 0
+    }
+
+    fn roll_back(&self) -> bool {
+        let Some(entry) = self.entry.upgrade() else {
+            return false;
+        };
+        {
+            let Ok(mut registry) = TXN_REGISTRY.lock() else {
+                return false;
+            };
+            // The handle may have a newer transaction that is not ours.
+            if !registry
+                .get(&self.conn_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                return false;
+            }
+            registry.remove(&self.conn_id);
+        }
+        entry.roll_back();
+        true
     }
 }
 
@@ -1095,7 +1198,7 @@ fn pg_execute<'a>(
 
 /// Close a database connection handle.
 ///
-/// This invalidates the logical handle and clears any transaction pinned to it.
+/// This invalidates the logical handle and rolls back its open transaction.
 /// The shared pool remains available for warm reuse, but becomes eligible for
 /// LRU eviction once no handle, operation or transaction snapshot retains it.
 fn pg_close(conn: &Value) -> Result<Value> {
@@ -1121,8 +1224,10 @@ fn pg_close(conn: &Value) -> Result<Value> {
                 })?;
                 (handles.remove(&id), transactions.remove(&id))
             };
-            // Preserve handle-close behavior; callers must explicitly commit or
-            // rollback SQL transactions. In-flight snapshots retain their lease.
+            // In-flight snapshots retain their lease.
+            if let (_, Some(transaction)) = &removed {
+                transaction.roll_back();
+            }
             drop(removed);
             Ok(Value::Bool(true))
         }
@@ -1151,10 +1256,7 @@ fn pg_begin(conn: &Value) -> Result<Value> {
                 match client.execute("BEGIN", &[]).await {
                     Ok(_) => {
                         // Store the dedicated client in the transaction registry
-                        let txn_client = Arc::new(TransactionEntry {
-                            client: tokio::sync::Mutex::new(client),
-                            _pool: pool.clone(),
-                        });
+                        let txn_client = Arc::new(TransactionEntry::new(client, pool.clone()));
                         let publication = (|| -> std::result::Result<(), &'static str> {
                             let handles = HANDLE_REGISTRY.lock().map_err(|_| {
                                 "BEGIN failed: could not lock handle registry"
@@ -1181,15 +1283,13 @@ fn pg_begin(conn: &Value) -> Result<Value> {
                             // BEGIN already reached the server. A close or
                             // competing BEGIN won admission: rollback outside
                             // global locks before allowing pooled reuse.
-                            let rollback = txn_client.lock().await.batch_execute("ROLLBACK").await;
-                            if rollback.is_err() {
-                                // Never recycle a connection whose rollback failed.
-                                if let Ok(entry) = Arc::try_unwrap(txn_client) {
-                                    drop(Client::take(entry.client.into_inner()));
-                                }
-                            }
+                            let _ = txn_client.lock().await.end("ROLLBACK").await;
                             return Ok(Value::err(Value::String(error.into())));
                         }
+                        crate::stdlib::unit_of_work::opened(Box::new(OpenedTransaction {
+                            conn_id,
+                            entry: Arc::downgrade(&txn_client),
+                        }));
                         // Return the same connection handle
                         Ok(Value::ok(conn.clone()))
                     }
@@ -1218,8 +1318,8 @@ fn pg_commit(conn: &Value) -> Result<Value> {
             })
         }?;
 
-        let client = txn_client.lock().await;
-        let result = match client.execute("COMMIT", &[]).await {
+        let mut client = txn_client.lock().await;
+        let result = match client.end("COMMIT").await {
             Ok(_) => Ok(Value::ok(Value::Bool(true))),
             Err(e) => Ok(Value::err(Value::String(format!("COMMIT failed: {}", e)))),
         };
@@ -1248,8 +1348,8 @@ fn pg_rollback(conn: &Value) -> Result<Value> {
             })
         }?;
 
-        let client = txn_client.lock().await;
-        let result = match client.execute("ROLLBACK", &[]).await {
+        let mut client = txn_client.lock().await;
+        let result = match client.end("ROLLBACK").await {
             Ok(_) => Ok(Value::ok(Value::Bool(true))),
             Err(e) => Ok(Value::err(Value::String(format!("ROLLBACK failed: {}", e)))),
         };
@@ -1279,8 +1379,8 @@ pub fn init() -> HashMap<String, Value> {
     // passed to query, execute, and transaction functions. Repeated connect()
     // calls with the same connection string reuse the verified shared pool, so
     // request-path connect() calls use the fast path instead of creating a new
-    // pool each time. close(handle) invalidates the logical handle; commit or
-    // rollback transactions explicitly before closing. Unused shared pools stay
+    // pool each time. close(handle) invalidates the logical handle and rolls
+    // back its open transaction. Unused shared pools stay
     // cached until LRU eviction is needed to admit a different connection key.
     // Each process permits at most 32 shared pools, including pending creations.
     // NTNT_POSTGRES_MAX_SHARED_POOLS overrides this with a positive integer and
@@ -1453,9 +1553,8 @@ pub fn init() -> HashMap<String, Value> {
     // @signature close(conn: Connection) -> Bool
     // Close a PostgreSQL database connection handle.
     //
-    // Invalidates this logical handle and clears any transaction pinned to it.
-    // Commit or rollback transactions explicitly before close; closing alone
-    // does not guarantee SQL rollback. The shared pool stays cached for reuse,
+    // Invalidates this logical handle and rolls back its open transaction.
+    // The shared pool stays cached for reuse,
     // but is eligible for LRU eviction when no handle or in-flight operation or
     // transaction snapshot retains it. Returns true if the handle was accepted
     // for close, false otherwise.
@@ -1486,6 +1585,8 @@ pub fn init() -> HashMap<String, Value> {
     // statement. On success the same connection handle is returned inside
     // Result::Ok -- subsequent query() and execute() calls on that handle
     // operate within the transaction until commit() or rollback() is called.
+    // If a request, task, job or WebSocket callback opens a transaction and ends
+    // without finishing it, it is rolled back.
     // @param conn A Connection handle obtained from connect()
     // @returns Result::Ok containing the Connection handle (now in a transaction), or Result::Err with a description
     // @see_also commit, rollback, execute, query
@@ -1687,15 +1788,7 @@ mod tests {
         let admission = registry.get_or_create(hash_pool_key("other"), || {
             Err("factory must not run while transaction snapshot lives".into())
         });
-        // Explicit cleanup: close alone has never promised SQL rollback.
-        DB_RUNTIME.block_on(async {
-            snapshot
-                .lock()
-                .await
-                .batch_execute("ROLLBACK")
-                .await
-                .unwrap();
-        });
+        assert!(DB_RUNTIME.block_on(snapshot.lock()).ended);
         drop(snapshot);
         assert!(
             admission
@@ -1709,6 +1802,45 @@ mod tests {
             ))
             .unwrap_err()
             .contains("factory ran"));
+    }
+
+    /// Without a finished COMMIT or ROLLBACK, the connection must not be pooled.
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn unfinished_transaction_connection_never_returns_to_the_pool() {
+        let url = std::env::var("NTNT_POSTGRES_TEST_URL").expect("test database URL required");
+        let pool = Arc::new(SharedPool(create_verified_pool(&url).unwrap()));
+        pool.resize(1);
+        let handle = register_pool_handle(pool.clone()).unwrap();
+        let Value::EnumValue { values, .. } = handle else {
+            panic!("expected handle result")
+        };
+        let conn = &values[0];
+        let backend = || {
+            DB_RUNTIME.block_on(async {
+                let client = pool.get().await.unwrap();
+                client
+                    .query_one("SELECT pg_backend_pid()", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, i32>(0)
+            })
+        };
+        let first = backend();
+        pg_begin(conn).unwrap();
+        pg_commit(conn).unwrap();
+        assert_eq!(backend(), first, "a finished transaction keeps it");
+
+        pg_begin(conn).unwrap();
+        let id = get_connection_id(conn).unwrap();
+        let in_use = TXN_REGISTRY.lock().unwrap().get(&id).unwrap().clone();
+        let query = DB_RUNTIME.block_on(in_use.lock());
+        // Close finds the connection busy, so it can't send ROLLBACK.
+        assert!(matches!(pg_close(conn), Ok(Value::Bool(true))));
+        assert!(!query.ended);
+        drop(query);
+        drop(in_use);
+        assert_ne!(backend(), first);
     }
 
     #[test]

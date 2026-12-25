@@ -4,6 +4,7 @@
 
 - **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
 
+- **Unfinished transactions:** A request, task, job or WebSocket callback that ends with a database transaction still open now [rolls it back](docs/release-notes/unreleased.md#unfinished-transactions). Closing a PostgreSQL handle rolls back too.
 - **Request values:** A handler can now parse up to [500,000 values from one request body](docs/release-notes/unreleased.md#values-in-a-request-body). Set `NTNT_MAX_BODY_VALUES` to allow more. The 10MB default body size is unchanged.
 - **Lower memory use:** [Parsing JSON](docs/release-notes/unreleased.md#lower-memory-use) takes less than half the memory for typical records. Unwrapping a result with `otherwise`, `unwrap`, `??` or `?` no longer copies it, and each value is about half the size. Function calls are faster too.
 
