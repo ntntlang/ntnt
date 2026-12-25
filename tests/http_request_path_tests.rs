@@ -55,7 +55,10 @@ fn middleware_and_handlers_see_the_path_the_router_matches() {
         let (status, body) = get(addr, target, true);
         assert_eq!(status, 200, "{target}");
         assert!(body.contains("/api/items "), "{target}: {body}");
-        assert!(body.contains(target), "req.url is as sent, {target}: {body}");
+        assert!(
+            body.contains(target),
+            "req.url is as sent, {target}: {body}"
+        );
     }
 
     let (status, body) = get(addr, "//pages//about/", false);
