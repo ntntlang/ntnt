@@ -2,7 +2,78 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashMap;
+use std::fmt;
+
+/// Parse JSON text straight into an ntnt value.
+///
+/// Building a `serde_json::Value` first would hold a second tree while the
+/// ntnt one is made. The result must equal `json_to_intent_value` of that tree.
+pub(crate) fn parse_json_text(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str::<ParsedJson>(text).map(|parsed| parsed.0)
+}
+
+struct ParsedJson(Value);
+
+impl<'de> Deserialize<'de> for ParsedJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(JsonVisitor).map(ParsedJson)
+    }
+}
+
+struct JsonVisitor;
+
+impl<'de> Visitor<'de> for JsonVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::none())
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::Int(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(i64::try_from(value).map_or(Value::Float(value as f64), Value::Int))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::Float(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(ParsedJson(value)) = items.next_element()? {
+            values.push(value);
+        }
+        // A Vec starts with room for four values, which many short arrays
+        // would each keep.
+        values.shrink_to_fit();
+        Ok(Value::array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
+        let mut map = HashMap::new();
+        while let Some((key, ParsedJson(value))) = entries.next_entry::<String, ParsedJson>()? {
+            map.insert(key, value);
+        }
+        Ok(Value::Map(map))
+    }
+}
 
 /// Convert JSON value to Intent Value
 pub fn json_to_intent_value(json: &serde_json::Value) -> Value {
@@ -206,15 +277,10 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: None,
             func: |args| match &args[0] {
-                Value::String(json_str) => {
-                    match serde_json::from_str::<serde_json::Value>(json_str) {
-                        Ok(json_val) => {
-                            let intent_val = json_to_intent_value(&json_val);
-                            Ok(Value::ok(intent_val))
-                        }
-                        Err(e) => Ok(Value::err(Value::String(e.to_string()))),
-                    }
-                }
+                Value::String(json_str) => match parse_json_text(json_str) {
+                    Ok(value) => Ok(Value::ok(value)),
+                    Err(e) => Ok(Value::err(Value::String(e.to_string()))),
+                },
                 // Missing KV value or ntnt None: return Err instead of throwing.
                 // Internal Rust helper kv::kv_get() yields Value::Unit on missing key,
                 // while the public std/kv get() API exposes missing keys as Option::None (Value::none()).
@@ -310,6 +376,61 @@ mod tests {
         match module.get(name) {
             Some(Value::NativeFunction { func, .. }) => *func,
             _ => panic!("Function {} not found", name),
+        }
+    }
+
+    /// Text form with sorted keys and exact float bits, for comparing values.
+    fn exact(value: &Value) -> String {
+        match value {
+            Value::Float(f) => format!("f{:x}", f.to_bits()),
+            Value::Array(items) => {
+                let items: Vec<_> = items.iter().map(exact).collect();
+                format!("[{}]", items.join(","))
+            }
+            Value::Map(map) => {
+                let mut entries: Vec<_> = map
+                    .iter()
+                    .map(|(key, value)| format!("{key:?}:{}", exact(value)))
+                    .collect();
+                entries.sort();
+                format!("{{{}}}", entries.join(","))
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn direct_parsing_matches_the_serde_json_tree() {
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let (deepest, too_deep) = (nested(127), nested(128));
+        for text in [
+            "null",
+            "true",
+            r#" {"a":null,"b":[1,2.5,"x",false,{}],"c":{"d":[[]]}} "#,
+            r#"{"same":1,"same":{"last":"wins"}}"#,
+            r#"{"":0}"#,
+            r#""\u00e9\ud83d\ude00\n""#,
+            "[0,-0,-0.0,1e3,0.1,1e-400,123456789012345678901234567890]",
+            "[9223372036854775807,9223372036854775808,18446744073709551615,-9223372036854775808,-9223372036854775809]",
+            &deepest,
+            // Refused, with the same message.
+            &too_deep,
+            "",
+            "1e999",
+            "[1,]",
+            r#"{"a" 1}"#,
+            r#"{1:2}"#,
+            r#""\ud83d""#,
+            "[1] 2",
+            "nul",
+        ] {
+            let tree = serde_json::from_str::<serde_json::Value>(text)
+                .map(|json| exact(&json_to_intent_value(&json)))
+                .map_err(|e| e.to_string());
+            let direct = parse_json_text(text)
+                .map(|value| exact(&value))
+                .map_err(|e| e.to_string());
+            assert_eq!(direct, tree, "{text}");
         }
     }
 

@@ -19,7 +19,7 @@ mod transport;
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
-use crate::stdlib::json::json_to_intent_value;
+use crate::stdlib::json::parse_json_text;
 pub(super) use crate::stdlib::redis_setup::KvTimeouts;
 use redis::Commands;
 use rusqlite::{params, Connection};
@@ -1944,8 +1944,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                             return Ok(default_value);
                         }
 
-                        match serde_json::from_str::<serde_json::Value>(raw_trimmed) {
-                            Ok(json_val) => Ok(json_to_intent_value(&json_val)),
+                        match parse_json_text(raw_trimmed) {
+                            Ok(value) => Ok(value),
                             Err(_) => Ok(default_value),
                         }
                     }

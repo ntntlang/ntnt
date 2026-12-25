@@ -14,9 +14,9 @@ fn native_handler(operation: fn(&[Value]) -> Result<Value>) -> Value {
     );
     Value::Function {
         name: "branch".to_string(),
-        params: vec![],
+        params: vec![].into(),
         contract: None,
-        type_params: vec![],
+        type_params: vec![].into(),
         closure: std::rc::Rc::new(std::cell::RefCell::new(env)).into(),
         body: crate::ast::Block {
             statements: vec![crate::ast::Statement::Expression(
@@ -25,7 +25,8 @@ fn native_handler(operation: fn(&[Value]) -> Result<Value>) -> Value {
                     arguments: vec![],
                 },
             )],
-        },
+        }
+        .into(),
     }
 }
 

@@ -22,7 +22,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
-use crate::stdlib::json::json_to_intent_value;
+use crate::stdlib::json::parse_json_text;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -2491,14 +2491,14 @@ pub fn init() -> HashMap<String, Value> {
             func: |args| {
                 let body = match &args[0] {
                     Value::Map(map) => match map.get("body") {
-                        Some(Value::String(b)) => b.clone(),
+                        Some(Value::String(b)) => b,
                         _ => {
                             return Err(IntentError::type_error(
                                 "parse_json() requires a request with body".to_string(),
                             ))
                         }
                     },
-                    Value::String(s) => s.clone(),
+                    Value::String(s) => s,
                     _ => {
                         return Err(IntentError::type_error(
                             "parse_json() requires a request map or body string".to_string(),
@@ -2506,11 +2506,8 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
-                match serde_json::from_str::<serde_json::Value>(&body) {
-                    Ok(json_val) => {
-                        let intent_val = json_to_intent_value(&json_val);
-                        Ok(Value::ok(intent_val))
-                    }
+                match parse_json_text(body) {
+                    Ok(value) => Ok(Value::ok(value)),
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 }
             },
@@ -2545,14 +2542,14 @@ pub fn init() -> HashMap<String, Value> {
             func: |args| {
                 let body = match &args[0] {
                     Value::Map(map) => match map.get("body") {
-                        Some(Value::String(b)) => b.clone(),
+                        Some(Value::String(b)) => b,
                         _ => {
                             return Err(IntentError::type_error(
                                 "parse_form() requires a request with body".to_string(),
                             ))
                         }
                     },
-                    Value::String(s) => s.clone(),
+                    Value::String(s) => s,
                     _ => {
                         return Err(IntentError::type_error(
                             "parse_form() requires a request map or body string".to_string(),
