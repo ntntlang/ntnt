@@ -263,9 +263,9 @@ fn raised_limit_lets_an_11_mb_body_reach_the_handler_intact() {
 }
 
 #[test]
-fn default_limit_accepts_10_mb_and_refuses_one_byte_more() {
+fn default_limit_accepts_2_mb_and_refuses_one_byte_more() {
     let (server, addr) = start(None, &[]);
-    let limit = 10 * MIB;
+    let limit = 2 * MIB;
     let body = numbered_lines(limit);
     assert_echoed(&post(addr, "/echo", &body), &body);
     assert_echoed(&post_chunked(addr, "/echo", &body), &body);
@@ -279,7 +279,7 @@ fn default_limit_accepts_10_mb_and_refuses_one_byte_more() {
 #[test]
 fn body_past_twice_the_limit_is_refused_without_reading_it_all() {
     let (server, addr) = start(None, &[]);
-    let limit = 10 * MIB;
+    let limit = 2 * MIB;
     // Nothing of this body is sent, so the reply shows the server did not wait for it.
     let declared = declare(addr, "/echo", 2 * limit + 1);
     assert_refused(&declared, limit, Some(2 * limit + 1));
@@ -366,12 +366,12 @@ listen(0, map { "fixture": true, "readiness": "json" })
 fn setting_is_parsed_as_the_rest_of_the_runtime_parses_it() {
     for (setting, limit) in [
         ("1KB", 1024),
-        ("2mb", 2 * MIB),
+        ("3mb", 3 * MIB),
         ("1GB", 1024 * MIB),
         ("4096", 4096),
         ("512B", 512),
         // Not a size in the accepted form: ignored, and the default applies.
-        ("64MiB", 10 * MIB),
+        ("64MiB", 2 * MIB),
     ] {
         let (_server, addr) = start(Some(setting), &[]);
         let declared = 2 * limit + 1;

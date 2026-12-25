@@ -141,9 +141,9 @@ cli_override = "--timeout"
 
 [env_vars.NTNT_MAX_BODY_SIZE]
 type = "size: bytes, or a number with a KB, MB or GB suffix"
-default = "10MB"
-description = "Default request body limit for `ntnt run` and `ntnt test`. Suffixes are multiples of 1024. Set it before `listen()`. Invalid or overflowing environment values fall back to 10MB. A route can raise or lower the limit with `max_body`, including on buffered routes. Invalid route limits fail registration. Excess bodies get `413` with `{\"error\":\"payload_too_large\",\"max_body_size\":<bytes>,\"message\":\"...\"}` before middleware or the handler runs. With `body: \"file\"` or an explicit limit, the server refuses an oversized Content-Length before reading and stops an undeclared body at the first excess chunk. Ordinary buffered routes can drain and discard up to twice the limit before responding. A timeout or a connection closed while the client is sending may prevent it from seeing the response. Use `Expect: 100-continue` with Content-Length to receive an early refusal on any route."
-example = "NTNT_MAX_BODY_SIZE=1MB ntnt run server.tnt"
+default = "2MB"
+description = "Default request body limit for `ntnt run` and `ntnt test`. Suffixes are multiples of 1024. Set it before `listen()`. Invalid or overflowing environment values fall back to 2MB. A route can raise or lower the limit with `max_body`, including on buffered routes. Invalid route limits fail registration. Excess bodies get `413` with `{\"error\":\"payload_too_large\",\"max_body_size\":<bytes>,\"message\":\"...\"}` before middleware or the handler runs. With `body: \"file\"` or an explicit limit, the server refuses an oversized Content-Length before reading and stops an undeclared body at the first excess chunk. Ordinary buffered routes can drain and discard up to twice the limit before responding. A timeout or a connection closed while the client is sending may prevent it from seeing the response. Use `Expect: 100-continue` with Content-Length to receive an early refusal on any route."
+example = "NTNT_MAX_BODY_SIZE=10MB ntnt run server.tnt"
 affects = ["http-server", "security"]
 
 [env_vars.NTNT_UPLOAD_DIR]
@@ -361,7 +361,7 @@ id = "Server-generated request ID. Read a caller-supplied X-Request-ID separatel
 [http_server.defaults]
 port = "8080 (convention, set in listen() call)"
 timeout = "30 seconds (override with NTNT_TIMEOUT or --timeout)"
-max_body_size = "10MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)"
+max_body_size = "2MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)"
 send_file = "`application/octet-stream`, `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. File errors use `private, no-store`. Downloads support single byte ranges and weak ETag revalidation on Unix. `If-Range` falls back to the full file. Downloads are never gzipped."
 
 # =============================================================================

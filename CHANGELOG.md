@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
-
+- **Breaking: [request bodies are limited to 2MB by default](docs/release-notes/unreleased.md#breaking-change-default-request-body-limit),** down from 10MB. Set `max_body` on routes that accept larger uploads before you upgrade. Apps that set `NTNT_MAX_BODY_SIZE` keep their limit.
 - **Lower memory use:** [Parsing JSON](docs/release-notes/unreleased.md#lower-memory-use) takes less than half the memory for typical records. Unwrapping a result with `otherwise`, `unwrap`, `??` or `?` no longer copies it, and each value is about half the size. Function calls are faster too.
 
 ## 0.6.11

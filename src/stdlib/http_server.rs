@@ -32,10 +32,16 @@ use std::time::SystemTime;
 // Security Configuration
 // =============================================================================
 
+/// Request body limit when neither `NTNT_MAX_BODY_SIZE` nor `max_body` sets one.
+///
+/// A handler that parses a body holds many times its size, so this bounds
+/// memory per request, not only bytes received.
+pub(crate) const DEFAULT_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
+
 /// Security configuration loaded from environment variables
 #[derive(Debug, Clone)]
 pub struct SecurityConfig {
-    /// Maximum request body size in bytes (default: 10MB)
+    /// Maximum request body size in bytes (default: [`DEFAULT_MAX_BODY_SIZE`])
     pub max_body_size: usize,
     /// Whether to add security headers to all responses (default: true)
     pub security_headers: bool,
@@ -55,7 +61,7 @@ impl Default for SecurityConfig {
             max_body_size: std::env::var("NTNT_MAX_BODY_SIZE")
                 .ok()
                 .and_then(|s| parse_size(&s))
-                .unwrap_or(10 * 1024 * 1024), // 10MB default
+                .unwrap_or(DEFAULT_MAX_BODY_SIZE),
             security_headers: std::env::var("NTNT_SECURITY_HEADERS")
                 .map(|v| v != "0" && v.to_lowercase() != "false")
                 .unwrap_or(true), // Enabled by default
