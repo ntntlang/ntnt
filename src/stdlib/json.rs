@@ -2,7 +2,9 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use crate::stdlib::body_values;
+use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -11,20 +13,41 @@ use std::fmt;
 /// Building a `serde_json::Value` first would hold a second tree while the
 /// ntnt one is made. The result must equal `json_to_intent_value` of that tree.
 pub(crate) fn parse_json_text(text: &str) -> serde_json::Result<Value> {
-    serde_json::from_str::<ParsedJson>(text).map(|parsed| parsed.0)
+    parse_json_values(text, usize::MAX)
 }
 
-struct ParsedJson(Value);
+/// [`parse_json_text`] for text an application passes in, which can be the
+/// current request's body and then holds only so many values. Data the runtime
+/// loads itself, such as a stored KV value, must not use this.
+pub(crate) fn parse_app_json(text: &str) -> serde_json::Result<Value> {
+    parse_json_values(text, body_values::limit_for(text))
+}
 
-impl<'de> Deserialize<'de> for ParsedJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(JsonVisitor).map(ParsedJson)
+fn parse_json_values(text: &str, max_values: usize) -> serde_json::Result<Value> {
+    let remaining = Cell::new(max_values);
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = JsonValue(&remaining).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+/// Reads one JSON value and those inside it, counting down the values left.
+#[derive(Clone, Copy)]
+struct JsonValue<'a>(&'a Cell<usize>);
+
+impl<'de> DeserializeSeed<'de> for JsonValue<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        let Some(remaining) = self.0.get().checked_sub(1) else {
+            return Err(D::Error::custom(body_values::refuse("JSON values")));
+        };
+        self.0.set(remaining);
+        deserializer.deserialize_any(self)
     }
 }
 
-struct JsonVisitor;
-
-impl<'de> Visitor<'de> for JsonVisitor {
+impl<'de> Visitor<'de> for JsonValue<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -57,7 +80,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
         let mut values = Vec::new();
-        while let Some(ParsedJson(value)) = items.next_element()? {
+        while let Some(value) = items.next_element_seed(self)? {
             values.push(value);
         }
         // A Vec starts with room for four values, which many short arrays
@@ -68,7 +91,8 @@ impl<'de> Visitor<'de> for JsonVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
         let mut map = HashMap::new();
-        while let Some((key, ParsedJson(value))) = entries.next_entry::<String, ParsedJson>()? {
+        while let Some(key) = entries.next_key::<String>()? {
+            let value = entries.next_value_seed(self)?;
             map.insert(key, value);
         }
         Ok(Value::Map(map))
@@ -277,7 +301,7 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: None,
             func: |args| match &args[0] {
-                Value::String(json_str) => match parse_json_text(json_str) {
+                Value::String(json_str) => match parse_app_json(json_str) {
                     Ok(value) => Ok(Value::ok(value)),
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 },

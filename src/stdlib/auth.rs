@@ -2495,9 +2495,9 @@ pub fn init() -> HashMap<String, Value> {
                     }
                     // Try JSON body: {"_csrf_token": "value"}
                     if request_csrf.is_none() {
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
-                            if let Some(token) = json.get("_csrf_token").and_then(|v| v.as_str()) {
-                                request_csrf = Some(token.to_string());
+                        if let Ok(Value::Map(json)) = crate::stdlib::json::parse_app_json(body) {
+                            if let Some(Value::String(token)) = json.get("_csrf_token") {
+                                request_csrf = Some(token.clone());
                             }
                         }
                     }

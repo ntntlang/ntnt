@@ -684,6 +684,8 @@ thread_local! {
 struct TaskContext {
     invariants: HashMap<String, Vec<crate::ast::Expression>>,
     script: Option<String>,
+    /// Keeps the caller's request body limit when a task does the parsing.
+    body_len: usize,
 }
 
 thread_local! {
@@ -714,6 +716,7 @@ pub(crate) fn with_task_context<T>(
         cell.replace(TaskContext {
             invariants: invariants.clone(),
             script: script.map(str::to_owned),
+            body_len: crate::stdlib::body_values::current_body_len(),
         })
     }));
     f()
@@ -2842,6 +2845,7 @@ fn run_task_body(
         capture.context.invariants.clone(),
         capture.context.script.clone(),
     );
+    let _body = crate::stdlib::body_values::BodyScope::enter(capture.context.body_len);
     let scopes = TaskScopeCleanup(rebuild_scopes(&mut interp, capture));
     let global = interp.snapshot_env();
     interp.restore_env(std::rc::Rc::clone(&scopes.0[capture.body_scope]));

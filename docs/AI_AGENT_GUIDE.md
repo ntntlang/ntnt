@@ -4626,6 +4626,8 @@ if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 
 `ntnt run` and `ntnt test` default to 10MB per request. Set `NTNT_MAX_BODY_SIZE` to change the default. A route can raise or lower it with `max_body`, even when reading text. Use a byte count or a size such as `"512KB"`, `"64MB"` or `"2GB"` (multiples of 1024).
 
+A handler can parse up to 500,000 values from one request body, enough for about 8MB of ordinary JSON records. Every JSON value and every form field counts; a long string or an uploaded file is one value. Over the limit, `parse_json` returns `Err`, so an `otherwise` that returns 400 handles it. `parse_form` and `parse_query` raise an error. Set `NTNT_MAX_BODY_VALUES` to allow more. Parsing a file or an API response longer than the request body has no limit.
+
 ```ntnt
 import { get_env } from "std/env"
 import { rename } from "std/fs"

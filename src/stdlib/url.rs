@@ -404,6 +404,7 @@ pub fn init() -> HashMap<String, Value> {
             func: |args| {
                 match &args[0] {
                     Value::String(query) => {
+                        crate::stdlib::body_values::check_form_fields(query)?;
                         let mut result: HashMap<String, Value> = HashMap::new();
 
                         if !query.is_empty() {
