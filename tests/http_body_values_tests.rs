@@ -12,6 +12,7 @@ const APP: &str = r##"
 import { parallel } from "std/concurrent"
 import { text, parse_form, parse_json as parse_request } from "std/http/server"
 import { parse_json } from "std/json"
+import { get_json, open, set } from "std/kv"
 import { trim } from "std/string"
 import { parse_query } from "std/url"
 
@@ -36,6 +37,11 @@ post("/task", fn(req) {
 })
 post("/form", fn(req) { return text("fields #{len(parse_form(req))}") })
 post("/query", fn(req) { return text("fields #{len(parse_query(req.body))}") })
+post("/stored", fn(req) {
+    let store = unwrap(open(":memory:"))
+    unwrap(set(store, "list", "[1, 2, 3, 4, 5, 6, 7, 8, 9]"))
+    return text("stored #{len(get_json(store, "list", []))}")
+})
 post("/other", fn(req) { return reply(parse_json("[1, 2, 3, 4, 5, 6, 7, 8, 9]")) })
 listen(0, map { "fixture": true, "readiness": "json" })
 "##;
@@ -137,6 +143,9 @@ fn form_fields_in_a_body_are_limited() {
 fn text_that_did_not_come_from_the_body_is_not_limited() {
     let (_server, addr) = start(Some("4"));
     assert_eq!(post(addr, "/other", "x"), (200, "parsed".into()));
+    // Even when the body is longer than the stored value.
+    let long = "x".repeat(1000);
+    assert_eq!(post(addr, "/stored", &long), (200, "stored 9".into()));
 }
 
 #[test]

@@ -22,7 +22,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
-use crate::stdlib::json::parse_json_text;
+use crate::stdlib::json::parse_app_json;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -2506,7 +2506,7 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
-                match parse_json_text(body) {
+                match parse_app_json(body) {
                     Ok(value) => Ok(Value::ok(value)),
                     Err(e) => Ok(Value::err(Value::String(e.to_string()))),
                 }
