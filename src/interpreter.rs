@@ -11526,6 +11526,7 @@ impl Interpreter {
             // The NTNT map holds only the path. Keep its owner through middleware,
             // the handler and on_error, even if the HTTP caller times out.
             let _body_file = full_request.body_file.clone();
+            let _body = crate::stdlib::body_values::BodyScope::enter(full_request.body.len());
             let req_value = full_request.into_value();
 
             // The auth guard exempts std/auth's public routes by the handler

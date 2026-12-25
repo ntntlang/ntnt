@@ -14,4 +14,10 @@ A handler that parsed 1 MB of ordinary JSON records used about 32 MB at its peak
 
 Calling a function no longer copies its definition. A loop making 300,000 calls to a small function took about a third less time.
 
+## Values in a request body
+
+A handler can parse up to 500,000 values from one request body. That is enough for about 8MB of ordinary JSON records, so most apps need no changes. Every JSON value and every URL-encoded form field counts, while a long string or an uploaded file is one value. Body size limits, including the 10MB default, are unchanged.
+
+Over the limit, `parse_json` returns `Err`. `parse_form` and `parse_query` raise an error. The server logs a warning that names the setting. If your app accepts larger imports, set `NTNT_MAX_BODY_VALUES`. Text longer than the request body, such as a file or an API response, has no limit.
+
 See the [0.6.11 release notes](v0.6.11.md).

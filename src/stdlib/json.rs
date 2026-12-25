@@ -2,7 +2,9 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use crate::stdlib::body_values;
+use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -10,21 +12,34 @@ use std::fmt;
 ///
 /// Building a `serde_json::Value` first would hold a second tree while the
 /// ntnt one is made. The result must equal `json_to_intent_value` of that tree.
+///
+/// Text from the current request's body can hold only so many values: see
+/// [`body_values`].
 pub(crate) fn parse_json_text(text: &str) -> serde_json::Result<Value> {
-    serde_json::from_str::<ParsedJson>(text).map(|parsed| parsed.0)
+    let remaining = Cell::new(body_values::limit_for(text));
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = JsonValue(&remaining).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
 }
 
-struct ParsedJson(Value);
+/// Reads one JSON value and those inside it, counting down the values left.
+#[derive(Clone, Copy)]
+struct JsonValue<'a>(&'a Cell<usize>);
 
-impl<'de> Deserialize<'de> for ParsedJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(JsonVisitor).map(ParsedJson)
+impl<'de> DeserializeSeed<'de> for JsonValue<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        let Some(remaining) = self.0.get().checked_sub(1) else {
+            return Err(D::Error::custom(body_values::refuse("JSON values")));
+        };
+        self.0.set(remaining);
+        deserializer.deserialize_any(self)
     }
 }
 
-struct JsonVisitor;
-
-impl<'de> Visitor<'de> for JsonVisitor {
+impl<'de> Visitor<'de> for JsonValue<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -57,7 +72,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
         let mut values = Vec::new();
-        while let Some(ParsedJson(value)) = items.next_element()? {
+        while let Some(value) = items.next_element_seed(self)? {
             values.push(value);
         }
         // A Vec starts with room for four values, which many short arrays
@@ -68,7 +83,8 @@ impl<'de> Visitor<'de> for JsonVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
         let mut map = HashMap::new();
-        while let Some((key, ParsedJson(value))) = entries.next_entry::<String, ParsedJson>()? {
+        while let Some(key) = entries.next_key::<String>()? {
+            let value = entries.next_value_seed(self)?;
             map.insert(key, value);
         }
         Ok(Value::Map(map))

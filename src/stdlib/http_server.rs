@@ -2557,6 +2557,7 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
+                crate::stdlib::body_values::check_form_fields(body)?;
                 let mut form_data: HashMap<String, Value> = HashMap::new();
                 for pair in body.split('&') {
                     if pair.is_empty() {

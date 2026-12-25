@@ -146,6 +146,13 @@ description = "Default request body limit for `ntnt run` and `ntnt test`. Suffix
 example = "NTNT_MAX_BODY_SIZE=1MB ntnt run server.tnt"
 affects = ["http-server", "security"]
 
+[env_vars.NTNT_MAX_BODY_VALUES]
+type = "positive integer"
+default = "500000"
+description = "How many values a handler can parse from one request body. Each JSON value counts, including arrays, objects and what they contain, and so does each URL-encoded form field. Over the limit, `parse_json` returns `Err`, while `parse_form` and `parse_query` raise an error. The server logs a warning that names this setting. A long string or an uploaded file counts as one value. Text longer than the request body, such as a file or an API response, has no limit. Set it before `listen()`. Invalid values fall back to the default."
+example = "NTNT_MAX_BODY_VALUES=2000000 ntnt run server.tnt"
+affects = ["http-server", "security"]
+
 [env_vars.NTNT_UPLOAD_DIR]
 type = "directory path"
 default = "system temporary directory"
