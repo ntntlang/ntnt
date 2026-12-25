@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.11.
+- **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
 
 ## 0.6.11
 

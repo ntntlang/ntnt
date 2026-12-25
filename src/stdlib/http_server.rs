@@ -1351,6 +1351,17 @@ pub fn canonical_route_path(path: &str) -> String {
     canonical
 }
 
+/// The `req.path` that middleware and handlers see: repeated slashes collapsed,
+/// so it names the same segments the router matches. A trailing slash is kept,
+/// because apps redirect on it; `req.url` keeps the target as it was sent.
+pub fn request_path(path: &str) -> String {
+    let mut seen = canonical_route_path(path);
+    if path.ends_with('/') && seen != "/" {
+        seen.push('/');
+    }
+    seen
+}
+
 /// Match a URL path with type validation, returning detailed result
 pub fn match_route_typed(path: &str, route: &Route) -> MatchResult {
     let path_segments: Vec<&str> = route_path_segments(path).collect();
@@ -4141,6 +4152,22 @@ mod tests {
         let result = match_route("/", &route);
         assert!(result.is_some());
         assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_request_path_collapses_repeated_slashes_and_keeps_a_trailing_one() {
+        for (sent, seen) in [
+            ("", "/"),
+            ("/", "/"),
+            ("//", "/"),
+            ("/admin", "/admin"),
+            ("/admin/", "/admin/"),
+            ("//admin", "/admin"),
+            ("/api//items", "/api/items"),
+            ("///api///items///", "/api/items/"),
+        ] {
+            assert_eq!(request_path(sent), seen, "{sent:?}");
+        }
     }
 
     #[test]

@@ -718,7 +718,7 @@ async fn axum_to_bridge_request(
 ) -> std::result::Result<BridgeRequest, BodyReadError> {
     let method = req.method().to_string();
     let uri = req.uri();
-    let path = uri.path().to_string();
+    let path = crate::stdlib::http_server::request_path(uri.path());
     let url = uri.to_string();
     let query = uri.query().unwrap_or("").to_string();
 
