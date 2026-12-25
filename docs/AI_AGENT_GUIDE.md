@@ -4608,7 +4608,7 @@ if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 | Field | Type | Description |
 |-------|------|-------------|
 | `req.method` | String | HTTP method (GET, POST, etc.) |
-| `req.path` | String | Request path (e.g. "/users/42") |
+| `req.path` | String | Request path (e.g. "/users/42"), with repeated slashes collapsed so it names the route that matched. A trailing slash is kept. `req.url` has the request target as sent |
 | `req.params` | Map | Route parameters (e.g. `req.params["id"]` for `/users/{id}`) |
 | `req.query_params` | Map | Query string parameters (e.g. `?page=2`) |
 | `req.headers` | Map | Request headers (lowercase keys) |
