@@ -4,6 +4,8 @@
 
 - **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
 
+- **Lower memory use:** [Parsing JSON](docs/release-notes/unreleased.md#lower-memory-use) takes less than half the memory for typical records. Unwrapping a result with `otherwise`, `unwrap`, `??` or `?` no longer copies it, and each value is about half the size. Function calls are faster too.
+
 ## 0.6.11
 
 See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.11.md).

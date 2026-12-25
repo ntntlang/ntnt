@@ -2355,7 +2355,7 @@ fn validate_and_capture(caller: &str, handler: &Value) -> Result<(TaskCapture, c
                     body_scope,
                     context: TASK_CONTEXT.with(|cell| cell.borrow().clone()),
                 },
-                body.clone(),
+                (**body).clone(),
             ))
         }
         _ => Err(IntentError::type_error(format!(
@@ -2540,10 +2540,11 @@ impl CaptureBuilder {
                         self.scopes[scope].functions.push(CapturedFunction {
                             binding_name: name.clone(),
                             name: fn_name,
-                            params,
-                            body,
-                            contract,
-                            type_params,
+                            // Owned copies: an Rc can't cross to the task's thread.
+                            params: std::rc::Rc::unwrap_or_clone(params),
+                            body: std::rc::Rc::unwrap_or_clone(body),
+                            contract: contract.map(std::rc::Rc::unwrap_or_clone),
+                            type_params: std::rc::Rc::unwrap_or_clone(type_params),
                             closure_scope,
                         });
                         pending.push((closure.into_rc(), needed, Some(here)));
@@ -2785,11 +2786,11 @@ fn rebuild_scopes(
                 &f.binding_name,
                 Value::Function {
                     name: f.name.clone(),
-                    params: f.params.clone(),
-                    body: f.body.clone(),
+                    params: std::rc::Rc::new(f.params.clone()),
+                    body: std::rc::Rc::new(f.body.clone()),
                     closure: Rc::clone(&envs[f.closure_scope]).into(),
-                    contract: f.contract.clone(),
-                    type_params: f.type_params.clone(),
+                    contract: f.contract.clone().map(std::rc::Rc::new),
+                    type_params: std::rc::Rc::new(f.type_params.clone()),
                 },
             );
         }
@@ -4115,11 +4116,11 @@ mod tests {
     fn no_param_function(body: Block) -> Value {
         Value::Function {
             name: "handler".to_string(),
-            params: vec![],
-            body,
+            params: vec![].into(),
+            body: body.into(),
             closure: Rc::new(RefCell::new(crate::interpreter::Environment::new())).into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         }
     }
 
@@ -4364,14 +4365,14 @@ mod tests {
         // Int zero
         let handler = Value::Function {
             name: "test".to_string(),
-            params: vec![],
-            body: crate::ast::Block { statements: vec![] },
+            params: vec![].into(),
+            body: crate::ast::Block { statements: vec![] }.into(),
             closure: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::interpreter::Environment::new(),
             ))
             .into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
         let result = concurrent_schedule(&Value::Int(0), &handler);
         assert!(result.is_err());
@@ -4390,14 +4391,15 @@ mod tests {
                 type_annotation: None,
                 default: Some(crate::ast::Expression::Integer(42)),
                 pattern: None,
-            }],
-            body: crate::ast::Block { statements: vec![] },
+            }]
+            .into(),
+            body: crate::ast::Block { statements: vec![] }.into(),
             closure: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::interpreter::Environment::new(),
             ))
             .into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
         let result = concurrent_spawn(&handler);
         assert!(result.is_err());
@@ -4839,15 +4841,16 @@ mod tests {
             .define("PROC".to_string(), Value::ProcessHandle(9));
         let helper = |name: &str, uses: &str| Value::Function {
             name: name.to_string(),
-            params: vec![],
+            params: vec![].into(),
             body: Block {
                 statements: vec![Statement::Expression(Expression::Identifier(
                     uses.to_string(),
                 ))],
-            },
+            }
+            .into(),
             closure: Rc::clone(&root).into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
         root.borrow_mut()
             .define("leaf".to_string(), helper("leaf", "TOKEN"));
@@ -4862,16 +4865,17 @@ mod tests {
         ] {
             let handler = Value::Function {
                 name: "handler".to_string(),
-                params: vec![],
+                params: vec![].into(),
                 body: Block {
                     statements: vec![Statement::Expression(Expression::Call {
                         function: Box::new(Expression::Identifier(entry.to_string())),
                         arguments: vec![],
                     })],
-                },
+                }
+                .into(),
                 closure: Rc::clone(&root).into(),
                 contract: None,
-                type_params: vec![],
+                type_params: vec![].into(),
             };
             let err = match validate_and_capture("spawn", &handler) {
                 Err(e) => e.to_string(),
@@ -4942,29 +4946,31 @@ mod tests {
             "inc".to_string(),
             Value::Function {
                 name: "inc".to_string(),
-                params: vec![],
+                params: vec![].into(),
                 body: Block {
                     statements: vec![Statement::Expression(Expression::Identifier(
                         "BASE".to_string(),
                     ))],
-                },
+                }
+                .into(),
                 closure: Rc::clone(&root).into(),
                 contract: None,
-                type_params: vec![],
+                type_params: vec![].into(),
             },
         );
         let handler = Value::Function {
             name: "handler".to_string(),
-            params: vec![],
+            params: vec![].into(),
             body: Block {
                 statements: vec![Statement::Expression(Expression::Call {
                     function: Box::new(Expression::Identifier("inc".to_string())),
                     arguments: vec![],
                 })],
-            },
+            }
+            .into(),
             closure: Rc::clone(&root).into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
         let (capture, body) = validate_and_capture("spawn", &handler).expect("capture");
         let (result, scopes) = run_task_body(&capture, &body);
@@ -5015,16 +5021,17 @@ mod tests {
         );
         let handler = Value::Function {
             name: "handler".to_string(),
-            params: vec![],
+            params: vec![].into(),
             body: Block {
                 statements: vec![Statement::Expression(Expression::Call {
                     function: Box::new(Expression::Identifier("alias".to_string())),
                     arguments: vec![Expression::Integer(42)],
                 })],
-            },
+            }
+            .into(),
             closure: Rc::clone(&root).into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
         let (capture, body) = validate_and_capture("spawn", &handler)
             .unwrap_or_else(|e| panic!("constructor is plain metadata: {e}"));
@@ -5059,13 +5066,14 @@ mod tests {
                 format!("helper{index}"),
                 Value::Function {
                     name: format!("helper{index}"),
-                    params: vec![],
+                    params: vec![].into(),
                     body: Block {
                         statements: vec![Statement::Expression(next)],
-                    },
+                    }
+                    .into(),
                     closure: Rc::clone(&root).into(),
                     contract: None,
-                    type_params: vec![],
+                    type_params: vec![].into(),
                 },
             );
         }
@@ -5104,29 +5112,31 @@ mod tests {
         let root = Rc::new(RefCell::new(crate::interpreter::Environment::new()));
         let rec = Value::Function {
             name: "rec".to_string(),
-            params: vec![],
+            params: vec![].into(),
             body: Block {
                 statements: vec![Statement::Expression(Expression::Call {
                     function: Box::new(Expression::Identifier("rec".to_string())),
                     arguments: vec![],
                 })],
-            },
+            }
+            .into(),
             closure: Rc::clone(&root).into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
         root.borrow_mut().define("rec".to_string(), rec.clone());
         let handler = Value::Function {
             name: "handler".to_string(),
-            params: vec![],
+            params: vec![].into(),
             body: Block {
                 statements: vec![Statement::Expression(Expression::Identifier(
                     "rec".to_string(),
                 ))],
-            },
+            }
+            .into(),
             closure: Rc::clone(&root).into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
         let (captured, _) = validate_and_capture("spawn", &handler).expect("capture");
         let functions: usize = captured.scopes.iter().map(|s| s.functions.len()).sum();
@@ -5147,15 +5157,16 @@ mod tests {
 
         let handler = Value::Function {
             name: "handler".to_string(),
-            params: vec![],
+            params: vec![].into(),
             body: Block {
                 statements: vec![Statement::Expression(Expression::Identifier(
                     "used_data".to_string(),
                 ))],
-            },
+            }
+            .into(),
             closure: Rc::new(RefCell::new(env)).into(),
             contract: None,
-            type_params: vec![],
+            type_params: vec![].into(),
         };
 
         let (captured, _) = validate_and_capture("spawn", &handler).expect("capture should work");

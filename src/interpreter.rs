@@ -54,6 +54,39 @@ impl std::fmt::Debug for ChannelSender {
 /// Signature of a builtin that receives the interpreter.
 pub type ContextFn = fn(&mut Interpreter, &[Value]) -> Result<Value>;
 
+/// The `unwrap` builtin. `call_function` recognizes it by address and moves a
+/// successful payload out instead of calling it.
+fn unwrap(args: &[Value]) -> Result<Value> {
+    match &args[0] {
+        Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } => match (enum_name.as_str(), variant.as_str()) {
+            ("Option", "Some") | ("Result", "Ok") => values
+                .first()
+                .cloned()
+                .ok_or_else(|| IntentError::runtime_error("Empty variant".to_string())),
+            ("Option", "None") => Err(IntentError::runtime_error(
+                "Called unwrap() on None".to_string(),
+            )),
+            ("Result", "Err") => {
+                let err_val = values.first().map(|v| v.to_string()).unwrap_or_default();
+                Err(IntentError::runtime_error(format!(
+                    "Called unwrap() on Err({})",
+                    err_val
+                )))
+            }
+            _ => Err(IntentError::type_error(
+                "unwrap() requires Option or Result".to_string(),
+            )),
+        },
+        _ => Err(IntentError::type_error(
+            "unwrap() requires Option or Result".to_string(),
+        )),
+    }
+}
+
 fn binary_secret_error() -> IntentError {
     IntentError::type_error("Secret values cannot be used with binary operators".to_string())
 }
@@ -115,11 +148,13 @@ pub enum Value {
     /// Function value with contract
     Function {
         name: String,
-        params: Vec<Parameter>,
-        body: Block,
+        // Shared, not inline: the largest variant sets the size of every
+        // Value, including each number in an array.
+        params: Rc<Vec<Parameter>>,
+        body: Rc<Block>,
         closure: Closure,
-        contract: Option<FunctionContract>,
-        type_params: Vec<TypeParam>,
+        contract: Option<Rc<FunctionContract>>,
+        type_params: Rc<Vec<TypeParam>>,
     },
 
     /// Native/built-in function
@@ -224,6 +259,27 @@ impl Value {
         match self {
             Self::Array(a) => a.shared_bytes().map(|bytes| bytes.as_slice()),
             _ => None,
+        }
+    }
+
+    /// Move the payload out of `Ok(x)` or `Some(x)`. Any other value comes
+    /// back unchanged as the error. Unwrapping must not copy: the payload can
+    /// be a whole parsed document.
+    pub(crate) fn into_success(self) -> std::result::Result<Value, Value> {
+        match self {
+            Value::EnumValue {
+                enum_name,
+                variant,
+                mut values,
+            } if !values.is_empty()
+                && matches!(
+                    (enum_name.as_str(), variant.as_str()),
+                    ("Result", "Ok") | ("Option", "Some")
+                ) =>
+            {
+                Ok(values.swap_remove(0))
+            }
+            other => Err(other),
         }
     }
 
@@ -477,10 +533,10 @@ struct RouteData {
 struct RouteFunction {
     key: String,
     name: String,
-    params: Vec<Parameter>,
-    body: Block,
-    contract: Option<FunctionContract>,
-    type_params: Vec<TypeParam>,
+    params: Rc<Vec<Parameter>>,
+    body: Rc<Block>,
+    contract: Option<Rc<FunctionContract>>,
+    type_params: Rc<Vec<TypeParam>>,
 }
 
 #[derive(Debug, Clone)]
@@ -4974,34 +5030,7 @@ impl Interpreter {
                 arity: 1,
                 max_arity: 1,
                 requires: None,
-                func: |args| match &args[0] {
-                    Value::EnumValue {
-                        enum_name,
-                        variant,
-                        values,
-                    } => match (enum_name.as_str(), variant.as_str()) {
-                        ("Option", "Some") | ("Result", "Ok") => values
-                            .first()
-                            .cloned()
-                            .ok_or_else(|| IntentError::runtime_error("Empty variant".to_string())),
-                        ("Option", "None") => Err(IntentError::runtime_error(
-                            "Called unwrap() on None".to_string(),
-                        )),
-                        ("Result", "Err") => {
-                            let err_val = values.first().map(|v| v.to_string()).unwrap_or_default();
-                            Err(IntentError::runtime_error(format!(
-                                "Called unwrap() on Err({})",
-                                err_val
-                            )))
-                        }
-                        _ => Err(IntentError::type_error(
-                            "unwrap() requires Option or Result".to_string(),
-                        )),
-                    },
-                    _ => Err(IntentError::type_error(
-                        "unwrap() requires Option or Result".to_string(),
-                    )),
-                },
+                func: unwrap,
             },
         );
 
@@ -6835,6 +6864,13 @@ impl Interpreter {
                 }
 
                 // Handle otherwise clause for Result/Option unwrapping
+                let (val, otherwise) = match otherwise {
+                    Some(block) => match val.into_success() {
+                        Ok(payload) => (payload, None),
+                        Err(val) => (val, Some(block)),
+                    },
+                    None => (val, None),
+                };
                 let val = if let Some(otherwise_block) = otherwise {
                     match &val {
                         Value::EnumValue {
@@ -6842,10 +6878,7 @@ impl Interpreter {
                             variant,
                             values,
                         } => match (enum_name.as_str(), variant.as_str()) {
-                            ("Result", "Ok") | ("Option", "Some") => {
-                                // Unwrap the inner value
-                                values.first().cloned().unwrap_or(Value::Unit)
-                            }
+                            ("Result", "Ok") | ("Option", "Some") => Value::Unit,
                             ("Result", "Err") | ("Option", "None") => {
                                 // Extract error value for binding as `err`
                                 let err_val = values.first().cloned().unwrap_or(Value::Unit);
@@ -6925,18 +6958,20 @@ impl Interpreter {
                 type_params,
             } => {
                 // Convert AST Contract to FunctionContract with expressions
-                let func_contract = contract.as_ref().map(|c| FunctionContract {
-                    requires: c.requires.clone(),
-                    ensures: c.ensures.clone(),
+                let func_contract = contract.as_ref().map(|c| {
+                    Rc::new(FunctionContract {
+                        requires: c.requires.clone(),
+                        ensures: c.ensures.clone(),
+                    })
                 });
 
                 let func = Value::Function {
                     name: name.clone(),
-                    params: params.clone(),
-                    body: body.clone(),
+                    params: Rc::new(params.clone()),
+                    body: Rc::new(body.clone()),
                     closure: self.native_function_closure(name),
                     contract: func_contract,
-                    type_params: type_params.clone(),
+                    type_params: Rc::new(type_params.clone()),
                 };
                 self.environment.borrow_mut().define(name.clone(), func);
                 Ok(Value::Unit)
@@ -7071,6 +7106,13 @@ impl Interpreter {
                     return Ok(value);
                 }
 
+                let (value, otherwise) = match otherwise {
+                    Some(block) => match value.into_success() {
+                        Ok(payload) => (payload, None),
+                        Err(value) => (value, Some(block)),
+                    },
+                    None => (value, None),
+                };
                 let final_value = if let Some(otherwise_block) = otherwise {
                     match &value {
                         Value::EnumValue {
@@ -7078,9 +7120,7 @@ impl Interpreter {
                             variant,
                             values,
                         } => match (enum_name.as_str(), variant.as_str()) {
-                            ("Result", "Ok") | ("Option", "Some") => {
-                                values.first().cloned().unwrap_or(Value::Unit)
-                            }
+                            ("Result", "Ok") | ("Option", "Some") => Value::Unit,
                             ("Result", "Err") | ("Option", "None") => {
                                 let err_val = values.first().cloned().unwrap_or(Value::Unit);
 
@@ -8109,13 +8149,15 @@ impl Interpreter {
                     BinaryOp::NullCoalesce => {
                         // Return unwrapped left if it's Some/Ok, otherwise evaluate and return right.
                         // This makes `int(raw) ?? 0` work now that parsing returns Result.
+                        let lhs = match lhs.into_success() {
+                            Ok(payload) => return Ok(payload),
+                            Err(lhs) => lhs,
+                        };
                         match &lhs {
                             Value::EnumValue {
-                                enum_name,
-                                variant,
-                                values,
+                                enum_name, variant, ..
                             } if enum_name == "Option" && variant == "Some" => {
-                                return Ok(values.first().cloned().unwrap_or(Value::Unit));
+                                return Ok(Value::Unit);
                             }
                             Value::EnumValue {
                                 enum_name, variant, ..
@@ -8123,11 +8165,9 @@ impl Interpreter {
                                 return self.eval_expression(right);
                             }
                             Value::EnumValue {
-                                enum_name,
-                                variant,
-                                values,
+                                enum_name, variant, ..
                             } if enum_name == "Result" && variant == "Ok" => {
-                                return Ok(values.first().cloned().unwrap_or(Value::Unit));
+                                return Ok(Value::Unit);
                             }
                             Value::EnumValue {
                                 enum_name, variant, ..
@@ -8795,11 +8835,11 @@ impl Interpreter {
 
             Expression::Lambda { params, body } => Ok(Value::Function {
                 name: "<lambda>".to_string(),
-                params: params.clone(),
-                body: body.clone(),
+                params: Rc::new(params.clone()),
+                body: Rc::new(body.clone()),
                 closure: self.native_function_closure("<lambda>"),
                 contract: None,
-                type_params: vec![],
+                type_params: Rc::default(),
             }),
 
             Expression::MethodCall {
@@ -8990,15 +9030,15 @@ impl Interpreter {
                 } else {
                     self.eval_expression(inner)?
                 };
+                let value = match value.into_success() {
+                    Ok(payload) => return Ok(payload),
+                    Err(value) => value,
+                };
                 match &value {
                     Value::EnumValue {
-                        enum_name,
-                        variant,
-                        values,
+                        enum_name, variant, ..
                     } => match (enum_name.as_str(), variant.as_str()) {
-                        ("Result", "Ok") | ("Option", "Some") => {
-                            Ok(values.first().cloned().unwrap_or(Value::Unit))
-                        }
+                        ("Result", "Ok") | ("Option", "Some") => Ok(Value::Unit),
                         ("Result", "Err") | ("Option", "None") => {
                             // Early-return the original value (Err/None) from the enclosing function
                             Ok(Value::Return(Box::new(value)))
@@ -10545,7 +10585,7 @@ impl Interpreter {
         Ok(None)
     }
 
-    fn call_function(&mut self, callee: Value, args: Vec<Value>) -> Result<Value> {
+    fn call_function(&mut self, callee: Value, mut args: Vec<Value>) -> Result<Value> {
         match callee {
             Value::Function {
                 name,
@@ -10640,6 +10680,15 @@ impl Interpreter {
                     )
                 } else if crate::stdlib::concurrent::starts_tasks(&fn_name) {
                     self.call_task_native(func, &args)
+                } else if fn_name == "unwrap"
+                    && std::ptr::fn_addr_eq(func, unwrap as fn(&[Value]) -> Result<Value>)
+                {
+                    // Builtins borrow their arguments, so this one would copy
+                    // the payload. The argument is ours to take apart.
+                    args.pop()
+                        .unwrap_or(Value::Unit)
+                        .into_success()
+                        .or_else(|other| func(&[other]))
                 } else {
                     func(&args)
                 };
@@ -10706,10 +10755,10 @@ impl Interpreter {
     fn call_user_function(
         &mut self,
         name: String,
-        params: Vec<Parameter>,
-        body: Block,
+        params: Rc<Vec<Parameter>>,
+        body: Rc<Block>,
         closure: Closure,
-        contract: Option<FunctionContract>,
+        contract: Option<Rc<FunctionContract>>,
         args: Vec<Value>,
     ) -> Result<Value> {
         // Count required params (those without defaults)
@@ -10748,7 +10797,7 @@ impl Interpreter {
             &name,
             &params,
             &body,
-            contract.as_ref(),
+            contract.as_deref(),
             args,
             deferred_base,
         );
@@ -13348,6 +13397,80 @@ mod tests {
         assert!(!child
             .append_to_array_binding("missing", vec![Value::Int(4)].into(), ArrayAppend::Add)
             .unwrap());
+    }
+
+    #[test]
+    fn unwrapping_a_success_moves_the_payload() {
+        // Every one of these used to copy the whole payload, so a parsed
+        // document was held twice. The buffer's address shows it moved.
+        thread_local!(static ADDRESS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        for (wrap, variant) in [("Result", "Ok"), ("Option", "Some")] {
+            for statement in [
+                "let x = doc() otherwise { return 0 }",
+                "let x = keep()",
+                "let x = doc() ?? \"\"",
+                "let x = doc()?",
+                "let x = unwrap(doc())",
+            ] {
+                let mut interpreter = Interpreter::new();
+                let func: fn(&[Value]) -> Result<Value> = if wrap == "Result" {
+                    |_| {
+                        let text = "payload".repeat(10);
+                        ADDRESS.set(text.as_ptr() as usize);
+                        Ok(Value::ok(Value::String(text)))
+                    }
+                } else {
+                    |_| {
+                        let text = "payload".repeat(10);
+                        ADDRESS.set(text.as_ptr() as usize);
+                        Ok(Value::some(Value::String(text)))
+                    }
+                };
+                let doc = Value::NativeFunction {
+                    name: "doc".to_string(),
+                    arity: 0,
+                    max_arity: 0,
+                    requires: None,
+                    func,
+                };
+                let mut root = interpreter.environment.borrow_mut();
+                root.define("doc".to_string(), doc);
+                drop(root);
+                let source =
+                    format!("fn keep() {{ return doc() otherwise {{ return 0 }} }}\n{statement}\n");
+                let tokens: Vec<_> = Lexer::new(&source).collect();
+                let program = Parser::new(tokens).parse().unwrap();
+                interpreter.eval(&program).unwrap();
+
+                let environment = interpreter.environment.borrow();
+                let Some(Value::String(text)) = environment.values.get("x") else {
+                    panic!("{statement} did not unwrap {wrap}::{variant}");
+                };
+                assert_eq!(
+                    text.as_ptr() as usize,
+                    ADDRESS.get(),
+                    "{statement} copied {wrap}::{variant}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_function_named_unwrap_keeps_its_own_behavior() {
+        let result = eval("fn unwrap(x) { return 7 }\nunwrap(Some(1))").unwrap();
+        assert!(matches!(result, Value::Int(7)), "{result:?}");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn values_stay_small() {
+        // An array pays this for every element, even a number. If a new
+        // variant needs more room, box or share its fields.
+        assert!(
+            std::mem::size_of::<Value>() <= 80,
+            "Value is {} bytes",
+            std::mem::size_of::<Value>()
+        );
     }
 
     #[test]

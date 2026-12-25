@@ -763,9 +763,7 @@ pub fn encode_state(value: &Value) -> std::result::Result<String, String> {
 }
 
 pub fn decode_state(text: &str) -> Value {
-    serde_json::from_str::<serde_json::Value>(text)
-        .map(|json| crate::stdlib::json::json_to_intent_value(&json))
-        .unwrap_or(Value::Unit)
+    crate::stdlib::json::parse_json_text(text).unwrap_or(Value::Unit)
 }
 
 /// NTNT values for the WebSocket API. Opaque: no ID or socket is exposed.

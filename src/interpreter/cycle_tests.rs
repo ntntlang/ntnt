@@ -657,11 +657,11 @@ fn mutated_host_callback_array_keeps_release_traces_coalesced() {
 fn callback(env: &Rc<RefCell<Environment>>) -> Value {
     Value::Function {
         name: "callback".into(),
-        params: vec![],
-        body: Block { statements: vec![] },
+        params: vec![].into(),
+        body: Block { statements: vec![] }.into(),
         closure: Rc::clone(env).into(),
         contract: None,
-        type_params: vec![],
+        type_params: vec![].into(),
     }
 }
 
