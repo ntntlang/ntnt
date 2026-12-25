@@ -17,7 +17,7 @@ use_middleware(fn(req) {
 })
 get("/api/items", fn(req) { return text("#{req.path} #{req.url}") })
 get("/pages/{name}", fn(req) { return text("#{req.path} #{req.url}") })
-listen(0, map { "readiness": "json" })
+listen(0, map { "fixture": true, "readiness": "json" })
 "##;
 
 fn get(addr: SocketAddr, target: &str, key: bool) -> (u16, String) {
