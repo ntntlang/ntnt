@@ -2317,7 +2317,7 @@ const H2_MAX_CONCURRENT_STREAMS: u32 = 128;
 /// HTTP/2 bytes hyper may buffer per stream before applying backpressure.
 const H2_MAX_SEND_BUF: usize = 64 * 1024;
 /// How long an HTTP/1 connection may take to send its next request's headers,
-/// idle time included. Counts from the first byte it ever sends. Proxies reuse idle connections for up to 10 minutes, and
+/// idle time included. Any connection gets the same for its first request. Proxies reuse idle connections for up to 10 minutes, and
 /// one closed just as it is reused fails that request.
 const H1_NEXT_REQUEST_LIMIT: Duration = Duration::from_secs(620);
 
@@ -2362,15 +2362,19 @@ async fn serve_connections(
         };
         let app = app.clone();
         let activity = stream.activity().clone();
+        let service_activity = activity.clone();
         let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(ConnectInfo(remote));
             let mut app = app.clone();
             let (head, body) = req.into_parts();
-            let (handling, body) = activity.request(body);
+            let request = service_activity.request(body);
             async move {
                 use tower::Service as _;
-                let _handling = handling;
-                app.call(Request::from_parts(head, Body::new(body))).await
+                let Some((_handling, body)) = request else {
+                    return Err(std::io::ErrorKind::ConnectionAborted.into());
+                };
+                let response = app.call(Request::from_parts(head, Body::new(body))).await;
+                Ok::<_, std::io::Error>(response.unwrap_or_else(|never| match never {}))
             }
         });
         let connection = builder
@@ -2378,7 +2382,10 @@ async fn serve_connections(
             .into_owned();
         let connection = graceful.watch(connection);
         tokio::spawn(async move {
-            let _ = connection.await;
+            tokio::select! {
+                _ = connection => {}
+                _ = activity.closing(H1_NEXT_REQUEST_LIMIT) => {}
+            }
         });
     }
     drop(listener);

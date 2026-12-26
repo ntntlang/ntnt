@@ -10,7 +10,7 @@ Every open connection uses one of the process's open files. A server could use t
 
 When every connection is in use, a new one replaces the connection that has gone longest without sending or receiving data. Connections whose request a handler is working on are kept. Clients that reuse connections open a new one, as they do after any idle connection closes. The server logs a warning at most once a minute. To allow more connections, raise the open file limit with `ulimit -n`, `LimitNOFILE` in systemd or `ulimits` in Docker Compose.
 
-An HTTP/1 connection that stays idle after a request, or stops partway through sending one, now closes after about 10 minutes. One that never sends anything stays open until its place is needed. You do not need to change any settings.
+A connection also closes if its first request's headers take more than about 10 minutes, or on HTTP/1 any later request's, idle time included. Unfinished uploads still end at the request timeout. You do not need to change any settings.
 
 ## Unfinished transactions
 

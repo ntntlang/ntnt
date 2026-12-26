@@ -8,22 +8,23 @@
 //! application is working on keep their place.
 
 use axum::body::Bytes;
-use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::body::{Body, Frame, SizeHint};
 use std::collections::HashMap;
 use std::future::Future as _;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-/// How soon to close another connection if the last one chosen, or none, gave
-/// up its place.
-const RETRY: Duration = Duration::from_millis(50);
+/// How soon to look again when the application is working on every connection.
+const RECHECK: Duration = Duration::from_millis(50);
+/// How long the connection chosen has to close before another is chosen too.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 const WARN_EVERY: Duration = Duration::from_secs(60);
 
 pub(crate) struct Connections {
@@ -60,21 +61,20 @@ impl Connections {
                 break permit;
             }
             self.warn_full();
-            self.close_most_silent();
+            let wait = if self.close_most_silent() {
+                CLOSE_LIMIT
+            } else {
+                RECHECK
+            };
             tokio::select! {
                 permit = self.places.clone().acquire_owned() => {
                     break permit.expect("connection places are never closed");
                 }
-                _ = tokio::time::sleep(RETRY) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
         };
         let id = self.next();
-        let activity = Arc::new(Activity {
-            last: AtomicU64::new(id),
-            requests: AtomicUsize::new(0),
-            receiving: AtomicUsize::new(0),
-            close: CancellationToken::new(),
-        });
+        let activity = Activity::new(id);
         self.lock_open().insert(id, activity.clone());
         Tracked {
             stream,
@@ -92,21 +92,29 @@ impl Connections {
         self.sequence.fetch_add(1, Relaxed)
     }
 
-    fn lock_open(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<Activity>>> {
+    fn lock_open(&self) -> MutexGuard<'_, HashMap<u64, Arc<Activity>>> {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn close_most_silent(&self) {
+    /// Whether a place is, or is about to be, free.
+    fn close_most_silent(&self) -> bool {
         let mut open = self.lock_open();
-        let silent = open
+        let mut silent: Vec<_> = open
             .iter()
-            .filter(|(_, activity)| !activity.being_handled())
-            .min_by_key(|(_, activity)| activity.last.load(Relaxed))
-            .map(|(id, _)| *id);
-        // Out of the list, so the next attempt picks another.
-        if let Some(activity) = silent.and_then(|id| open.remove(&id)) {
-            activity.close.cancel();
+            .map(|(id, activity)| (activity.last.load(Relaxed), *id))
+            .collect();
+        silent.sort_unstable();
+        for (_, id) in silent {
+            if self.places.available_permits() > 0 {
+                return true;
+            }
+            if open[&id].close_unless_handled() {
+                // Out of the list, so a later attempt picks another.
+                open.remove(&id);
+                return true;
+            }
         }
+        false
     }
 
     fn warn_full(&self) {
@@ -142,64 +150,133 @@ fn open_file_limit() -> Option<usize> {
 pub(crate) struct Activity {
     /// When bytes last moved in either direction, as a sequence number.
     last: AtomicU64,
-    /// Requests whose response has not started.
-    requests: AtomicUsize,
-    /// Requests whose body has not fully arrived.
-    receiving: AtomicUsize,
+    state: Mutex<State>,
     close: CancellationToken,
 }
 
-impl Activity {
-    fn being_handled(&self) -> bool {
-        self.requests.load(Relaxed) > self.receiving.load(Relaxed)
-    }
-
-    /// Count a request until the guard drops, and its body until it has arrived.
-    pub(crate) fn request(self: &Arc<Self>, body: Incoming) -> (RequestGuard, RequestBody) {
-        let receiving = (!body.is_end_stream()).then(|| {
-            self.receiving.fetch_add(1, Relaxed);
-            ReceivingGuard(self.clone())
-        });
-        self.requests.fetch_add(1, Relaxed);
-        (RequestGuard(self.clone()), RequestBody { body, receiving })
-    }
+/// Behind one lock, so that choosing a connection to close and handing its
+/// request to the application can't both happen.
+#[derive(Default)]
+struct State {
+    /// Requests whose response has not started.
+    requests: usize,
+    /// Of those, the ones whose body has not fully arrived.
+    receiving: usize,
+    had_request: bool,
+    closing: bool,
 }
 
+impl Activity {
+    fn new(last: u64) -> Arc<Self> {
+        Arc::new(Self {
+            last: AtomicU64::new(last),
+            state: Mutex::default(),
+            close: CancellationToken::new(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Close the connection unless the application has one of its requests.
+    fn close_unless_handled(&self) -> bool {
+        let mut state = self.state();
+        if state.requests > state.receiving {
+            return false;
+        }
+        state.closing = true;
+        self.close.cancel();
+        true
+    }
+
+    /// Count a request until the guard drops, and its body until it has
+    /// arrived. None once the connection is closing.
+    pub(crate) fn request<B: Body>(
+        self: &Arc<Self>,
+        body: B,
+    ) -> Option<(RequestGuard, RequestBody<B>)> {
+        let receiving = !body.is_end_stream();
+        let mut state = self.state();
+        if state.closing {
+            return None;
+        }
+        state.had_request = true;
+        state.requests += 1;
+        state.receiving += usize::from(receiving);
+        drop(state);
+        let receiving = receiving.then(|| ReceivingGuard(self.clone()));
+        Some((RequestGuard(self.clone()), RequestBody { body, receiving }))
+    }
+
+    /// Resolves when the connection should close: to make room, or because it
+    /// sent no request within `limit`. Hyper times the wait for later ones, but
+    /// only once it knows the HTTP version.
+    pub(crate) async fn closing(&self, limit: Duration) {
+        if tokio::time::timeout(limit, self.close.cancelled())
+            .await
+            .is_err()
+            && self.state().had_request
+        {
+            self.close.cancelled().await;
+        }
+    }
+}
 pub(crate) struct RequestGuard(Arc<Activity>);
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        self.0.requests.fetch_sub(1, Relaxed);
+        self.0.state().requests -= 1;
     }
 }
 
 struct ReceivingGuard(Arc<Activity>);
 
+impl ReceivingGuard {
+    /// The body has arrived, so its request goes to the application next,
+    /// unless the connection is closing.
+    fn arrived(self) -> io::Result<()> {
+        let activity = self.0.clone();
+        // From here on the connection can't be chosen, so the answer is final.
+        drop(self);
+        if activity.state().closing {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+}
+
 impl Drop for ReceivingGuard {
     fn drop(&mut self) {
-        self.0.receiving.fetch_sub(1, Relaxed);
+        self.0.state().receiving -= 1;
     }
 }
 
 /// A request body that notes when all of it has arrived.
-pub(crate) struct RequestBody {
-    body: Incoming,
+pub(crate) struct RequestBody<B> {
+    body: B,
     receiving: Option<ReceivingGuard>,
 }
 
-impl Body for RequestBody {
+impl<B> Body for RequestBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<axum::BoxError>,
+{
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = axum::BoxError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::BoxError>>> {
         let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
         if !matches!(frame, Some(Ok(_))) || self.body.is_end_stream() {
-            self.receiving = None;
+            if let Some(receiving) = self.receiving.take() {
+                receiving.arrived()?;
+            }
         }
-        Poll::Ready(frame)
+        Poll::Ready(frame.map(|frame| frame.map_err(Into::into)))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -306,5 +383,64 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body as TestBody;
+
+    #[tokio::test]
+    async fn a_connection_is_closed_or_handled_but_never_both() {
+        // Nothing for the application yet: it can be closed, and a request that
+        // completes at that moment goes nowhere.
+        let uploading = Activity::new(0);
+        let (_request, body) = uploading.request(TestBody::from("upload")).unwrap();
+        assert!(uploading.close_unless_handled());
+        assert!(axum::body::to_bytes(TestBody::new(body), 10).await.is_err());
+        assert!(uploading.request(TestBody::empty()).is_none());
+
+        // Once the body has arrived, the connection is safe until the response.
+        let handled = Activity::new(0);
+        let (request, body) = handled.request(TestBody::from("upload")).unwrap();
+        let bytes = axum::body::to_bytes(TestBody::new(body), 10).await.unwrap();
+        assert_eq!(bytes, "upload");
+        assert!(!handled.close_unless_handled());
+        // HTTP/2 can start more requests meanwhile.
+        let (_other, _body) = handled.request(TestBody::from("other")).unwrap();
+        assert!(!handled.close_unless_handled());
+        drop(request);
+        assert!(handled.close_unless_handled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_connection_without_a_request_times_out_here() {
+        let limit = Duration::from_secs(620);
+        Activity::new(0).closing(limit).await;
+
+        let used = Activity::new(0);
+        drop(used.request(TestBody::empty()));
+        let mut closing = Box::pin(used.closing(limit));
+        tokio::time::advance(limit * 2).await;
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        assert!(used.close_unless_handled());
+        closing.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_arrival_closes_one_connection() {
+        let connections = Connections::new(2);
+        let first = connections.admit(tokio::io::empty()).await;
+        let second = connections.admit(tokio::io::empty()).await;
+        let mut arriving = Box::pin(connections.admit(tokio::io::empty()));
+        assert!(futures_util::poll!(&mut arriving).is_pending());
+        // The first is slow to close. The second stays.
+        assert!(futures_util::poll!(&mut arriving).is_pending());
+        assert!(first.activity().close.is_cancelled());
+        assert!(!second.activity().close.is_cancelled());
+        drop(first);
+        arriving.await;
+        assert!(!second.activity().close.is_cancelled());
     }
 }
