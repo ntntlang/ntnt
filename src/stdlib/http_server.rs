@@ -3317,7 +3317,7 @@ pub fn init() -> HashMap<String, Value> {
     // @since v0.6.12
     // @tags #http, #server
     // @example on_not_found(fn(req) { response(404, map { "content-type": "text/html; charset=utf-8" }, template("views/not-found.html", map { "path": req.path })) }) ~ "Your own 404 page"
-    // @gotcha `html()` and `template()` alone send status 200. Use `response(404, ...)` so search engines don't index the page.
+    // @gotcha `html()` sends status 200. Use `response(404, ...)` so search engines don't index the page. `template()` returns text, so wrap it in a response too.
     // @gotcha The handler runs for every unmatched request, including bots probing for other software. Keep it light. These requests count toward the rate limit, if you use it.
     module.insert(
         "on_not_found".to_string(),
