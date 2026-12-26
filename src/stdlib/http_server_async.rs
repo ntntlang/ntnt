@@ -27,6 +27,7 @@
 //! ntnt run server.tnt
 //! ```
 
+use super::http_connections::Connections;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::http_bridge::{
@@ -1984,6 +1985,7 @@ pub struct AsyncServerConfig {
     pub host: String,
     pub enable_compression: bool,
     pub request_timeout_secs: u64,
+    /// Upper bound. The open file limit usually sets a lower one.
     pub max_connections: usize,
     pub num_workers: usize,
     pub cors_config: Option<CorsConfig>,
@@ -2162,7 +2164,7 @@ pub(crate) async fn start_server_with_headers(
         if test.middleware > 0 {
             println!("Middleware: {}", test.middleware);
         }
-        return serve_connections(listener, app, config.request_timeout_secs, shutdown).await;
+        return serve_connections(listener, app, &config, shutdown).await;
     }
     // Show user-friendly URL (0.0.0.0 means all interfaces, so use localhost for display)
     let display_url = if addr.ip().is_unspecified() {
@@ -2188,7 +2190,7 @@ pub(crate) async fn start_server_with_headers(
     // connections, bounded by the request timeout; connections still open at
     // the deadline are spawned tasks that the caller cancels by shutting the
     // runtime down (see `run_async_http_server`).
-    serve_connections(listener, app, config.request_timeout_secs, shutdown).await
+    serve_connections(listener, app, &config, shutdown).await
 }
 
 /// The router with every middleware layer, shared by the real server and tests.
@@ -2307,27 +2309,25 @@ pub async fn serve_on_listener(
         is_production,
         Default::default(),
     );
-    serve_connections(
-        listener,
-        app,
-        config.request_timeout_secs,
-        Shutdown::live()?,
-    )
-    .await
+    serve_connections(listener, app, &config, Shutdown::live()?).await
 }
 
 /// HTTP/2 concurrent streams allowed per connection.
 const H2_MAX_CONCURRENT_STREAMS: u32 = 128;
 /// HTTP/2 bytes hyper may buffer per stream before applying backpressure.
 const H2_MAX_SEND_BUF: usize = 64 * 1024;
+/// How long an HTTP/1 connection may take to send its next request's headers,
+/// idle time included. Counts from the first byte it ever sends. Proxies reuse idle connections for up to 10 minutes, and
+/// one closed just as it is reused fails that request.
+const H1_NEXT_REQUEST_LIMIT: Duration = Duration::from_secs(620);
 
 async fn serve_connections(
     listener: tokio::net::TcpListener,
     app: Router,
-    request_timeout_secs: u64,
+    config: &AsyncServerConfig,
     shutdown: Shutdown,
 ) -> Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder;
 
     let mut builder = Builder::new(TokioExecutor::new());
@@ -2335,6 +2335,11 @@ async fn serve_connections(
         .http2()
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .max_send_buf_size(H2_MAX_SEND_BUF);
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(H1_NEXT_REQUEST_LIMIT);
+    let connections = Connections::new(config.max_connections);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let upgrades_enabled = matches!(shutdown, Shutdown::Live { .. });
     let signal = shutdown.wait();
@@ -2351,13 +2356,21 @@ async fn serve_connections(
                 }
             },
         };
+        let stream = tokio::select! {
+            _ = &mut signal => break,
+            stream = connections.admit(stream) => stream,
+        };
         let app = app.clone();
+        let activity = stream.activity().clone();
         let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(ConnectInfo(remote));
             let mut app = app.clone();
+            let (head, body) = req.into_parts();
+            let (handling, body) = activity.request(body);
             async move {
                 use tower::Service as _;
-                app.call(req.map(Body::new)).await
+                let _handling = handling;
+                app.call(Request::from_parts(head, Body::new(body))).await
             }
         });
         let connection = builder
@@ -2369,7 +2382,9 @@ async fn serve_connections(
         });
     }
     drop(listener);
-    if let Some(limit) = drain_connections(graceful, upgrades_enabled, request_timeout_secs).await {
+    if let Some(limit) =
+        drain_connections(graceful, upgrades_enabled, config.request_timeout_secs).await
+    {
         eprintln!(
             "[WARN] shutdown drain exceeded {}s; closing remaining connections",
             limit.as_secs()

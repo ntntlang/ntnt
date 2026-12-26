@@ -4,6 +4,14 @@
 
 `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches: `//api///items` arrives as `/api/items`. A trailing slash is kept, and `req.url` still holds the request target as sent. Code that needs the unmodified path should read `req.url`.
 
+## Connection limit
+
+Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.
+
+When every connection is in use, a new one replaces the connection that has gone longest without sending or receiving data. Connections whose request a handler is working on are kept. Clients that reuse connections open a new one, as they do after any idle connection closes. The server logs a warning at most once a minute. To allow more connections, raise the open file limit with `ulimit -n`, `LimitNOFILE` in systemd or `ulimits` in Docker Compose.
+
+An HTTP/1 connection that stays idle after a request, or stops partway through sending one, now closes after about 10 minutes. One that never sends anything stays open until its place is needed. You do not need to change any settings.
+
 ## Unfinished transactions
 
 If a handler failed between `begin()` and `commit()`, its transaction stayed open on the shared database handle. Later work on that handle ran inside the same transaction, or failed with `a transaction is already active on this connection`.

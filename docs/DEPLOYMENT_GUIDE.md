@@ -590,6 +590,8 @@ sudo systemctl start ntnt-web ntnt-worker
 | `NTNT_CLIENT_IP_HEADER` | `X-Forwarded-For` | Header read from trusted proxies (e.g. `CF-Connecting-IP`) |
 | `NTNT_RATE_LIMIT` | `off` | `on` enables built-in per-visitor rate limiting; see the runtime reference for the other `NTNT_RATE_LIMIT_*` settings |
 
+**Connections:** an app accepts up to three quarters of its open file limit, at most 10,000. Many hosts default to 1,024 files, which allows 768 connections. For a busy app with many live streams, raise the limit with `LimitNOFILE` in systemd or `ulimits` in Docker Compose. A warning in the log says when every connection is in use.
+
 ---
 
 ## Network Probe Capabilities (std/net)
