@@ -175,10 +175,12 @@ fn a_protected_folder_owns_its_prefix() {
         r#"serve_static("/members", "./public/members", map { "middleware": true, "extensions": ["txt"] })"#,
         r#"serve_static("/members", "./extra")"#,
         r#"serve_static("/members/shared", "./shared")"#,
+        // Also protected, further out, and holding the same files.
+        r#"serve_static("/", "./public", map { "middleware": true })"#,
     ];
     let first = SOURCE.find("serve_static").unwrap();
     let listen = SOURCE.find("listen(").unwrap();
-    for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+    for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0]] {
         let mounts = order.map(|i| mounts[i]).join("\n");
         let source = format!("{}{mounts}\n{}", &SOURCE[..first], &SOURCE[listen..]);
         for env in MODES {
@@ -216,6 +218,53 @@ fn a_protected_folder_owns_its_prefix() {
     }
 }
 
+fn edit(file: &Path, text: &str) {
+    let previous = fs::metadata(file).unwrap().modified().unwrap();
+    fs::write(file, text).unwrap();
+    let later = previous + std::time::Duration::from_secs(2);
+    fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+}
+
+/// A library edit reloads code without registering any folder again.
+#[test]
+fn a_library_edit_keeps_files_available_under_the_new_check() {
+    let source = SOURCE
+        .replace("use_middleware(check)", "libs(\"lib/\")\nuse_middleware(fn(req) {\n    if req.path == \"/members/list.txt\" && !allowed() { return response(403, map {}, \"no\") }\n    return check(req)\n})");
+    let source = source.replacen(
+        "\nfn check",
+        "\nimport { starts_with } from \"std/string\"\nfn check",
+        1,
+    );
+    let dir_ready = |dir: &Path| {
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(
+            dir.join("lib/rule.tnt"),
+            "export fn allowed() { return true }\n",
+        )
+        .unwrap();
+    };
+    let mut server = fixture::Fixture::start_with_command(&source, &[], |file| {
+        dir_ready(file.parent().unwrap());
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"));
+        command.arg("run").arg(file);
+        command
+    });
+    populate(server.dir.path());
+    let addr = server.ready();
+    let get = || request(addr, "GET /members/list.txt", MEMBER);
+    assert_eq!(get().0, 200);
+    let rule = server.dir.path().join("lib/rule.tnt");
+    edit(&rule, "export fn allowed() { return false }\n");
+    assert_eq!(get().0, 403);
+    edit(&rule, "export fn allowed() { return 1 == 1 }\n");
+    assert_eq!(get().0, 200);
+}
+
 #[test]
 fn a_development_edit_applies_to_the_next_request() {
     let (server, addr) = start(SOURCE, &[("NTNT_WORKERS", "2")]);
@@ -229,15 +278,7 @@ fn a_development_edit_applies_to_the_next_request() {
         r#""/members", "./public/members""#,
         r#""/members", "./moved""#,
     );
-    let previous = fs::metadata(&app).unwrap().modified().unwrap();
-    fs::write(&app, edited).unwrap();
-    let later = previous + std::time::Duration::from_secs(2);
-    fs::File::options()
-        .write(true)
-        .open(&app)
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(later))
-        .unwrap();
+    edit(&app, &edited);
     let (status, text) = get();
     assert!(status == 200 && text.ends_with("moved"), "{text}");
 }
