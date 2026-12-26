@@ -43,8 +43,13 @@ function isSameTree(sha, cwd) {
   }
 }
 
-async function selectMacosLane({ runUrl, now, wait, timeoutMs, pollMs, getStatuses }) {
-  const deadline = now() + timeoutMs;
+// BEASTMODE builds one source at a time and reports `pending` when it takes
+// ours. Wait `pickupMs` for that, and up to `resultMs` once it has. Hosted
+// macOS often has no free runner, so leaving a build that is already running
+// can fail CI although every test passes.
+async function selectMacosLane({ runUrl, now, wait, pickupMs, resultMs, pollMs, getStatuses }) {
+  const start = now();
+  let deadline = start + pickupMs;
   while (true) {
     let statuses;
     try {
@@ -63,6 +68,7 @@ async function selectMacosLane({ runUrl, now, wait, timeoutMs, pollMs, getStatus
     if (report?.state === 'success') return 'beastmode';
     if (report?.state === 'failure') throw new Error('BEASTMODE macOS build or tests failed');
     if (report?.state === 'error') return 'hosted';
+    if (report?.state === 'pending') deadline = start + resultMs;
 
     const remaining = deadline - now();
     if (remaining <= 0) return 'hosted';
@@ -77,12 +83,13 @@ async function main(env) {
     console.log('Using hosted macOS: private head tree does not match the CI checkout');
   } else if (sha && /^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID)) {
     const runUrl = `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`;
-    console.log(`Waiting up to 6 minutes for BEASTMODE macOS on ${sha} (run ${env.GITHUB_RUN_ID})`);
+    console.log(`Waiting for BEASTMODE macOS on ${sha} (run ${env.GITHUB_RUN_ID})`);
     lane = await selectMacosLane({
       runUrl,
       now: () => performance.now(),
       wait: delay,
-      timeoutMs: 6 * 60_000,
+      pickupMs: 12 * 60_000,
+      resultMs: 25 * 60_000,
       pollMs: 15_000,
       getStatuses: async (remainingMs) => {
         const response = await fetch(`https://api.github.com/repos/${repo}/commits/${sha}/statuses?per_page=100`, {
