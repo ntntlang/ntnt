@@ -846,7 +846,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Returns a uniformly distributed random Float greater than or
     // equal to min and strictly less than max. min must be less than
-    // or equal to max.
+    // or equal to max. Equal bounds return that number.
     // @param min The lower bound (inclusive).
     // @param max The upper bound (exclusive).
     // @returns A random Float in [min, max).
@@ -856,6 +856,7 @@ pub fn init() -> HashMap<String, Value> {
     // @example random_range(0.0, 10.0) => 4.2 ~ "Random float between 0 and 10 (value varies)"
     // @error TypeError ~ "random_range() requires numbers" fix: "Pass Int or Float arguments"
     // @error RuntimeError ~ "random_range() min must be <= max" fix: "Ensure the first argument is less than or equal to the second"
+    // @error RuntimeError ~ "random_range() bounds must be finite and less than 1.8e308 apart" fix: "Don't pass infinity or NaN"
     module.insert(
         "random_range".to_string(),
         Value::NativeFunction {
@@ -886,6 +887,16 @@ pub fn init() -> HashMap<String, Value> {
                     return Err(IntentError::runtime_error(
                         "random_range() min must be <= max".to_string(),
                     ));
+                }
+                if !(max - min).is_finite() {
+                    return Err(IntentError::runtime_error(
+                        "random_range() bounds must be finite and less than 1.8e308 apart"
+                            .to_string(),
+                    ));
+                }
+                // An empty range has only its bound to return.
+                if min == max {
+                    return Ok(Value::Float(min));
                 }
                 let mut rng = rand::rng();
                 Ok(Value::Float(rng.random_range(min..max)))

@@ -68,6 +68,7 @@ pub(crate) fn enforce_resolved_target_policy(
 }
 
 fn enforce_target_policy(ip: IpAddr, allow_private: bool) -> Result<(), String> {
+    let ip = crate::stdlib::ip_ranges::destination(ip);
     let classification = classify_ip(ip);
     let never_allowed = classification.is_metadata_endpoint
         || classification.is_unspecified
@@ -83,7 +84,8 @@ fn enforce_target_policy(ip: IpAddr, allow_private: bool) -> Result<(), String> 
     let private_target = classification.is_private
         || classification.is_loopback
         || classification.is_link_local
-        || classification.is_unique_local;
+        || classification.is_unique_local
+        || crate::stdlib::ip_ranges::is_reserved(ip);
     if !private_target {
         return Ok(());
     }
@@ -209,6 +211,9 @@ mod tests {
             "169.254.1.1:80",
             "[fc00::1]:80",
             "[fe80::1]:80",
+            "100.64.0.1:80",
+            "[64:ff9b::7f00:1]:80",
+            "[2002:a00:1::]:80",
         ] {
             let addr = target.parse::<SocketAddr>().unwrap();
             let err = enforce_resolved_target_policy(&[(80, addr)], false).unwrap_err();
@@ -237,6 +242,7 @@ mod tests {
             "169.254.1.1:80",
             "[fc00::1]:80",
             "[fe80::1]:80",
+            "100.64.0.1:80",
         ] {
             let private = target.parse::<SocketAddr>().unwrap();
             assert!(enforce_resolved_target_policy(&[(80, private)], true).is_ok());

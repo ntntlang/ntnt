@@ -12206,7 +12206,7 @@ random_range(min: Number, max: Number) -> Float
 
 Generate a random float in the half-open range [min, max).
 
-Returns a uniformly distributed random Float greater than or equal to min and strictly less than max. min must be less than or equal to max.
+Returns a uniformly distributed random Float greater than or equal to min and strictly less than max. min must be less than or equal to max. Equal bounds return that number.
 
 **Parameters:**
 
@@ -12225,6 +12225,7 @@ random_range(0.0, 10.0)  // => 4.2  // Random float between 0 and 10 (value vari
 
 - **TypeError**: random_range() requires numbers — *Fix: Pass Int or Float arguments*
 - **RuntimeError**: random_range() min must be <= max — *Fix: Ensure the first argument is less than or equal to the second*
+- **RuntimeError**: random_range() bounds must be finite and less than 1.8e308 apart — *Fix: Don't pass infinity or NaN*
 
 **See also:** `random`, `random_int`
 
@@ -13475,6 +13476,10 @@ Returns the path with its extension changed to the given extension.
 with_extension("file.txt", "md")  // => "file.md"  // Changes file extension
 ```
 
+**Errors:**
+
+- **RuntimeError**: with_extension() extension must not contain a path separator — *Fix: Pass only the extension, such as md*
+
 **See also:** `extension`, `stem`, `basename`
 
 *Since v0.2.0*
@@ -13964,6 +13969,10 @@ Centers string with padding on both sides.
 ```ntnt
 center("hi", 6, "-")  // => "--hi--"  // Center with dashes
 ```
+
+**Errors:**
+
+- **RuntimeError**: center() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
 
 **See also:** `pad_left`, `pad_right`
 
@@ -14631,6 +14640,10 @@ Pads string on the left to reach target length.
 pad_left("5", 3, "0")  // => "005"  // Zero-pad a number
 ```
 
+**Errors:**
+
+- **RuntimeError**: pad_left() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
+
 **See also:** `pad_right`, `center`
 
 *Since v0.2.0*
@@ -14656,6 +14669,10 @@ Pads string on the right to reach target length.
 ```ntnt
 pad_right("5", 3, "0")  // => "500"  // Pad right with zeros
 ```
+
+**Errors:**
+
+- **RuntimeError**: pad_right() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
 
 **See also:** `pad_left`, `center`
 
@@ -14710,6 +14727,7 @@ repeat("ab", 3)  // => "ababab"  // Repeat string three times
 **Errors:**
 
 - **RuntimeError**: repeat count must be non-negative — *Fix: Ensure n >= 0*
+- **RuntimeError**: repeat() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
 
 **See also:** `pad_left`, `pad_right`
 
@@ -16019,6 +16037,7 @@ format(0, "%Y-%m-%d")  // => "1970-01-01"  // Epoch date formatted
 
 - **TypeError**: format() requires (timestamp: Int, format: String) — *Fix: Pass an Int timestamp and a String format*
 - **RuntimeError**: Invalid timestamp — *Fix: Ensure the timestamp is a valid Unix epoch value*
+- **RuntimeError**: Invalid date format: %Q — *Fix: Use the strftime directives, and write a literal % as %%*
 
 **See also:** `format_in`, `to_iso`, `format_timestamp`
 
@@ -16055,6 +16074,7 @@ format_in(0, "UTC", "%Y-%m-%d %H:%M:%S")  // => "1970-01-01 00:00:00"  // Epoch 
 - **TypeError**: format_in() requires (timestamp: Int, timezone: String, format: String) — *Fix: Pass Int, String, String arguments*
 - **RuntimeError**: Invalid timestamp — *Fix: Ensure the timestamp is a valid Unix epoch value*
 - **RuntimeError**: Invalid timezone — *Fix: Use IANA format like 'America/New_York'*
+- **RuntimeError**: Invalid date format: %Q — *Fix: Use the strftime directives, and write a literal % as %%*
 
 **See also:** `format`, `to_timezone`, `to_iso`, `list_timezones`
 
@@ -16089,6 +16109,7 @@ format_timestamp(0, "%Y-%m-%d")  // => "1970-01-01"  // Epoch date formatted
 
 - **TypeError**: format_timestamp() requires int and format string — *Fix: Pass an Int timestamp and a String format*
 - **RuntimeError**: Invalid timestamp — *Fix: Ensure the timestamp is a valid Unix epoch value*
+- **RuntimeError**: Invalid date format: %Q — *Fix: Use the strftime directives, and write a literal % as %%*
 
 **See also:** `format`, `format_in`, `to_iso`
 

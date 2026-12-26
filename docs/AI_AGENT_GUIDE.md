@@ -986,7 +986,8 @@ interpreter consuming the shared request queue: while one worker waits on a
 DB query or `fetch()`, the others keep handling requests. A DB-heavy app that
 serializes on one worker gets near-linear gains from more (8 concurrent
 200ms-blocking requests: 1.6s on 1 worker, 0.4s on 4). Crashed workers are
-respawned automatically. In production, a worker starts only with the code the
+respawned automatically; the main worker ends only the request that crashed it.
+In production, a worker starts only with the code the
 server started with. If those `.tnt` files changed on disk, it stays out of service
 and the log names the file. The other workers keep serving; restart the server to
 run the new code. Files that a handler imports later are not compared, so restart
@@ -1003,7 +1004,7 @@ log and fix the source; you do not need to restart a single-worker server.
 
 ### SSRF Protection (`fetch()` Private IP Blocking)
 
-By default, `fetch()` blocks requests to private/internal IP ranges (`10.x`, `172.16-31.x`, `192.168.x`, `127.x`, `localhost`). This prevents Server-Side Request Forgery attacks.
+By default, `fetch()` blocks requests to private/internal IP ranges (`10.x`, `172.16-31.x`, `192.168.x`, `100.64-127.x` for Tailscale, `127.x`, `localhost`). This prevents Server-Side Request Forgery attacks.
 
 **In Docker**, this blocks inter-container HTTP calls made with `fetch()` (e.g., calling a sidecar service at `172.19.0.1:8889`). Set `NTNT_ALLOW_PRIVATE_IPS=true` to allow `fetch()` to call those targets:
 

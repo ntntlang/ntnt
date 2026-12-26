@@ -3264,6 +3264,28 @@ impl Interpreter {
         self.call_depth = 0;
     }
 
+    /// Run one piece of serving work on worker 0 so that a Rust panic ends the
+    /// request and not the server. Other workers are rebuilt after a panic; this
+    /// one owns the listener, so put its evaluation state back instead. The
+    /// dropped reply answers the client with a 500.
+    fn contain_panic(&mut self, what: &str, work: impl FnOnce(&mut Self)) {
+        let scope = self.snapshot_env();
+        let mode = self.execution_mode;
+        let file = self.current_file.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self))).is_ok() {
+            return;
+        }
+        self.restore_env(scope);
+        self.execution_mode = mode;
+        self.current_file = file;
+        self.clear_deferred();
+        self.reset_call_depth();
+        self.clear_contract_state();
+        self.error_trace.clear();
+        self.suppress_index_warn.set(false);
+        eprintln!("[ERROR] {what} | crashed (panic); the server keeps running");
+    }
+
     /// Reset contract evaluation state (old() snapshots and result binding).
     /// Must be called after panic/error cleanup on reused interpreters to prevent
     /// stale contract state from leaking into subsequent job executions.
@@ -11324,17 +11346,21 @@ impl Interpreter {
                     if primary_rx.is_some() {
                         serving.store(true, std::sync::atomic::Ordering::Release);
                     }
-                    self.run_ws_callback(job);
+                    let what = format!("websocket {}", job.endpoint);
+                    self.contain_panic(&what, |this| this.run_ws_callback(job));
                     if primary_rx.is_some() {
                         serving.store(false, std::sync::atomic::Ordering::Release);
                     }
                 }
                 ServeWork::Http(handler_request) => {
-                    self.handle_http_work(
-                        handler_request,
-                        Some(&async_routes),
-                        primary_rx.as_ref().map(|_| serving.as_ref()),
-                    );
+                    let what = handler_request.label();
+                    let serving = primary_rx.as_ref().map(|_| serving.as_ref());
+                    self.contain_panic(&what, |this| {
+                        this.handle_http_work(handler_request, Some(&async_routes), serving);
+                    });
+                    if let Some(serving) = serving {
+                        serving.store(false, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 ServeWork::Closed => {
                     // Channel closed, server shutting down
@@ -18200,6 +18226,28 @@ listen(0)
             interp.get_global("child_var").is_none(),
             "Child scope vars must not leak to parent after restore"
         );
+    }
+
+    #[test]
+    fn a_contained_panic_puts_the_evaluation_state_back() {
+        let mut interp = Interpreter::new();
+        interp.set_current_file("app.tnt");
+        let scope = interp.snapshot_env();
+        interp.contain_panic("GET /", |interp| {
+            interp.push_scope();
+            interp.call_depth = 7;
+            interp.execution_mode = ExecutionMode::HotReload;
+            interp.set_current_file("lib/other.tnt");
+            interp
+                .deferred_statements
+                .push(Expression::String("late".into()));
+            panic!("injected");
+        });
+        assert!(Rc::ptr_eq(&interp.environment, &scope));
+        assert_eq!(interp.call_depth, 0);
+        assert_eq!(interp.execution_mode, ExecutionMode::Normal);
+        assert_eq!(interp.current_file.as_deref(), Some("app.tnt"));
+        assert!(interp.deferred_statements.is_empty());
     }
 
     #[test]
