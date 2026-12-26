@@ -1040,7 +1040,7 @@ pub enum RuntimeCapability {
     /// Native TCP lifecycle; Normal only, denied calls throw instead of returning Unit.
     TcpServer,
     /// HTTP server lifecycle: listen, serve_static, routes, use_middleware,
-    /// on_shutdown, on_error, get/post/put/patch/delete route registration
+    /// on_shutdown, on_error, on_not_found, get/post/put/patch/delete route registration
     HttpServer,
     /// HTTP configuration helpers: enable_cors, enable_csp, enable_auth
     HttpConfig,
@@ -1590,7 +1590,7 @@ impl AritySpec {
 /// 2. Otherwise → call `handler(self, args)`
 ///
 /// `requires: None` means the handler itself decides based on execution mode
-/// (e.g. listen, on_shutdown and on_error have different lifecycle rules).
+/// (e.g. listen, on_shutdown, on_error and on_not_found have different lifecycle rules).
 struct ServerAction {
     requires: Option<RuntimeCapability>,
     arity: AritySpec,
@@ -2180,6 +2180,17 @@ impl Interpreter {
     /// Look up `name` in the server action registry. Returns `None` if no action is registered
     /// for this name+arity combination (caller should fall through to normal dispatch).
     fn dispatch_server_action(&mut self, name: &str, args: &[Expression]) -> Option<Result<Value>> {
+        // New in 0.6.12: anything else an app calls by this name keeps working.
+        if name == "on_not_found" {
+            let bound = self.environment.borrow().get(name);
+            let builtin = match &bound {
+                Some(Value::NativeFunction { name, .. }) => name == "on_not_found",
+                bound => bound.is_none(),
+            };
+            if !builtin {
+                return None;
+            }
+        }
         // Extract what we need without holding a borrow on self.server_actions
         let (arity_min, arity_max, requires, handler) = {
             let action = self.server_actions.get(name)?;
@@ -2196,7 +2207,10 @@ impl Interpreter {
         }
         // Lifecycle actions handle their own mode gate in ordinary execution.
         if self.native_test_entry.is_some()
-            && matches!(name, "listen" | "new_server" | "on_shutdown" | "on_error")
+            && matches!(
+                name,
+                "listen" | "new_server" | "on_shutdown" | "on_error" | "on_not_found"
+            )
         {
             return Some(Err(self.reject_native_action(format!(
                 "Unsupported native test capability: {name} requires HttpServer"
@@ -2295,6 +2309,12 @@ impl Interpreter {
             None,
             AritySpec::exact(1),
             Interpreter::sa_on_error
+        );
+        register!(
+            "on_not_found",
+            None,
+            AritySpec::exact(1),
+            Interpreter::sa_on_not_found
         );
         register!(
             "jobs",
@@ -2727,18 +2747,58 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
+    /// A secondary worker replays past listen(), where the primary would
+    /// already be serving. Only replay registrations made before that point.
+    fn is_worker_replay(&self) -> bool {
+        self.execution_mode == ExecutionMode::Worker
+            && self.http_worker_phase == Some(HttpWorkerPhase::Setup)
+            && self.listen_source.is_none()
+    }
+
     fn sa_on_error(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        // A secondary worker replays past listen(), where the primary would
-        // already be serving. Only replay registrations made before that point.
-        let replay = interp.execution_mode == ExecutionMode::Worker
-            && interp.http_worker_phase == Some(HttpWorkerPhase::Setup)
-            && interp.listen_source.is_none();
-        if interp.execution_mode != ExecutionMode::Normal && !replay {
+        if interp.execution_mode != ExecutionMode::Normal && !interp.is_worker_replay() {
             return Ok(Value::Unit);
         }
         let handler = interp.eval_expression(&args[0])?;
         interp.server_state.set_error_handler(handler);
         Ok(Value::Unit)
+    }
+
+    fn sa_on_not_found(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
+        let serves = matches!(
+            interp.execution_mode,
+            ExecutionMode::Normal | ExecutionMode::HotReload
+        );
+        if !serves && !interp.is_worker_replay() {
+            return Ok(Value::Unit);
+        }
+        let handler = interp.eval_expression(&args[0])?;
+        interp.server_state.not_found_handler = Some(handler);
+        Ok(Value::Unit)
+    }
+
+    /// The response for an address nothing matches: the app's `on_not_found`
+    /// page, or the built-in one.
+    fn not_found_response(&mut self, method: &str, path: &str, req: Value) -> Value {
+        if let Some(handler) = self.server_state.not_found_handler.clone() {
+            match self.call_function(handler, vec![req]) {
+                Ok(Value::Map(map)) if matches!(map.get("status"), Some(Value::Int(_))) => {
+                    return Value::Map(map)
+                }
+                Ok(Value::Map(_)) => eprintln!(
+                    "[ERROR] {method} {path} | on_not_found returned a map without a status"
+                ),
+                Ok(other) => eprintln!(
+                    "[ERROR] {method} {path} | on_not_found returned {}, not a response",
+                    other.type_name()
+                ),
+                Err(e) => eprintln!("[ERROR] {method} {path} | on_not_found | {e}"),
+            }
+        }
+        crate::stdlib::http_server::create_error_response(
+            404,
+            &format!("Not Found: {method} {path}"),
+        )
     }
 
     fn sa_jobs_directory(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
@@ -11487,9 +11547,8 @@ impl Interpreter {
         }
 
         // Try to find a matching route with typed param validation
-        let file = guarded.map(|guarded| guarded.into_response(&method, &path));
-        let route_result = if file.is_some() {
-            // The server already matched a static folder. `file` answers in
+        let route_result = if guarded.is_some() {
+            // The server already matched a static folder. `guarded` answers in
             // place of a handler; the rest is the same as for a route.
             crate::stdlib::http_server::RouteMatchResult::Matched {
                 handler: Value::Unit,
@@ -11528,13 +11587,13 @@ impl Interpreter {
             return BridgeResponse::from_value(&bad_request);
         }
 
-        if let crate::stdlib::http_server::RouteMatchResult::Matched {
+        let final_response = if let crate::stdlib::http_server::RouteMatchResult::Matched {
             handler,
             params: route_params,
             route_index,
         } = route_result
         {
-            if let Some(prepared) = prepared.filter(|_| file.is_none()) {
+            if let Some(prepared) = prepared.filter(|_| guarded.is_none()) {
                 let route = &self.server_state.routes[route_index].0;
                 // An empty read may discover a new text route at dispatch.
                 // A changed file mode still requires a new conversion.
@@ -11604,10 +11663,10 @@ impl Interpreter {
             }
 
             // Determine final response
-            let final_response = if let Some(resp) = early_response {
+            if let Some(resp) = early_response {
                 resp
-            } else if let Some(file) = file {
-                file
+            } else if let Some(guarded) = guarded {
+                guarded.into_response(|| self.not_found_response(&method, &path, current_req))
             } else {
                 // Clone req for potential on_error handler use
                 let req_for_error = current_req.clone();
@@ -11655,78 +11714,42 @@ impl Interpreter {
                         }
                     }
                 }
-            };
-
-            // Apply CORS headers if enabled
-            let final_response = if let Some(cors_config) = self.server_state.get_cors_config() {
-                if let Value::Map(mut resp_map) = final_response {
-                    cors_config.apply_to_response(&mut resp_map, request_origin.as_deref());
-                    Value::Map(resp_map)
-                } else {
-                    final_response
-                }
-            } else {
-                final_response
-            };
-
-            // Apply CSP headers if enabled
-            let final_response = if let Some(csp_config) = self.server_state.get_csp_config() {
-                if let Value::Map(mut resp_map) = final_response {
-                    csp_config.apply_to_response(&mut resp_map);
-                    Value::Map(resp_map)
-                } else {
-                    final_response
-                }
-            } else {
-                final_response
-            };
-
-            // Convert to BridgeResponse and send back
-            BridgeResponse::from_value(&final_response)
+            }
+        } else if self.server_state.not_found_handler.is_some() {
+            let _body_file = request.body_file.clone();
+            let _body = crate::stdlib::body_values::BodyScope::enter(request.body.len());
+            let _unit = UnitOfWork::enter(format!("{method} {path}"));
+            self.not_found_response(&method, &path, request.into_value())
         } else {
-            // No route found - apply CORS headers if enabled
-            let not_found_response = if let Some(cors_config) = self.server_state.get_cors_config()
-            {
-                let preflight = cors_config.create_preflight_response(request_origin.as_deref());
-                // Merge CORS headers into 404 response
-                let mut not_found = crate::stdlib::http_server::create_error_response(
-                    404,
-                    &format!("Not Found: {} {}", method, path),
-                );
-                if let (Value::Map(ref mut nf_map), Value::Map(cors_map)) =
-                    (&mut not_found, preflight)
-                {
-                    if let Some(Value::Map(cors_headers)) = cors_map.get("headers") {
-                        let headers = nf_map
-                            .entry("headers".to_string())
-                            .or_insert_with(|| Value::Map(HashMap::new()));
-                        if let Value::Map(h) = headers {
-                            for (k, v) in cors_headers {
-                                h.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                }
-                not_found
+            self.not_found_response(&method, &path, Value::Unit)
+        };
+
+        // Apply CORS headers if enabled
+        let final_response = if let Some(cors_config) = self.server_state.get_cors_config() {
+            if let Value::Map(mut resp_map) = final_response {
+                cors_config.apply_to_response(&mut resp_map, request_origin.as_deref());
+                Value::Map(resp_map)
             } else {
-                crate::stdlib::http_server::create_error_response(
-                    404,
-                    &format!("Not Found: {} {}", method, path),
-                )
-            };
-            // Apply CSP headers if enabled
-            let not_found_response = if let Some(csp_config) = self.server_state.get_csp_config() {
-                if let Value::Map(mut resp_map) = not_found_response {
-                    csp_config.apply_to_response(&mut resp_map);
-                    Value::Map(resp_map)
-                } else {
-                    not_found_response
-                }
+                final_response
+            }
+        } else {
+            final_response
+        };
+
+        // Apply CSP headers if enabled
+        let final_response = if let Some(csp_config) = self.server_state.get_csp_config() {
+            if let Value::Map(mut resp_map) = final_response {
+                csp_config.apply_to_response(&mut resp_map);
+                Value::Map(resp_map)
             } else {
-                not_found_response
-            };
-            BridgeResponse::from_value(&not_found_response)
-        }
+                final_response
+            }
+        } else {
+            final_response
+        };
+
+        // Convert to BridgeResponse and send back
+        BridgeResponse::from_value(&final_response)
     }
 
     /// Supervision is shared by both startup paths. Only the initial realtime
@@ -17165,6 +17188,7 @@ c")
         assert!(interp.server_actions.contains_key("enable_auth"));
         assert!(interp.server_actions.contains_key("on_shutdown"));
         assert!(interp.server_actions.contains_key("on_error"));
+        assert!(interp.server_actions.contains_key("on_not_found"));
     }
 
     #[test]
@@ -18021,6 +18045,7 @@ get("/lifecycle", fn(req) {{
     let ignored = listen(-1)
     on_shutdown(assert(false))
     on_error(assert(false))
+    on_not_found(assert(false))
     json(ignored)
 }})
 listen(0)
@@ -18906,6 +18931,59 @@ page
         let response = reply.blocking_recv().unwrap();
         assert_eq!(response.status, 503);
         assert_eq!(response.body, "handled:/boom");
+    }
+
+    #[test]
+    fn secondary_http_worker_uses_its_startup_on_not_found_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.tnt");
+        std::fs::write(
+            &path,
+            r#"
+            import { status } from "std/http/server"
+            on_not_found(fn(req) { status(404, "mine:" + req.path) })
+            get("/ok", fn(req) { status(200, "ok") })
+            listen(0)
+            // The primary blocks in listen; this is not part of serving setup.
+            on_not_found(assert(false))
+        "#,
+        )
+        .unwrap();
+
+        let (tx, rx) = flume::unbounded();
+        let reply = enqueue_worker_get(&tx, "/nope");
+        drop(tx);
+        let exit = Interpreter::run_worker(
+            1,
+            rx,
+            None,
+            path.to_str().unwrap(),
+            &mut None,
+            &Default::default(),
+        );
+        assert_eq!(exit, WorkerExit::Shutdown);
+        let response = reply.blocking_recv().unwrap();
+        assert_eq!(response.status, 404);
+        assert_eq!(response.body, "mine:/nope");
+    }
+
+    #[test]
+    fn on_not_found_under_another_name_fails_instead_of_doing_nothing() {
+        for source in [
+            "import { on_not_found as page } from \"std/http/server\"\npage(fn(req) { req })",
+            "import \"std/http/server\" as web\nweb.on_not_found(fn(req) { req })",
+        ] {
+            let error = eval(source).unwrap_err().to_string();
+            assert!(error.contains("must be called directly"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_apps_own_on_not_found_function_still_works() {
+        let source = "fn on_not_found(n) { return n + 1 }\non_not_found(2)";
+        assert!(matches!(eval(source).unwrap(), Value::Int(3)));
+        let source = "import { trim as on_not_found } from \"std/string\"\non_not_found(\" a \")";
+        assert!(matches!(eval(source).unwrap(), Value::String(text) if text == "a"));
     }
 
     #[test]
