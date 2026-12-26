@@ -2180,14 +2180,16 @@ impl Interpreter {
     /// Look up `name` in the server action registry. Returns `None` if no action is registered
     /// for this name+arity combination (caller should fall through to normal dispatch).
     fn dispatch_server_action(&mut self, name: &str, args: &[Expression]) -> Option<Result<Value>> {
-        // New in 0.6.12: an app's own function by this name keeps working.
-        if name == "on_not_found"
-            && matches!(
-                self.environment.borrow().get(name),
-                Some(Value::Function { .. })
-            )
-        {
-            return None;
+        // New in 0.6.12: anything else an app calls by this name keeps working.
+        if name == "on_not_found" {
+            let bound = self.environment.borrow().get(name);
+            let builtin = match &bound {
+                Some(Value::NativeFunction { name, .. }) => name == "on_not_found",
+                bound => bound.is_none(),
+            };
+            if !builtin {
+                return None;
+            }
         }
         // Extract what we need without holding a borrow on self.server_actions
         let (arity_min, arity_max, requires, handler) = {
@@ -18980,6 +18982,8 @@ page
     fn an_apps_own_on_not_found_function_still_works() {
         let source = "fn on_not_found(n) { return n + 1 }\non_not_found(2)";
         assert!(matches!(eval(source).unwrap(), Value::Int(3)));
+        let source = "import { trim as on_not_found } from \"std/string\"\non_not_found(\" a \")";
+        assert!(matches!(eval(source).unwrap(), Value::String(text) if text == "a"));
     }
 
     #[test]

@@ -8954,7 +8954,7 @@ on_not_found(fn(req) { response(404, map { "content-type": "text/html; charset=u
 
 **Gotchas:**
 
-- `html()` and `template()` alone send status 200. Use `response(404, ...)` so search engines don't index the page.
+- `html()` sends status 200. Use `response(404, ...)` so search engines don't index the page. `template()` returns text, so wrap it in a response too.
 - The handler runs for every unmatched request, including bots probing for other software. Keep it light. These requests count toward the rate limit, if you use it.
 
 **See also:** `on_error`, `not_found`, `serve_static`
