@@ -1606,11 +1606,13 @@ Sets the MIME type from the file extension and gzip-compresses text. Video (`.mp
 
 Pass `map { "extensions": [...] }` to serve only files whose extension (case-insensitive, no leading dot) is listed; everything else under the prefix, including extensionless files and dotfiles, answers 404. Use it on public asset trees so a stray `.exe`, `.sh` or `.tnt` is never served. Without the option every file in the directory is served, as before.
 
+Files are public by default: middleware does not run for them. Pass `map { "middleware": true }` to run it first, as it does for a route, so a sign-in check covers the folder. Middleware also runs for names under the prefix that have no file. These responses use `Cache-Control: private, no-cache`, take an interpreter worker while middleware runs and count toward the rate limit.
+
 **Parameters:**
 
 - `prefix` — The URL path prefix (e.g. "/assets", "/static")
 - `directory` — The local directory to serve files from (e.g. "./public")
-- `options` — Optional `map { "extensions": ["css", "js", "png", ...] }` allowlist
+- `options` — Optional map: `extensions` (Array of served extensions), `middleware` (Bool, default `false`)
 
 **Returns:** Unit
 
@@ -1620,15 +1622,18 @@ Pass `map { "extensions": [...] }` to serve only files whose extension (case-ins
 serve_static("/assets", "./public")  // => Unit  // Serve ./public/ at /assets/
 serve_static("/css", "./styles")  // => Unit  // Serve CSS files
 serve_static("/assets", "./public", map { "extensions": ["css", "js", "png", "webp", "svg", "woff2", "pdf"] })  // => Unit  // Serve only listed asset types; .sh/.exe/.tnt under ./public answer 404
+serve_static("/members", "./members", map { "middleware": true })  // => Unit  // Run middleware, such as a sign-in check, before every file
 ```
 
 **Errors:**
 
-- **TypeError**: invalid serve_static option: foo — *Fix: Only the extensions option is supported*
+- **TypeError**: invalid serve_static option: foo — *Fix: Use only the extensions and middleware options*
 
 **Gotchas:**
 
 - With an allowlist, files without an extension and dotfiles are not served even if they exist.
+- Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
+- With `"middleware": true`, links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder a second time without the option does make it public.
 
 **See also:** `listen`, `get`, `template`
 

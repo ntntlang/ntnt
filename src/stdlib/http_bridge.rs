@@ -279,6 +279,9 @@ pub struct HandlerRequest {
     pub request: BridgeRequest,
     /// Channel to send the response back
     pub reply_tx: oneshot::Sender<BridgeResponse>,
+    /// Set instead of a route when the path is in a static folder that runs
+    /// middleware.
+    pub(crate) guarded: Option<super::http_server::GuardedFile>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -400,19 +403,24 @@ impl InterpreterHandle {
 
     /// Send a request to the interpreter and wait for response
     pub async fn call(&self, request: BridgeRequest) -> Result<BridgeResponse> {
-        self.call_prepared(request, None).await
+        self.call_prepared(request, None, None).await
     }
 
     pub(crate) async fn call_prepared(
         &self,
         request: BridgeRequest,
         route: Option<PreparedRoute>,
+        guarded: Option<super::http_server::GuardedFile>,
     ) -> Result<BridgeResponse> {
         let (reply_tx, reply_rx) = oneshot::channel();
         #[cfg(test)]
         let path = request.path.clone();
 
-        let handler_request = HandlerRequest { request, reply_tx };
+        let handler_request = HandlerRequest {
+            request,
+            reply_tx,
+            guarded,
+        };
 
         match &self.tx {
             Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),

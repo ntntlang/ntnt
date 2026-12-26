@@ -16,6 +16,7 @@ use crate::contracts::{ContractChecker, OldValues, StoredValue};
 use crate::error::{IntentError, Result, TypeContext};
 pub use crate::secret::SecretValue;
 use crate::stdlib::http_bridge::{PreparedRoute, WorkerRequest};
+use crate::stdlib::http_server::GuardedFile;
 use crate::stdlib::unit_of_work::UnitOfWork;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1329,6 +1330,7 @@ mod serve_wait_tests {
                 protocol: "http".into(),
             },
             reply_tx,
+            guarded: None,
         }
     }
 
@@ -2572,7 +2574,7 @@ impl Interpreter {
             .get(2)
             .map(|expr| interp.eval_expression(expr))
             .transpose()?;
-        let extensions = crate::stdlib::http_server::parse_static_extensions(options.as_ref())?;
+        let options = crate::stdlib::http_server::parse_static_options(options.as_ref())?;
 
         match (&prefix, &directory) {
             (Value::String(prefix_str), Value::String(dir_str)) => {
@@ -2593,7 +2595,7 @@ impl Interpreter {
                 };
                 interp
                     .server_state
-                    .add_static_dir_with_extensions(prefix_str.clone(), resolved_dir, extensions);
+                    .add_static_mount(prefix_str.clone(), resolved_dir, options);
                 Ok(Value::Unit)
             }
             _ => Err(IntentError::type_error(
@@ -5382,9 +5384,16 @@ impl Interpreter {
         // prefix, including extensionless files and dotfiles, answers 404. Use it
         // on public asset trees so a stray `.exe`, `.sh` or `.tnt` is never served.
         // Without the option every file in the directory is served, as before.
+        //
+        // Files are public by default: middleware does not run for them. Pass
+        // `map { "middleware": true }` to run it first, as it does for a route,
+        // so a sign-in check covers the folder. Middleware also runs for names
+        // under the prefix that have no file. These responses use
+        // `Cache-Control: private, no-cache`, take an interpreter worker while
+        // middleware runs and count toward the rate limit.
         // @param prefix The URL path prefix (e.g. "/assets", "/static")
         // @param directory The local directory to serve files from (e.g. "./public")
-        // @param options Optional `map { "extensions": ["css", "js", "png", ...] }` allowlist
+        // @param options Optional map: `extensions` (Array of served extensions), `middleware` (Bool, default `false`)
         // @returns Unit
         // @tags #server, #http, #static
         // @see_also listen, get, template
@@ -5392,8 +5401,11 @@ impl Interpreter {
         // @example serve_static("/assets", "./public") => Unit ~ "Serve ./public/ at /assets/"
         // @example serve_static("/css", "./styles") => Unit ~ "Serve CSS files"
         // @example serve_static("/assets", "./public", map { "extensions": ["css", "js", "png", "webp", "svg", "woff2", "pdf"] }) => Unit ~ "Serve only listed asset types; .sh/.exe/.tnt under ./public answer 404"
-        // @error TypeError ~ "invalid serve_static option: foo" fix: "Only the extensions option is supported"
+        // @example serve_static("/members", "./members", map { "middleware": true }) => Unit ~ "Run middleware, such as a sign-in check, before every file"
+        // @error TypeError ~ "invalid serve_static option: foo" fix: "Use only the extensions and middleware options"
         // @gotcha With an allowlist, files without an extension and dotfiles are not served even if they exist.
+        // @gotcha Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
+        // @gotcha With `"middleware": true`, links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder a second time without the option does make it public.
         self.environment.borrow_mut().define(
             "serve_static".to_string(),
             Value::NativeFunction {
@@ -11352,7 +11364,7 @@ impl Interpreter {
                         &Self::incomplete_reload_response(),
                     )
                 } else {
-                    self.process_request(request.request, prepared)
+                    self.process_request(request.request, prepared, request.guarded)
                 };
                 if let Some(flag) = serving {
                     flag.store(false, std::sync::atomic::Ordering::Release);
@@ -11424,8 +11436,9 @@ impl Interpreter {
         &mut self,
         request: crate::stdlib::http_bridge::BridgeRequest,
         prepared: Option<PreparedRoute>,
+        guarded: Option<GuardedFile>,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
-        let mut response = self.serve_request(request, prepared);
+        let mut response = self.serve_request(request, prepared, guarded);
         // Both in-process clients buffer a complete response. A live stream or
         // upgrade would never finish, so retain their explicit 501 contract.
         if self.test_mode.is_some() {
@@ -11447,6 +11460,7 @@ impl Interpreter {
         &mut self,
         request: crate::stdlib::http_bridge::BridgeRequest,
         prepared: Option<PreparedRoute>,
+        guarded: Option<GuardedFile>,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
         use crate::stdlib::http_bridge::BridgeResponse;
 
@@ -11465,7 +11479,21 @@ impl Interpreter {
         }
 
         // Try to find a matching route with typed param validation
-        let route_result = self.server_state.find_route_typed(&method, &path);
+        let mut file = guarded.map(|guarded| guarded.into_response(&method, &path));
+        let route_result = match self.server_state.find_route_typed(&method, &path) {
+            // Development can discover a route after the folder matched.
+            found @ crate::stdlib::http_server::RouteMatchResult::Matched { .. } => {
+                file = None;
+                found
+            }
+            // `file` answers in place of a handler; the rest is the same.
+            _ if file.is_some() => crate::stdlib::http_server::RouteMatchResult::Matched {
+                handler: Value::Unit,
+                params: HashMap::new(),
+                route_index: usize::MAX,
+            },
+            other => other,
+        };
 
         // Handle typed parameter validation failure with 400 Bad Request
         if let crate::stdlib::http_server::RouteMatchResult::TypeMismatch {
@@ -11501,7 +11529,7 @@ impl Interpreter {
             route_index,
         } = route_result
         {
-            if let Some(prepared) = prepared {
+            if let Some(prepared) = prepared.filter(|_| file.is_none()) {
                 let route = &self.server_state.routes[route_index].0;
                 // An empty read may discover a new text route at dispatch.
                 // A changed file mode still requires a new conversion.
@@ -11573,6 +11601,8 @@ impl Interpreter {
             // Determine final response
             let final_response = if let Some(resp) = early_response {
                 resp
+            } else if let Some(file) = file {
+                file
             } else {
                 // Clone req for potential on_error handler use
                 let req_for_error = current_req.clone();
@@ -17689,6 +17719,7 @@ if true { outer(); new_server() }
                 protocol: "http".into(),
             },
             reply_tx,
+            guarded: None,
         };
         tx.send(WorkerRequest::Handle(Box::new(request), None))
             .unwrap();
@@ -18028,6 +18059,7 @@ listen(0)
                     protocol: "http".into(),
                 },
                 reply_tx,
+                guarded: None,
             };
             tx.send(WorkerRequest::Handle(Box::new(request), None))
                 .unwrap();

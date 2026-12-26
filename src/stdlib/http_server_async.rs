@@ -57,7 +57,8 @@ use tower_http::{
 };
 
 use super::http_server::{
-    get_default_security_headers, get_mime_type, CorsConfig, CspConfig, FileSpec, RouteBody,
+    get_default_security_headers, get_mime_type, CorsConfig, CspConfig, FileSpec, GuardedFile,
+    RouteBody, StaticOptions,
 };
 
 /// Explicit CSP, like a handler header, takes precedence over listener defaults.
@@ -173,8 +174,96 @@ pub struct RouteMatch {
 pub struct StaticDir {
     pub url_prefix: String,
     pub fs_path: String,
-    /// Lowercase extensions (no leading dot) this mount may serve. `None` serves every file.
-    pub extensions: Option<Vec<String>>,
+    pub options: StaticOptions,
+}
+
+/// What a request path means to one static directory.
+enum StaticLookup {
+    File(String),
+    /// Nothing by that name. A later directory may have it.
+    Missing,
+    /// Not servable. No later directory is tried.
+    Refused,
+}
+
+/// A request path inside a static directory.
+struct StaticMatch {
+    file: Option<String>,
+    middleware: bool,
+}
+
+impl StaticDir {
+    fn look_up(&self, relative: &str) -> StaticLookup {
+        // Security: reject path traversal attempts
+        if relative.contains("..") || relative.contains('\0') {
+            return StaticLookup::Refused;
+        }
+
+        // Check for encoded traversal patterns
+        let decoded = urlencoding::decode(relative).unwrap_or_else(|_| relative.into());
+        if decoded.contains("..") {
+            return StaticLookup::Refused;
+        }
+
+        // Served-extension allowlist: unlisted, extensionless and dotfile paths are not served.
+        let extensions = self.options.extensions.as_deref();
+        if !crate::stdlib::http_server::static_extension_allowed(relative, extensions) {
+            return StaticLookup::Refused;
+        }
+
+        // Security: verify canonical path stays within base directory
+        let Ok(file) = PathBuf::from(&self.fs_path).join(relative).canonicalize() else {
+            return StaticLookup::Missing;
+        };
+        let inside = std::path::Path::new(&self.fs_path)
+            .canonicalize()
+            .ok()
+            .and_then(|base| file.strip_prefix(base).ok().map(PathBuf::from));
+        let Some(inside) = inside.filter(|_| file.is_file()) else {
+            return StaticLookup::Refused;
+        };
+        // The allowlist also governs the resolved target, not just the link name.
+        let path = file.to_string_lossy().to_string();
+        if !crate::stdlib::http_server::static_extension_allowed(&path, extensions) {
+            return StaticLookup::Refused;
+        }
+        if self.options.middleware && !names_exactly(relative, &inside) {
+            return StaticLookup::Refused;
+        }
+        StaticLookup::File(path)
+    }
+
+    /// Whether `file` belongs to a folder inside this one that runs middleware
+    /// when this one doesn't: `./public` must not give away `./public/private`.
+    fn contains_guarded(&self, file: &str, dirs: &[StaticDir]) -> bool {
+        if self.options.middleware || !dirs.iter().any(|dir| dir.options.middleware) {
+            return false;
+        }
+        let real = |dir: &StaticDir| std::path::Path::new(&dir.fs_path).canonicalize().ok();
+        let own = real(self);
+        dirs.iter()
+            .filter(|dir| dir.options.middleware)
+            .filter_map(real)
+            .any(|inner| {
+                std::path::Path::new(file).starts_with(&inner)
+                    && own
+                        .as_ref()
+                        .is_some_and(|own| inner != *own && inner.starts_with(own))
+            })
+    }
+}
+
+/// Whether a request path spells a file's real location. Middleware decides by
+/// `req.path`, so it must not see another name for the file: `./private/a`,
+/// `PRIVATE/a` where case doesn't matter, or a link to it. Repeated slashes are
+/// fine because `req.path` has them collapsed.
+fn names_exactly(relative: &str, inside: &std::path::Path) -> bool {
+    !relative.ends_with('/')
+        && relative
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(std::ffi::OsStr::new)
+            .eq(inside.iter())
 }
 
 /// Async server state - thread-safe route registry
@@ -214,7 +303,7 @@ impl AsyncServerState {
             .map(|mount| StaticDir {
                 url_prefix: mount.prefix.clone(),
                 fs_path: mount.directory.clone(),
-                extensions: mount.extensions.clone(),
+                options: mount.options.clone(),
             })
             .collect();
         let publish = move || {
@@ -265,7 +354,10 @@ impl AsyncServerState {
         dirs.push(StaticDir {
             url_prefix: url_prefix.to_string(),
             fs_path: fs_path.to_string(),
-            extensions,
+            options: StaticOptions {
+                extensions,
+                ..Default::default()
+            },
         });
     }
 
@@ -320,66 +412,44 @@ impl AsyncServerState {
     /// null bytes, and encoded traversal patterns, then verifying the canonical path
     /// stays within the base directory.
     /// @since v0.3.14
-    pub async fn find_static_file(&self, path: &str) -> Option<(String, String)> {
+    pub async fn find_static_file(&self, path: &str) -> Option<String> {
+        self.find_static(path).await?.file
+    }
+
+    async fn find_static(&self, path: &str) -> Option<StaticMatch> {
         let dirs = self.static_dirs.read().await;
+        let mut middleware = false;
         for dir in dirs.iter() {
-            if let Some(relative) = path.strip_prefix(&dir.url_prefix) {
-                // Match a whole mount path, not a sibling such as /assets-img
-                // when the registered prefix is /assets.
-                if !dir.url_prefix.ends_with('/')
-                    && !relative.is_empty()
-                    && !relative.starts_with('/')
-                {
-                    continue;
+            let Some(relative) = path.strip_prefix(&dir.url_prefix) else {
+                continue;
+            };
+            // Match a whole mount path, not a sibling such as /assets-img
+            // when the registered prefix is /assets.
+            if !dir.url_prefix.ends_with('/') && !relative.is_empty() && !relative.starts_with('/')
+            {
+                continue;
+            }
+            match dir.look_up(relative.trim_start_matches('/')) {
+                // Middleware expects this file under its own folder's prefix.
+                StaticLookup::File(file) if dir.contains_guarded(&file, &dirs) => {}
+                StaticLookup::File(file) => {
+                    return Some(StaticMatch {
+                        file: Some(file),
+                        middleware: dir.options.middleware,
+                    })
                 }
-                let relative = relative.trim_start_matches('/');
-
-                // Security: reject path traversal attempts
-                if relative.contains("..") || relative.contains('\0') {
-                    return None;
+                StaticLookup::Missing => middleware |= dir.options.middleware,
+                StaticLookup::Refused => {
+                    middleware |= dir.options.middleware;
+                    break;
                 }
-
-                // Check for encoded traversal patterns
-                let decoded = urlencoding::decode(relative).unwrap_or_else(|_| relative.into());
-                if decoded.contains("..") {
-                    return None;
-                }
-
-                // Served-extension allowlist: unlisted, extensionless and dotfile paths are not served.
-                if !crate::stdlib::http_server::static_extension_allowed(
-                    relative,
-                    dir.extensions.as_deref(),
-                ) {
-                    return None;
-                }
-
-                let file_path = PathBuf::from(&dir.fs_path).join(relative);
-
-                // Security: verify canonical path stays within base directory
-                if let Ok(canonical) = file_path.canonicalize() {
-                    if let Ok(base_canonical) = std::path::Path::new(&dir.fs_path).canonicalize() {
-                        if canonical.starts_with(&base_canonical) && canonical.is_file() {
-                            // The allowlist also governs the resolved target, not just the link name.
-                            if !crate::stdlib::http_server::static_extension_allowed(
-                                &canonical.to_string_lossy(),
-                                dir.extensions.as_deref(),
-                            ) {
-                                return None;
-                            }
-                            return Some((
-                                canonical.to_string_lossy().to_string(),
-                                dir.url_prefix.clone(),
-                            ));
-                        }
-                    }
-                    // File exists but outside base directory — reject
-                    return None;
-                }
-
-                // File doesn't exist — no match
             }
         }
-        None
+        // With middleware, a path without a file still needs its answer.
+        middleware.then_some(StaticMatch {
+            file: None,
+            middleware,
+        })
     }
 
     /// Get route count
@@ -1460,11 +1530,13 @@ fn needs_body_refresh(
         || route.is_some_and(|r| r.body.file)
 }
 
-/// Dispatch a dynamic route or a development miss.
+/// Dispatch a dynamic route, a file behind middleware or a development miss.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_dynamic(
     state: &AppState,
     req: Request<Body>,
     matched: Option<RouteMatch>,
+    guarded: Option<GuardedFile>,
     peer_addr: SocketAddr,
     method: &axum::http::Method,
     path: &str,
@@ -1488,7 +1560,11 @@ async fn dispatch_dynamic(
     });
     let request = axum_to_bridge_request(req, params, peer_addr, body);
     let mut response = match request.await {
-        Ok(bridge_req) => match state.interpreter.call_prepared(bridge_req, prepared).await {
+        Ok(bridge_req) => match state
+            .interpreter
+            .call_prepared(bridge_req, prepared, guarded)
+            .await
+        {
             Ok(response) => {
                 let download = response.file.is_some();
                 let mut reply =
@@ -1661,6 +1737,55 @@ async fn handle_request(
     response
 }
 
+/// Apply the built-in rate limiter to a request the interpreter will handle.
+/// Returns the decision when allowed responses carry its headers, or the 429.
+fn check_rate(
+    state: &AppState,
+    req: &Request<Body>,
+    peer_addr: SocketAddr,
+    route: Option<(&str, super::rate_limit::RouteRate)>,
+    csp_ref: Option<(&str, &str)>,
+) -> std::result::Result<Option<super::rate_limit::Decision>, Box<Response<Body>>> {
+    let Some(limiter) = state.interpreter.limiter() else {
+        return Ok(None);
+    };
+    let (method, path) = (req.method(), req.uri().path());
+    if crate::stdlib::client_ip::no_trusted_proxies()
+        && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
+    {
+        crate::stdlib::client_ip::warn_private_peer_once(peer_addr.ip());
+    }
+    let client = crate::stdlib::client_ip::config().resolve(peer_addr.ip(), |name| {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect()
+    });
+    let Some(decision) = limiter.check_route(method.as_str(), path, client, route) else {
+        return Ok(None);
+    };
+    if decision.allowed {
+        return Ok(limiter.config.headers_on_allowed.then_some(decision));
+    }
+    if decision.first_trip {
+        eprintln!(
+            "[WARN] rate_limit: {} {} limited for client {} (retry after {}s)",
+            method, path, client, decision.retry_after_secs
+        );
+    }
+    let accept_json = req
+        .headers()
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"));
+    let mut response = too_many_requests_response(&decision, accept_json, csp_ref);
+    if method == axum::http::Method::HEAD {
+        *response.body_mut() = Body::empty();
+    }
+    Err(Box::new(response))
+}
+
 pub(crate) async fn dispatch_request(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
@@ -1687,44 +1812,11 @@ pub(crate) async fn dispatch_request(
     // Check the published bucket before scheduling interpreter work. Rematch
     // after reload, but never debit an unchanged bucket twice.
     loop {
-        if let (Some(matched), Some(limiter)) = (route_match.as_ref(), state.interpreter.limiter())
-        {
-            if crate::stdlib::client_ip::no_trusted_proxies()
-                && crate::stdlib::client_ip::is_private_peer(peer_addr.ip())
-            {
-                crate::stdlib::client_ip::warn_private_peer_once(peer_addr.ip());
-            }
-            let client = crate::stdlib::client_ip::config().resolve(peer_addr.ip(), |name| {
-                req.headers()
-                    .get_all(name)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .collect()
-            });
+        if let Some(matched) = &route_match {
             let route = matched.rate.map(|r| (&*matched.route_id, r));
-            if let Some(decision) = limiter.check_route(method.as_str(), &path, client, route) {
-                if !decision.allowed {
-                    if decision.first_trip {
-                        eprintln!(
-                            "[WARN] rate_limit: {} {} limited for client {} (retry after {}s)",
-                            method, path, client, decision.retry_after_secs
-                        );
-                    }
-                    let accept_json = req
-                        .headers()
-                        .get("accept")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|v| v.contains("application/json"))
-                        .unwrap_or(false);
-                    let mut response = too_many_requests_response(&decision, accept_json, csp_ref);
-                    if method == axum::http::Method::HEAD {
-                        *response.body_mut() = Body::empty();
-                    }
-                    return response;
-                }
-                if limiter.config.headers_on_allowed {
-                    rate_headers = Some(decision);
-                }
+            match check_rate(&state, &req, peer_addr, route, csp_ref) {
+                Ok(headers) => rate_headers = headers.or(rate_headers),
+                Err(limited) => return *limited,
             }
         }
         if !refresh {
@@ -1786,6 +1878,7 @@ pub(crate) async fn dispatch_request(
                 &state,
                 req,
                 Some(matched),
+                None,
                 peer_addr,
                 &method,
                 &path,
@@ -1801,7 +1894,28 @@ pub(crate) async fn dispatch_request(
             // No dynamic route - check static files (GET and HEAD)
             let file_request = FileRequest::from_request(&req);
             if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
-                if let Some((file_path, _prefix)) = state.routes.find_static_file(&path).await {
+                let found = state.routes.find_static(&path).await;
+                if let Some(StaticMatch {
+                    file,
+                    middleware: true,
+                }) = found
+                {
+                    // Application code runs, so this counts like a route.
+                    let rate_headers = match check_rate(&state, &req, peer_addr, None, csp_ref) {
+                        Ok(headers) => headers,
+                        Err(limited) => return *limited,
+                    };
+                    let guarded = Some(GuardedFile::new(file));
+                    let mut response = dispatch_dynamic(
+                        &state, req, None, guarded, peer_addr, &method, &path, csp_ref,
+                    )
+                    .await;
+                    if let Some(decision) = rate_headers {
+                        add_rate_headers(&mut response, &decision);
+                    }
+                    return response;
+                }
+                if let Some(file_path) = found.and_then(|found| found.file) {
                     let mut response =
                         serve_file(FileSource::Static(&file_path), &file_request).await;
                     apply_csp(&mut response, csp_ref);
@@ -1829,7 +1943,7 @@ pub(crate) async fn dispatch_request(
 
             // A genuine development miss still enforces the server limit and
             // goes through the interpreter for CORS and the normal 404.
-            dispatch_dynamic(&state, req, None, peer_addr, &method, &path, csp_ref).await
+            dispatch_dynamic(&state, req, None, None, peer_addr, &method, &path, csp_ref).await
         }
     }
 }

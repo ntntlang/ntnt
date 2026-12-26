@@ -2356,6 +2356,7 @@ fn get(req) {
 
 **Rules:**
 - Middleware must `return merge(req, map { "context": ... })` to pass context forward
+- `serve_static` folders are public: middleware runs for one only with `serve_static("/members", "./members", map { "middleware": true })`
 - Returning a map with `"status"` key short-circuits (treated as HTTP response)
 - Returning `Unit` (nothing) passes the original request unchanged
 - Context keys are convention-based — use `"user"`, `"permissions"`, `"feature_flags"`, etc.
@@ -4580,7 +4581,7 @@ NTNT_RATE_LIMIT_WRITE=10/minute ntnt run server.tnt
 ```
 
 - Budgets are per `req.client_ip`: writes (`NTNT_RATE_LIMIT_WRITE`, default `30/minute`) and dynamic GET/HEAD (`NTNT_RATE_LIMIT_READ`, default `600/minute`). Over limit: `429`, `Retry-After`, `RateLimit-*` headers, before your handler runs.
-- Static files, OPTIONS and `/health`, `/ready` (`NTNT_RATE_LIMIT_EXEMPT`) are never limited.
+- Static files (except folders with `"middleware": true`), OPTIONS and `/health`, `/ready` (`NTNT_RATE_LIMIT_EXEMPT`) are never limited.
 - Set `NTNT_TRUSTED_PROXIES` behind a tunnel or proxy, or every visitor shares one budget.
 - Memory only, per process, resets on restart. Not DDoS protection; keep edge rules for volumetric floods.
 
@@ -4755,7 +4756,7 @@ with_header(resp, "X-Custom", "value")                  // Add header
 |----------|-------------|
 | `get/post/put/patch/delete(pattern, handler)` | HTTP routes |
 | `listen(port)` | Start server |
-| `serve_static(prefix, dir, options?)` | Static files; `map { "extensions": [...] }` serves only listed types |
+| `serve_static(prefix, dir, options?)` | Static files; `map { "extensions": [...] }` serves only listed types, `"middleware": true` runs middleware (sign-in checks) first |
 | `routes(dir)` | File-based routing |
 | `libs(dir)` | Auto-import all exports from directory (flat injection into scope) |
 | `jobs(dir)` | Auto-discover and register all jobs from directory |
