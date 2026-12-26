@@ -4,6 +4,27 @@
 
 `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches: `//api///items` arrives as `/api/items`. A trailing slash is kept, and `req.url` still holds the request target as sent. Code that needs the unmodified path should read `req.url`.
 
+## Your own 404 page
+
+An address that matched nothing always got NTNT's built-in 404 page. `on_not_found` lets the app send its own:
+
+```ntnt
+import { response } from "std/http/server"
+
+on_not_found(fn(req) {
+    return response(404, map { "content-type": "text/html; charset=utf-8" },
+        template("views/not-found.html", map { "path": req.path }))
+})
+```
+
+- It runs only when no route and no static file matches. A 404 your own route returns is left alone.
+- The response is sent as you return it, so set the 404 status yourself.
+- If the handler fails, the server logs the error and sends the built-in page.
+- Middleware does not run first, except for a missing file in a protected static folder.
+- The handler also runs for bots looking for other software, so keep it light. These requests count toward the rate limit, if you use it.
+
+Without `on_not_found`, nothing changes.
+
 ## Middleware for static folders
 
 Middleware does not run for files served by `serve_static`, so a sign-in check on `/members` never covered a folder mounted there. You can now turn it on for a folder:

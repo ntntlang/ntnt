@@ -286,6 +286,8 @@ pub struct AsyncServerState {
     pub routes: RwLock<Vec<RouteInfo>>,
     /// Static file directories (url_prefix, filesystem_path)
     pub static_dirs: RwLock<Vec<StaticDir>>,
+    /// Whether the app registered `on_not_found`.
+    has_not_found: std::sync::atomic::AtomicBool,
 }
 
 impl AsyncServerState {
@@ -293,6 +295,7 @@ impl AsyncServerState {
         AsyncServerState {
             routes: RwLock::new(Vec::new()),
             static_dirs: RwLock::new(Vec::new()),
+            has_not_found: Default::default(),
         }
     }
 
@@ -300,6 +303,10 @@ impl AsyncServerState {
     /// Never enter a second runtime on a Tokio caller's thread. Only owned
     /// routing data can cross threads, not the interpreter's handler values.
     pub(crate) fn replace_from(&self, state: &super::http_server::ServerState) {
+        self.has_not_found.store(
+            state.not_found_handler.is_some(),
+            std::sync::atomic::Ordering::Release,
+        );
         let routes = state
             .routes
             .iter()
@@ -1556,7 +1563,7 @@ fn needs_body_refresh(
         || route.is_some_and(|r| r.body.file)
 }
 
-/// Dispatch a dynamic route, a file behind middleware or a development miss.
+/// Dispatch a dynamic route, a file behind middleware or a miss.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_dynamic(
     state: &AppState,
@@ -1927,45 +1934,38 @@ pub(crate) async fn dispatch_request(
         None => {
             // No dynamic route - check static files (GET and HEAD)
             let file_request = FileRequest::from_request(&req);
+            let mut guarded = None;
             if is_read {
                 // Read before the lookup, so a reload in between is noticed.
                 let generation = super::websocket::code_generation();
-                let found = state.routes.find_static(&path).await;
-                if let Some(StaticMatch {
-                    file,
-                    middleware: true,
-                }) = found
-                {
-                    // Application code runs, so this counts like a route.
-                    let rate_headers = match check_rate(&state, &req, peer_addr, None, csp_ref) {
-                        Ok(headers) => headers,
-                        Err(limited) => return *limited,
-                    };
-                    let guarded = Some(GuardedFile::new(file, generation));
-                    let mut response = dispatch_dynamic(
-                        &state, req, None, guarded, peer_addr, &method, &path, csp_ref,
-                    )
-                    .await;
-                    if let Some(decision) = rate_headers {
-                        add_rate_headers(&mut response, &decision);
-                    }
-                    return response;
-                }
-                if let Some(file_path) = found.and_then(|found| found.file) {
-                    let mut response =
-                        serve_file(FileSource::Static(&file_path), &file_request).await;
-                    apply_csp(&mut response, csp_ref);
+                match state.routes.find_static(&path).await {
+                    Some(StaticMatch {
+                        file,
+                        middleware: true,
+                    }) => guarded = Some(GuardedFile::new(file, generation)),
+                    Some(StaticMatch {
+                        file: Some(file), ..
+                    }) => {
+                        let mut response =
+                            serve_file(FileSource::Static(&file), &file_request).await;
+                        apply_csp(&mut response, csp_ref);
 
-                    // HEAD responses: preserve status + headers, strip body (RFC 9110 §9.3.2)
-                    if method == axum::http::Method::HEAD {
-                        *response.body_mut() = Body::empty();
-                    }
+                        // HEAD responses: preserve status + headers, strip body (RFC 9110 §9.3.2)
+                        if method == axum::http::Method::HEAD {
+                            *response.body_mut() = Body::empty();
+                        }
 
-                    return response;
+                        return response;
+                    }
+                    _ => {}
                 }
             }
 
-            if state.is_production {
+            let has_not_found = state
+                .routes
+                .has_not_found
+                .load(std::sync::atomic::Ordering::Acquire);
+            if guarded.is_none() && !has_not_found && state.is_production {
                 return error_response(
                     404,
                     "Not Found",
@@ -1977,9 +1977,25 @@ pub(crate) async fn dispatch_request(
                 );
             }
 
+            // Middleware or on_not_found is application code, so the request
+            // counts like a route's.
+            if guarded.is_some() || has_not_found {
+                match check_rate(&state, &req, peer_addr, None, csp_ref) {
+                    Ok(headers) => rate_headers = headers,
+                    Err(limited) => return *limited,
+                }
+            }
+
             // A genuine development miss still enforces the server limit and
             // goes through the interpreter for CORS and the normal 404.
-            dispatch_dynamic(&state, req, None, None, peer_addr, &method, &path, csp_ref).await
+            let mut response = dispatch_dynamic(
+                &state, req, None, guarded, peer_addr, &method, &path, csp_ref,
+            )
+            .await;
+            if let Some(decision) = rate_headers {
+                add_rate_headers(&mut response, &decision);
+            }
+            response
         }
     }
 }

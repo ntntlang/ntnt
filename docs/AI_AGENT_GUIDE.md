@@ -4581,7 +4581,7 @@ NTNT_RATE_LIMIT_WRITE=10/minute ntnt run server.tnt
 ```
 
 - Budgets are per `req.client_ip`: writes (`NTNT_RATE_LIMIT_WRITE`, default `30/minute`) and dynamic GET/HEAD (`NTNT_RATE_LIMIT_READ`, default `600/minute`). Over limit: `429`, `Retry-After`, `RateLimit-*` headers, before your handler runs.
-- Static files (except folders with `"middleware": true`), OPTIONS and `/health`, `/ready` (`NTNT_RATE_LIMIT_EXEMPT`) are never limited.
+- Static files (except folders with `"middleware": true`), addresses that match nothing (unless you use `on_not_found`), OPTIONS and `/health`, `/ready` (`NTNT_RATE_LIMIT_EXEMPT`) are never limited.
 - Set `NTNT_TRUSTED_PROXIES` behind a tunnel or proxy, or every visitor shares one budget.
 - Memory only, per process, resets on restart. Not DDoS protection; keep edge rules for volumetric floods.
 
@@ -4767,6 +4767,7 @@ with_header(resp, "X-Custom", "value")                  // Add header
 | `response_headers(headers)` | Register default response headers before startup |
 | `on_shutdown(fn)` | Cleanup handler on server stop |
 | `on_error(fn)` | Custom error handler |
+| `on_not_found(fn)` | Your own 404 page for addresses no route or file matches; return `response(404, headers, body)` |
 
 ### Common Imports
 

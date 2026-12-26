@@ -658,6 +658,7 @@ pub struct ServerState {
     pub csp_config: Option<CspConfig>, // Optional CSP configuration
     pub(crate) response_headers: ResponseHeaders,
     pub error_handler: Option<Value>, // Global error handler callback
+    pub(crate) not_found_handler: Option<Value>, // Answers a path nothing else matches
     /// Per-route rate overrides keyed by (method, pattern) (#294).
     pub route_rates: HashMap<(String, String), crate::stdlib::rate_limit::RouteRate>,
 }
@@ -776,6 +777,7 @@ impl ServerState {
             csp_config: None,
             response_headers: ResponseHeaders::default(),
             error_handler: None,
+            not_found_handler: None,
             route_rates: HashMap::new(),
         }
     }
@@ -788,6 +790,7 @@ impl ServerState {
         self.static_dirs.clear();
         self.middleware.clear();
         self.shutdown_handlers.clear();
+        self.not_found_handler = None;
         // Note: cors_config is NOT cleared - it's typically configured once at startup
     }
 
@@ -1580,21 +1583,27 @@ impl GuardedFile {
         Self { file, generation }
     }
 
-    /// The response once middleware has let the request through.
-    pub(crate) fn into_response(self, method: &str, path: &str) -> Value {
-        match self.file {
-            Some(spec) => file_response(spec),
-            None => {
-                let mut response =
-                    create_error_response(404, &format!("Not Found: {method} {path}"));
-                if let Value::Map(map) = &mut response {
-                    if let Some(Value::Map(headers)) = map.get_mut("headers") {
-                        headers.insert("cache-control".into(), Value::String(GUARDED_CACHE.into()));
-                    }
+    /// The response once middleware has let the request through. `not_found`
+    /// builds the page for a name without a file.
+    pub(crate) fn into_response(self, not_found: impl FnOnce() -> Value) -> Value {
+        if let Some(spec) = self.file {
+            return file_response(spec);
+        }
+        let mut response = not_found();
+        if let Value::Map(map) = &mut response {
+            let headers = map
+                .entry("headers".into())
+                .or_insert_with(|| Value::Map(HashMap::new()));
+            if let Value::Map(headers) = headers {
+                if !headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("cache-control"))
+                {
+                    headers.insert("cache-control".into(), Value::String(GUARDED_CACHE.into()));
                 }
-                response
             }
         }
+        response
     }
 }
 
@@ -3269,11 +3278,12 @@ pub fn init() -> HashMap<String, Value> {
     // the default error response.
     // @param handler A function that receives (request, error_message) and returns a Response.
     // @returns Unit
-    // @see_also on_shutdown
+    // @see_also on_not_found, on_shutdown
     // @since v0.4.0
     // @tags #http, #server
     // @example on_error(fn(req, err) { html(template("views/error.html", map { "message": "Something went wrong" })) }) ~ "Custom error page (use templates to avoid XSS)"
     // @gotcha The handler is called on the interpreter thread; if it errors, the default error page is shown
+    // @gotcha It does not run for an address that matches nothing. Use `on_not_found` for that page.
     module.insert(
         "on_error".to_string(),
         Value::NativeFunction {
@@ -3286,6 +3296,38 @@ pub fn init() -> HashMap<String, Value> {
                 // This placeholder exists for import resolution
                 Ok(Value::Unit)
             },
+        },
+    );
+
+    // @ntnt on_not_found
+    // @module std/http/server
+    // @signature on_not_found(handler: fn(req: Request) -> Response) -> Unit
+    // Serve your own page for an address that matches no route and no static file.
+    //
+    // The response is sent as the handler returns it, so set the 404 status
+    // yourself. A 404 that a route handler returns is left alone. Without a
+    // handler, or if it raises an error or returns something else, the server
+    // sends its built-in 404 page.
+    //
+    // Middleware does not run first, so `req.context` is empty. The exception is
+    // a missing file in a `serve_static` folder with `"middleware": true`.
+    // @param handler A function that receives the request and returns a Response.
+    // @returns Unit
+    // @see_also on_error, not_found, serve_static
+    // @since v0.6.12
+    // @tags #http, #server
+    // @example on_not_found(fn(req) { response(404, map { "content-type": "text/html; charset=utf-8" }, template("views/not-found.html", map { "path": req.path })) }) ~ "Your own 404 page"
+    // @gotcha `html()` and `template()` alone send status 200. Use `response(404, ...)` so search engines don't index the page.
+    // @gotcha The handler runs for every unmatched request, including bots probing for other software. Keep it light. These requests count toward the rate limit, if you use it.
+    module.insert(
+        "on_not_found".to_string(),
+        Value::NativeFunction {
+            name: "on_not_found".to_string(),
+            arity: 1,
+            max_arity: 1,
+            requires: None,
+            // The interpreter handles the call. This makes the name importable.
+            func: |_args| Ok(Value::Unit),
         },
     );
 

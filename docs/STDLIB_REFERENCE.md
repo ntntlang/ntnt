@@ -8610,6 +8610,7 @@ import { sse, ws_endpoint, websocket } from "std/http/server"
 | [`json`](#json) | Create a JSON HTTP response. |
 | [`not_found`](#not_found) | Create an HTTP 404 Not Found response. |
 | [`on_error`](#on_error) | Register a global error handler for HTTP route handlers. |
+| [`on_not_found`](#on_not_found) | Serve your own page for an address that matches no route and no static file. |
 | [`parse_form`](#parse_form) | Parse a request body (or raw string) as URL-encoded form data. |
 | [`parse_json`](#parse_json) | Parse a request body (or raw string) as JSON. |
 | [`parse_multipart`](#parse_multipart) | Parse a multipart/form-data request body. |
@@ -8918,10 +8919,46 @@ on_error(fn(req, err) { html(template("views/error.html", map { "message": "Some
 **Gotchas:**
 
 - The handler is called on the interpreter thread; if it errors, the default error page is shown
+- It does not run for an address that matches nothing. Use `on_not_found` for that page.
 
-**See also:** `on_shutdown`
+**See also:** `on_not_found`, `on_shutdown`
 
 *Since v0.4.0*
+
+---
+
+#### `on_not_found`
+
+```ntnt
+on_not_found(handler: fn(req: Request) -> Response) -> Unit
+```
+
+Serve your own page for an address that matches no route and no static file.
+
+The response is sent as the handler returns it, so set the 404 status yourself. A 404 that a route handler returns is left alone. Without a handler, or if it raises an error or returns something else, the server sends its built-in 404 page.
+
+Middleware does not run first, so `req.context` is empty. The exception is a missing file in a `serve_static` folder with `"middleware": true`.
+
+**Parameters:**
+
+- `handler` — A function that receives the request and returns a Response.
+
+**Returns:** Unit
+
+**Examples:**
+
+```ntnt
+on_not_found(fn(req) { response(404, map { "content-type": "text/html; charset=utf-8" }, template("views/not-found.html", map { "path": req.path })) })  // Your own 404 page
+```
+
+**Gotchas:**
+
+- `html()` and `template()` alone send status 200. Use `response(404, ...)` so search engines don't index the page.
+- The handler runs for every unmatched request, including bots probing for other software. Keep it light. These requests count toward the rate limit, if you use it.
+
+**See also:** `on_error`, `not_found`, `serve_static`
+
+*Since v0.6.12*
 
 ---
 
