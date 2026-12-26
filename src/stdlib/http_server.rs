@@ -3326,8 +3326,13 @@ pub fn init() -> HashMap<String, Value> {
             arity: 1,
             max_arity: 1,
             requires: None,
-            // The interpreter handles the call. This makes the name importable.
-            func: |_args| Ok(Value::Unit),
+            // The interpreter handles a call by this name. Any other call would
+            // register nothing, so say so.
+            func: |_args| {
+                Err(IntentError::runtime_error(
+                    "on_not_found() must be called directly by that name, not through an alias or a variable",
+                ))
+            },
         },
     );
 

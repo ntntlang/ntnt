@@ -38,6 +38,7 @@ use_middleware(fn(req) {
 on_not_found(fn(req) {
     if req.path == "/broken" { return text(unwrap(None)) }
     if req.path == "/odd" { return "text" }
+    if req.path == "/map" { return req }
     if req.path == "/gone" { return response(410, map {}, "gone") }
     return response(404, map { "x-page": "mine" }, "no #{req.method} #{req.path}")
 })
@@ -101,6 +102,10 @@ fn the_handler_answers_only_what_nothing_else_matches() {
         for (path, reason) in [
             ("/broken", "GET /broken | on_not_found | "),
             ("/odd", "GET /odd | on_not_found returned String"),
+            (
+                "/map",
+                "GET /map | on_not_found returned a map without a status",
+            ),
         ] {
             let (status, head, body) = request(addr, &format!("GET {path}"), "");
             assert!(status == 404 && head.contains("text/html"), "{head}");

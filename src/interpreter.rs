@@ -2780,7 +2780,12 @@ impl Interpreter {
     fn not_found_response(&mut self, method: &str, path: &str, req: Value) -> Value {
         if let Some(handler) = self.server_state.not_found_handler.clone() {
             match self.call_function(handler, vec![req]) {
-                Ok(response @ Value::Map(_)) => return response,
+                Ok(Value::Map(map)) if matches!(map.get("status"), Some(Value::Int(_))) => {
+                    return Value::Map(map)
+                }
+                Ok(Value::Map(_)) => eprintln!(
+                    "[ERROR] {method} {path} | on_not_found returned a map without a status"
+                ),
                 Ok(other) => eprintln!(
                     "[ERROR] {method} {path} | on_not_found returned {}, not a response",
                     other.type_name()
@@ -18957,6 +18962,17 @@ page
         let response = reply.blocking_recv().unwrap();
         assert_eq!(response.status, 404);
         assert_eq!(response.body, "mine:/nope");
+    }
+
+    #[test]
+    fn on_not_found_under_another_name_fails_instead_of_doing_nothing() {
+        for source in [
+            "import { on_not_found as page } from \"std/http/server\"\npage(fn(req) { req })",
+            "import \"std/http/server\" as web\nweb.on_not_found(fn(req) { req })",
+        ] {
+            let error = eval(source).unwrap_err().to_string();
+            assert!(error.contains("must be called directly"), "{error}");
+        }
     }
 
     #[test]
