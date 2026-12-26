@@ -46,7 +46,7 @@ Existing apps keep working as they did, and their folders stay public until you 
 
 A production server runs several workers. If one crashed after the app's files had changed on disk, it restarted with the new code while the others kept running the old. Requests could then get different behavior, including different access checks, depending on the worker.
 
-A production worker now starts only with the code the server is running. Otherwise it stays out of service, the log names the changed file, and the other workers keep serving. Restart the server to run the new code, as before. Apps that use WebSockets or server-sent events already worked this way.
+A production worker now starts only with the code the server started with. Otherwise it stays out of service, the log names the changed file, and the other workers keep serving. Restart the server to run the new code, as before. Files that a handler imports later are not compared. Apps that use WebSockets or server-sent events already worked this way.
 
 Deployments that build an image or restart the server after changing files are not affected. Development is unchanged.
 

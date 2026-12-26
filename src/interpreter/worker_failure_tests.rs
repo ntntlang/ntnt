@@ -865,6 +865,7 @@ get("/crash", fn(req) {
     test_worker_panic()
 })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
+print("SECOND_WORKER_LOADED")
 "#;
 
 #[tokio::test]
@@ -883,10 +884,13 @@ async fn a_production_worker_never_restarts_on_edited_code() {
     );
     let addr = server.ready();
     let dir = server.dir.path().to_path_buf();
+    wait_for(&server, "second worker", |server| {
+        server.stdout().contains("SECOND_WORKER_LOADED")
+    })
+    .await;
     write_rule(&dir, "edited");
 
-    // One of these holds the primary, the other crashes the second worker. If
-    // that worker is still starting, it finds the edit by itself.
+    // One of these holds the primary, the other crashes the second worker.
     let crashes: Vec<_> = (0..2)
         .map(|_| tokio::spawn(reqwest::get(format!("http://{addr}/crash"))))
         .collect();
@@ -894,6 +898,9 @@ async fn a_production_worker_never_restarts_on_edited_code() {
         server.stderr().contains("rule.tnt changed); not serving")
     })
     .await;
+    let log = server.stderr();
+    let crash = log.find("[worker 1] crashed").expect("a crash first");
+    assert!(crash < log.find("rule.tnt changed").unwrap(), "{log}");
     std::fs::write(dir.join("release"), "").unwrap();
     for crash in crashes {
         let _ = tokio::time::timeout(HANG_GUARD, crash).await.unwrap();

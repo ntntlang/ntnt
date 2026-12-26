@@ -987,9 +987,10 @@ DB query or `fetch()`, the others keep handling requests. A DB-heavy app that
 serializes on one worker gets near-linear gains from more (8 concurrent
 200ms-blocking requests: 1.6s on 1 worker, 0.4s on 4). Crashed workers are
 respawned automatically. In production, a worker starts only with the code the
-server is running. If its `.tnt` files changed on disk, it stays out of service and
-the log names the file. The other workers keep serving; restart the server to run
-the new code. With `NTNT_WORKERS>1` outside production, only
+server started with. If those `.tnt` files changed on disk, it stays out of service
+and the log names the file. The other workers keep serving; restart the server to
+run the new code. Files that a handler imports later are not compared, so restart
+the server after any edit. With `NTNT_WORKERS>1` outside production, only
 worker 0 hot-reloads — restart to propagate edits to all workers. A reload
 adds std/auth path rules (`require_auth(path)`, `protected_paths`) but never
 removes one; restart to remove a rule.

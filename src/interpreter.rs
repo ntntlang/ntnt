@@ -11284,9 +11284,15 @@ impl Interpreter {
         if !realtime_startup {
             // Development workers may pick up edits. Production ones must not
             // run code that differs from the workers beside them.
-            if is_production {
-                if let Some(Ok(source)) = self.listen_source.clone() {
-                    let _ = generation.set(RunningSource::Code(source));
+            if is_production && num_workers > 1 {
+                match self.listen_source.clone() {
+                    Some(Ok(source)) => {
+                        let _ = generation.set(RunningSource::Code(source));
+                    }
+                    Some(Err(error)) => eprintln!(
+                        "[WARN] Cannot check that workers run the same code: {error}. Restart the server."
+                    ),
+                    None => {}
                 }
             }
             worker_handles = Self::spawn_http_workers(
