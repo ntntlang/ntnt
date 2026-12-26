@@ -302,6 +302,7 @@ pub fn init() -> HashMap<String, Value> {
     // @since v0.2.0
     // @tags #pure, #deterministic
     // @example with_extension("file.txt", "md") => "file.md" ~ "Changes file extension"
+    // @error RuntimeError ~ "with_extension() extension must not contain a path separator" fix: "Pass only the extension, such as md"
     module.insert(
         "with_extension".to_string(),
         Value::NativeFunction {
@@ -311,6 +312,13 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match (&args[0], &args[1]) {
                 (Value::String(path), Value::String(ext)) => {
+                    // The standard library panics on these.
+                    if ext.contains(std::path::is_separator) {
+                        return Err(IntentError::runtime_error(
+                            "with_extension() extension must not contain a path separator"
+                                .to_string(),
+                        ));
+                    }
                     let new_path = Path::new(path).with_extension(ext);
                     Ok(Value::String(new_path.to_string_lossy().to_string()))
                 }

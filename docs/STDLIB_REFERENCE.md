@@ -8611,6 +8611,7 @@ import { sse, ws_endpoint, websocket } from "std/http/server"
 | [`json`](#json) | Create a JSON HTTP response. |
 | [`not_found`](#not_found) | Create an HTTP 404 Not Found response. |
 | [`on_error`](#on_error) | Register a global error handler for HTTP route handlers. |
+| [`on_not_found`](#on_not_found) | Serve your own page for an address that matches no route and no static file. |
 | [`parse_form`](#parse_form) | Parse a request body (or raw string) as URL-encoded form data. |
 | [`parse_json`](#parse_json) | Parse a request body (or raw string) as JSON. |
 | [`parse_multipart`](#parse_multipart) | Parse a multipart/form-data request body. |
@@ -8919,10 +8920,46 @@ on_error(fn(req, err) { html(template("views/error.html", map { "message": "Some
 **Gotchas:**
 
 - The handler is called on the interpreter thread; if it errors, the default error page is shown
+- It does not run for an address that matches nothing. Use `on_not_found` for that page.
 
-**See also:** `on_shutdown`
+**See also:** `on_not_found`, `on_shutdown`
 
 *Since v0.4.0*
+
+---
+
+#### `on_not_found`
+
+```ntnt
+on_not_found(handler: fn(req: Request) -> Response) -> Unit
+```
+
+Serve your own page for an address that matches no route and no static file.
+
+The response is sent as the handler returns it, so set the 404 status yourself. A 404 that a route handler returns is left alone. Without a handler, or if it raises an error or returns something else, the server sends its built-in 404 page.
+
+Middleware does not run first, so `req.context` is empty. The exception is a missing file in a `serve_static` folder with `"middleware": true`.
+
+**Parameters:**
+
+- `handler` — A function that receives the request and returns a Response.
+
+**Returns:** Unit
+
+**Examples:**
+
+```ntnt
+on_not_found(fn(req) { response(404, map { "content-type": "text/html; charset=utf-8" }, template("views/not-found.html", map { "path": req.path })) })  // Your own 404 page
+```
+
+**Gotchas:**
+
+- `html()` sends status 200. Use `response(404, ...)` so search engines don't index the page. `template()` returns text, so wrap it in a response too.
+- The handler runs for every unmatched request, including bots probing for other software. Keep it light. These requests count toward the rate limit, if you use it.
+
+**See also:** `on_error`, `not_found`, `serve_static`
+
+*Since v0.6.12*
 
 ---
 
@@ -12169,7 +12206,7 @@ random_range(min: Number, max: Number) -> Float
 
 Generate a random float in the half-open range [min, max).
 
-Returns a uniformly distributed random Float greater than or equal to min and strictly less than max. min must be less than or equal to max.
+Returns a uniformly distributed random Float greater than or equal to min and strictly less than max. min must be less than or equal to max. Equal bounds return that number.
 
 **Parameters:**
 
@@ -12188,6 +12225,7 @@ random_range(0.0, 10.0)  // => 4.2  // Random float between 0 and 10 (value vari
 
 - **TypeError**: random_range() requires numbers — *Fix: Pass Int or Float arguments*
 - **RuntimeError**: random_range() min must be <= max — *Fix: Ensure the first argument is less than or equal to the second*
+- **RuntimeError**: random_range() bounds must be finite and less than 1.8e308 apart — *Fix: Don't pass infinity or NaN*
 
 **See also:** `random`, `random_int`
 
@@ -13438,6 +13476,10 @@ Returns the path with its extension changed to the given extension.
 with_extension("file.txt", "md")  // => "file.md"  // Changes file extension
 ```
 
+**Errors:**
+
+- **RuntimeError**: with_extension() extension must not contain a path separator — *Fix: Pass only the extension, such as md*
+
 **See also:** `extension`, `stem`, `basename`
 
 *Since v0.2.0*
@@ -13927,6 +13969,10 @@ Centers string with padding on both sides.
 ```ntnt
 center("hi", 6, "-")  // => "--hi--"  // Center with dashes
 ```
+
+**Errors:**
+
+- **RuntimeError**: center() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
 
 **See also:** `pad_left`, `pad_right`
 
@@ -14594,6 +14640,10 @@ Pads string on the left to reach target length.
 pad_left("5", 3, "0")  // => "005"  // Zero-pad a number
 ```
 
+**Errors:**
+
+- **RuntimeError**: pad_left() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
+
 **See also:** `pad_right`, `center`
 
 *Since v0.2.0*
@@ -14619,6 +14669,10 @@ Pads string on the right to reach target length.
 ```ntnt
 pad_right("5", 3, "0")  // => "500"  // Pad right with zeros
 ```
+
+**Errors:**
+
+- **RuntimeError**: pad_right() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
 
 **See also:** `pad_left`, `center`
 
@@ -14673,6 +14727,7 @@ repeat("ab", 3)  // => "ababab"  // Repeat string three times
 **Errors:**
 
 - **RuntimeError**: repeat count must be non-negative — *Fix: Ensure n >= 0*
+- **RuntimeError**: repeat() result would be longer than the 100MB limit — *Fix: Check a length that comes from a request before you use it*
 
 **See also:** `pad_left`, `pad_right`
 
@@ -15982,6 +16037,7 @@ format(0, "%Y-%m-%d")  // => "1970-01-01"  // Epoch date formatted
 
 - **TypeError**: format() requires (timestamp: Int, format: String) — *Fix: Pass an Int timestamp and a String format*
 - **RuntimeError**: Invalid timestamp — *Fix: Ensure the timestamp is a valid Unix epoch value*
+- **RuntimeError**: Invalid date format: %Q — *Fix: Use the strftime directives, and write a literal % as %%*
 
 **See also:** `format_in`, `to_iso`, `format_timestamp`
 
@@ -16018,6 +16074,7 @@ format_in(0, "UTC", "%Y-%m-%d %H:%M:%S")  // => "1970-01-01 00:00:00"  // Epoch 
 - **TypeError**: format_in() requires (timestamp: Int, timezone: String, format: String) — *Fix: Pass Int, String, String arguments*
 - **RuntimeError**: Invalid timestamp — *Fix: Ensure the timestamp is a valid Unix epoch value*
 - **RuntimeError**: Invalid timezone — *Fix: Use IANA format like 'America/New_York'*
+- **RuntimeError**: Invalid date format: %Q — *Fix: Use the strftime directives, and write a literal % as %%*
 
 **See also:** `format`, `to_timezone`, `to_iso`, `list_timezones`
 
@@ -16052,6 +16109,7 @@ format_timestamp(0, "%Y-%m-%d")  // => "1970-01-01"  // Epoch date formatted
 
 - **TypeError**: format_timestamp() requires int and format string — *Fix: Pass an Int timestamp and a String format*
 - **RuntimeError**: Invalid timestamp — *Fix: Ensure the timestamp is a valid Unix epoch value*
+- **RuntimeError**: Invalid date format: %Q — *Fix: Use the strftime directives, and write a literal % as %%*
 
 **See also:** `format`, `format_in`, `to_iso`
 

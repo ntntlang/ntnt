@@ -60,6 +60,16 @@ fn in_timezone(ts: i64, tz: &str) -> Result<(DateTime<FixedOffset>, &'static str
     Ok((utc.with_timezone(&offset), rule.time_zone_designation()))
 }
 
+/// Format a date, or name the format that chrono can't read. `to_string()`
+/// would panic on it.
+fn render(date: impl std::fmt::Display, format: &str) -> crate::error::Result<Value> {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    write!(text, "{date}")
+        .map_err(|_| IntentError::runtime_error(format!("Invalid date format: {format}")))?;
+    Ok(Value::String(text))
+}
+
 /// Initialize the std/time module
 pub fn init() -> HashMap<String, Value> {
     let mut module: HashMap<String, Value> = HashMap::new();
@@ -305,6 +315,7 @@ pub fn init() -> HashMap<String, Value> {
     // @example format(0, "%Y-%m-%d") => "1970-01-01" ~ "Epoch date formatted"
     // @error TypeError ~ "format() requires (timestamp: Int, format: String)" fix: "Pass an Int timestamp and a String format"
     // @error RuntimeError ~ "Invalid timestamp" fix: "Ensure the timestamp is a valid Unix epoch value"
+    // @error RuntimeError ~ "Invalid date format: %Q" fix: "Use the strftime directives, and write a literal % as %%"
     module.insert(
         "format".to_string(),
         Value::NativeFunction {
@@ -317,7 +328,7 @@ pub fn init() -> HashMap<String, Value> {
                     let dt = DateTime::from_timestamp(*ts, 0).ok_or_else(|| {
                         IntentError::runtime_error("Invalid timestamp".to_string())
                     })?;
-                    Ok(Value::String(dt.format(fmt).to_string()))
+                    render(dt.format(fmt), fmt)
                 }
                 _ => Err(IntentError::type_error(
                     "format() requires (timestamp: Int, format: String)".to_string(),
@@ -344,6 +355,7 @@ pub fn init() -> HashMap<String, Value> {
     // @error TypeError ~ "format_in() requires (timestamp: Int, timezone: String, format: String)" fix: "Pass Int, String, String arguments"
     // @error RuntimeError ~ "Invalid timestamp" fix: "Ensure the timestamp is a valid Unix epoch value"
     // @error RuntimeError ~ "Invalid timezone" fix: "Use IANA format like 'America/New_York'"
+    // @error RuntimeError ~ "Invalid date format: %Q" fix: "Use the strftime directives, and write a literal % as %%"
     module.insert(
         "format_in".to_string(),
         Value::NativeFunction {
@@ -360,7 +372,7 @@ pub fn init() -> HashMap<String, Value> {
                         Item::Fixed(Fixed::TimezoneName) => Item::Literal(designation),
                         other => other,
                     });
-                    Ok(Value::String(dt.format_with_items(items).to_string()))
+                    render(dt.format_with_items(items), fmt)
                 }
                 _ => Err(IntentError::type_error(
                     "format_in() requires (timestamp: Int, timezone: String, format: String)"
@@ -1600,6 +1612,7 @@ pub fn init() -> HashMap<String, Value> {
     // @example format_timestamp(0, "%Y-%m-%d") => "1970-01-01" ~ "Epoch date formatted"
     // @error TypeError ~ "format_timestamp() requires int and format string" fix: "Pass an Int timestamp and a String format"
     // @error RuntimeError ~ "Invalid timestamp" fix: "Ensure the timestamp is a valid Unix epoch value"
+    // @error RuntimeError ~ "Invalid date format: %Q" fix: "Use the strftime directives, and write a literal % as %%"
     module.insert(
         "format_timestamp".to_string(),
         Value::NativeFunction {
@@ -1612,7 +1625,7 @@ pub fn init() -> HashMap<String, Value> {
                     let dt = DateTime::from_timestamp(*ts, 0).ok_or_else(|| {
                         IntentError::runtime_error("Invalid timestamp".to_string())
                     })?;
-                    Ok(Value::String(dt.format(fmt).to_string()))
+                    render(dt.format(fmt), fmt)
                 }
                 _ => Err(IntentError::type_error(
                     "format_timestamp() requires int and format string".to_string(),
