@@ -648,7 +648,7 @@ async fn upload_cannot_cross_a_body_policy_reload() {
     let mut stale = load();
     stale.server_state.hot_reload = false;
     let routes = Arc::new(AsyncServerState::new());
-    routes.replace_from(&interpreter.server_state);
+    routes.replace_from(&interpreter.server_state, 0);
     let (shared, shared_rx) = flume::bounded(4);
     let (primary, rx) = flume::bounded(4);
     let state = AppState {

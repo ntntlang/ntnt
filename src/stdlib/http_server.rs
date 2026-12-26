@@ -662,25 +662,34 @@ pub struct ServerState {
     pub route_rates: HashMap<(String, String), crate::stdlib::rate_limit::RouteRate>,
 }
 
-/// A directory mounted by `serve_static`, with its optional served-extension allowlist.
+/// A directory mounted by `serve_static`.
 #[derive(Debug, Clone)]
 pub struct StaticMount {
     pub prefix: String,
     pub directory: String,
-    /// Lowercase extensions (no leading dot) this mount may serve. `None` serves every file.
-    pub extensions: Option<Vec<String>>,
+    pub options: StaticOptions,
 }
 
-/// Parse the optional third `serve_static` argument: `map { "extensions": ["css", "png", …] }`.
-/// Returns `Ok(None)` when no options are given.
-pub fn parse_static_extensions(value: Option<&Value>) -> Result<Option<Vec<String>>> {
-    let Some(value) = value else { return Ok(None) };
+/// The optional third `serve_static` argument.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StaticOptions {
+    /// Lowercase extensions (no leading dot) this mount may serve. `None` serves every file.
+    pub extensions: Option<Vec<String>>,
+    /// Run middleware before every response from this mount.
+    pub middleware: bool,
+}
+
+/// Parse `map { "extensions": ["css", "png", …], "middleware": true }`.
+pub fn parse_static_options(value: Option<&Value>) -> Result<StaticOptions> {
+    let Some(value) = value else {
+        return Ok(StaticOptions::default());
+    };
     let Value::Map(map) = value else {
         return Err(IntentError::type_error(
             "serve_static options must be a Map".to_string(),
         ));
     };
-    let mut extensions: Option<Vec<String>> = None;
+    let mut options = StaticOptions::default();
     for (key, value) in map {
         match (key.as_str(), value) {
             ("extensions", Value::Array(items)) => {
@@ -706,7 +715,13 @@ pub fn parse_static_extensions(value: Option<&Value>) -> Result<Option<Vec<Strin
                         "serve_static extensions must list at least one extension".to_string(),
                     ));
                 }
-                extensions = Some(list);
+                options.extensions = Some(list);
+            }
+            ("middleware", Value::Bool(run)) => options.middleware = *run,
+            ("middleware", _) => {
+                return Err(IntentError::type_error(
+                    "serve_static middleware must be true or false".to_string(),
+                ))
             }
             ("extensions", _) => {
                 return Err(IntentError::type_error(
@@ -720,7 +735,7 @@ pub fn parse_static_extensions(value: Option<&Value>) -> Result<Option<Vec<Strin
             }
         }
     }
-    Ok(extensions)
+    Ok(options)
 }
 
 /// Whether a request-relative file path may be served under an optional extension allowlist.
@@ -1140,19 +1155,14 @@ impl ServerState {
     }
 
     pub fn add_static_dir(&mut self, prefix: String, directory: String) {
-        self.add_static_dir_with_extensions(prefix, directory, None);
+        self.add_static_mount(prefix, directory, StaticOptions::default());
     }
 
-    pub fn add_static_dir_with_extensions(
-        &mut self,
-        prefix: String,
-        directory: String,
-        extensions: Option<Vec<String>>,
-    ) {
+    pub fn add_static_mount(&mut self, prefix: String, directory: String, options: StaticOptions) {
         self.static_dirs.push(StaticMount {
             prefix,
             directory,
-            extensions,
+            options,
         });
     }
 
@@ -1198,7 +1208,7 @@ impl ServerState {
                 }
 
                 // Served-extension allowlist: unlisted, extensionless and dotfile paths are not served.
-                if !static_extension_allowed(&relative, mount.extensions.as_deref()) {
+                if !static_extension_allowed(&relative, mount.options.extensions.as_deref()) {
                     return None;
                 }
 
@@ -1213,7 +1223,7 @@ impl ServerState {
                             // The allowlist also governs the resolved target, not just the link name.
                             if !static_extension_allowed(
                                 &canonical.to_string_lossy(),
-                                mount.extensions.as_deref(),
+                                mount.options.extensions.as_deref(),
                             ) {
                                 return None;
                             }
@@ -1533,14 +1543,59 @@ fn send_file(interp: &mut crate::interpreter::Interpreter, args: &[Value]) -> Re
             }
         }
     }
+    Ok(file_response(std::sync::Arc::new(spec)))
+}
+
+fn file_response(spec: std::sync::Arc<FileSpec>) -> Value {
     let mut response = create_response_value(200, HashMap::new(), String::new());
     if let Value::Map(map) = &mut response {
-        map.insert(
-            "_send_file".into(),
-            Value::FileResponse(std::sync::Arc::new(spec)),
-        );
+        map.insert("_send_file".into(), Value::FileResponse(spec));
     }
-    Ok(response)
+    response
+}
+
+/// Middleware decides for one visitor. No shared cache may answer the next one.
+const GUARDED_CACHE: &str = "private, no-cache";
+
+/// A request for a `serve_static` folder that runs middleware. Holds the file
+/// it names, if there is one to serve: middleware runs either way, so a refusal
+/// doesn't tell a visitor which files exist.
+pub(crate) struct GuardedFile {
+    file: Option<std::sync::Arc<FileSpec>>,
+    /// The code whose folders this came from. Middleware from other code,
+    /// after a development reload, must not decide about it.
+    pub(crate) generation: u64,
+}
+
+impl GuardedFile {
+    pub(crate) fn new(path: Option<String>, generation: u64) -> Self {
+        let file = path.map(|path| {
+            std::sync::Arc::new(FileSpec {
+                content_type: get_mime_type(&path).into(),
+                cache_control: GUARDED_CACHE.into(),
+                disposition: None,
+                path,
+            })
+        });
+        Self { file, generation }
+    }
+
+    /// The response once middleware has let the request through.
+    pub(crate) fn into_response(self, method: &str, path: &str) -> Value {
+        match self.file {
+            Some(spec) => file_response(spec),
+            None => {
+                let mut response =
+                    create_error_response(404, &format!("Not Found: {method} {path}"));
+                if let Value::Map(map) = &mut response {
+                    if let Some(Value::Map(headers)) = map.get_mut("headers") {
+                        headers.insert("cache-control".into(), Value::String(GUARDED_CACHE.into()));
+                    }
+                }
+                response
+            }
+        }
+    }
 }
 
 /// Initialize the std/http/server module
@@ -4972,10 +5027,13 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(temp_dir.join("setup.exe"), temp_dir.join("alias.css")).unwrap();
         let mut state = ServerState::new();
-        state.add_static_dir_with_extensions(
+        state.add_static_mount(
             "/assets".to_string(),
             temp_dir.to_string_lossy().to_string(),
-            Some(vec!["css".to_string(), "png".to_string()]),
+            StaticOptions {
+                extensions: Some(vec!["css".to_string(), "png".to_string()]),
+                ..Default::default()
+            },
         );
         assert!(state.find_static_file("/assets/style.css").is_some());
         assert!(
@@ -5012,8 +5070,11 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_static_extensions() {
-        assert_eq!(parse_static_extensions(None).unwrap(), None);
+    fn test_parse_static_options() {
+        assert_eq!(
+            parse_static_options(None).unwrap(),
+            StaticOptions::default()
+        );
         let value = Value::Map(HashMap::from([(
             "extensions".to_string(),
             Value::array(vec![
@@ -5023,11 +5084,20 @@ mod tests {
             ]),
         )]));
         assert_eq!(
-            parse_static_extensions(Some(&value)).unwrap(),
+            parse_static_options(Some(&value)).unwrap().extensions,
             Some(vec!["css".to_string(), "png".to_string()])
         );
+        let guarded = Value::Map(HashMap::from([(
+            "middleware".to_string(),
+            Value::Bool(true),
+        )]));
+        assert!(parse_static_options(Some(&guarded)).unwrap().middleware);
         for bad in [
             Value::String("css".to_string()),
+            Value::Map(HashMap::from([(
+                "middleware".to_string(),
+                Value::String("true".to_string()),
+            )])),
             Value::Map(HashMap::from([("ext".to_string(), Value::array(vec![]))])),
             Value::Map(HashMap::from([(
                 "extensions".to_string(),
@@ -5042,7 +5112,7 @@ mod tests {
                 Value::array(vec![Value::String("c/ss".to_string())]),
             )])),
         ] {
-            assert!(parse_static_extensions(Some(&bad)).is_err(), "{bad:?}");
+            assert!(parse_static_options(Some(&bad)).is_err(), "{bad:?}");
         }
         assert!(static_extension_allowed("anything", None));
         let allowed = vec!["pdf".to_string()];

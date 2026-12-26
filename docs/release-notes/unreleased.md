@@ -4,6 +4,23 @@
 
 `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches: `//api///items` arrives as `/api/items`. A trailing slash is kept, and `req.url` still holds the request target as sent. Code that needs the unmodified path should read `req.url`.
 
+## Middleware for static folders
+
+Middleware does not run for files served by `serve_static`, so a sign-in check on `/members` never covered a folder mounted there. You can now turn it on for a folder:
+
+```ntnt
+serve_static("/members", "./members", map { "middleware": true })
+```
+
+Existing apps keep working as they did, and their folders stay public until you add the option. If middleware checks a path that `serve_static` also covers, add it there.
+
+- Middleware runs for every name under the prefix, whether or not the file exists, so a refusal doesn't reveal which files do. Public folders answer under it only with a longer prefix of their own, such as `/members/images`.
+- Files are sent with `Cache-Control: private, no-cache`, so a shared cache can't pass one visitor's file to another. Like `send_file()`, they are not compressed.
+- A file is served only under its real name, because middleware decides by `req.path`. Symbolic links to other files answer 404.
+- A public folder doesn't serve files from a protected folder inside it.
+- If you protect a folder that was public, purge it from your CDN once every server runs the new version of your app. NTNT told caches to keep public images and fonts for a year, and an earlier purge could let them store the public copy again.
+- Each request takes an interpreter worker while middleware runs, and counts toward the rate limit if you use it. Leave the option off for public images, styles and scripts.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.
