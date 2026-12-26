@@ -182,7 +182,7 @@ enum StaticLookup {
     File(String),
     /// Nothing by that name. A later directory may have it.
     Missing,
-    /// Not servable. No later directory is tried.
+    /// Not servable. No later public directory is tried.
     Refused,
 }
 
@@ -193,6 +193,15 @@ struct StaticMatch {
 }
 
 impl StaticDir {
+    /// The part of a request path inside this directory.
+    fn relative<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let relative = path.strip_prefix(&self.url_prefix)?;
+        // Match a whole mount path, not a sibling such as /assets-img
+        // when the registered prefix is /assets.
+        (self.url_prefix.ends_with('/') || relative.is_empty() || relative.starts_with('/'))
+            .then(|| relative.trim_start_matches('/'))
+    }
+
     fn look_up(&self, relative: &str) -> StaticLookup {
         // Security: reject path traversal attempts
         if relative.contains("..") || relative.contains('\0') {
@@ -255,7 +264,7 @@ impl StaticDir {
 
 /// Whether a request path spells a file's real location. Middleware decides by
 /// `req.path`, so it must not see another name for the file: `./private/a`,
-/// `PRIVATE/a` where case doesn't matter, or a link to it. Repeated slashes are
+/// `PRIVATE/a` where case doesn't matter, or a symbolic link to it. Repeated slashes are
 /// fine because `req.path` has them collapsed.
 fn names_exactly(relative: &str, inside: &std::path::Path) -> bool {
     !relative.ends_with('/')
@@ -416,40 +425,48 @@ impl AsyncServerState {
         self.find_static(path).await?.file
     }
 
+    /// What the static directories have for a path. None when no directory has
+    /// the file and none runs middleware there.
     async fn find_static(&self, path: &str) -> Option<StaticMatch> {
         let dirs = self.static_dirs.read().await;
-        let mut middleware = false;
+        // The path middleware sees, so `//members/a` is under `/members` here too.
+        let seen = crate::stdlib::http_server::request_path(path);
+        let mut guard = None;
+        let mut found = None;
+        let mut refused = false;
         for dir in dirs.iter() {
-            let Some(relative) = path.strip_prefix(&dir.url_prefix) else {
+            let guarded = dir.options.middleware;
+            let Some(relative) = dir.relative(if guarded { &seen } else { path }) else {
                 continue;
             };
-            // Match a whole mount path, not a sibling such as /assets-img
-            // when the registered prefix is /assets.
-            if !dir.url_prefix.ends_with('/') && !relative.is_empty() && !relative.starts_with('/')
-            {
+            let prefix = dir.url_prefix.trim_end_matches('/').len();
+            if guarded {
+                guard = guard.max(Some(prefix));
+            }
+            // After a refusal only folders that run middleware are tried.
+            if found.is_some() || (refused && !guarded) {
                 continue;
             }
-            match dir.look_up(relative.trim_start_matches('/')) {
+            match dir.look_up(relative) {
                 // Middleware expects this file under its own folder's prefix.
                 StaticLookup::File(file) if dir.contains_guarded(&file, &dirs) => {}
-                StaticLookup::File(file) => {
-                    return Some(StaticMatch {
-                        file: Some(file),
-                        middleware: dir.options.middleware,
-                    })
-                }
-                StaticLookup::Missing => middleware |= dir.options.middleware,
-                StaticLookup::Refused => {
-                    middleware |= dir.options.middleware;
-                    break;
-                }
+                StaticLookup::File(file) => found = Some((file, prefix)),
+                StaticLookup::Missing => {}
+                StaticLookup::Refused => refused = true,
             }
         }
-        // With middleware, a path without a file still needs its answer.
-        middleware.then_some(StaticMatch {
-            file: None,
-            middleware,
-        })
+        // Middleware covers its whole prefix, whichever folder has the file,
+        // except where a public folder has a longer prefix of its own.
+        match found {
+            Some((file, prefix)) => Some(StaticMatch {
+                file: Some(file),
+                middleware: guard.is_some_and(|guard| guard >= prefix),
+            }),
+            None => guard.map(|_| StaticMatch {
+                file: None,
+                middleware: true,
+            }),
+        }
     }
 
     /// Get route count
@@ -1806,8 +1823,16 @@ pub(crate) async fn dispatch_request(
         .routes
         .find_route_with_rate(method.as_str(), &path)
         .await;
+    let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
     let mut refresh = !state.is_production
-        && needs_body_refresh(req.body().is_end_stream(), &method, route_match.as_ref());
+        && (needs_body_refresh(req.body().is_end_stream(), &method, route_match.as_ref())
+            // The file must come from the folders the reloaded middleware expects.
+            || (route_match.is_none()
+                && is_read
+                && matches!(
+                    state.routes.find_static(&path).await,
+                    Some(StaticMatch { middleware: true, .. })
+                )));
     let mut rate_headers = None;
     // Check the published bucket before scheduling interpreter work. Rematch
     // after reload, but never debit an unchanged bucket twice.
@@ -1893,7 +1918,7 @@ pub(crate) async fn dispatch_request(
         None => {
             // No dynamic route - check static files (GET and HEAD)
             let file_request = FileRequest::from_request(&req);
-            if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+            if is_read {
                 let found = state.routes.find_static(&path).await;
                 if let Some(StaticMatch {
                     file,

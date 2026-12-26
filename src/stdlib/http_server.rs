@@ -1554,6 +1554,9 @@ fn file_response(spec: std::sync::Arc<FileSpec>) -> Value {
     response
 }
 
+/// Middleware decides for one visitor. No shared cache may answer the next one.
+const GUARDED_CACHE: &str = "private, no-cache";
+
 /// A request for a `serve_static` folder that runs middleware. Holds the file
 /// it names, if there is one to serve: middleware runs either way, so a refusal
 /// doesn't tell a visitor which files exist.
@@ -1564,9 +1567,7 @@ impl GuardedFile {
         Self(path.map(|path| {
             std::sync::Arc::new(FileSpec {
                 content_type: get_mime_type(&path).into(),
-                // Middleware decided for this visitor only. No shared cache may
-                // answer the next one.
-                cache_control: "private, no-cache".into(),
+                cache_control: GUARDED_CACHE.into(),
                 disposition: None,
                 path,
             })
@@ -1577,7 +1578,16 @@ impl GuardedFile {
     pub(crate) fn into_response(self, method: &str, path: &str) -> Value {
         match self.0 {
             Some(spec) => file_response(spec),
-            None => create_error_response(404, &format!("Not Found: {method} {path}")),
+            None => {
+                let mut response =
+                    create_error_response(404, &format!("Not Found: {method} {path}"));
+                if let Value::Map(map) = &mut response {
+                    if let Some(Value::Map(headers)) = map.get_mut("headers") {
+                        headers.insert("cache-control".into(), Value::String(GUARDED_CACHE.into()));
+                    }
+                }
+                response
+            }
         }
     }
 }

@@ -1606,7 +1606,7 @@ Sets the MIME type from the file extension and gzip-compresses text. Video (`.mp
 
 Pass `map { "extensions": [...] }` to serve only files whose extension (case-insensitive, no leading dot) is listed; everything else under the prefix, including extensionless files and dotfiles, answers 404. Use it on public asset trees so a stray `.exe`, `.sh` or `.tnt` is never served. Without the option every file in the directory is served, as before.
 
-Files are public by default: middleware does not run for them. Pass `map { "middleware": true }` to run it first, as it does for a route, so a sign-in check covers the folder. Middleware also runs for names under the prefix that have no file. These responses use `Cache-Control: private, no-cache`, take an interpreter worker while middleware runs and count toward the rate limit.
+Files are public by default: middleware does not run for them. Pass `map { "middleware": true }` to run it first, as it does for a route, so a sign-in check covers the folder. Middleware runs for every name under the prefix, with or without a file. A public folder with a longer prefix stays public. These files are sent as `send_file()` sends them: uncompressed, with byte ranges for every type and `Cache-Control: private, no-cache`. Each request takes an interpreter worker while middleware runs and counts toward the rate limit.
 
 **Parameters:**
 
@@ -1633,7 +1633,7 @@ serve_static("/members", "./members", map { "middleware": true })  // => Unit  /
 
 - With an allowlist, files without an extension and dotfiles are not served even if they exist.
 - Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
-- With `"middleware": true`, links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder a second time without the option does make it public.
+- With `"middleware": true`, symbolic links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder again under another prefix, without the option, does make it public.
 
 **See also:** `listen`, `get`, `template`
 

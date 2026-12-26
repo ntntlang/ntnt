@@ -8,8 +8,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 
 fn request(addr: SocketAddr, line: &str, headers: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = TcpStream::connect_timeout(&addr, fixture::HANG_GUARD).unwrap();
     stream.set_read_timeout(Some(fixture::HANG_GUARD)).unwrap();
+    stream.set_write_timeout(Some(fixture::HANG_GUARD)).unwrap();
     write!(
         stream,
         "{line} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n"
@@ -86,7 +87,13 @@ fn middleware_decides_for_every_file_in_the_folder() {
         let lower = text.to_lowercase();
         assert!(lower.contains("content-type: text/plain"), "{text}");
         assert!(lower.contains("cache-control: private, no-cache"), "{text}");
-        assert_eq!(request(addr, "GET /members/none", MEMBER).0, 404);
+        let (status, text) = request(addr, "GET /members/none", MEMBER);
+        assert_eq!(status, 404);
+        let private = "cache-control: private, no-cache";
+        assert!(text.to_lowercase().contains(private), "{text}");
+        let part = format!("{MEMBER}Range: bytes=7-10\r\nAccept-Encoding: gzip\r\n");
+        let (status, text) = request(addr, "GET /members/list.txt", &part);
+        assert!(status == 206 && text.ends_with("list"), "{text}");
         let (status, text) = request(addr, "HEAD /members/list.txt", MEMBER);
         assert!(status == 200 && !text.contains("SECRET"), "{text}");
 
@@ -157,4 +164,69 @@ fn a_failing_check_refuses_and_requests_are_rate_limited() {
     assert_eq!(request(addr, "GET /members/list.txt", "").0, 401);
     assert_eq!(request(addr, "GET /members/list.txt", MEMBER).0, 429);
     assert_eq!(request(addr, "GET /open.txt", "").0, 200);
+}
+
+/// `/members` is protected whichever folder has the file and in any order.
+#[test]
+fn the_check_covers_the_whole_prefix() {
+    let mounts = [
+        r#"serve_static("/", "./public", map { "extensions": ["css"] })"#,
+        r#"serve_static("/members", "./public/members", map { "middleware": true })"#,
+        r#"serve_static("/members", "./extra")"#,
+        r#"serve_static("/members/shared", "./shared")"#,
+    ];
+    let first = SOURCE.find("serve_static").unwrap();
+    let listen = SOURCE.find("listen(").unwrap();
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+        let mounts = order.map(|i| mounts[i]).join("\n");
+        let source = format!("{}{mounts}\n{}", &SOURCE[..first], &SOURCE[listen..]);
+        for env in MODES {
+            let (server, addr) = start(&source, env);
+            for name in ["extra/more.css", "public/site.css", "shared/open.css"] {
+                let file = server.dir.path().join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "body").unwrap();
+            }
+            for (path, signed_out, member) in [
+                ("/members/list.txt", 401, 200),
+                ("/members/more.css", 401, 200),
+                // Middleware reads this as /members. Public folders never match it.
+                ("//members/more.css", 401, 404),
+                ("/members/none.txt", 401, 404),
+                ("/members/sub", 401, 404),
+                ("/members/shared/open.css", 200, 200),
+                ("/site.css", 200, 200),
+            ] {
+                let get = format!("GET {path}");
+                assert_eq!(request(addr, &get, "").0, signed_out, "{order:?} {path}");
+                assert_eq!(request(addr, &get, MEMBER).0, member, "{order:?} {path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_development_edit_applies_to_the_next_request() {
+    let (server, addr) = start(SOURCE, &[("NTNT_WORKERS", "2")]);
+    fs::create_dir(server.dir.path().join("moved")).unwrap();
+    fs::write(server.dir.path().join("moved/list.txt"), "moved").unwrap();
+    let get = || request(addr, "GET /members/list.txt", MEMBER);
+    assert!(get().1.ends_with("SECRET list"));
+
+    let app = server.dir.path().join("fixture.tnt");
+    let edited = fs::read_to_string(&app).unwrap().replace(
+        r#""/members", "./public/members""#,
+        r#""/members", "./moved""#,
+    );
+    let previous = fs::metadata(&app).unwrap().modified().unwrap();
+    fs::write(&app, edited).unwrap();
+    let later = previous + std::time::Duration::from_secs(2);
+    fs::File::options()
+        .write(true)
+        .open(&app)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    let (status, text) = get();
+    assert!(status == 200 && text.ends_with("moved"), "{text}");
 }

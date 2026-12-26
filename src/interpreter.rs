@@ -5387,10 +5387,12 @@ impl Interpreter {
         //
         // Files are public by default: middleware does not run for them. Pass
         // `map { "middleware": true }` to run it first, as it does for a route,
-        // so a sign-in check covers the folder. Middleware also runs for names
-        // under the prefix that have no file. These responses use
-        // `Cache-Control: private, no-cache`, take an interpreter worker while
-        // middleware runs and count toward the rate limit.
+        // so a sign-in check covers the folder. Middleware runs for every name
+        // under the prefix, with or without a file. A public folder with a
+        // longer prefix stays public. These files are sent as `send_file()` sends
+        // them: uncompressed, with byte ranges for every type and
+        // `Cache-Control: private, no-cache`. Each request takes an interpreter
+        // worker while middleware runs and counts toward the rate limit.
         // @param prefix The URL path prefix (e.g. "/assets", "/static")
         // @param directory The local directory to serve files from (e.g. "./public")
         // @param options Optional map: `extensions` (Array of served extensions), `middleware` (Bool, default `false`)
@@ -5405,7 +5407,7 @@ impl Interpreter {
         // @error TypeError ~ "invalid serve_static option: foo" fix: "Use only the extensions and middleware options"
         // @gotcha With an allowlist, files without an extension and dotfiles are not served even if they exist.
         // @gotcha Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
-        // @gotcha With `"middleware": true`, links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder a second time without the option does make it public.
+        // @gotcha With `"middleware": true`, symbolic links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder again under another prefix, without the option, does make it public.
         self.environment.borrow_mut().define(
             "serve_static".to_string(),
             Value::NativeFunction {
@@ -11479,20 +11481,17 @@ impl Interpreter {
         }
 
         // Try to find a matching route with typed param validation
-        let mut file = guarded.map(|guarded| guarded.into_response(&method, &path));
-        let route_result = match self.server_state.find_route_typed(&method, &path) {
-            // Development can discover a route after the folder matched.
-            found @ crate::stdlib::http_server::RouteMatchResult::Matched { .. } => {
-                file = None;
-                found
-            }
-            // `file` answers in place of a handler; the rest is the same.
-            _ if file.is_some() => crate::stdlib::http_server::RouteMatchResult::Matched {
+        let file = guarded.map(|guarded| guarded.into_response(&method, &path));
+        let route_result = if file.is_some() {
+            // The server already matched a static folder. `file` answers in
+            // place of a handler; the rest is the same as for a route.
+            crate::stdlib::http_server::RouteMatchResult::Matched {
                 handler: Value::Unit,
                 params: HashMap::new(),
                 route_index: usize::MAX,
-            },
-            other => other,
+            }
+        } else {
+            self.server_state.find_route_typed(&method, &path)
         };
 
         // Handle typed parameter validation failure with 400 Bad Request
