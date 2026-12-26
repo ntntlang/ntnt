@@ -91,7 +91,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true' || github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    # Longer than the script waits for a BEASTMODE result.
+    timeout-minutes: 28
     permissions:
       contents: read
       statuses: read

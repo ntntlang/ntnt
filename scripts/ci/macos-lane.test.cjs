@@ -97,7 +97,8 @@ function fixture(replies) {
       runUrl,
       now: () => time,
       wait: async (ms) => { time += ms; },
-      timeoutMs: 2,
+      pickupMs: 2,
+      resultMs: 5,
       pollMs: 1,
       getStatuses: async () => {
         const reply = replies[Math.min(polls++, replies.length - 1)];
@@ -157,9 +158,29 @@ test('a success arriving after the wait budget cannot skip the hosted job', asyn
     runUrl,
     now: () => time,
     wait: async () => assert.fail('deadline already expired'),
-    timeoutMs: 2,
+    pickupMs: 2,
+    resultMs: 5,
     pollMs: 1,
     getStatuses: async () => { time = 3; return [attestation]; },
   });
   assert.equal(lane, 'hosted');
+});
+
+test('a build BEASTMODE has started is waited for past the pickup limit', async () => {
+  const pending = [{ ...attestation, state: 'pending' }];
+  const late = fixture([[], pending, pending, pending, [attestation]]);
+  assert.equal(await late.select(), 'beastmode');
+  assert.equal(late.polls(), 5);
+});
+
+test('a build that never reports falls back at the result limit', async () => {
+  const stuck = fixture([[{ ...attestation, state: 'pending' }]]);
+  assert.equal(await stuck.select(), 'hosted');
+  assert.equal(stuck.polls(), 6);
+});
+
+test('another run\'s pending build does not extend the wait', async () => {
+  const other = fixture([[{ ...attestation, state: 'pending', target_url: `${runUrl}0` }]]);
+  assert.equal(await other.select(), 'hosted');
+  assert.equal(other.polls(), 3);
 });
