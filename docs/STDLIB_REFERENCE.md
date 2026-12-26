@@ -1635,6 +1635,7 @@ serve_static("/members", "./members", map { "middleware": true })  // => Unit  /
 - Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
 - With `"middleware": true`, symbolic links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder again under another prefix, without the option, does make it public.
 - With `"middleware": true`, hard links are served like any file, so middleware must cover their names too.
+- When you protect a folder that was public, purge its files from your CDN. Copies cached before the change stay public.
 
 **See also:** `listen`, `get`, `template`
 

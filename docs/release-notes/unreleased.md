@@ -18,6 +18,7 @@ Existing apps keep working as they did, and their folders stay public until you 
 - Files are sent with `Cache-Control: private, no-cache`, so a shared cache can't pass one visitor's file to another. Like `send_file()`, they are not compressed.
 - A file is served only under its real name, because middleware decides by `req.path`. Symbolic links to other files answer 404.
 - A public folder doesn't serve files from a protected folder inside it.
+- If you protect a folder that was public, purge it from your CDN first. NTNT told caches to keep public images and fonts for a year.
 - Each request takes an interpreter worker while middleware runs, and counts toward the rate limit if you use it. Leave the option off for public images, styles and scripts.
 
 ## Connection limit

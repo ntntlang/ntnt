@@ -5409,6 +5409,7 @@ impl Interpreter {
         // @gotcha Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
         // @gotcha With `"middleware": true`, symbolic links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder again under another prefix, without the option, does make it public.
         // @gotcha With `"middleware": true`, hard links are served like any file, so middleware must cover their names too.
+        // @gotcha When you protect a folder that was public, purge its files from your CDN. Copies cached before the change stay public.
         self.environment.borrow_mut().define(
             "serve_static".to_string(),
             Value::NativeFunction {
@@ -11023,7 +11024,7 @@ impl Interpreter {
         // Create async server state with registered routes
         let async_routes = Arc::new(AsyncServerState::new());
 
-        async_routes.replace_from(&self.server_state);
+        async_routes.replace_from(&self.server_state, self.code_generation);
 
         // Determine worker count: --workers flag > NTNT_WORKERS env > mode default
         let num_workers = if test.is_some() {
@@ -11426,12 +11427,12 @@ impl Interpreter {
             }
         }
         self.execution_mode = serving_mode;
-        if reloaded {
-            routes.replace_from(&self.server_state);
-        }
-        // Open WebSockets must not run callbacks against changed code.
-        if (reloaded || libs_changed) && self.test_mode.is_none() {
-            self.code_generation = crate::stdlib::websocket::code_reloaded();
+        if reloaded || libs_changed {
+            // Open WebSockets must not run callbacks against changed code.
+            if self.test_mode.is_none() {
+                self.code_generation = crate::stdlib::websocket::code_reloaded();
+            }
+            routes.replace_from(&self.server_state, self.code_generation);
         }
     }
 

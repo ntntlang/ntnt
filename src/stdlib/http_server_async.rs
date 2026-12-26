@@ -190,6 +190,8 @@ enum StaticLookup {
 struct StaticMatch {
     file: Option<String>,
     middleware: bool,
+    /// The code generation that registered the directory.
+    generation: u64,
 }
 
 impl StaticDir {
@@ -285,21 +287,30 @@ pub struct AsyncServerState {
     /// Routes with handler names (not actual handlers)
     pub routes: RwLock<Vec<RouteInfo>>,
     /// Static file directories (url_prefix, filesystem_path)
-    pub static_dirs: RwLock<Vec<StaticDir>>,
+    static_mounts: RwLock<StaticMounts>,
+}
+
+/// The static directories and the code generation that registered them, under
+/// one lock so that a request can't pair one reload's folders with another's.
+#[derive(Default)]
+struct StaticMounts {
+    dirs: Vec<StaticDir>,
+    generation: u64,
 }
 
 impl AsyncServerState {
     pub fn new() -> Self {
         AsyncServerState {
             routes: RwLock::new(Vec::new()),
-            static_dirs: RwLock::new(Vec::new()),
+            static_mounts: Default::default(),
         }
     }
 
     /// Publish the interpreter's route metadata at startup or after a reload.
     /// Never enter a second runtime on a Tokio caller's thread. Only owned
     /// routing data can cross threads, not the interpreter's handler values.
-    pub(crate) fn replace_from(&self, state: &super::http_server::ServerState) {
+    /// `generation` is the code generation that built `state`.
+    pub(crate) fn replace_from(&self, state: &super::http_server::ServerState, generation: u64) {
         let routes = state
             .routes
             .iter()
@@ -311,7 +322,7 @@ impl AsyncServerState {
                 RouteInfo::new(&route.method, &route.pattern, "handler", rate, route.body)
             })
             .collect();
-        let mounts = state
+        let dirs = state
             .static_dirs
             .iter()
             .map(|mount| StaticDir {
@@ -322,7 +333,7 @@ impl AsyncServerState {
             .collect();
         let publish = move || {
             *self.routes.blocking_write() = routes;
-            *self.static_dirs.blocking_write() = mounts;
+            *self.static_mounts.blocking_write() = StaticMounts { dirs, generation };
         };
         if tokio::runtime::Handle::try_current().is_ok() {
             std::thread::scope(|scope| {
@@ -364,8 +375,8 @@ impl AsyncServerState {
         fs_path: &str,
         extensions: Option<Vec<String>>,
     ) {
-        let mut dirs = self.static_dirs.write().await;
-        dirs.push(StaticDir {
+        let mut mounts = self.static_mounts.write().await;
+        mounts.dirs.push(StaticDir {
             url_prefix: url_prefix.to_string(),
             fs_path: fs_path.to_string(),
             options: StaticOptions {
@@ -424,7 +435,8 @@ impl AsyncServerState {
     ///
     /// Security: validates against path traversal attacks by rejecting ".." segments,
     /// null bytes, and encoded traversal patterns, then verifying the canonical path
-    /// stays within the base directory.
+    /// stays within the base directory. The file may still need the folder's
+    /// middleware to run before anyone can have it.
     /// @since v0.3.14
     pub async fn find_static_file(&self, path: &str) -> Option<String> {
         self.find_static(path).await?.file
@@ -436,7 +448,8 @@ impl AsyncServerState {
     /// A directory that runs middleware owns its prefix: public directories
     /// answer under it only with a longer prefix of their own.
     async fn find_static(&self, path: &str) -> Option<StaticMatch> {
-        let dirs = self.static_dirs.read().await;
+        let mounts = self.static_mounts.read().await;
+        let dirs = &mounts.dirs;
         // The path middleware sees, so `//members/a` is under `/members` here too.
         let seen = crate::stdlib::http_server::request_path(path);
         let guarded = || {
@@ -455,11 +468,12 @@ impl AsyncServerState {
             };
             match dir.look_up(relative) {
                 // Middleware expects this file under its own folder's prefix.
-                StaticLookup::File(file) if dir.contains_guarded(&file, &dirs) => {}
+                StaticLookup::File(file) if dir.contains_guarded(&file, dirs) => {}
                 StaticLookup::File(file) => {
                     return Some(StaticMatch {
                         file: Some(file),
                         middleware: false,
+                        generation: mounts.generation,
                     })
                 }
                 StaticLookup::Missing => {}
@@ -468,13 +482,20 @@ impl AsyncServerState {
         }
 
         owner?;
-        let file = guarded().find_map(|(dir, relative)| match dir.look_up(relative) {
-            StaticLookup::File(file) => Some(file),
-            _ => None,
-        });
+        // The closest folder decides. One it refuses isn't looked for further out.
+        let mut guarded: Vec<_> = guarded().collect();
+        guarded.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.prefix_len()));
+        let found = guarded
+            .into_iter()
+            .map(|(dir, relative)| dir.look_up(relative))
+            .find(|found| !matches!(found, StaticLookup::Missing));
         Some(StaticMatch {
-            file,
+            file: match found {
+                Some(StaticLookup::File(file)) => Some(file),
+                _ => None,
+            },
             middleware: true,
+            generation: mounts.generation,
         })
     }
 
@@ -485,7 +506,7 @@ impl AsyncServerState {
 
     /// Get static dir count
     pub async fn static_dir_count(&self) -> usize {
-        self.static_dirs.read().await.len()
+        self.static_mounts.read().await.dirs.len()
     }
 
     /// Clear all routes (for hot-reload)
@@ -496,8 +517,7 @@ impl AsyncServerState {
 
     /// Clear all static directories (for hot-reload)
     pub async fn clear_static_dirs(&self) {
-        let mut dirs = self.static_dirs.write().await;
-        dirs.clear();
+        self.static_mounts.write().await.dirs.clear();
     }
 
     /// Clear all state (routes and static dirs) for hot-reload
@@ -1928,12 +1948,11 @@ pub(crate) async fn dispatch_request(
             // No dynamic route - check static files (GET and HEAD)
             let file_request = FileRequest::from_request(&req);
             if is_read {
-                // Read before the lookup, so a reload in between is noticed.
-                let generation = super::websocket::code_generation();
                 let found = state.routes.find_static(&path).await;
                 if let Some(StaticMatch {
                     file,
                     middleware: true,
+                    generation,
                 }) = found
                 {
                     // Application code runs, so this counts like a route.
@@ -3336,6 +3355,29 @@ mod tests {
                     "max_body_size": 8,
                 })
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_static_match_carries_the_generation_of_its_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let mut state = crate::stdlib::http_server::ServerState::new();
+        state.add_static_mount(
+            "/m".into(),
+            dir.path().to_string_lossy().into_owned(),
+            StaticOptions {
+                middleware: true,
+                ..Default::default()
+            },
+        );
+        let published = AsyncServerState::new();
+        for generation in [3, 4] {
+            published.replace_from(&state, generation);
+            // Not the process-wide counter, which another reload can move on.
+            let found = published.find_static("/m/a.txt").await.unwrap();
+            assert_eq!(found.generation, generation);
+            assert!(found.file.is_some());
         }
     }
 }
