@@ -18229,6 +18229,28 @@ listen(0)
     }
 
     #[test]
+    fn a_contained_panic_puts_the_evaluation_state_back() {
+        let mut interp = Interpreter::new();
+        interp.set_current_file("app.tnt");
+        let scope = interp.snapshot_env();
+        interp.contain_panic("GET /", |interp| {
+            interp.push_scope();
+            interp.call_depth = 7;
+            interp.execution_mode = ExecutionMode::HotReload;
+            interp.set_current_file("lib/other.tnt");
+            interp
+                .deferred_statements
+                .push(Expression::String("late".into()));
+            panic!("injected");
+        });
+        assert!(Rc::ptr_eq(&interp.environment, &scope));
+        assert_eq!(interp.call_depth, 0);
+        assert_eq!(interp.execution_mode, ExecutionMode::Normal);
+        assert_eq!(interp.current_file.as_deref(), Some("app.tnt"));
+        assert!(interp.deferred_statements.is_empty());
+    }
+
+    #[test]
     fn test_snapshot_restore_nested_scopes() {
         // Snapshot + restore works even with multiple nested scopes
         let mut interp = Interpreter::new();

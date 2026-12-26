@@ -11,8 +11,11 @@ use std::collections::HashMap;
 /// Running out of memory ends the whole process, so refuse before allocating.
 const MAX_BUILT_BYTES: u64 = 100 * 1024 * 1024;
 
-fn check_length(function: &str, unit: usize, count: u64) -> crate::error::Result<()> {
-    if (unit as u64).saturating_mul(count) > MAX_BUILT_BYTES {
+fn check_length(function: &str, start: usize, unit: usize, count: u64) -> crate::error::Result<()> {
+    let built = (unit as u64)
+        .saturating_mul(count)
+        .saturating_add(start as u64);
+    if count > 0 && built > MAX_BUILT_BYTES {
         return Err(IntentError::runtime_error(format!(
             "{function}() result would be longer than the 100MB limit"
         )));
@@ -24,7 +27,7 @@ fn check_length(function: &str, unit: usize, count: u64) -> crate::error::Result
 fn padding(function: &str, s: &str, len: i64, pad_char: &str) -> crate::error::Result<String> {
     let missing = len.saturating_sub(s.len() as i64).max(0);
     let pad = pad_char.chars().next().unwrap_or(' ');
-    check_length(function, pad.len_utf8(), missing as u64)?;
+    check_length(function, s.len(), pad.len_utf8(), missing as u64)?;
     Ok(std::iter::repeat_n(pad, missing as usize).collect())
 }
 
@@ -193,7 +196,7 @@ pub fn init() -> HashMap<String, Value> {
                             "repeat count must be non-negative".to_string(),
                         ));
                     }
-                    check_length("repeat", s.len(), *n as u64)?;
+                    check_length("repeat", 0, s.len(), *n as u64)?;
                     Ok(Value::String(s.repeat(*n as usize)))
                 }
                 _ => Err(IntentError::type_error(

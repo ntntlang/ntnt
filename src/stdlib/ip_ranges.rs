@@ -36,7 +36,9 @@ pub(crate) fn is_reserved(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => match v4.octets() {
             // "This network", carrier-grade NAT (which Tailscale uses), protocol
             // assignments, multicast and future use.
-            [0, ..] | [192, 0, 0, _] | [224..=255, ..] => true,
+            [0, ..] | [224..=255, ..] => true,
+            // Two of these are public anycast services.
+            [192, 0, 0, last] => !matches!(last, 9 | 10),
             [100, second, ..] => second & 0xc0 == 64,
             _ => false,
         },
@@ -87,6 +89,7 @@ mod tests {
             "1.0.0.1",
             "100.63.255.255",
             "100.128.0.0",
+            "192.0.0.9",
             "192.0.1.1",
             "223.255.255.255",
             "2606:4700::1111",
