@@ -14,7 +14,7 @@ serve_static("/members", "./members", map { "middleware": true })
 
 Existing apps keep working as they did, and their folders stay public until you add the option. If middleware checks a path that `serve_static` also covers, add it there.
 
-- Middleware runs for every name under the prefix, whether or not the file exists, so a refusal doesn't reveal which files do. A public folder with a longer prefix stays public.
+- Middleware runs for every name under the prefix, whether or not the file exists, so a refusal doesn't reveal which files do. Public folders answer under it only with a longer prefix of their own, such as `/members/images`.
 - Files are sent with `Cache-Control: private, no-cache`, so a shared cache can't pass one visitor's file to another. Like `send_file()`, they are not compressed.
 - A file is served only under its real name, because middleware decides by `req.path`. Symbolic links to other files answer 404.
 - A public folder doesn't serve files from a protected folder inside it.

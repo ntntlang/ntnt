@@ -1560,23 +1560,29 @@ const GUARDED_CACHE: &str = "private, no-cache";
 /// A request for a `serve_static` folder that runs middleware. Holds the file
 /// it names, if there is one to serve: middleware runs either way, so a refusal
 /// doesn't tell a visitor which files exist.
-pub(crate) struct GuardedFile(Option<std::sync::Arc<FileSpec>>);
+pub(crate) struct GuardedFile {
+    file: Option<std::sync::Arc<FileSpec>>,
+    /// The code whose folders this came from. Middleware from other code,
+    /// after a development reload, must not decide about it.
+    pub(crate) generation: u64,
+}
 
 impl GuardedFile {
-    pub(crate) fn new(path: Option<String>) -> Self {
-        Self(path.map(|path| {
+    pub(crate) fn new(path: Option<String>, generation: u64) -> Self {
+        let file = path.map(|path| {
             std::sync::Arc::new(FileSpec {
                 content_type: get_mime_type(&path).into(),
                 cache_control: GUARDED_CACHE.into(),
                 disposition: None,
                 path,
             })
-        }))
+        });
+        Self { file, generation }
     }
 
     /// The response once middleware has let the request through.
     pub(crate) fn into_response(self, method: &str, path: &str) -> Value {
-        match self.0 {
+        match self.file {
             Some(spec) => file_response(spec),
             None => {
                 let mut response =

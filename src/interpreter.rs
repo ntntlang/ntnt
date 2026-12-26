@@ -5372,8 +5372,8 @@ impl Interpreter {
         // at `/assets/style.css`. Relative paths are resolved from the
         // `.tnt` file's location. Must be called before `listen()`.
         //
-        // Sets the MIME type from the file extension and gzip-compresses text.
-        // Video (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`) and audio (`.mp3`,
+        // Sets the MIME type from the file extension. For public folders, text is
+        // gzip-compressed. Video (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`) and audio (`.mp3`,
         // `.m4a`, `.aac`, `.flac`, `.ogg`, `.oga`, `.opus`, `.wav`, `.weba`)
         // are never compressed and answer single byte-range requests (`Range`,
         // HTTP 206), which Safari and iOS need to play them. Other files,
@@ -5388,8 +5388,8 @@ impl Interpreter {
         // Files are public by default: middleware does not run for them. Pass
         // `map { "middleware": true }` to run it first, as it does for a route,
         // so a sign-in check covers the folder. Middleware runs for every name
-        // under the prefix, with or without a file. A public folder with a
-        // longer prefix stays public. These files are sent as `send_file()` sends
+        // under the prefix, with or without a file. Public folders answer under
+        // it only with a longer prefix of their own. These files are sent as `send_file()` sends
         // them: uncompressed, with byte ranges for every type and
         // `Cache-Control: private, no-cache`. Each request takes an interpreter
         // worker while middleware runs and counts toward the rate limit.
@@ -5408,6 +5408,7 @@ impl Interpreter {
         // @gotcha With an allowlist, files without an extension and dotfiles are not served even if they exist.
         // @gotcha Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
         // @gotcha With `"middleware": true`, symbolic links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder again under another prefix, without the option, does make it public.
+        // @gotcha With `"middleware": true`, hard links are served like any file, so middleware must cover their names too.
         self.environment.borrow_mut().define(
             "serve_static".to_string(),
             Value::NativeFunction {
@@ -11351,11 +11352,15 @@ impl Interpreter {
                 if let Some(flag) = serving {
                     flag.store(true, std::sync::atomic::Ordering::Release);
                 }
-                let stale = routes.is_none()
+                let stale = (routes.is_none()
                     && prepared.as_ref().is_some_and(|p| {
                         p.refresh == crate::stdlib::http_bridge::RouteRefresh::Published
                     })
-                    && self.code_generation != crate::stdlib::websocket::code_generation();
+                    && self.code_generation != crate::stdlib::websocket::code_generation())
+                    || request
+                        .guarded
+                        .as_ref()
+                        .is_some_and(|guarded| guarded.generation != self.code_generation);
                 let response = if stale {
                     crate::stdlib::http_bridge::BridgeResponse::error(
                         503,

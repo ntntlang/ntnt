@@ -166,12 +166,13 @@ fn a_failing_check_refuses_and_requests_are_rate_limited() {
     assert_eq!(request(addr, "GET /open.txt", "").0, 200);
 }
 
-/// `/members` is protected whichever folder has the file and in any order.
+/// A folder that runs middleware owns its prefix, in any mount order. Public
+/// folders answer there only with a longer prefix.
 #[test]
-fn the_check_covers_the_whole_prefix() {
+fn a_protected_folder_owns_its_prefix() {
     let mounts = [
         r#"serve_static("/", "./public", map { "extensions": ["css"] })"#,
-        r#"serve_static("/members", "./public/members", map { "middleware": true })"#,
+        r#"serve_static("/members", "./public/members", map { "middleware": true, "extensions": ["txt"] })"#,
         r#"serve_static("/members", "./extra")"#,
         r#"serve_static("/members/shared", "./shared")"#,
     ];
@@ -182,18 +183,23 @@ fn the_check_covers_the_whole_prefix() {
         let source = format!("{}{mounts}\n{}", &SOURCE[..first], &SOURCE[listen..]);
         for env in MODES {
             let (server, addr) = start(&source, env);
-            for name in ["extra/more.css", "public/site.css", "shared/open.css"] {
+            for name in [
+                "extra/more.txt",
+                "extra/shared/open.css",
+                "public/site.css",
+                "shared/open.css",
+            ] {
                 let file = server.dir.path().join(name);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
-                fs::write(file, "body").unwrap();
+                fs::write(file, name).unwrap();
             }
             for (path, signed_out, member) in [
                 ("/members/list.txt", 401, 200),
-                ("/members/more.css", 401, 200),
-                // Middleware reads this as /members. Public folders never match it.
-                ("//members/more.css", 401, 404),
-                ("/members/none.txt", 401, 404),
+                ("//members/list.txt", 401, 200),
+                ("/members/more.txt", 401, 404),
+                ("/members/sub/a.css", 401, 404),
                 ("/members/sub", 401, 404),
+                ("/members/shared/none.css", 401, 404),
                 ("/members/shared/open.css", 200, 200),
                 ("/site.css", 200, 200),
             ] {
@@ -201,6 +207,11 @@ fn the_check_covers_the_whole_prefix() {
                 assert_eq!(request(addr, &get, "").0, signed_out, "{order:?} {path}");
                 assert_eq!(request(addr, &get, MEMBER).0, member, "{order:?} {path}");
             }
+            let (_, text) = request(addr, "GET /members/shared/open.css", "");
+            assert!(
+                text.contains("\r\n\r\nshared/open.css"),
+                "{order:?}: {text}"
+            );
         }
     }
 }
