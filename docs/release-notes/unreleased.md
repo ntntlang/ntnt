@@ -4,6 +4,27 @@
 
 `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches: `//api///items` arrives as `/api/items`. A trailing slash is kept, and `req.url` still holds the request target as sent. Code that needs the unmodified path should read `req.url`.
 
+## Your own 404 page
+
+An address that matched nothing always got NTNT's built-in 404 page. `on_not_found` lets the app send its own:
+
+```ntnt
+import { response } from "std/http/server"
+
+on_not_found(fn(req) {
+    return response(404, map { "content-type": "text/html; charset=utf-8" },
+        template("views/not-found.html", map { "path": req.path }))
+})
+```
+
+- It runs only when no route and no static file matches. A 404 your own route returns is left alone.
+- The response is sent as you return it, so set the 404 status yourself.
+- If the handler fails, the server logs the error and sends the built-in page.
+- Middleware does not run first, except for a missing file in a protected static folder.
+- The handler also runs for bots looking for other software, so keep it light. These requests count toward the rate limit, if you use it.
+
+Without `on_not_found`, nothing changes.
+
 ## Middleware for static folders
 
 Middleware does not run for files served by `serve_static`, so a sign-in check on `/members` never covered a folder mounted there. You can now turn it on for a folder:
@@ -20,6 +41,14 @@ Existing apps keep working as they did, and their folders stay public until you 
 - A public folder doesn't serve files from a protected folder inside it.
 - If you protect a folder that was public, purge it from your CDN once every server runs the new version of your app. NTNT told caches to keep public images and fonts for a year, and an earlier purge could let them store the public copy again.
 - Each request takes an interpreter worker while middleware runs, and counts toward the rate limit if you use it. Leave the option off for public images, styles and scripts.
+
+## Restarted workers
+
+A production server runs several workers. If one crashed after the app's files had changed on disk, it restarted with the new code while the others kept running the old. Requests could then get different behavior, including different access checks, depending on the worker.
+
+A production worker now starts only with the code the server started with. Otherwise it stays out of service, the log names the changed file, and the other workers keep serving. Restart the server to run the new code, as before. Files that a handler imports later are not compared. Apps that use WebSockets or server-sent events already worked this way.
+
+Deployments that build an image or restart the server after changing files are not affected. Development is unchanged.
 
 ## Connection limit
 

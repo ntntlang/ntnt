@@ -986,7 +986,11 @@ interpreter consuming the shared request queue: while one worker waits on a
 DB query or `fetch()`, the others keep handling requests. A DB-heavy app that
 serializes on one worker gets near-linear gains from more (8 concurrent
 200ms-blocking requests: 1.6s on 1 worker, 0.4s on 4). Crashed workers are
-respawned automatically. With `NTNT_WORKERS>1` outside production, only
+respawned automatically. In production, a worker starts only with the code the
+server started with. If those `.tnt` files changed on disk, it stays out of service
+and the log names the file. The other workers keep serving; restart the server to
+run the new code. Files that a handler imports later are not compared, so restart
+the server after any edit. With `NTNT_WORKERS>1` outside production, only
 worker 0 hot-reloads — restart to propagate edits to all workers. A reload
 adds std/auth path rules (`require_auth(path)`, `protected_paths`) but never
 removes one; restart to remove a rule.
@@ -4581,7 +4585,7 @@ NTNT_RATE_LIMIT_WRITE=10/minute ntnt run server.tnt
 ```
 
 - Budgets are per `req.client_ip`: writes (`NTNT_RATE_LIMIT_WRITE`, default `30/minute`) and dynamic GET/HEAD (`NTNT_RATE_LIMIT_READ`, default `600/minute`). Over limit: `429`, `Retry-After`, `RateLimit-*` headers, before your handler runs.
-- Static files (except folders with `"middleware": true`), OPTIONS and `/health`, `/ready` (`NTNT_RATE_LIMIT_EXEMPT`) are never limited.
+- Static files, addresses that match nothing, OPTIONS and `/health`, `/ready` (`NTNT_RATE_LIMIT_EXEMPT`) are never limited, with two exceptions: every address in a static folder with `"middleware": true`, and unmatched addresses when the app uses `on_not_found`.
 - Set `NTNT_TRUSTED_PROXIES` behind a tunnel or proxy, or every visitor shares one budget.
 - Memory only, per process, resets on restart. Not DDoS protection; keep edge rules for volumetric floods.
 
@@ -4767,6 +4771,7 @@ with_header(resp, "X-Custom", "value")                  // Add header
 | `response_headers(headers)` | Register default response headers before startup |
 | `on_shutdown(fn)` | Cleanup handler on server stop |
 | `on_error(fn)` | Custom error handler |
+| `on_not_found(fn)` | Your own 404 page for addresses no route or file matches; return `response(404, headers, body)` |
 
 ### Common Imports
 
