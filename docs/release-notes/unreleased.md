@@ -50,6 +50,27 @@ A production worker now starts only with the code the server started with. Other
 
 Deployments that build an image or restart the server after changing files are not affected. Development is unchanged.
 
+## Crashes from odd input
+
+A few functions ended the whole server when an argument had the right type but an impossible value, for example a width or a date format taken from a request. They now return an ordinary error:
+
+- `repeat`, `pad_left`, `pad_right` and `center` refuse to build more than 100MB of text. A negative width leaves the text unchanged.
+- `format`, `format_in` and `format_timestamp` name a date format they can't read.
+- `random_range` returns the number when both bounds are equal, as documented, and refuses infinite bounds.
+- `with_extension` refuses an extension that contains a path separator.
+
+If a crash like this happens in the server's main worker, only that request fails, with a 500. Before, it ended the process. The server logs the request that caused it.
+
+## Internal addresses
+
+`fetch()` blocks internal addresses unless you allow them. It now also blocks:
+
+- `100.64.0.0/10`, which Tailscale and some internet providers use for internal addresses, and other reserved ranges.
+- IPv6 forms that carry an internal IPv4 address.
+- This machine at `0.0.0.0`, `::` and `::ffff:127.0.0.1`. With `NTNT_ALLOW_PRIVATE_IPS=true` these got through even where `localhost` was blocked.
+
+**If your app calls a Tailscale address** with `fetch()`, set `NTNT_ALLOW_PRIVATE_IPS=true`. Probes in `std/net` and `std/netmon` apply the same ranges and need `NTNT_NET_ALLOW_PRIVATE=1` and `allow_private: true`.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.

@@ -123,10 +123,11 @@ fn get_ssrf_config() -> &'static SsrfConfig {
 
 /// Check if an IP address is private/internal
 fn is_private_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ipv4) => {
-            // Loopback (127.0.0.0/8)
-            ipv4.is_loopback()
+    super::ip_ranges::is_reserved(*ip)
+        || match ip {
+            IpAddr::V4(ipv4) => {
+                // Loopback (127.0.0.0/8)
+                ipv4.is_loopback()
             // Private ranges
             || ipv4.is_private()
             // Link-local (169.254.0.0/16) - includes AWS metadata endpoint
@@ -137,10 +138,10 @@ fn is_private_ip(ip: &IpAddr) -> bool {
             || ipv4.is_broadcast()
             // Unspecified (0.0.0.0)
             || ipv4.is_unspecified()
-        }
-        IpAddr::V6(ipv6) => {
-            // Loopback (::1)
-            ipv6.is_loopback()
+            }
+            IpAddr::V6(ipv6) => {
+                // Loopback (::1)
+                ipv6.is_loopback()
             // Unspecified (::)
             || ipv6.is_unspecified()
             // IPv4-mapped addresses (check the embedded IPv4)
@@ -149,8 +150,8 @@ fn is_private_ip(ip: &IpAddr) -> bool {
             || is_unique_local_ipv6(ipv6)
             // Link-local (fe80::/10)
             || is_link_local_ipv6(ipv6)
+            }
         }
-    }
 }
 
 fn is_documentation_ipv4(ip: &Ipv4Addr) -> bool {
@@ -217,7 +218,7 @@ impl CanonicalHost {
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(host);
         match literal.parse::<IpAddr>() {
-            Ok(ip) => Self::Ip(ip.to_canonical()),
+            Ok(ip) => Self::Ip(super::ip_ranges::destination(ip)),
             Err(_) => Self::Name(host.trim_end_matches('.').to_ascii_lowercase()),
         }
     }
@@ -230,7 +231,7 @@ impl CanonicalHost {
             .and_then(|entry| entry.strip_suffix(']'))
             .unwrap_or(entry);
         if let Ok(ip) = literal.parse::<IpAddr>() {
-            return Some(Self::Ip(ip.to_canonical()));
+            return Some(Self::Ip(super::ip_ranges::destination(ip)));
         }
         // Only a bare host is run through the URL host parser; anything with
         // URL syntax keeps its literal spelling, as before.
@@ -370,7 +371,8 @@ fn validate_resolved_addresses(
     let allow_localhost = config.allows_localhost(production_now);
     // Check all resolved IPs.
     for address in &addrs {
-        let ip = address.ip();
+        // Every rule applies to the address the request really reaches.
+        let ip = super::ip_ranges::destination(address.ip());
 
         // Metadata endpoints are denied on every resolved address of every
         // request and redirect hop, before and independent of the loopback and
@@ -380,7 +382,7 @@ fn validate_resolved_addresses(
         }
 
         // A blocked address stays blocked behind any DNS name.
-        let resolved = CanonicalHost::Ip(ip.to_canonical());
+        let resolved = CanonicalHost::Ip(ip);
         if config
             .blocked_hosts
             .iter()
@@ -389,7 +391,7 @@ fn validate_resolved_addresses(
             return Err(format!("Host '{}' is blocked", host));
         }
 
-        let is_loopback = ip.is_loopback();
+        let is_loopback = super::ip_ranges::is_this_machine(ip);
         let is_private = is_private_ip(&ip);
 
         // Check localhost
@@ -4657,6 +4659,57 @@ fetch(target, map { "method": "PUT", "body_file": "part" })
                 "{resolved}"
             );
         }
+    }
+
+    #[test]
+    fn ssrf_ranges_apply_to_every_spelling_of_an_address() {
+        let check = |config: &SsrfConfig, address: &str| {
+            let answer = vec![format!("{address}:80").parse().unwrap()];
+            validate_resolved_addresses(config, false, "a.test".into(), answer).map(|_| ())
+        };
+        let default = ssrf_config_from(&[("NTNT_ENV", "production")]);
+        let private = ssrf_config_from(&[
+            ("NTNT_ENV", "production"),
+            ("NTNT_ALLOW_PRIVATE_IPS", "true"),
+        ]);
+        // Private networks, Tailscale's range included, need the setting.
+        for address in [
+            "10.0.0.5",
+            "100.64.0.1",
+            "100.100.100.100",
+            "[::ffff:100.64.0.1]",
+            "[::10.0.0.5]",
+            "[64:ff9b::a00:5]",
+            "[2002:a00:5::1]",
+            "[fd7a:115c:a1e0::1]",
+            "240.0.0.1",
+        ] {
+            let error = check(&default, address).expect_err(address);
+            assert!(error.contains("Private IP address blocked"), "{error}");
+            assert_eq!(check(&private, address), Ok(()), "{address}");
+        }
+        // Allowing private networks doesn't allow this machine.
+        for address in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "[::]",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:0.0.0.0]",
+            "[::127.0.0.1]",
+            "[64:ff9b::7f00:1]",
+        ] {
+            for config in [&default, &private] {
+                let error = check(config, address).expect_err(address);
+                assert!(error.contains("Localhost requests blocked"), "{error}");
+            }
+        }
+        // A public host stays reachable, also where only NAT64 leads to it.
+        for address in ["100.63.0.1", "100.128.0.1", "[64:ff9b::808:808]"] {
+            assert_eq!(check(&default, address), Ok(()), "{address}");
+        }
+        let error = check(&permissive_ssrf_config(""), "[64:ff9b::a9fe:a9fe]").unwrap_err();
+        assert!(error.contains("Cloud metadata endpoint blocked"), "{error}");
     }
 
     #[test]

@@ -7,6 +7,27 @@ use crate::error::IntentError;
 use crate::interpreter::Value;
 use std::collections::HashMap;
 
+/// The longest text `repeat`, `pad_left`, `pad_right` and `center` build.
+/// Running out of memory ends the whole process, so refuse before allocating.
+const MAX_BUILT_BYTES: u64 = 100 * 1024 * 1024;
+
+fn check_length(function: &str, unit: usize, count: u64) -> crate::error::Result<()> {
+    if (unit as u64).saturating_mul(count) > MAX_BUILT_BYTES {
+        return Err(IntentError::runtime_error(format!(
+            "{function}() result would be longer than the 100MB limit"
+        )));
+    }
+    Ok(())
+}
+
+/// The characters that bring `s` up to `len`. Empty when it is long enough.
+fn padding(function: &str, s: &str, len: i64, pad_char: &str) -> crate::error::Result<String> {
+    let missing = len.saturating_sub(s.len() as i64).max(0);
+    let pad = pad_char.chars().next().unwrap_or(' ');
+    check_length(function, pad.len_utf8(), missing as u64)?;
+    Ok(std::iter::repeat_n(pad, missing as usize).collect())
+}
+
 /// Initialize the std/string module
 pub fn init() -> HashMap<String, Value> {
     let mut module: HashMap<String, Value> = HashMap::new();
@@ -157,6 +178,7 @@ pub fn init() -> HashMap<String, Value> {
     // @tags #pure, #deterministic
     // @example repeat("ab", 3) => "ababab" ~ "Repeat string three times"
     // @error RuntimeError ~ "repeat count must be non-negative" fix: "Ensure n >= 0"
+    // @error RuntimeError ~ "repeat() result would be longer than the 100MB limit" fix: "Check a length that comes from a request before you use it"
     module.insert(
         "repeat".to_string(),
         Value::NativeFunction {
@@ -171,6 +193,7 @@ pub fn init() -> HashMap<String, Value> {
                             "repeat count must be non-negative".to_string(),
                         ));
                     }
+                    check_length("repeat", s.len(), *n as u64)?;
                     Ok(Value::String(s.repeat(*n as usize)))
                 }
                 _ => Err(IntentError::type_error(
@@ -1566,6 +1589,7 @@ pub fn init() -> HashMap<String, Value> {
     // @since v0.2.0
     // @tags #pure, #deterministic
     // @example pad_left("5", 3, "0") => "005" ~ "Zero-pad a number"
+    // @error RuntimeError ~ "pad_left() result would be longer than the 100MB limit" fix: "Check a length that comes from a request before you use it"
     module.insert(
         "pad_left".to_string(),
         Value::NativeFunction {
@@ -1575,15 +1599,8 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match (&args[0], &args[1], &args[2]) {
                 (Value::String(s), Value::Int(len), Value::String(pad_char)) => {
-                    let target_len = *len as usize;
-                    let pad = pad_char.chars().next().unwrap_or(' ');
-                    if s.len() >= target_len {
-                        Ok(Value::String(s.clone()))
-                    } else {
-                        let padding =
-                            std::iter::repeat_n(pad, target_len - s.len()).collect::<String>();
-                        Ok(Value::String(format!("{}{}", padding, s)))
-                    }
+                    let padding = padding("pad_left", s, *len, pad_char)?;
+                    Ok(Value::String(format!("{}{}", padding, s)))
                 }
                 _ => Err(IntentError::type_error(
                     "pad_left() requires string, int, string".to_string(),
@@ -1603,6 +1620,7 @@ pub fn init() -> HashMap<String, Value> {
     // @since v0.2.0
     // @tags #pure, #deterministic
     // @example pad_right("5", 3, "0") => "500" ~ "Pad right with zeros"
+    // @error RuntimeError ~ "pad_right() result would be longer than the 100MB limit" fix: "Check a length that comes from a request before you use it"
     module.insert(
         "pad_right".to_string(),
         Value::NativeFunction {
@@ -1612,15 +1630,8 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match (&args[0], &args[1], &args[2]) {
                 (Value::String(s), Value::Int(len), Value::String(pad_char)) => {
-                    let target_len = *len as usize;
-                    let pad = pad_char.chars().next().unwrap_or(' ');
-                    if s.len() >= target_len {
-                        Ok(Value::String(s.clone()))
-                    } else {
-                        let padding =
-                            std::iter::repeat_n(pad, target_len - s.len()).collect::<String>();
-                        Ok(Value::String(format!("{}{}", s, padding)))
-                    }
+                    let padding = padding("pad_right", s, *len, pad_char)?;
+                    Ok(Value::String(format!("{}{}", s, padding)))
                 }
                 _ => Err(IntentError::type_error(
                     "pad_right() requires string, int, string".to_string(),
@@ -1640,6 +1651,7 @@ pub fn init() -> HashMap<String, Value> {
     // @since v0.2.0
     // @tags #pure, #deterministic
     // @example center("hi", 6, "-") => "--hi--" ~ "Center with dashes"
+    // @error RuntimeError ~ "center() result would be longer than the 100MB limit" fix: "Check a length that comes from a request before you use it"
     module.insert(
         "center".to_string(),
         Value::NativeFunction {
@@ -1649,18 +1661,11 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| match (&args[0], &args[1], &args[2]) {
                 (Value::String(s), Value::Int(len), Value::String(pad_char)) => {
-                    let target_len = *len as usize;
-                    let pad = pad_char.chars().next().unwrap_or(' ');
-                    if s.len() >= target_len {
-                        Ok(Value::String(s.clone()))
-                    } else {
-                        let total_padding = target_len - s.len();
-                        let left_padding = total_padding / 2;
-                        let right_padding = total_padding - left_padding;
-                        let left: String = std::iter::repeat_n(pad, left_padding).collect();
-                        let right: String = std::iter::repeat_n(pad, right_padding).collect();
-                        Ok(Value::String(format!("{}{}{}", left, s, right)))
-                    }
+                    let padding = padding("center", s, *len, pad_char)?;
+                    // One character repeated, so any character boundary will do.
+                    let pad_len = padding.chars().next().map_or(1, char::len_utf8);
+                    let (left, right) = padding.split_at(padding.len() / pad_len / 2 * pad_len);
+                    Ok(Value::String(format!("{}{}{}", left, s, right)))
                 }
                 _ => Err(IntentError::type_error(
                     "center() requires string, int, string".to_string(),

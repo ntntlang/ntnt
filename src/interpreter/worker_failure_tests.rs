@@ -909,3 +909,46 @@ async fn a_production_worker_never_restarts_on_edited_code() {
         assert_eq!(get_body(addr, "/rule").await, "running");
     }
 }
+
+#[tokio::test]
+async fn a_crash_in_the_only_worker_ends_the_request_not_the_server() {
+    let source = r#"
+import { text } from "std/http/server"
+let mut served = 0
+fn crash(depth) {
+    let served = "inner"
+    defer print("DEFERRED")
+    if depth > 0 { return crash(depth - 1) }
+    test_worker_panic()
+}
+get("/crash", fn(req) { crash(5) })
+get("/ok", fn(req) {
+    served = served + 1
+    return text("ok #{served}")
+})
+listen(0, map { "readiness": "json", "host": "127.0.0.1" })
+"#;
+    for env in [
+        &[("NTNT_WORKERS", "1")][..],
+        &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "1")],
+    ] {
+        let mut server = start(source, env);
+        let addr = server.ready();
+        for round in 1..=3 {
+            let crash = reqwest::get(format!("http://{addr}/crash"));
+            let crash = tokio::time::timeout(HANG_GUARD, crash)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(crash.status(), 500);
+            // The app's own state is still there.
+            assert_eq!(get_body(addr, "/ok").await, format!("ok {round}"));
+        }
+        let log = server.stderr();
+        assert_eq!(
+            log.matches("GET /crash | crashed (panic)").count(),
+            3,
+            "{log}"
+        );
+    }
+}

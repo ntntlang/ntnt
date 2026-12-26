@@ -309,6 +309,16 @@ pub(crate) enum WorkerRequest {
     Handle(Box<HandlerRequest>, Option<PreparedRoute>),
 }
 
+impl WorkerRequest {
+    /// The request line, for the log.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Refresh { method, path, .. } => format!("{method} {path}"),
+            Self::Handle(work, _) => format!("{} {}", work.request.method, work.request.path),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Channel {
     Direct(flume::Sender<HandlerRequest>),
