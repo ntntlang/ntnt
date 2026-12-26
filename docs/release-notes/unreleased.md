@@ -42,6 +42,14 @@ Existing apps keep working as they did, and their folders stay public until you 
 - If you protect a folder that was public, purge it from your CDN once every server runs the new version of your app. NTNT told caches to keep public images and fonts for a year, and an earlier purge could let them store the public copy again.
 - Each request takes an interpreter worker while middleware runs, and counts toward the rate limit if you use it. Leave the option off for public images, styles and scripts.
 
+## Restarted workers
+
+A production server runs several workers. If one crashed after the app's files had changed on disk, it restarted with the new code while the others kept running the old. Requests could then get different behavior, including different access checks, depending on the worker.
+
+A production worker now starts only with the code the server is running. Otherwise it stays out of service, the log names the changed file, and the other workers keep serving. Restart the server to run the new code, as before. Apps that use WebSockets or server-sent events already worked this way.
+
+Deployments that build an image or restart the server after changing files are not affected. Development is unchanged.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.

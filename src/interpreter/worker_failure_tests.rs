@@ -48,19 +48,21 @@ pub(super) fn install(interpreter: &mut Interpreter) {
 }
 
 fn start(source: &str, env: &[(&str, &str)]) -> fixture::Fixture {
-    fixture::Fixture::start_with_command(source, env, |file| {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "interpreter::worker_failure_tests::serve_fixture",
-                "--nocapture",
-                "--test-threads=1",
-                "--format=terse",
-            ])
-            .env("NTNT_WORKER_FAULT_SOURCE", file);
-        command
-    })
+    fixture::Fixture::start_with_command(source, env, fault_command)
+}
+
+fn fault_command(file: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "interpreter::worker_failure_tests::serve_fixture",
+            "--nocapture",
+            "--test-threads=1",
+            "--format=terse",
+        ])
+        .env("NTNT_WORKER_FAULT_SOURCE", file);
+    command
 }
 
 #[test]
@@ -843,5 +845,60 @@ async fn saturated_callbacks_recover_from_worker_loss_without_starving() {
             next_data(&mut socket).await,
             Message::Text(format!("done:{name}"))
         );
+    }
+}
+
+const EDITED_APP: &str = r#"
+import { text } from "std/http/server"
+import { sleep_ms } from "std/concurrent"
+import { exists, write_file } from "std/fs"
+import { rule } from "./rule.tnt"
+let primary = !exists("primary-started")
+if primary { write_file("primary-started", "") }
+get("/rule", fn(req) { text(rule()) })
+get("/crash", fn(req) {
+    if primary {
+        // Keep this worker busy so the other one takes the next request.
+        while !exists("release") { sleep_ms(10) }
+        return text("primary")
+    }
+    test_worker_panic()
+})
+listen(0, map { "readiness": "json", "host": "127.0.0.1" })
+"#;
+
+#[tokio::test]
+async fn a_production_worker_never_restarts_on_edited_code() {
+    let write_rule = |dir: &std::path::Path, rule: &str| {
+        let code = format!("export fn rule() {{ return \"{rule}\" }}\n");
+        std::fs::write(dir.join("rule.tnt"), code).unwrap();
+    };
+    let mut server = fixture::Fixture::start_with_command(
+        EDITED_APP,
+        &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "2")],
+        |file| {
+            write_rule(file.parent().unwrap(), "running");
+            fault_command(file)
+        },
+    );
+    let addr = server.ready();
+    let dir = server.dir.path().to_path_buf();
+    write_rule(&dir, "edited");
+
+    // One of these holds the primary, the other crashes the second worker. If
+    // that worker is still starting, it finds the edit by itself.
+    let crashes: Vec<_> = (0..2)
+        .map(|_| tokio::spawn(reqwest::get(format!("http://{addr}/crash"))))
+        .collect();
+    wait_for(&server, "refusal of the edited code", |server| {
+        server.stderr().contains("rule.tnt changed); not serving")
+    })
+    .await;
+    std::fs::write(dir.join("release"), "").unwrap();
+    for crash in crashes {
+        let _ = tokio::time::timeout(HANG_GUARD, crash).await.unwrap();
+    }
+    for _ in 0..4 {
+        assert_eq!(get_body(addr, "/rule").await, "running");
     }
 }
