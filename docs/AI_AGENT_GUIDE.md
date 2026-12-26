@@ -1902,6 +1902,12 @@ close(db)
 
 Unknown options, non-map options, unknown modes, and invalid timeout values return descriptive `Err` values without echoing supplied values. With an explicit `busy_timeout_ms`, timeout/WAL/foreign-key setup errors are returned before publishing a connection handle; release conflicting locks or choose a suitable timeout before retrying. Calls without that option retain legacy best-effort setup. WAL is attempted where SQLite supports it; in-memory databases retain memory journal mode. A failed `begin` must not be treated as a successful transaction. Check query/DDL/commit results and roll back an active transaction on failure before retrying or closing; do not merely catch a migration error and continue inside the same transaction. Applications still own the migration ledger, DDL, and retry policy.
 
+### Unfinished transactions
+
+A request, task, job or WebSocket callback that ends with a transaction still open rolls it back, whether it failed or just missed a `commit()`. This applies to `begin()` on SQLite and PostgreSQL, and to SQLite transactions started with SQL such as `execute(db, "BEGIN")`. The server logs a warning that names the request or job. The response is unchanged, so a handler that forgets `commit()` can still report success: check the log.
+
+Finish each transaction in the request, task or job that opened it. If tasks share it, wait for them first: once it ends, their later statements on that handle are ordinary, separate ones. Transactions opened in startup code are left alone.
+
 ### PostgreSQL (Connection Pooled)
 
 `connect()` returns a fresh logical handle backed by a process-local shared pool (via deadpool-postgres). Repeated calls with the same normalized connection target reuse the verified pool; module-scope handles and request-local `connect → query → close` both keep this fast path.
@@ -1912,7 +1918,7 @@ When admitting a new target at capacity, the registry closes the least-recently-
 
 `NTNT_DB_POOL_SIZE` separately controls connections per pool (default **5**). Both settings are per process/worker; budget database connections across workers. Idle connection teardown may take a short time to become visible in PostgreSQL's server activity view.
 
-**Migration:** applications using more than 32 simultaneously live targets must set a larger positive cap intentionally. Prefer stable, trusted, env-backed URLs rather than request-supplied connection strings. Always close logical handles when finished; this pool cap does not bound leaked logical handles. Explicitly commit or roll back transactions before `close()`—closing a logical handle is not a substitute for transaction cleanup. Registry metadata uses hashed keys, never raw credential-bearing URLs.
+**Migration:** applications using more than 32 simultaneously live targets must set a larger positive cap intentionally. Prefer stable, trusted, env-backed URLs rather than request-supplied connection strings. Always close logical handles when finished; this pool cap does not bound leaked logical handles. `close()` rolls back an open transaction. Registry metadata uses hashed keys, never raw credential-bearing URLs.
 
 ### Runtime TLS (PostgreSQL, Redis/Valkey)
 

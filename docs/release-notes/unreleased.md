@@ -4,6 +4,17 @@
 
 `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches: `//api///items` arrives as `/api/items`. A trailing slash is kept, and `req.url` still holds the request target as sent. Code that needs the unmodified path should read `req.url`.
 
+## Unfinished transactions
+
+If a handler failed between `begin()` and `commit()`, its transaction stayed open on the shared database handle. Later work on that handle ran inside the same transaction, or failed with `a transaction is already active on this connection`.
+
+A request, task, job or WebSocket callback now rolls back any transaction it opened and left open. The server logs a warning that names it. Correct code needs no changes. If you see the warning, call `commit()` or `rollback()` on every path.
+
+- This covers SQLite and PostgreSQL, including SQLite transactions started with SQL such as `execute(db, "BEGIN")`.
+- `close()` on a PostgreSQL handle now rolls back its open transaction. Before, the connection could return to the pool with the transaction still open.
+- A PostgreSQL connection returns to the pool only after its transaction has ended. Otherwise it is closed and replaced.
+- Transactions opened in startup code are left alone. A transaction can no longer be opened in one request and finished in another.
+
 ## Lower memory use
 
 A handler that parsed 1 MB of ordinary JSON records used about 32 MB at its peak. It now uses about 13 MB and finishes in about half the time. You do not need to change any code, and parsed values are the same as before.

@@ -1023,6 +1023,7 @@ fn execute_in_worker(
         super::net::persistent::Scope::new(),
     );
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _unit = crate::stdlib::unit_of_work::UnitOfWork::enter(format!("job {name}"));
         interp.eval_block_with_contract(&body, &name, contract.as_ref())
     }));
     // Drop the invocation scope on success, error and caught unwind; preserve
@@ -1098,8 +1099,11 @@ fn execute_on_failure_in_worker(
         &mut interp.probe_scope,
         super::net::persistent::Scope::new(),
     );
-    let panic_result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| interp.eval_block(&body)));
+    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let label = format!("job {} on_failure", def.name);
+        let _unit = crate::stdlib::unit_of_work::UnitOfWork::enter(label);
+        interp.eval_block(&body)
+    }));
     interp.probe_scope = previous_probes;
 
     // Unconditionally restore — depth-safe regardless of nested scope leaks

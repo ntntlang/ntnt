@@ -16,6 +16,7 @@ use crate::contracts::{ContractChecker, OldValues, StoredValue};
 use crate::error::{IntentError, Result, TypeContext};
 pub use crate::secret::SecretValue;
 use crate::stdlib::http_bridge::{PreparedRoute, WorkerRequest};
+use crate::stdlib::unit_of_work::UnitOfWork;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -2482,6 +2483,7 @@ impl Interpreter {
         };
         let conn = Value::WebSocket(std::sync::Arc::new(WsValue::Conn(job.conn.clone())));
         let state = decode_state(&job.state);
+        let unit = UnitOfWork::enter(format!("websocket {}", job.endpoint));
         let result = match job.event {
             CallbackEvent::Open => match fns.on_open {
                 Some(on_open) => self.call_function(on_open, vec![conn, state]),
@@ -2510,10 +2512,12 @@ impl Interpreter {
                         eprintln!("[websocket {}] on_close failed: {error}", job.endpoint);
                     }
                 }
+                drop(unit);
                 reply.send(Ok(job.state));
                 return;
             }
         };
+        drop(unit);
         let outcome = match result {
             Ok(value) => ws_next_state(value).and_then(|state| encode_state(&state)),
             Err(error) => Err(error.to_string()),
@@ -11527,6 +11531,7 @@ impl Interpreter {
             // the handler and on_error, even if the HTTP caller times out.
             let _body_file = full_request.body_file.clone();
             let _body = crate::stdlib::body_values::BodyScope::enter(full_request.body.len());
+            let _unit = UnitOfWork::enter(format!("{method} {path}"));
             let req_value = full_request.into_value();
 
             // The auth guard exempts std/auth's public routes by the handler

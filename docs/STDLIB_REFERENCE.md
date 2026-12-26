@@ -6476,7 +6476,7 @@ begin(conn: Connection) -> Result<Connection, String>
 
 Begin a database transaction.
 
-Checks out a dedicated connection from the pool and issues a SQL BEGIN statement. On success the same connection handle is returned inside Result::Ok -- subsequent query() and execute() calls on that handle operate within the transaction until commit() or rollback() is called.
+Checks out a dedicated connection from the pool and issues a SQL BEGIN statement. On success the same connection handle is returned inside Result::Ok -- subsequent query() and execute() calls on that handle operate within the transaction until commit() or rollback() is called. If a request, task, job or WebSocket callback opens a transaction and ends without finishing it, it is rolled back.
 
 **Parameters:**
 
@@ -6508,7 +6508,7 @@ close(conn: Connection) -> Bool
 
 Close a PostgreSQL database connection handle.
 
-Invalidates this logical handle and clears any transaction pinned to it. Commit or rollback transactions explicitly before close; closing alone does not guarantee SQL rollback. The shared pool stays cached for reuse, but is eligible for LRU eviction when no handle or in-flight operation or transaction snapshot retains it. Returns true if the handle was accepted for close, false otherwise.
+Invalidates this logical handle and rolls back its open transaction. The shared pool stays cached for reuse, but is eligible for LRU eviction when no handle or in-flight operation or transaction snapshot retains it. Returns true if the handle was accepted for close, false otherwise.
 
 **Parameters:**
 
@@ -6572,7 +6572,7 @@ connect(connection_string: String) -> Result<Connection, String>
 
 Open or reuse a shared connection pool to a PostgreSQL database.
 
-Establishes a URL-keyed shared connection pool using the provided connection string and returns an opaque connection handle that can be passed to query, execute, and transaction functions. Repeated connect() calls with the same connection string reuse the verified shared pool, so request-path connect() calls use the fast path instead of creating a new pool each time. close(handle) invalidates the logical handle; commit or rollback transactions explicitly before closing. Unused shared pools stay cached until LRU eviction is needed to admit a different connection key. Each process permits at most 32 shared pools, including pending creations. NTNT_POSTGRES_MAX_SHARED_POOLS overrides this with a positive integer and is read once at first connect; zero is invalid, not an unlimited mode. Invalid configuration or a full registry with no unused pool returns Err. Same-key concurrent connects share one verification. Active handles, in-flight operations and transaction snapshots prevent pool eviction. Pool size defaults to 5 connections per pool (configurable via NTNT_DB_POOL_SIZE env var). Note: each worker has its own process-local shared pools, so total connections = num_workers × num_databases × pool_size.
+Establishes a URL-keyed shared connection pool using the provided connection string and returns an opaque connection handle that can be passed to query, execute, and transaction functions. Repeated connect() calls with the same connection string reuse the verified shared pool, so request-path connect() calls use the fast path instead of creating a new pool each time. close(handle) invalidates the logical handle and rolls back its open transaction. Unused shared pools stay cached until LRU eviction is needed to admit a different connection key. Each process permits at most 32 shared pools, including pending creations. NTNT_POSTGRES_MAX_SHARED_POOLS overrides this with a positive integer and is read once at first connect; zero is invalid, not an unlimited mode. Invalid configuration or a full registry with no unused pool returns Err. Same-key concurrent connects share one verification. Active handles, in-flight operations and transaction snapshots prevent pool eviction. Pool size defaults to 5 connections per pool (configurable via NTNT_DB_POOL_SIZE env var). Note: each worker has its own process-local shared pools, so total connections = num_workers × num_databases × pool_size.
 
 TLS follows sslmode: verify-full checks the certificate chain and host name (host CA store, or sslrootcert=/absolute/ca.pem), verify-ca the chain only (sslrootcert required), require encrypts without verifying the server, disable is plaintext. prefer and allow are rejected because they can fall back to plaintext. Without sslmode, a connection is plaintext only when every host is local (127.0.0.1, ::1, localhost, a Unix socket, or a single-label name such as a Docker service "db"); otherwise it uses verify-full. sslrootcert without sslmode means verify-full, local hosts included. TLS never falls back to plaintext, and the pool identity includes the TLS policy. Trust is read when a pool is created; restart after changing it. With hostaddr and no host, the address is the TLS identity: verify-full then needs a certificate for that IP address. Each new physical connection gets connect_timeout (10 seconds by default) per address for socket setup, TLS negotiation, startup and session checks. Host lookup counts against the first address. A stalled attempt is closed; later addresses and hosts get fresh budgets. This does not limit waiting for a free pool slot or running a query.
 
@@ -6776,7 +6776,7 @@ begin(conn: Connection, options?: Map) -> Result<Connection, String>
 
 Begin a database transaction.
 
-Starts a new SQLite transaction on the given connection. All subsequent execute and query calls on this connection will be part of the transaction until commit() or rollback() is called. Returns the same connection handle wrapped in a Result for chaining. Omitting options or passing map {} starts a deferred transaction, as does mode: "deferred". Use mode: "immediate" to reserve the writer at BEGIN, before any read-modify-write work; competing writers may return Result::Err after the connection's busy timeout. Mode "exclusive" also blocks readers outside WAL mode; in WAL mode it has the same locking behavior as immediate. Modes are exact lowercase strings. Invalid options return Result::Err without starting a transaction. Nested transactions remain unsupported.
+Starts a new SQLite transaction on the given connection. All subsequent execute and query calls on this connection will be part of the transaction until commit() or rollback() is called. Returns the same connection handle wrapped in a Result for chaining. If a request, task, job or WebSocket callback opens a transaction and ends without finishing it, it is rolled back. Omitting options or passing map {} starts a deferred transaction, as does mode: "deferred". Use mode: "immediate" to reserve the writer at BEGIN, before any read-modify-write work; competing writers may return Result::Err after the connection's busy timeout. Mode "exclusive" also blocks readers outside WAL mode; in WAL mode it has the same locking behavior as immediate. Modes are exact lowercase strings. Invalid options return Result::Err without starting a transaction. Nested transactions remain unsupported.
 
 **Parameters:**
 
