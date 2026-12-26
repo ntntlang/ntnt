@@ -13,7 +13,7 @@ use crate::lexer::Lexer;
 use crate::parser::Parser;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// One resolved file and the exact UTF-8 input read from it. Not reread at parse
@@ -123,6 +123,7 @@ impl ParsedSource<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceSnapshot {
     files: BTreeMap<PathBuf, [u8; 32]>,
+    templates: BTreeSet<PathBuf>,
     digest: [u8; 32],
 }
 
@@ -134,6 +135,23 @@ impl SourceSnapshot {
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
+
+    /// The first file showing that `other` is not the same program: code only
+    /// one of them loaded, or any file whose contents differ. A template only
+    /// one of them rendered doesn't count, because setup can render one just
+    /// the first time, for example to seed a database.
+    pub(crate) fn code_difference<'a>(&'a self, other: &'a Self) -> Option<&'a Path> {
+        let differs = |a: &'a Self, b: &'a Self| {
+            a.files.iter().find_map(|(path, digest)| {
+                let same = match b.files.get(path) {
+                    Some(other) => other == digest,
+                    None => a.templates.contains(path),
+                };
+                (!same).then_some(path.as_path())
+            })
+        };
+        differs(self, other).or_else(|| differs(other, self))
+    }
 }
 
 #[derive(Default)]
@@ -141,6 +159,7 @@ pub(crate) struct SourceLedger {
     // Retain only the first digest plus one conflict bit, not unbounded history
     // across edits. A reload cannot silently relabel old cached definitions.
     files: BTreeMap<PathBuf, ([u8; 32], bool)>,
+    templates: BTreeSet<PathBuf>,
     file_entry: bool,
     source_less: Cell<bool>,
 }
@@ -159,6 +178,7 @@ impl SourceLedger {
         if !file.identity_known {
             self.source_less();
         }
+        self.templates.remove(&file.path);
         self.files
             .entry(file.path.clone())
             .and_modify(|(first, mixed)| *mixed |= *first != file.digest)
@@ -173,6 +193,9 @@ impl SourceLedger {
             self.source_less();
             return;
         };
+        if !self.files.contains_key(resolved) {
+            self.templates.insert(resolved.to_path_buf());
+        }
         self.files
             .entry(resolved.to_path_buf())
             .and_modify(|(first, mixed)| *mixed |= *first != digest)
@@ -204,6 +227,7 @@ impl SourceLedger {
         }
         Ok(SourceSnapshot {
             files,
+            templates: self.templates.clone(),
             digest: hash.finalize().into(),
         })
     }
@@ -244,6 +268,44 @@ mod tests {
         assert_ne!(single.digest(), second.snapshot().unwrap().digest());
         second.record(&a);
         assert_eq!(first.snapshot().unwrap(), second.snapshot().unwrap());
+    }
+
+    #[test]
+    fn a_program_differs_by_its_code_or_by_a_shared_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |code: &[(&str, &str)], templates: &[(&str, &str)]| {
+            let mut ledger = SourceLedger::default();
+            ledger.file_entry();
+            for (name, text) in code {
+                let path = dir.path().join(name);
+                std::fs::write(&path, text).unwrap();
+                let file = SourceFile::read(&path).unwrap();
+                ledger.record(&file.parse().unwrap());
+            }
+            for (name, text) in templates {
+                let path = dir.path().join(name);
+                ledger.record_bytes(Some(&path), digest_bytes(text.as_bytes()));
+            }
+            ledger.snapshot().unwrap()
+        };
+        let app = [("app.tnt", "let a = 1"), ("lib.tnt", "let b = 1")];
+        let running = load(&app, &[("page.html", "v1")]);
+        let edited = [app[0], ("lib.tnt", "let b = 2")];
+        let added = [app[0], app[1], ("more.tnt", "let c = 1")];
+        for (loaded, expected) in [
+            (load(&app, &[("page.html", "v1")]), None),
+            (load(&app, &[]), None),
+            (load(&app, &[("page.html", "v1"), ("seed.html", "x")]), None),
+            (load(&app, &[("page.html", "v2")]), Some("page.html")),
+            (load(&edited, &[]), Some("lib.tnt")),
+            (load(&app[..1], &[]), Some("lib.tnt")),
+            (load(&added, &[]), Some("more.tnt")),
+        ] {
+            for (a, b) in [(&running, &loaded), (&loaded, &running)] {
+                let file = a.code_difference(b).and_then(|path| path.file_name());
+                assert_eq!(file.and_then(|name| name.to_str()), expected);
+            }
+        }
     }
 
     #[test]

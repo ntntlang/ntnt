@@ -1071,9 +1071,34 @@ enum WorkerExit {
 
 type HttpWorkerStartup = std::sync::mpsc::Sender<(usize, std::result::Result<[u8; 32], String>)>;
 
-/// Source fingerprint the realtime workers agreed on at startup. A restarted
-/// worker serves again only after loading the same source.
-type CommittedGeneration = std::sync::Arc<std::sync::OnceLock<[u8; 32]>>;
+/// The source the server runs. A worker that starts later, for example after a
+/// crash, serves only if it loaded the same.
+type CommittedGeneration = std::sync::Arc<std::sync::OnceLock<RunningSource>>;
+
+#[derive(Debug)]
+enum RunningSource {
+    /// Realtime workers agreed on this fingerprint before the server started.
+    Exact([u8; 32]),
+    /// What the primary loaded in a production server without that agreement.
+    Code(crate::source::SourceSnapshot),
+}
+
+impl RunningSource {
+    fn check(&self, loaded: &crate::source::SourceSnapshot) -> std::result::Result<(), String> {
+        match self {
+            Self::Exact(running) if *running == loaded.digest() => Ok(()),
+            Self::Exact(running) => Err(format!(
+                "worker {}, running {}",
+                short_digest(&loaded.digest()),
+                short_digest(running)
+            )),
+            Self::Code(running) => match running.code_difference(loaded) {
+                None => Ok(()),
+                Some(path) => Err(format!("{} changed", path.display())),
+            },
+        }
+    }
+}
 
 /// Callbacks of one `ws_endpoint`, local to the interpreter that registered it.
 #[derive(Clone)]
@@ -1685,7 +1710,7 @@ pub struct Interpreter {
     /// Source fingerprint where setup first reached `listen`. The primary
     /// blocks there while workers continue, so realtime workers are compared
     /// at this point rather than after setup ends.
-    listen_source: Option<std::result::Result<[u8; 32], String>>,
+    listen_source: Option<std::result::Result<crate::source::SourceSnapshot, String>>,
     /// WebSocket endpoints registered by this interpreter's setup. Callback
     /// values stay here; only the endpoint name crosses threads.
     ws_endpoints: HashMap<String, WsEndpointFns>,
@@ -2551,11 +2576,7 @@ impl Interpreter {
     /// start (`listen` or a `server { }` block), in every execution mode.
     fn record_listen_source(&mut self) {
         if self.listen_source.is_none() {
-            self.listen_source = Some(
-                self.source_snapshot()
-                    .map(|snapshot| snapshot.digest())
-                    .map_err(|error| error.to_string()),
-            );
+            self.listen_source = Some(self.source_snapshot().map_err(|error| error.to_string()));
         }
     }
 
@@ -11181,7 +11202,7 @@ impl Interpreter {
             // source where setup reached listen; mixed code never serves.
             let primary =
                 match self.listen_source.clone() {
-                    Some(Ok(digest)) => digest,
+                    Some(Ok(source)) => source.digest(),
                     Some(Err(error)) => {
                         return Err(IntentError::runtime_error(format!(
                             "realtime startup requires a source fingerprint: {error}"
@@ -11224,7 +11245,7 @@ impl Interpreter {
                     )),
                 }
             }
-            let _ = generation.set(primary);
+            let _ = generation.set(RunningSource::Exact(primary));
         }
 
         // Spawn async server in a separate thread
@@ -11261,6 +11282,19 @@ impl Interpreter {
         }
 
         if !realtime_startup {
+            // Development workers may pick up edits. Production ones must not
+            // run code that differs from the workers beside them.
+            if is_production && num_workers > 1 {
+                match self.listen_source.clone() {
+                    Some(Ok(source)) => {
+                        let _ = generation.set(RunningSource::Code(source));
+                    }
+                    Some(Err(error)) => eprintln!(
+                        "[WARN] Cannot check that workers run the same code: {error}. Restart the server."
+                    ),
+                    None => {}
+                }
+            }
             worker_handles = Self::spawn_http_workers(
                 num_workers,
                 &rx,
@@ -11827,7 +11861,7 @@ impl Interpreter {
         callbacks: Option<crate::stdlib::websocket::CallbackReceiver>,
         source_file: &str,
         startup: &mut Option<HttpWorkerStartup>,
-        generation: &std::sync::OnceLock<[u8; 32]>,
+        generation: &std::sync::OnceLock<RunningSource>,
     ) -> WorkerExit {
         // Read and parse the source file
         let source = match crate::source::SourceFile::read(source_file) {
@@ -11866,8 +11900,9 @@ impl Interpreter {
         interpreter.http_worker_phase = Some(HttpWorkerPhase::Serving);
 
         // Realtime workers report the source they loaded where setup reached
-        // listen. After startup, a restarted worker that loaded different
-        // source stays out of service (retried with backoff) until it matches.
+        // listen. Any other worker that loaded different source than the
+        // server runs stays out of service (retried with backoff) until it
+        // matches.
         if startup.is_some() || generation.get().is_some() {
             // No fallback snapshot: a worker that never reached a server
             // start was not compared at the same point as the primary.
@@ -11876,17 +11911,16 @@ impl Interpreter {
                 .clone()
                 .unwrap_or_else(|| Err("setup did not reach listen or a server block".to_string()));
             if let Some(startup) = startup.take() {
-                if startup.send((worker_id, loaded)).is_err() {
+                let digest = loaded.map(|source| source.digest());
+                if startup.send((worker_id, digest)).is_err() {
                     return WorkerExit::Shutdown;
                 }
-            } else if let Some(committed) = generation.get() {
-                match loaded {
-                    Ok(digest) if digest == *committed => {}
-                    Ok(digest) => {
+            } else if let Some(running) = generation.get() {
+                match loaded.map(|source| running.check(&source)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(difference)) => {
                         return WorkerExit::StartupFailed(format!(
-                            "loaded different source than the running generation (worker {}, running {}); not serving until it matches",
-                            short_digest(&digest),
-                            short_digest(committed),
+                            "loaded different source than the running generation ({difference}); not serving until it matches or the server restarts"
                         ))
                     }
                     Err(error) => {
@@ -17859,7 +17893,9 @@ get("/file", fn(req: Request) {
         drop(probe_requests);
         assert_eq!(probe.join().unwrap(), WorkerExit::Shutdown);
         let generation = CommittedGeneration::default();
-        generation.set(loaded.unwrap()).unwrap();
+        generation
+            .set(RunningSource::Exact(loaded.unwrap()))
+            .unwrap();
 
         std::fs::write(&helper, "fn tag() { \"v2\" }\n").unwrap();
         let (tx, rx) = flume::unbounded();

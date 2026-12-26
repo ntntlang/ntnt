@@ -6,6 +6,7 @@
 
 - **Your own 404 page:** `on_not_found(handler)` answers [addresses that match no route and no file](docs/release-notes/unreleased.md#your-own-404-page). Without it, the built-in page is unchanged.
 - **Middleware for static folders:** `serve_static("/members", "./members", map { "middleware": true })` runs middleware [before every file in the folder](docs/release-notes/unreleased.md#middleware-for-static-folders), so a sign-in check covers it. Other folders stay public, as before.
+- **Restarted workers:** In production, a crashed worker no longer restarts [with code that changed on disk](docs/release-notes/unreleased.md#restarted-workers) while the others run the old code.
 - **Connection limit:** A server with too many open connections now [closes the most silent ones](docs/release-notes/unreleased.md#connection-limit) instead of running out of files. No settings to change.
 - **Unfinished transactions:** A request, task, job or WebSocket callback that ends with a database transaction still open now [rolls it back](docs/release-notes/unreleased.md#unfinished-transactions). Closing a PostgreSQL handle rolls back too.
 - **Request values:** A handler can now parse up to [500,000 values from one request body](docs/release-notes/unreleased.md#values-in-a-request-body). Set `NTNT_MAX_BODY_VALUES` to allow more. The 10MB default body size is unchanged.
