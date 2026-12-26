@@ -282,6 +282,7 @@ Built-in HTTP server runtime behavior. Global listen(port, options?) supports li
 
 ### Defaults
 
+- **connections:** 10,000, or on Unix three quarters of the open file limit (`ulimit -n`) if that is lower. When all are in use, a new connection replaces the one that has gone longest without sending or receiving data. Connections whose request a handler is working on are kept.
 - **max_body_size:** 10MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)
 - **port:** 8080 (convention, set in listen() call)
 - **send_file:** `application/octet-stream`, `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. File errors use `private, no-store`. Downloads support single byte ranges and weak ETag revalidation on Unix. `If-Range` falls back to the full file. Downloads are never gzipped.
