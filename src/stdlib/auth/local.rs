@@ -10,10 +10,11 @@ use super::storage::{
     change_local_password_record, consume_local_one_time_token_record,
     consume_local_password_reset_token_and_store_credential_record,
     delete_all_session_records_for_user, get_local_credential_secret_record,
-    get_local_identity_by_identifier_record, normalize_local_identifier,
-    store_local_identity_and_credential_record, store_local_one_time_token_record,
-    update_local_identity_by_identifier_record, LocalAccountState, LocalCredentialSecret,
-    LocalIdentity, LocalOneTimeToken, LocalOneTimeTokenPurpose,
+    get_local_identity_by_id_record, get_local_identity_by_identifier_record,
+    normalize_local_identifier, store_local_identity_and_credential_record,
+    store_local_one_time_token_record, update_local_identity_by_identifier_record,
+    LocalAccountState, LocalCredentialSecret, LocalIdentity, LocalOneTimeToken,
+    LocalOneTimeTokenPurpose,
 };
 
 const INVALID_LOCAL_CREDENTIALS: &str = "Invalid local credentials";
@@ -607,6 +608,9 @@ pub(in crate::stdlib::auth) fn set_local_password_record(
     };
 
     change_local_password_record(&identity, &credential)?;
+    // As stored: the account may have been locked while this was hashed.
+    let identity = get_local_identity_by_id_record(&identity.id)?
+        .ok_or_else(|| "[auth] local user not found".to_string())?;
 
     Ok(VerifiedLocalPassword {
         identity,
