@@ -4826,7 +4826,7 @@ import { channel, send, recv } from "std/concurrent"
 | [`cancel_task`](#cancel_task) | Requests cooperative cancellation of a task. Sets the cancellation flag; the task thread will exit at the next yield point (recv, recv_timeout, sleep_ms, or fetch). Does NOT force immediate termination. Returns true if the task existed, false otherwise. |
 | [`channel`](#channel) | Creates a new unbounded channel and returns a [sender, receiver] pair. |
 | [`close`](#close) | Closes a channel receiver by removing it from the registry. Once removed, future send(tx, ...) returns false (crossbeam Disconnected). recv(rx) immediately returns Unit since the id is no longer found. Returns true if existed, false otherwise. |
-| [`parallel`](#parallel) | Runs all functions concurrently and returns results in input order. If any task fails (crash or returned Err), cancels all remaining tasks and returns that Err. |
+| [`parallel`](#parallel) | Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once. |
 | [`publish`](#publish) | Publish a JSON-compatible value to every current subscriber of a bus. |
 | [`race`](#race) | Runs all functions concurrently and returns the first successful result. Failed or panicked tasks are skipped; all remaining tasks are cancelled on success. If all tasks fail, returns the last Err result. |
 | [`recv`](#recv) | Receives a value from a channel. Blocks until a value is available. Returns Unit if all senders have been dropped (Disconnected) or the receiver was closed. This is a cancellation yield point: a cancelled task will exit here. Single-consumer: the receiver lock is held for the blocking duration. |
@@ -5039,7 +5039,7 @@ close(rx)  // => true
 parallel(fns: Array<Function>) -> Array | Err
 ```
 
-Runs all functions concurrently and returns results in input order. If any task fails (crash or returned Err), cancels all remaining tasks and returns that Err.
+Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once.
 
 **Parameters:**
 

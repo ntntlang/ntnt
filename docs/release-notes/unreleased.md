@@ -182,6 +182,14 @@ There is nothing to set.
 
 A constraint that never ran may now fail. Fix the page or the rule.
 
+## Tasks
+
+- `parallel()` returns as soon as any task fails, and cancels the rest. It used to notice a failure only after every task before it in the list had finished. If several fail, you now get the first in time.
+- `race()` returns its winner a few milliseconds sooner.
+- In `spawn`, `after`, `schedule`, `parallel` and `race`, a relative path in `read_file`, `template()` and the other file functions now starts from the script's folder, as it does everywhere else. It used to start from the folder the process was started in.
+
+Nothing changes if you start the app from its own folder, as most do. Otherwise, a file found only in the old place is still used, with a warning. If both places have it, the task now uses the one beside the script, also with a warning.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.

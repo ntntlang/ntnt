@@ -402,8 +402,8 @@ assert(unwrap(await_task(nested)) == expected)
 let lengths = parallel([fn() { unwrap(copy("part", "assembled", map { "append": true })) }])
 let first = spawn(fn() { unwrap(read_bytes("part", map { "length": 1 }))[0] })
 assert(unwrap(await_task(first)) == 115)
-let legacy = spawn(fn() { unwrap(read_bytes("part"))[0] })
-assert(unwrap(await_task(legacy)) == 99)
+let whole = spawn(fn() { unwrap(read_bytes("part"))[0] })
+assert(unwrap(await_task(whole)) == 115)
 "#,
     )
     .unwrap();

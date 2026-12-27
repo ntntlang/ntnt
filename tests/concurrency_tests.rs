@@ -588,6 +588,42 @@ print(typeof(msg) + ": " + str(msg))
     );
 }
 
+/// The first task can only end by being cancelled, so waiting for it hangs.
+#[test]
+fn parallel_returns_a_later_failure_while_an_earlier_task_runs() {
+    let (stdout, stderr, code) = run_ntnt_code(
+        r#"
+import { parallel, channel, send, recv } from "std/concurrent"
+
+let [never_tx, never_rx] = channel()
+let [started_tx, started_rx] = channel()
+let result = parallel([
+    fn() { send(started_tx, true); recv(never_rx) },
+    fn() { recv(started_rx); Err("second failed") }
+])
+match result {
+    Ok(v) => print("ok"),
+    Err(e) => print("err: " + str(e))
+}
+send(never_tx, true)
+
+// Finishing in the opposite order leaves the results in place.
+let [go_tx, go_rx] = channel()
+let ordered = parallel([
+    fn() { recv(go_rx); "first" },
+    fn() { send(go_tx, true); "second" }
+])
+print(ordered)
+"#,
+    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        ["err: second failed", "[first, second]"],
+        "stderr={stderr}"
+    );
+}
+
 #[test]
 fn test_parallel_failure_cancels_others() {
     assert_siblings_cancelled(

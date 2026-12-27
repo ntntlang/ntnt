@@ -161,7 +161,7 @@ assert(b() == "B")"#,
 }
 
 #[test]
-fn bare_absolute_std_lazy_and_resource_paths_keep_their_existing_meanings() {
+fn bare_absolute_std_and_lazy_imports_keep_their_meanings_and_tasks_share_resources() {
     let (_root, app, cwd) = fixture();
     write(&app, "data.txt", "entry data");
     write(&cwd, "data.txt", "cwd data");
@@ -182,7 +182,7 @@ fn bare_absolute_std_lazy_and_resource_paths_keep_their_existing_meanings() {
         r#"import {{ spawn, await_task }} from "std/concurrent"
 import {{ resources }} from "./lib/resources.tnt"
 assert(resources() == "entry data:entry template")
-assert(unwrap(await_task(spawn(fn() {{ resources() }}))) == "cwd data:cwd template")
+assert(unwrap(await_task(spawn(fn() {{ resources() }}))) == "entry data:entry template")
 assert(unwrap(await_task(spawn(fn() {{
     import {{ value }} from "value.tnt"
     value()

@@ -1995,6 +1995,23 @@ fn int_power(base: i64, exponent: i64) -> Result<Value> {
         .ok_or_else(|| IntentError::runtime_error("Integer overflow in pow()"))
 }
 
+/// Say once for each path that a task's relative path is ambiguous.
+fn warn_about_task_path(path: &str, used: &std::path::Path, other: &std::path::Path) {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 1000 && seen.insert(path.to_string()) {
+        let absolute = |path: &std::path::Path| {
+            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        eprintln!(
+            "[WARN] {path:?} in a task used {}, not {}. Relative paths start from the script's folder; use an absolute path for another one.",
+            absolute(used).display(),
+            absolute(other).display()
+        );
+    }
+}
+
 impl Interpreter {
     pub(crate) fn configure_native_test(&mut self, entry: &str) {
         self.execution_mode = ExecutionMode::UnitTest;
@@ -3258,6 +3275,53 @@ impl Interpreter {
         self.current_file.as_deref().or(self.task_script.as_deref())
     }
 
+    /// The script a relative `path` resolves from, or `None` for the working
+    /// directory. Tasks used to use the working directory. Where that still
+    /// finds something and the script's folder doesn't, keep using it.
+    fn path_base(&self, path: &str) -> Option<String> {
+        let Some(script) = self
+            .task_script
+            .as_ref()
+            .filter(|_| self.current_file.is_none())
+        else {
+            return self.current_file.clone();
+        };
+        let beside_working_directory = std::path::Path::new(path);
+        let beside_script =
+            std::path::PathBuf::from(Self::resolve_file_path(Some(script), path.as_ref()));
+        let folder = |script: &str| {
+            let folder = std::path::Path::new(script).parent()?;
+            let folder = if folder.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                folder
+            };
+            folder.canonicalize().ok()
+        };
+        if beside_working_directory.is_absolute() || folder(script) == std::env::current_dir().ok()
+        {
+            return Some(script.clone());
+        }
+        let found = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
+        let has_folder = |path: &std::path::Path| {
+            path.parent()
+                .is_none_or(|folder| folder.as_os_str().is_empty() || found(folder))
+        };
+        let old = found(beside_working_directory);
+        let new = found(&beside_script);
+        let keep_old =
+            !new && (old || (has_folder(beside_working_directory) && !has_folder(&beside_script)));
+        if old || keep_old {
+            let (used, other) = if keep_old {
+                (beside_working_directory, beside_script.as_path())
+            } else {
+                (beside_script.as_path(), beside_working_directory)
+            };
+            warn_about_task_path(path, used, other);
+        }
+        (!keep_old).then(|| script.clone())
+    }
+
     pub(crate) fn set_task_context(
         &mut self,
         invariants: HashMap<String, Vec<Expression>>,
@@ -3362,7 +3426,7 @@ impl Interpreter {
         Self::resolve_file_path(self.current_file.as_deref(), path_obj)
     }
 
-    fn resolve_file_path(script: Option<&str>, path_obj: &std::path::Path) -> String {
+    pub(crate) fn resolve_file_path(script: Option<&str>, path_obj: &std::path::Path) -> String {
         // If already absolute, return as-is
         if path_obj.is_absolute() {
             return path_obj.to_string_lossy().into_owned();
@@ -10023,8 +10087,16 @@ impl Interpreter {
                 }
                 TemplatePart::Partial { name, data_expr } => {
                     // Resolve partial file path
-                    let base_path = self.current_file.clone();
-                    let partial_path = self.resolve_partial_path(name, base_path.as_deref())?;
+                    let base_path = self.resource_script().map(str::to_owned);
+                    let partial_path = self
+                        .resolve_partial_path(name, base_path.as_deref())
+                        .or_else(|error| {
+                            if self.current_file.is_some() || self.task_script.is_none() {
+                                return Err(error);
+                            }
+                            // Tasks used to look only here.
+                            self.resolve_partial_path(name, None).map_err(|_| error)
+                        })?;
 
                     // Build data map: start with current scope variables
                     // If data_expr is provided, use that map as the sole data scope for the partial.
