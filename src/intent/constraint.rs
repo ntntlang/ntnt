@@ -85,6 +85,20 @@ pub(super) fn is_http(test: &TestCase) -> bool {
     !matches!(test.method.as_str(), "FUNCTION_CALL" | "CODE_QUALITY")
 }
 
+/// Add the checks of constraints to an HTTP case. A status they ask for takes
+/// the place of the usual one, but not of one the scenario names.
+pub(super) fn apply(test: &mut TestCase, checks: &[Assertion]) {
+    let is_status = |check: &Assertion| {
+        matches!(check, Assertion::Constraint { check, .. }
+            if matches!(**check, Assertion::Status(_) | Assertion::StatusClass(_)))
+    };
+    if test.default_status && checks.iter().any(is_status) {
+        test.assertions.remove(0);
+        test.default_status = false;
+    }
+    test.assertions.extend(checks.iter().cloned());
+}
+
 impl IntentFile {
     /// Find the rules that can't be checked. Runs once, on the whole file:
     /// selecting one case later must not make a rule look wrong.

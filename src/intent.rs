@@ -1719,16 +1719,14 @@ impl Glossary {
 
         // For HTTP requests, add default status only if no explicit status assertion was provided
         // This allows scenarios to explicitly test error responses (like 404) without conflict
-        if is_http {
-            let has_explicit_status = assertions
+        let default_status = is_http
+            && !assertions
                 .iter()
                 .any(|a| matches!(a, Assertion::Status(_) | Assertion::StatusClass(_)));
-            if !has_explicit_status {
-                // Add appropriate default status based on HTTP method
-                // POST typically returns 201 (Created), others return 200
-                let default_status = if method == "POST" { 201 } else { 200 };
-                assertions.insert(0, Assertion::Status(default_status));
-            }
+        if default_status {
+            // POST typically returns 201 (Created), others return 200
+            let status = if method == "POST" { 201 } else { 200 };
+            assertions.insert(0, Assertion::Status(status));
         }
 
         Some((
@@ -1737,6 +1735,7 @@ impl Glossary {
                 path,
                 body,
                 assertions,
+                default_status,
                 preconditions,
                 scenario_name: Some(scenario.name.clone()),
             },
@@ -2852,6 +2851,9 @@ pub struct TestCase {
     pub path: String,
     pub body: Option<String>,
     pub assertions: Vec<Assertion>,
+    /// The first assertion is the usual status, which the scenario didn't name.
+    #[serde(skip)]
+    pub default_status: bool,
     /// Preconditions that should be verified before running the test
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub preconditions: Vec<Assertion>,
@@ -3903,6 +3905,7 @@ impl IntentFile {
                         method,
                         path,
                         body: None,
+                        default_status: false,
                         assertions: Vec::new(),
                         preconditions: Vec::new(),
                         scenario_name: None,
@@ -5705,9 +5708,7 @@ pub fn run_selected_tests(
                             break;
                         }
                         if constraint::is_http(&resolved_test) {
-                            resolved_test
-                                .assertions
-                                .extend(constraint_checks.iter().cloned());
+                            constraint::apply(&mut resolved_test, &constraint_checks);
                         }
                         // First, check preconditions if any exist
                         let mut precondition_results = Vec::new();
@@ -5721,6 +5722,7 @@ pub fn run_selected_tests(
                                 path: resolved_test.path.clone(),
                                 body: None,
                                 assertions: resolved_test.preconditions.clone(),
+                                default_status: false,
                                 preconditions: vec![],
                                 scenario_name: None,
                             };
@@ -6027,6 +6029,7 @@ pub fn run_selected_tests(
                                 path: resolved_test.path.clone(),
                                 body: None,
                                 assertions: resolved_test.preconditions.clone(),
+                                default_status: false,
                                 preconditions: vec![],
                                 scenario_name: None,
                             };

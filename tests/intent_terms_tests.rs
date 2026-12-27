@@ -236,6 +236,18 @@ fn a_constraint_checks_every_http_scenario_it_lists() {
 }
 
 #[test]
+fn a_constraint_on_the_status_replaces_only_the_usual_one() {
+    let site = "\nFeature: Pages\n  id: feature.pages\n\n  Scenario: Unnamed\n    When GET /created\n    → body contains \"made\"\n\n  Scenario: Named\n    When GET /created\n    → status 200\n";
+    for (rule_status, unnamed) in [("status 2xx", "pass"), ("status 3xx", "fail")] {
+        let rule = rule("feature.pages", &format!("→ {rule_status}"));
+        let (report, _) = check(&format!("{site}\n{rule}"));
+        let expected = [("Unnamed", unnamed), ("Named", "fail")];
+        let expected = expected.map(|(name, status)| (name.to_string(), status.to_string()));
+        assert_eq!(statuses(&report), expected, "{rule_status}: {report:#}");
+    }
+}
+
+#[test]
 fn a_constraint_that_cannot_apply_is_never_a_pass() {
     let native = SITE.replace("feature.api", "feature.pages")
         + "\nFeature: Library\n  id: feature.library\n\n  Scenario: More slugs\n    When calling \"slug\"\n    → is lowercase\n\n";

@@ -608,9 +608,10 @@ pub(in crate::stdlib::auth) fn set_local_password_record(
     };
 
     change_local_password_record(&identity, &credential)?;
-    // As stored: the account may have been locked while this was hashed.
-    let identity = get_local_identity_by_id_record(&identity.id)?
-        .ok_or_else(|| "[auth] local user not found".to_string())?;
+    // As stored: the account may have been locked while this was hashed. The
+    // new password is saved, so a failure here must not report otherwise.
+    let stored = get_local_identity_by_id_record(&identity.id);
+    let identity = stored.ok().flatten().unwrap_or(identity);
 
     Ok(VerifiedLocalPassword {
         identity,
