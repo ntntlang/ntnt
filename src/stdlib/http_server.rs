@@ -739,6 +739,15 @@ pub fn parse_static_options(value: Option<&Value>) -> Result<StaticOptions> {
     Ok(options)
 }
 
+/// Whether any part of a request-relative path is hidden, such as `.env` or
+/// `.git/config`. Those are tool and secret files left in a public folder.
+/// `.well-known` is the one hidden name made to be served.
+pub(crate) fn names_hidden_file(relative: &str) -> bool {
+    relative
+        .split(['/', '\\'])
+        .any(|name| name.starts_with('.') && name != ".well-known")
+}
+
 /// Whether a request-relative file path may be served under an optional extension allowlist.
 /// With an allowlist, a file with no extension, a dotfile, or an unlisted extension is not served.
 /// Callers apply this to the requested name and again to the canonical target, so a symlink
@@ -1235,6 +1244,10 @@ impl ServerState {
                     urlencoding::decode(&relative).unwrap_or_else(|_| relative.clone().into());
                 if decoded.contains("..") {
                     return None; // Encoded path traversal attempt - reject
+                }
+
+                if names_hidden_file(&relative) {
+                    return None;
                 }
 
                 // Served-extension allowlist: unlisted, extensionless and dotfile paths are not served.

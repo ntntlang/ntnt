@@ -217,7 +217,10 @@ enum SqlParam {
     String(String),
     Bool(bool),
     Null,
-    IntArray(Vec<i32>),
+    IntArray(Vec<i64>),
+    /// A value PostgreSQL can't take. Binding it fails like any value that
+    /// doesn't fit its column, so the caller gets an `Err`.
+    Unsendable(String),
     StringArray(Vec<String>),
 }
 
@@ -242,6 +245,15 @@ fn temporal_microseconds<T: chrono::Timelike>(value: T) -> Option<T> {
         return None;
     }
     value.with_nanosecond(nanos / 1_000 * 1_000)
+}
+
+/// A list for a column narrower than Int. A number that doesn't fit is an
+/// error, never another number.
+fn int_list<T: TryFrom<i64>>(values: &[i64], column: &str) -> std::result::Result<Vec<T>, String> {
+    values
+        .iter()
+        .map(|&n| T::try_from(n).map_err(|_| format!("{n} is out of range for {column}[]")))
+        .collect()
 }
 
 impl ToSql for SqlParam {
@@ -337,8 +349,13 @@ impl ToSql for SqlParam {
             },
             SqlParam::Bool(v) => v.to_sql(ty, out),
             SqlParam::Null => Ok(tokio_postgres::types::IsNull::Yes),
-            SqlParam::IntArray(v) => v.to_sql(ty, out),
+            SqlParam::IntArray(v) => match *ty {
+                Type::INT8_ARRAY => v.to_sql(ty, out),
+                Type::INT2_ARRAY => int_list::<i16>(v, "SMALLINT")?.to_sql(ty, out),
+                _ => int_list::<i32>(v, "INTEGER")?.to_sql(ty, out),
+            },
             SqlParam::StringArray(v) => v.to_sql(ty, out),
+            SqlParam::Unsendable(problem) => Err(problem.as_str().into()),
         }
     }
 
@@ -381,16 +398,16 @@ fn value_to_sql_param(value: &Value) -> Result<SqlParam> {
             } else {
                 match &arr[0] {
                     Value::Int(_) => {
-                        let ints: Vec<i32> = arr
-                            .iter()
-                            .filter_map(|v| {
-                                if let Value::Int(i) = v {
-                                    Some(*i as i32)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
+                        let mut ints = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Value::Int(i) = item else {
+                                return Ok(SqlParam::Unsendable(format!(
+                                    "A PostgreSQL list that starts with an Int must hold only Ints, got {}",
+                                    item.type_name()
+                                )));
+                            };
+                            ints.push(*i);
+                        }
                         SqlParam::IntArray(ints)
                     }
                     _ => {
@@ -541,6 +558,11 @@ fn postgres_value_to_intent(
         },
 
         // Integer arrays
+        Type::INT2_ARRAY => match row.try_get::<_, Option<Vec<i16>>>(idx) {
+            Ok(Some(v)) => Value::array(v.into_iter().map(|i| Value::Int(i.into())).collect()),
+            Ok(None) => sql_none(),
+            Err(_) => Value::Unit,
+        },
         Type::INT4_ARRAY => match row.try_get::<_, Option<Vec<i32>>>(idx) {
             Ok(Some(v)) => Value::Array(v.into_iter().map(|i| Value::Int(i as i64)).collect()),
             Ok(None) => sql_none(),
@@ -1860,6 +1882,38 @@ mod tests {
 
     #[test]
     #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn int_lists_come_back_as_they_were_sent() {
+        let conn = pooled_handle(1);
+        let big = i64::from(i32::MAX) + 1;
+        let select = |column: &str, items: Vec<Value>| {
+            let sql = format!("SELECT $1::{column}[] AS xs");
+            pg_query_one(&conn, &sql, &[Value::array(items)]).unwrap()
+        };
+        for (column, numbers) in [
+            ("smallint", [1, 300]),
+            ("integer", [1, -70_000]),
+            ("bigint", [1, big]),
+        ] {
+            let row = select(column, numbers.map(Value::Int).to_vec()).to_string();
+            let expected = format!("[{}, {}]", numbers[0], numbers[1]);
+            assert!(row.contains(&expected), "{column}: {row}");
+        }
+        for (column, items) in [
+            ("smallint", vec![Value::Int(40_000)]),
+            ("integer", vec![Value::Int(big)]),
+            ("integer", vec![Value::Int(1), Value::Float(2.5)]),
+        ] {
+            let refused = select(column, items);
+            assert!(
+                matches!(&refused, Value::EnumValue { variant, .. } if variant == "Err"),
+                "{column}: {refused}"
+            );
+        }
+        pg_close(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
     fn a_waiting_query_does_not_run_after_its_transaction_ends() {
         let conn = pooled_handle(1);
         let id = get_connection_id(&conn).unwrap();
@@ -2107,6 +2161,53 @@ mod tests {
                 }
             }
             _ => panic!("Expected Map"),
+        }
+    }
+
+    #[test]
+    fn int_lists_keep_every_number() {
+        use tokio_postgres::types::{FromSql, Type};
+        let encode = |items: Vec<Value>, ty: &Type| {
+            let param = value_to_sql_param(&Value::array(items)).map_err(|e| e.to_string())?;
+            let mut out = tokio_postgres::types::private::BytesMut::new();
+            param.to_sql(ty, &mut out).map_err(|e| e.to_string())?;
+            Ok::<_, String>(out)
+        };
+        let big = i64::from(i32::MAX) + 1;
+        let out = encode(vec![Value::Int(1), Value::Int(big)], &Type::INT8_ARRAY).unwrap();
+        assert_eq!(
+            Vec::<i64>::from_sql(&Type::INT8_ARRAY, &out).unwrap(),
+            [1, big]
+        );
+        let out = encode(vec![Value::Int(1), Value::Int(-7)], &Type::INT4_ARRAY).unwrap();
+        assert_eq!(
+            Vec::<i32>::from_sql(&Type::INT4_ARRAY, &out).unwrap(),
+            [1, -7]
+        );
+        let out = encode(vec![Value::Int(300)], &Type::INT2_ARRAY).unwrap();
+        assert_eq!(
+            Vec::<i16>::from_sql(&Type::INT2_ARRAY, &out).unwrap(),
+            [300]
+        );
+        for (items, ty, error) in [
+            (
+                vec![Value::Int(big)],
+                Type::INT4_ARRAY,
+                "2147483648 is out of range for INTEGER[]",
+            ),
+            (
+                vec![Value::Int(40000)],
+                Type::INT2_ARRAY,
+                "40000 is out of range for SMALLINT[]",
+            ),
+            (
+                vec![Value::Int(1), Value::Float(2.5)],
+                Type::INT4_ARRAY,
+                "must hold only Ints, got Float",
+            ),
+        ] {
+            let got = encode(items, &ty).unwrap_err();
+            assert!(got.contains(error), "{got}");
         }
     }
 

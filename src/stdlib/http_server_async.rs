@@ -220,6 +220,10 @@ impl StaticDir {
             return StaticLookup::Refused;
         }
 
+        if crate::stdlib::http_server::names_hidden_file(relative) {
+            return StaticLookup::Refused;
+        }
+
         // Served-extension allowlist: unlisted, extensionless and dotfile paths are not served.
         let extensions = self.options.extensions.as_deref();
         if !crate::stdlib::http_server::static_extension_allowed(relative, extensions) {

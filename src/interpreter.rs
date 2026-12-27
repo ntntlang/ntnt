@@ -1981,6 +1981,18 @@ fn auto_unwrap_field(inner_val: Value, field: &str) -> Result<Value> {
     }
 }
 
+fn int_power(base: i64, exponent: i64) -> Result<Value> {
+    if exponent < 0 {
+        return Ok(Value::Float((base as f64).powi(exponent as i32)));
+    }
+    // Only 0, 1 and -1 fit with an exponent past u32, and for those only odd
+    // or even matters.
+    let exponent = exponent.min(i64::from(u32::MAX) - 1 + exponent % 2) as u32;
+    base.checked_pow(exponent)
+        .map(Value::Int)
+        .ok_or_else(|| IntentError::runtime_error("Integer overflow in pow()"))
+}
+
 impl Interpreter {
     pub(crate) fn configure_native_test(&mut self, entry: &str) {
         self.execution_mode = ExecutionMode::UnitTest;
@@ -4383,7 +4395,10 @@ impl Interpreter {
                 max_arity: 1,
                 requires: None,
                 func: |args| match &args[0] {
-                    Value::Int(n) => Ok(Value::Int(n.abs())),
+                    Value::Int(n) => n
+                        .checked_abs()
+                        .map(Value::Int)
+                        .ok_or_else(|| IntentError::runtime_error("Integer overflow in abs()")),
                     Value::Float(f) => Ok(Value::Float(f.abs())),
                     _ => Err(IntentError::type_error(
                         "abs() requires a number".to_string(),
@@ -4680,6 +4695,7 @@ impl Interpreter {
         // @example pow(2, 10) => 1024 ~ "Integer power"
         // @example pow(2.0, 0.5) => 1.4142135623730951 ~ "Float power (square root)"
         // @error TypeError ~ "pow() requires numbers" fix: "Pass two numbers"
+        // @error RuntimeError ~ "Integer overflow in pow()" fix: "Pass a Float to get an approximate result"
         self.environment.borrow_mut().define(
             "pow".to_string(),
             Value::NativeFunction {
@@ -4688,13 +4704,7 @@ impl Interpreter {
                 max_arity: 2,
                 requires: None,
                 func: |args| match (&args[0], &args[1]) {
-                    (Value::Int(base), Value::Int(exp)) => {
-                        if *exp >= 0 {
-                            Ok(Value::Int(base.pow(*exp as u32)))
-                        } else {
-                            Ok(Value::Float((*base as f64).powi(*exp as i32)))
-                        }
-                    }
+                    (Value::Int(base), Value::Int(exp)) => int_power(*base, *exp),
                     (Value::Float(base), Value::Int(exp)) => {
                         Ok(Value::Float(base.powi(*exp as i32)))
                     }
@@ -5532,7 +5542,7 @@ impl Interpreter {
         // (case-insensitive, no leading dot) is listed; everything else under the
         // prefix, including extensionless files and dotfiles, answers 404. Use it
         // on public asset trees so a stray `.exe`, `.sh` or `.tnt` is never served.
-        // Without the option every file in the directory is served, as before.
+        // Without the option every file in the directory is served, except hidden ones.
         //
         // Files are public by default: middleware does not run for them. Pass
         // `map { "middleware": true }` to run it first, as it does for a route,
@@ -5554,7 +5564,8 @@ impl Interpreter {
         // @example serve_static("/assets", "./public", map { "extensions": ["css", "js", "png", "webp", "svg", "woff2", "pdf"] }) => Unit ~ "Serve only listed asset types; .sh/.exe/.tnt under ./public answer 404"
         // @example serve_static("/members", "./members", map { "middleware": true }) => Unit ~ "Run middleware, such as a sign-in check, before every file"
         // @error TypeError ~ "invalid serve_static option: foo" fix: "Use only the extensions and middleware options"
-        // @gotcha With an allowlist, files without an extension and dotfiles are not served even if they exist.
+        // @gotcha Hidden files, such as `.env` or anything under `.git`, answer 404. `.well-known` is served.
+        // @gotcha With an allowlist, files without an extension are not served even if they exist.
         // @gotcha Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
         // @gotcha With `"middleware": true`, symbolic links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder again under another prefix, without the option, does make it public.
         // @gotcha With `"middleware": true`, hard links are served like any file, so middleware must cover their names too.
@@ -8291,7 +8302,9 @@ impl Interpreter {
                 let val = self.eval_expression(operand)?;
                 match operator {
                     UnaryOp::Neg => match val {
-                        Value::Int(n) => Ok(Value::Int(-n)),
+                        Value::Int(n) => n.checked_neg().map(Value::Int).ok_or_else(|| {
+                            IntentError::runtime_error("Integer overflow in negation")
+                        }),
                         Value::Float(f) => Ok(Value::Float(-f)),
                         _ => Err(IntentError::type_error(
                             "Cannot negate non-numeric value".to_string(),
@@ -12561,9 +12574,18 @@ impl Interpreter {
 
         match (op, lhs, rhs) {
             // Integer arithmetic
-            (BinaryOp::Add, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
-            (BinaryOp::Sub, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
-            (BinaryOp::Mul, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
+            (BinaryOp::Add, Value::Int(a), Value::Int(b)) => a
+                .checked_add(b)
+                .map(Value::Int)
+                .ok_or_else(|| IntentError::runtime_error("Integer overflow in addition")),
+            (BinaryOp::Sub, Value::Int(a), Value::Int(b)) => a
+                .checked_sub(b)
+                .map(Value::Int)
+                .ok_or_else(|| IntentError::runtime_error("Integer overflow in subtraction")),
+            (BinaryOp::Mul, Value::Int(a), Value::Int(b)) => a
+                .checked_mul(b)
+                .map(Value::Int)
+                .ok_or_else(|| IntentError::runtime_error("Integer overflow in multiplication")),
             (BinaryOp::Div | BinaryOp::Mod, Value::Int(_), Value::Int(0)) => {
                 Err(IntentError::DivisionByZero { line: 0 })
             }
@@ -12575,7 +12597,7 @@ impl Interpreter {
                 .checked_rem(b)
                 .map(Value::Int)
                 .ok_or_else(|| IntentError::runtime_error("Integer overflow in remainder")),
-            (BinaryOp::Pow, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.pow(b as u32))),
+            (BinaryOp::Pow, Value::Int(a), Value::Int(b)) => int_power(a, b),
 
             // Float arithmetic
             (BinaryOp::Add, Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
@@ -14416,6 +14438,39 @@ let pairs = map { "a": 1, "b": 2 }
         assert!(matches!(eval("sign(0)").unwrap(), Value::Int(0)));
         assert!(matches!(eval("sign(3.14)").unwrap(), Value::Int(1)));
         assert!(matches!(eval("sign(-3.14)").unwrap(), Value::Int(-1)));
+    }
+
+    #[test]
+    fn whole_number_overflow_is_an_error() {
+        for (source, operation) in [
+            ("9223372036854775807 + 1", "addition"),
+            ("-9223372036854775807 - 2", "subtraction"),
+            ("4611686018427387904 * 4", "multiplication"),
+            ("pow(2, 64)", "pow()"),
+            ("pow(3, 4294967297)", "pow()"),
+            ("-(-9223372036854775807 - 1)", "negation"),
+            ("abs(-9223372036854775807 - 1)", "abs()"),
+        ] {
+            let error = eval(source).unwrap_err().to_string();
+            let expected = format!("Integer overflow in {operation}");
+            assert!(error.contains(&expected), "{source}: {error}");
+        }
+        for (source, expected) in [
+            ("9223372036854775806 + 1", i64::MAX),
+            ("-9223372036854775807 - 1", i64::MIN),
+            ("pow(2, 62)", 1 << 62),
+            ("pow(-2, 63)", i64::MIN),
+            ("pow(-1, 4294967297)", -1),
+            ("pow(-1, 4294967296)", 1),
+            ("pow(0, 0)", 1),
+        ] {
+            let value = eval(source).unwrap();
+            assert!(
+                matches!(value, Value::Int(n) if n == expected),
+                "{source}: {value:?}"
+            );
+        }
+        assert!(matches!(eval("pow(2, -1)").unwrap(), Value::Float(n) if n == 0.5));
     }
 
     #[test]
