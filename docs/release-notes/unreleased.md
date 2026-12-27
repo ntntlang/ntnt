@@ -201,6 +201,7 @@ In our test app with 2,000 records in `lib/` and one worker, compared with 0.6.1
 
 - `ntnt lint` has a new warning, `discarded_change`. Lists and maps are copied when you assign them, so `let mut p = players[0]` followed by `p["x"] = 42` changes only `p`. If the function then never uses `p`, the change is lost, and lint now says so.
 - `ntnt lint --strict` reports arithmetic that mixes Int and Float, which strict type mode refuses when it runs.
+- `ntnt lint` no longer warns when you compare a value that can have several types with one of them, such as a `String | Map` with a String.
 - `ntnt intent init` writes a handler for each route in your scenarios. It used to read only the older `test:` blocks, so most files gave an empty app. Handler names now end in `_page` for GET.
 
 ## Connection limit
