@@ -222,3 +222,65 @@ fn oauth_return_does_not_copy_the_requested_page_into_email() {
     );
     reset_auth_test_state();
 }
+
+#[test]
+fn a_failed_sign_in_keeps_the_requested_page() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let start = |failure_url: &str, enabled: bool| {
+        reset_auth_test_state();
+        init_test_auth_with(SessionStore::Memory, |c| {
+            c.return_to_requested_url = enabled;
+            c.failure_url = failure_url.into();
+        });
+        let attempt = |state: &str, page: Option<&str>| {
+            let state = OAuthState {
+                state: state.into(),
+                nonce: None,
+                pkce_verifier: None,
+                provider: "removed".into(),
+                redirect_url: "https://app.invalid/callback".into(),
+                remember_me: false,
+                device_name: None,
+                user_agent_hash: None,
+                last_ip_hash: None,
+                return_to: page.map(Into::into),
+                created_at: chrono::Utc::now().timestamp(),
+            };
+            storage::store_oauth_state_record(storage::AuthStorageBackend::Memory, &state).unwrap();
+        };
+        attempt("cancelled", Some(PAGE));
+        attempt("failed", Some(PAGE));
+        attempt("no-page", None);
+        attempt("unsafe", Some("//evil.example"));
+    };
+    let callback = |params: &[(&str, &str)]| {
+        let query = params.iter().map(|(k, v)| (k.to_string(), text(v)));
+        let request = HashMap::from([("query_params".into(), Value::Map(query.collect()))]);
+        let response = expect_map(handle_auth_callback(&[Value::Map(request)]).unwrap());
+        header_string(&response, "Location")
+    };
+    let denied = ("error", "access_denied");
+    let login = "/login?error=auth_failed";
+
+    start(login, true);
+    let kept = format!("{login}&return_to={ENCODED_PAGE}");
+    assert_eq!(callback(&[denied, ("state", "cancelled")]), kept);
+    assert_eq!(
+        callback(&[denied, ("state", "cancelled")]),
+        login,
+        "used up"
+    );
+    assert_eq!(callback(&[("code", "x"), ("state", "failed")]), kept);
+    for state in ["no-page", "unsafe", "unknown"] {
+        assert_eq!(callback(&[denied, ("state", state)]), login, "{state}");
+    }
+    // The callback's own query never names the page.
+    assert_eq!(callback(&[denied, ("return_to", "/x")]), login);
+
+    for (failure_url, enabled) in [(login, false), ("https://other.example/login", true)] {
+        start(failure_url, enabled);
+        assert_eq!(callback(&[denied, ("state", "cancelled")]), failure_url);
+        assert_eq!(callback(&[("code", "x"), ("state", "failed")]), failure_url);
+    }
+    reset_auth_test_state();
+}

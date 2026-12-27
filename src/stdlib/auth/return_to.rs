@@ -122,7 +122,7 @@ pub(super) fn validate_arg(args: &[Value]) -> Result<Value> {
     Ok(page.map_or_else(make_none, |value| make_some(Value::String(value))))
 }
 
-fn local_sign_in_path(path: &str) -> bool {
+pub(super) fn local_sign_in_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.starts_with("//")
         && !path

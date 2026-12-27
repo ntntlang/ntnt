@@ -965,7 +965,7 @@ server 8080 {
 | `NTNT_NET_ALLOW_PRIVATE` | `1`, `true`, `yes` | Process-level opt-in for `std/net` and `std/netmon` calls to private/internal targets; calls still need `allow_private: true` |
 | `NTNT_PROCESS_ENABLE` | `1`, `true`, `yes`, `on` | Explicitly enables native `std/process` execution |
 | `NTNT_PROCESS_ALLOW` | platform-delimited paths | Optionally restricts `std/process` to exact canonical executable paths |
-| `NTNT_WORKERS` | `1` (dev) / CPU cores (prod) | Number of interpreter worker threads. Auto-scales in production. |
+| `NTNT_WORKERS` | `1` (dev) / CPU cores, up to 8 (prod) | Number of interpreter worker threads. Each runs one request at a time, so if handlers wait on slow services, set more. Each worker uses its own memory. |
 
 Host security policy comes from the environment that starts `ntnt`, read before application code runs: `NTNT_PROCESS_ENABLE`, `NTNT_PROCESS_ALLOW`, the `fetch()` SSRF settings (`NTNT_SSRF_PROTECTION`, `NTNT_ALLOW_LOCALHOST`, `NTNT_ALLOW_PRIVATE_IPS`, `NTNT_BLOCKED_HOSTS`), `NTNT_NET_ALLOW_PRIVATE`, `NTNT_NETMON_ENABLE` and every `NTNT_SECRETS_*` key. `load_env` skips these keys with a warning, so put them in the shell, service unit or container environment, not in `.env`.
 
@@ -1030,7 +1030,7 @@ All response builders are imported from `std/http/server`:
 | `send_file(path, options?)` | Stream a file from disk | `send_file("files/archive.zip")` |
 | `redirect(url, status?)` | Redirect (default 302) | `redirect("/login")` |
 | `status(code, body)` | Custom status with body | `status(404, "Not found")` |
-| `not_found(body?)` | 404 response | `not_found("Page not found")` |
+| `not_found()` | 404 response with the text `Not Found`. For your own text, use `status(404, body)` | `not_found()` |
 | `error(body?)` | 500 response | `error("Server error")` |
 
 **Low-level response function:**
@@ -1440,6 +1440,8 @@ error[E004]
   (parameters, and `result` for `ensures`)
 - `note:` gives the call site that triggered the check
 
+This is the output of `ntnt run`. When a contract fails inside an HTTP handler, the log and the development error page leave out the `where:` values, because they can hold request data.
+
 ---
 
 ## Error Handling with Result/Option
@@ -1541,7 +1543,7 @@ fn create_user(req) {
 
 // Single-expression form (no braces needed)
 fn get_user(req) {
-    let user = find_user(req.params.id) otherwise return not_found("User not found")
+    let user = find_user(req.params.id) otherwise return status(404, "User not found")
     return json(user)
 }
 
@@ -2873,6 +2875,7 @@ A signed-out visitor who opens `/reports/42?view=history` is redirected to `/aut
 - Each attempt keeps its own destination and uses it once, so two tabs can finish signing in in either order.
 - `safe_return_to` checks every destination and never rewrites one. Off-site targets (`//host`, `/\host`, `https://...`), control characters, `"`, `<` and `>`, dot segments, anything over 2048 bytes and paths under `route_prefix`, where std/auth's sign-in routes live, fall back to `after_login`.
 - The page runs its own checks with the new session. Returning there grants no access.
+- After a failed or cancelled sign-in, a local `after_failure` page receives the destination as `return_to`. Forward it as shown below, and the next attempt still ends there.
 - Browsers never send the URL fragment (`#section`). To keep one, capture it in the page and include it in `return_to` yourself.
 
 Custom guards and sign-in pages hand the destination on with `sign_in_url`:
@@ -4402,7 +4405,7 @@ the same origin.
 
 ## Math (`std/math`)
 
-Built-in: `abs`, `min`, `max`, `sqrt`, `pow`, `round`, `floor`, `ceil`, `clamp`
+Built-in: `abs`, `min`, `max`, `sqrt`, `pow`, `round`, `floor`, `ceil`, `trunc`, `sign`, `clamp`. These need no import, but you can import them from `std/math` with the rest.
 
 ```ntnt
 import { sin, cos, tan, asin, acos, atan, atan2, log, log2, log10, exp, cbrt } from "std/math"

@@ -4846,7 +4846,8 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("log2", ["x" => Type::Float], Type::Float);
             sig!("log10", ["x" => Type::Float], Type::Float);
             sig!("exp", ["x" => Type::Float], Type::Float);
-            sig!("pow", ["base" => Type::Float, "exp" => Type::Float], Type::Float);
+            // As the builtin: two Ints give an Int.
+            sig!("pow", ["base" => Type::Any, "exp" => Type::Any], Type::Any);
             sig!("random", [], Type::Float);
             sig!("random_int", ["min" => Type::Int, "max" => Type::Int], Type::Int);
             sig!("PI", [], Type::Float);

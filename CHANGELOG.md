@@ -15,6 +15,8 @@
 - **Connection limit:** A server with too many open connections now [closes the most silent ones](docs/release-notes/unreleased.md#connection-limit) instead of running out of files. No settings to change.
 - **Unfinished transactions:** A request, task, job or WebSocket callback that ends with a database transaction still open now [rolls it back](docs/release-notes/unreleased.md#unfinished-transactions). Closing a PostgreSQL handle rolls back too.
 - **Request values:** A handler can now parse up to [500,000 values from one request body](docs/release-notes/unreleased.md#values-in-a-request-body). Set `NTNT_MAX_BODY_VALUES` to allow more. The 10MB default body size is unchanged.
+- **Failed sign-ins:** With `return_to_requested_url`, a cancelled or failed OAuth sign-in [keeps the page the visitor asked for](docs/release-notes/unreleased.md#failed-sign-ins).
+- **Numbers and routes:** `clamp()` accepts Int and Float together, `std/math` exports the math builtins, and [warnings say more](docs/release-notes/unreleased.md#numbers-and-routes).
 - **Lower memory use:** [Parsing JSON](docs/release-notes/unreleased.md#lower-memory-use) takes less than half the memory for typical records. Unwrapping a result with `otherwise`, `unwrap`, `??` or `?` no longer copies it, and each value is about half the size. Function calls are faster too.
 
 ## 0.6.11
