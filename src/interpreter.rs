@@ -3298,8 +3298,11 @@ impl Interpreter {
             };
             folder.canonicalize().ok()
         };
-        if beside_working_directory.is_absolute() || folder(script) == std::env::current_dir().ok()
-        {
+        // Windows can spell one folder in several ways.
+        let here = std::env::current_dir()
+            .and_then(|dir| dir.canonicalize())
+            .ok();
+        if beside_working_directory.is_absolute() || folder(script) == here {
             return Some(script.clone());
         }
         let found = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
