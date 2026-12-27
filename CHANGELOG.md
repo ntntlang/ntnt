@@ -15,6 +15,7 @@
 - **Whole numbers:** A result too large for an Int is now [an error](docs/release-notes/unreleased.md#whole-numbers-that-dont-fit) instead of a wrong number, and lists sent to PostgreSQL keep every number.
 - **Hidden files:** `serve_static` no longer [serves hidden files](docs/release-notes/unreleased.md#hidden-files) such as `.env`. The `.well-known` folder is still served.
 - **Internal addresses:** `fetch()` and `std/net` [treat more addresses as private](docs/release-notes/unreleased.md#internal-addresses), including the 100.64-127.x range that Tailscale uses.
+- **Busy servers and workers:** A request whose visitor has left [no longer runs](docs/release-notes/unreleased.md#busy-servers-and-workers), a job over its `rate` or `concurrency` no longer holds up other jobs, and very deep recursion fails one request or job instead of the process.
 - **Connection limit:** A server with too many open connections now [closes the most silent ones](docs/release-notes/unreleased.md#connection-limit) instead of running out of files. No settings to change.
 - **Unfinished transactions:** A request, task, job or WebSocket callback that ends with a database transaction still open now [rolls it back](docs/release-notes/unreleased.md#unfinished-transactions). Closing a PostgreSQL handle rolls back too.
 - **Request values:** A handler can now parse up to [500,000 values from one request body](docs/release-notes/unreleased.md#values-in-a-request-body). Set `NTNT_MAX_BODY_VALUES` to allow more. The 10MB default body size is unchanged.

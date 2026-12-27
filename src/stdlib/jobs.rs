@@ -44,7 +44,7 @@ use crate::stdlib::concurrent::{
 use crate::stdlib::kv;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1441,6 +1441,59 @@ fn reenqueue_job(
     }
 }
 
+/// Put back a job that `rate` or `concurrency` refused, to run no earlier than
+/// `wait` from now, so the worker can take other jobs meanwhile. Jobs of one
+/// type get times at least `spacing` apart: a backlog would otherwise come due
+/// together, and most of it would be refused again.
+fn defer_job(
+    kv_handle: &Value,
+    expected: &mut Option<kv::conditional::Snapshot>,
+    job_data: &HashMap<String, Value>,
+    job_type: &str,
+    wait: std::time::Duration,
+    spacing: std::time::Duration,
+    scope: &mut leases::Scope,
+) {
+    static LAST: Mutex<BTreeMap<String, u128>> = Mutex::new(BTreeMap::new());
+    let now: u128 = timestamp_key().parse().unwrap_or_default();
+    let earliest = now + wait.as_nanos();
+    // A job that already waited for its own time only waits for the limit.
+    let waited = job_data.contains_key("_deferred");
+    let due = {
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.retain(|_, due| *due > now);
+        let last = last.entry(job_type.to_owned()).or_default();
+        let due = if waited {
+            earliest
+        } else {
+            earliest.max(*last + spacing.as_nanos())
+        };
+        *last = due.max(*last);
+        due
+    };
+    let mut deferred = job_data.clone();
+    deferred.insert("_deferred".into(), Value::Bool(true));
+    deferred.insert("scheduled_at".into(), Value::String(format!("{due:020}")));
+    reenqueue_job(kv_handle, expected, &deferred, "", scope);
+}
+
+/// How long until a job refused by `rate` could run, in seconds. `current`
+/// counts this job; `previous` is the window before, which still counts for
+/// the part of it that lies within one window's length of now.
+fn rate_wait_secs(limit: f64, window: f64, elapsed: f64, current: f64, previous: f64) -> f64 {
+    let wait = if current <= limit && previous > 0.0 {
+        window * (1.0 - (limit - current) / previous) - elapsed
+    } else {
+        // Not in this window. In the next one, what ran in this one counts.
+        let ran = (current - 1.0).max(limit);
+        window - elapsed + window * (1.0 - (limit - 1.0) / ran)
+    };
+    // The limiter reads whole seconds.
+    wait.ceil().max(1.0)
+}
+
 /// Retry momentary store contention for a worker operation. `wait` pauses
 /// before the next attempt and returns true to give up instead.
 fn retry_worker_contention<T>(
@@ -2104,11 +2157,13 @@ fn run_worker(
                         Some((job_type.clone(), job_id.clone(), claim_token.clone()));
                 }
                 Ok(kv::job_leases::Slot::Full(active)) => {
-                    reenqueue_job(
+                    defer_job(
                         &kv_handle,
                         &mut expected,
                         &job_data,
-                        &job_id,
+                        &job_type,
+                        std::time::Duration::from_millis(500),
+                        std::time::Duration::from_millis(50),
                         &mut _lease_scope,
                     );
                     emit_job_event(
@@ -2120,7 +2175,7 @@ fn run_worker(
                             ("current", Value::Int(active as i64)),
                         ],
                     );
-                    if sleep_or_break(std::time::Duration::from_millis(500)) {
+                    if is_current_task_cancelled() {
                         break;
                     }
                     continue;
@@ -2178,14 +2233,23 @@ fn run_worker(
                             // an unacknowledged refund could admit excess work.
                             let _ = kv::job_leases::rate::undo(&kv_handle, &rl_key, ttl);
                             concurrency_guard.release();
-                            reenqueue_job(
+                            let window = ws as f64;
+                            let wait = rate_wait_secs(
+                                rl.count as f64,
+                                window,
+                                (now_secs % ws) as f64,
+                                current_count as f64,
+                                prev_count as f64,
+                            );
+                            defer_job(
                                 &kv_handle,
                                 &mut expected,
                                 &job_data,
-                                &job_id,
+                                &job_type,
+                                std::time::Duration::from_secs_f64(wait),
+                                std::time::Duration::from_secs_f64(window / rl.count as f64),
                                 &mut _lease_scope,
                             );
-                            let remaining = ws - (now_secs % ws);
                             emit_job_event(
                                 "job.rate_limited",
                                 &[
@@ -2194,12 +2258,10 @@ fn run_worker(
                                     ("window", Value::String(rate_str.clone())),
                                     ("current", Value::Int(current_count)),
                                     ("weighted", Value::Float(weighted)),
-                                    ("retry_after_secs", Value::Int(remaining)),
+                                    ("retry_after_secs", Value::Int(wait as i64)),
                                 ],
                             );
-                            if sleep_or_break(std::time::Duration::from_secs(
-                                remaining.max(1) as u64
-                            )) {
+                            if is_current_task_cancelled() {
                                 break;
                             }
                             continue;
@@ -3115,6 +3177,7 @@ fn spawn_worker_task(
     #[cfg(test)]
     let before_replay = tests::startup::take_replay_gate();
     std::thread::Builder::new()
+        .stack_size(super::concurrent::task_stack_size())
         .spawn(move || {
             CURRENT_CANCEL_TOKEN.with(|cell| {
                 *cell.borrow_mut() = Some(cancelled);
@@ -5998,6 +6061,40 @@ pub fn init() -> HashMap<String, Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_job_waits_until_the_rate_allows_it() {
+        // 5 a minute, 20 seconds in. (current, previous, wait)
+        for (current, previous, wait) in [
+            // Five ran. The next fits 12 seconds into the next window.
+            (6.0, 0.0, 52.0),
+            // Four of the last window's five must stop counting: at 48.
+            (4.0, 5.0, 28.0),
+            (1.0, 5.0, 1.0),
+        ] {
+            let got = rate_wait_secs(5.0, 60.0, 20.0, current, previous);
+            assert_eq!(got, wait, "{current} {previous}");
+        }
+        // With one an hour, the last one has to leave the window entirely.
+        assert_eq!(rate_wait_secs(1.0, 3600.0, 600.0, 2.0, 0.0), 6600.0);
+        for elapsed in 0..60 {
+            for (current, previous) in [(6.0, 0.0), (6.0, 5.0), (3.0, 5.0), (5.0, 5.0)] {
+                let elapsed = f64::from(elapsed);
+                let weigh =
+                    |current: f64, previous: f64, at: f64| current + previous * (1.0 - at / 60.0);
+                if weigh(current, previous, elapsed) <= 5.0 {
+                    continue;
+                }
+                let at = elapsed + rate_wait_secs(5.0, 60.0, elapsed, current, previous);
+                let then = if at < 60.0 {
+                    weigh(current, previous, at)
+                } else {
+                    weigh(1.0, current - 1.0, at - 60.0)
+                };
+                assert!(then <= 5.0 + 1e-9, "{elapsed} {current} {previous}: {then}");
+            }
+        }
+    }
 
     pub(crate) mod batch_boundary;
     mod ownership;

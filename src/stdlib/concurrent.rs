@@ -1644,7 +1644,7 @@ fn task_removal_ttl() -> Duration {
 /// Maximum number of concurrent active tasks.
 /// Configurable via NTNT_MAX_TASKS env var. Default: 1024.
 /// Stack for task threads, in bytes. NTNT_TASK_STACK overrides it (testing aid).
-fn task_stack_size() -> usize {
+pub(crate) fn task_stack_size() -> usize {
     std::env::var("NTNT_TASK_STACK")
         .ok()
         .and_then(|v| v.parse().ok())

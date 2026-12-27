@@ -11437,6 +11437,12 @@ impl Interpreter {
                 let _ = ready.send(!self.main_source_reload_incomplete);
             }
             WorkerRequest::Handle(request, prepared) => {
+                // The visitor left or the request timed out while it waited.
+                // Running it anyway would let cancelled requests keep every
+                // worker busy.
+                if request.reply_tx.is_closed() {
+                    return;
+                }
                 if let Some(routes) = routes {
                     if prepared.as_ref().is_some_and(|p| {
                         p.refresh == crate::stdlib::http_bridge::RouteRefresh::AtDispatch
@@ -11809,49 +11815,56 @@ impl Interpreter {
                 let generation = generation.clone();
                 #[cfg(test)]
                 let retry = tests::NEXT_HTTP_RETRY.take();
-                std::thread::spawn(move || {
-                    let mut backoff = std::time::Duration::from_secs(1);
-                    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
-                    loop {
-                        let started = std::time::Instant::now();
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            Self::run_worker(
-                                worker_id,
-                                worker_rx.clone(),
-                                worker_callbacks.clone(),
-                                &source,
-                                &mut startup,
-                                &generation,
-                            )
-                        }));
-                        let error = match result {
-                            Ok(WorkerExit::Shutdown) => break,
-                            Ok(WorkerExit::StartupFailed(error)) => {
-                                format!("startup failed: {error}")
+                // Room for the interpreter's recursion limit, so that deep
+                // recursion is an error in one request. Overflowing the stack
+                // would end the whole server.
+                std::thread::Builder::new()
+                    .stack_size(crate::stdlib::concurrent::task_stack_size())
+                    .spawn(move || {
+                        let mut backoff = std::time::Duration::from_secs(1);
+                        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+                        loop {
+                            let started = std::time::Instant::now();
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    Self::run_worker(
+                                        worker_id,
+                                        worker_rx.clone(),
+                                        worker_callbacks.clone(),
+                                        &source,
+                                        &mut startup,
+                                        &generation,
+                                    )
+                                }));
+                            let error = match result {
+                                Ok(WorkerExit::Shutdown) => break,
+                                Ok(WorkerExit::StartupFailed(error)) => {
+                                    format!("startup failed: {error}")
+                                }
+                                Err(_) => "crashed (panic)".to_string(),
+                            };
+                            if let Some(startup) = startup.take() {
+                                let _ = startup.send((worker_id, Err(error)));
+                                break;
                             }
-                            Err(_) => "crashed (panic)".to_string(),
-                        };
-                        if let Some(startup) = startup.take() {
-                            let _ = startup.send((worker_id, Err(error)));
-                            break;
+                            eprintln!("[worker {worker_id}] {error} — retrying in {backoff:?}");
+                            if worker_rx.is_disconnected() {
+                                break;
+                            }
+                            if started.elapsed() > MAX_BACKOFF {
+                                backoff = std::time::Duration::from_secs(1);
+                            }
+                            let wait = std::thread::sleep;
+                            #[cfg(test)]
+                            let wait = |delay| match &retry {
+                                Some(gate) => gate.wait(error),
+                                None => wait(delay),
+                            };
+                            wait(backoff);
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
                         }
-                        eprintln!("[worker {worker_id}] {error} — retrying in {backoff:?}");
-                        if worker_rx.is_disconnected() {
-                            break;
-                        }
-                        if started.elapsed() > MAX_BACKOFF {
-                            backoff = std::time::Duration::from_secs(1);
-                        }
-                        let wait = std::thread::sleep;
-                        #[cfg(test)]
-                        let wait = |delay| match &retry {
-                            Some(gate) => gate.wait(error),
-                            None => wait(delay),
-                        };
-                        wait(backoff);
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                    }
-                })
+                    })
+                    .expect("start an HTTP worker thread")
             })
             .collect()
     }
@@ -17873,6 +17886,39 @@ get("/file", fn(req: Request) {
             assert!(reply.headers.iter().any(|(key, _)| key == "set-cookie"));
             assert_eq!(std::path::Path::new(&reply.file.unwrap().path), expected);
         }
+    }
+
+    #[test]
+    fn a_request_nobody_waits_for_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let source_file = dir.path().join("worker.tnt");
+        std::fs::write(
+            &source_file,
+            format!(
+                "import {{ text }} from \"std/http/server\"\nimport {{ append_file }} from \"std/fs\"\nget(\"/{{name}}\", fn(req) {{\n    append_file({}, req.params[\"name\"] + \" \")\n    return text(\"ok\")\n}})\nlisten(0)\n",
+                serde_json::to_string(seen.to_str().unwrap()).unwrap()
+            ),
+        )
+        .unwrap();
+        let (tx, rx) = flume::unbounded();
+        // All queued before a worker exists. The visitor behind `left` is gone.
+        let mut before = enqueue_worker_get(&tx, "/before");
+        drop(enqueue_worker_get(&tx, "/left"));
+        let mut after = enqueue_worker_get(&tx, "/after");
+        drop(tx);
+        let workers = Interpreter::spawn_http_workers(
+            2,
+            &rx,
+            None,
+            source_file.to_str().unwrap(),
+            None,
+            Default::default(),
+        );
+        assert_http_workers_exit(workers);
+        assert_eq!(before.try_recv().unwrap().status, 200);
+        assert_eq!(after.try_recv().unwrap().status, 200);
+        assert_eq!(std::fs::read_to_string(seen).unwrap(), "before after ");
     }
 
     #[test]

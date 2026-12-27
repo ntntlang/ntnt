@@ -125,6 +125,14 @@ A list of Ints sent to PostgreSQL was cut to 32 bits, and items that weren't Int
 
 **If your app calls a Tailscale address** with `fetch()`, set `NTNT_ALLOW_PRIVATE_IPS=true`. Probes in `std/net` and `std/netmon` apply the same ranges and need `NTNT_NET_ALLOW_PRIVATE=1` and `allow_private: true`.
 
+## Busy servers and workers
+
+- **Requests nobody waits for.** When all workers are busy, requests wait in line. One whose visitor left, or that already timed out, still ran when its turn came. Now it is skipped, so the server catches up sooner. A request that has started always finishes.
+- **Jobs over a limit.** A worker that picked up a job over its `rate` slept until the next window, up to an hour, and took no other jobs. Now the job goes back in the queue with a later start time and the worker takes the next one. `concurrency` works the same way. Waiting jobs of one type are spread out at the allowed rate, so a later job can sometimes run first. `scheduled_at` shows the new time, and `job.rate_limited` reports it in `retry_after_secs`.
+- **Deep recursion.** Request workers after the first, and job workers, had too little stack to reach the recursion limit of 256 calls. A deeply nested value could end the whole process. Now it is an error in that one request or job, as it already was in tasks.
+
+There is nothing to set.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.
