@@ -9328,7 +9328,7 @@ Middleware, authentication, status and headers apply as for any response; the st
 **Parameters:**
 
 - `bus` — A Broadcast from std/concurrent broadcast()
-- `options` — Optional map with `heartbeat_ms` and `retry_ms`
+- `options` — Optional map with `heartbeat_ms`, `retry_ms` and `max_lifetime_ms`
 
 **Returns:** A streaming response
 
