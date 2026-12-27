@@ -4158,6 +4158,7 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
 
     /// `:id` is a parameter in many frameworks, but plain text in NTNT.
     fn check_route_params(
+        method: &str,
         pattern: &str,
         source_lines: &[&str],
         issues: &mut Vec<serde_json::Value>,
@@ -4165,6 +4166,12 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
         if !pattern.starts_with('/') {
             return;
         }
+        // The call itself, not another route or a comment with the same text.
+        // Interpolation is parsed away, so match only the text before it.
+        let call = format!(
+            "{method}(\"{}",
+            pattern.split('{').next().unwrap_or(pattern)
+        );
         for segment in pattern.split('/') {
             let Some(name) = segment.strip_prefix(':') else {
                 continue;
@@ -4178,7 +4185,14 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
                 "severity": "warning",
                 "rule": "route_param_syntax",
                 "message": format!("Route segment '{segment}' matches only that text. NTNT route parameters use braces: '{{{name}}}'"),
-                "line": find_line_number(source_lines, &format!("/{segment}")),
+                "line": source_lines
+                    .iter()
+                    .position(|line| {
+                        !line.trim_start().starts_with("//")
+                            && line.contains(&call)
+                            && line.contains(&format!("/{segment}"))
+                    })
+                    .map(|index| index + 1),
             }));
         }
     }
@@ -4203,7 +4217,7 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
                                 // Raw strings are optional: route builtins read {param}
                                 // from plain and interpolated strings alike.
                                 Expression::String(pattern) if arguments.len() > 1 => {
-                                    check_route_params(pattern, source_lines, issues);
+                                    check_route_params(name, pattern, source_lines, issues);
                                 }
                                 Expression::InterpolatedString(parts) if arguments.len() > 1 => {
                                     let mut pattern = String::new();
@@ -4216,7 +4230,7 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
                                             _ => pattern.push('{'),
                                         }
                                     }
-                                    check_route_params(&pattern, source_lines, issues);
+                                    check_route_params(name, &pattern, source_lines, issues);
                                 }
                                 _ => {}
                             }

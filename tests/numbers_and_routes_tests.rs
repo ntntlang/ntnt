@@ -78,6 +78,9 @@ fn page(req) { return text("ok") }
 get("/dashboard/:id", page)
 post("/teams/{team}/:member_id/edit", page)
 get("/v1/jobs/{id}:cancel", page)
+// get("/teams/:id", page)
+get("/teams/:id", page)
+post("/teams/:id", page)
 get("/time/:30", page)
 get("/users/{id}", page)
 let stored = map { "/x/:id": 1 }
@@ -91,8 +94,12 @@ listen(8080)
         .iter()
         .filter(|issue| issue["rule"] == "route_param_syntax")
         .collect();
-    assert_eq!(found.len(), 2, "{report}");
-    for (issue, name, line) in [(found[0], "{id}", 5), (found[1], "{member_id}", 6)] {
+    assert_eq!(found.len(), 4, "{report}");
+    for (issue, (name, line)) in
+        found
+            .iter()
+            .zip([("{id}", 5), ("{member_id}", 6), ("{id}", 9), ("{id}", 10)])
+    {
         assert_eq!(issue["severity"], "warning");
         assert_eq!(issue["line"], line, "{issue}");
         assert!(issue["message"].as_str().unwrap().contains(name), "{issue}");
