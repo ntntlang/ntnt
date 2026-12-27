@@ -714,6 +714,10 @@ fn condition_type_hint(cond_type: &Type) -> String {
         Type::String => "Use len(s) > 0 or s != \"\"".to_string(),
         Type::Optional(_) => "Use != None or match on Some/None".to_string(),
         Type::Array(_) => "Use len(arr) > 0 for non-empty check".to_string(),
+        Type::Generic { name, .. } if name == "Result" => {
+            "An error counts as no here. Unwrap it first, e.g. `let ok = check() otherwise { return ... }`"
+                .to_string()
+        }
         _ => "Add an explicit comparison that evaluates to Bool".to_string(),
     }
 }
@@ -870,6 +874,43 @@ impl TypeContext {
 
     fn error(&mut self, message: String, line: usize, hint: Option<String>) {
         self.emit(Severity::Error, message, line, hint);
+    }
+
+    /// `!check()` on a Result looks like it tests the answer. Name it, since
+    /// the check may fail with an error the code never sees.
+    fn warn_result_operand(&mut self, operator: &str, operand: &Expression, operand_type: &Type) {
+        fn is_result(ty: &Type) -> bool {
+            match ty {
+                Type::Generic { name, .. } => name == "Result",
+                Type::Union(members) => members.iter().any(is_result),
+                _ => false,
+            }
+        }
+        if !is_result(operand_type) {
+            return;
+        }
+        // Prefer the line that uses the operand to the one that declares it.
+        let operand = expr_search_hint(operand);
+        let uses = if operator == "!" {
+            vec![format!("!{operand}")]
+        } else {
+            vec![
+                format!("{operand} {operator}"),
+                format!("{operator} {operand}"),
+            ]
+        };
+        let used = self.source_lines[self.search_after..]
+            .iter()
+            .find_map(|line| uses.iter().find(|used| line.contains(*used)).cloned());
+        let line = self.find_line_near(&used.unwrap_or(operand));
+        self.warning(
+            format!(
+                "Operand of {operator} has type {} instead of Bool",
+                operand_type.name()
+            ),
+            line,
+            Some(condition_type_hint(operand_type)),
+        );
     }
 
     fn warning(&mut self, message: String, line: usize, hint: Option<String>) {
@@ -2740,11 +2781,18 @@ impl TypeContext {
                     }
                 }
 
+                if matches!(operator, BinaryOp::And | BinaryOp::Or) {
+                    self.warn_result_operand(binary_op_str(operator), left, &left_type);
+                    self.warn_result_operand(binary_op_str(operator), right, &right_type);
+                }
                 self.infer_binary_op(operator, &left_type, &right_type)
             }
 
             Expression::Unary { operator, operand } => {
                 let operand_type = self.infer_expression(operand);
+                if matches!(operator, UnaryOp::Not) {
+                    self.warn_result_operand("!", operand, &operand_type);
+                }
                 match operator {
                     UnaryOp::Neg => match &operand_type {
                         Type::Int => Type::Int,
@@ -5790,6 +5838,8 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("hmac_sha256", ["key" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))]), "data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::String);
             sig!("hmac_sha256_bytes", ["key" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))]), "data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::Array(Box::new(Type::Int)));
             sig!("hmac_sha256_verify", ["key" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))]), "data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))]), "expected" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::Generic { name: "Result".into(), args: vec![Type::Bool, Type::String] });
+            sig!("hash_password", ["password" => Type::String, "cost" => Type::Int], Type::Generic { name: "Result".into(), args: vec![Type::String, Type::String] }, required(1));
+            sig!("verify_password", ["password" => Type::String, "hash" => Type::String], Type::Generic { name: "Result".into(), args: vec![Type::Bool, Type::String] });
             sig!("sha384", ["data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::String);
             sig!("sha384_bytes", ["data" => Type::Union(vec![Type::String, Type::Array(Box::new(Type::Int))])], Type::Array(Box::new(Type::Int)));
             sig!("base64_decode_bytes", ["encoded" => Type::String], Type::Generic { name: "Result".into(), args: vec![Type::Array(Box::new(Type::Int)), Type::String] });
@@ -5805,8 +5855,8 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!("hex_encode", ["data" => Type::Any], Type::String);
             sig!("hex_decode", ["s" => Type::String], Type::Array(Box::new(Type::Int)));
             sig!("uuid", [], Type::String);
-            sig!("csrf_generate", [], Type::Any);
-            sig!("csrf_validate", ["token" => Type::String, "hash" => Type::String], Type::Bool);
+            sig!("csrf_generate", ["session" => Type::String], Type::Any, required(0));
+            sig!("csrf_validate", ["token" => Type::String, "hash" => Type::String, "session" => Type::String, "max_age" => Type::Int], Type::Bool, required(2));
             sig!("base64_encode", ["data" => Type::String], Type::String);
             sig!("base64_decode", ["encoded" => Type::String], Type::Any);
             sig!("base64url_encode", ["data" => Type::String], Type::String);
@@ -6998,6 +7048,48 @@ mod tests {
     }
 
     // ── Condition type warnings ─────────────────────────────────
+
+    #[test]
+    fn a_result_used_as_a_condition_is_reported() {
+        let program = |check: &str| {
+            format!(
+                "import {{ verify_password }} from \"std/crypto\"\nfn login(password: String, hash: String) -> Bool {{\n{check}\nreturn true\n}}"
+            )
+        };
+        for check in [
+            "if !verify_password(password, hash) { return false }",
+            "if verify_password(password, hash) { return true }",
+            "if true && verify_password(password, hash) { return true }",
+            "let checked = verify_password(password, hash)\nif !checked { return false }",
+            "let checked: Result<Bool, String> | Bool = verify_password(password, hash)\nif !checked { return false }",
+        ] {
+            let warnings = check_warnings(&program(check));
+            assert!(
+                warnings.iter().any(|w| w.message.contains("Result")
+                    && w.message.contains("instead of Bool")
+                    && w.line == 2 + check.lines().count()),
+                "{check}: {warnings:?}"
+            );
+        }
+        let lines: Vec<_> = check_warnings(&program(
+            "let both = true && verify_password(password, hash)\nif !verify_password(password, hash) { return false }",
+        ))
+        .iter()
+        .filter(|w| w.message.contains("Operand of"))
+        .map(|w| w.line)
+        .collect();
+        assert_eq!(lines, [3, 4]);
+        for check in [
+            "let ok = verify_password(password, hash) otherwise { return false }\nif !ok { return false }",
+            "if !(verify_password(password, hash) ?? false) { return false }",
+        ] {
+            let warnings = check_warnings(&program(check));
+            assert!(
+                !warnings.iter().any(|w| w.message.contains("instead of Bool")),
+                "{check}: {warnings:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_non_bool_condition_warning() {

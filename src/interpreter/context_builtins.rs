@@ -211,10 +211,8 @@ pub(crate) fn filter(interp: &mut Interpreter, args: &[Value]) -> Result<Value> 
     let items = array_arg("filter", &args[0])?;
     let mut result = Vec::new();
     for item in items {
-        if interp
-            .call_function(args[1].clone(), vec![item.clone()])?
-            .is_truthy()
-        {
+        let answer = interp.call_function(args[1].clone(), vec![item.clone()])?;
+        if interp.reads_as_yes(&answer) {
             result.push(item.clone());
         }
     }
@@ -224,10 +222,8 @@ pub(crate) fn filter(interp: &mut Interpreter, args: &[Value]) -> Result<Value> 
 pub(crate) fn find(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
     let items = array_arg("find", &args[0])?;
     for item in items {
-        if interp
-            .call_function(args[1].clone(), vec![item.clone()])?
-            .is_truthy()
-        {
+        let answer = interp.call_function(args[1].clone(), vec![item.clone()])?;
+        if interp.reads_as_yes(&answer) {
             return Ok(Value::some(item.clone()));
         }
     }
@@ -237,10 +233,8 @@ pub(crate) fn find(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
 pub(crate) fn any(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
     let items = array_arg("any", &args[0])?;
     for item in items {
-        if interp
-            .call_function(args[1].clone(), vec![item.clone()])?
-            .is_truthy()
-        {
+        let answer = interp.call_function(args[1].clone(), vec![item.clone()])?;
+        if interp.reads_as_yes(&answer) {
             return Ok(Value::Bool(true));
         }
     }
@@ -250,10 +244,8 @@ pub(crate) fn any(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
 pub(crate) fn all(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
     let items = array_arg("all", &args[0])?;
     for item in items {
-        if !interp
-            .call_function(args[1].clone(), vec![item.clone()])?
-            .is_truthy()
-        {
+        let answer = interp.call_function(args[1].clone(), vec![item.clone()])?;
+        if !interp.reads_as_yes(&answer) {
             return Ok(Value::Bool(false));
         }
     }
@@ -266,10 +258,8 @@ pub(crate) fn count(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
         (Value::Array(items), predicate) => {
             let mut n = 0i64;
             for item in items {
-                if interp
-                    .call_function(predicate.clone(), vec![item.clone()])?
-                    .is_truthy()
-                {
+                let answer = interp.call_function(predicate.clone(), vec![item.clone()])?;
+                if interp.reads_as_yes(&answer) {
                     n += 1;
                 }
             }

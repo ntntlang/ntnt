@@ -20,8 +20,62 @@ use uuid::Uuid;
 /// Per-process secret for CSRF token generation/validation
 static CSRF_SECRET: OnceLock<String> = OnceLock::new();
 
+/// The time for CSRF tokens. Setting the server's clock back must not revive
+/// an expired token, so only the first reading comes from that clock.
+fn csrf_now() -> i64 {
+    static START: OnceLock<(std::time::Instant, i64)> = OnceLock::new();
+    let (start, time) =
+        START.get_or_init(|| (std::time::Instant::now(), chrono::Utc::now().timestamp()));
+    time + start.elapsed().as_secs() as i64
+}
+
 fn get_csrf_secret() -> &'static str {
     CSRF_SECRET.get_or_init(|| Uuid::new_v4().to_string())
+}
+
+/// Sign a CSRF token. A session's tokens use a key of their own, so a token
+/// made for one session, or for none, is never valid for another.
+fn csrf_mac(session: Option<&str>, token: &str) -> Hmac<Sha256> {
+    let keyed = |key: &[u8], data: &str| {
+        let mut mac =
+            <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a key of any length");
+        mac.update(data.as_bytes());
+        mac
+    };
+    let secret = get_csrf_secret().as_bytes();
+    match session {
+        None => keyed(secret, token),
+        Some(session) => {
+            let key = keyed(secret, &format!("session:{session}"));
+            keyed(&key.finalize().into_bytes(), token)
+        }
+    }
+}
+
+fn csrf_valid(token: &str, hash: &str, session: Option<&str>, max_age: i64, now: i64) -> bool {
+    let signed =
+        hex::decode(hash).is_ok_and(|hash| csrf_mac(session, token).verify_slice(&hash).is_ok());
+    // A session's token carries the time it was made.
+    signed
+        && (session.is_none()
+            || token
+                .rsplit_once('.')
+                .and_then(|(_, made)| made.parse::<i64>().ok())
+                .is_some_and(|made| now.saturating_sub(made) <= max_age))
+}
+
+/// An empty session would be shared by every visitor who has none.
+fn csrf_session<'a>(function: &str, session: &'a Value) -> crate::error::Result<&'a str> {
+    match session {
+        Value::String(session) if !session.is_empty() => Ok(session),
+        Value::String(_) => Err(IntentError::runtime_error(format!(
+            "{function}() session must not be empty"
+        ))),
+        other => Err(IntentError::type_error(format!(
+            "{function}() session must be a String, got {}",
+            other.type_name()
+        ))),
+    }
 }
 
 /// Initialize the std/crypto module
@@ -1132,78 +1186,108 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt csrf_generate
     // @module std/crypto
-    // @signature csrf_generate() -> Map<String, String>
+    // @signature csrf_generate(session?: String) -> Map<String, String>
     // Generate a CSRF token and its HMAC signature for stateless CSRF protection.
     //
     // Returns a map with `token` (random value) and `hash` (HMAC-SHA256 signature).
-    // Embed `token` in a hidden form field and `hash` in another hidden field or cookie.
-    // Validate on POST with `csrf_validate(token, hash)`.
+    // Embed both in hidden form fields and validate them on POST with `csrf_validate`.
+    //
+    // Pass something only this visitor has, such as a session ID, to tie the
+    // token to them. Without it, a token works for any visitor and until the
+    // server restarts. Apps that use `std/auth` should use `csrf_field(req)`.
+    // @param session A value that identifies this visitor's session. It must not be empty.
     // @returns A map with keys `"token"` and `"hash"`.
+    // @error RuntimeError ~ "csrf_generate() session must not be empty" fix: "Pass this visitor's session ID"
     // @see_also csrf_validate, hmac_sha256, uuid
     // @since v0.3.0
     // @tags #security
-    // @example csrf_generate() ~ "Returns map { \"token\": \"...\", \"hash\": \"...\" }"
+    // @example csrf_generate(session_id) ~ "Returns map { \"token\": \"...\", \"hash\": \"...\" }"
     module.insert(
         "csrf_generate".to_string(),
         Value::NativeFunction {
             name: "csrf_generate".to_string(),
             arity: 0,
-            max_arity: 0,
+            max_arity: 1,
             requires: None,
-            func: |_args| {
-                let token = Uuid::new_v4().to_string();
-                let secret = get_csrf_secret();
-
-                type HmacSha256 = Hmac<Sha256>;
-                let mut mac = <HmacSha256 as Mac>::new_from_slice(secret.as_bytes())
-                    .map_err(|e| IntentError::runtime_error(format!("HMAC error: {}", e)))?;
-                mac.update(token.as_bytes());
-                let hash = hex::encode(mac.finalize().into_bytes());
-
-                let mut result = HashMap::new();
-                result.insert("token".to_string(), Value::String(token));
-                result.insert("hash".to_string(), Value::String(hash));
-                Ok(Value::Map(result))
+            func: |args| {
+                let id = Uuid::new_v4();
+                let (token, hash) = match args.first() {
+                    None => {
+                        let token = id.to_string();
+                        let hash = csrf_mac(None, &token);
+                        (token, hash)
+                    }
+                    Some(session) => {
+                        let session = csrf_session("csrf_generate", session)?;
+                        let token = format!("{id}.{}", csrf_now());
+                        let hash = csrf_mac(Some(session), &token);
+                        (token, hash)
+                    }
+                };
+                Ok(Value::Map(HashMap::from([
+                    ("token".to_string(), Value::String(token)),
+                    (
+                        "hash".to_string(),
+                        Value::String(hex::encode(hash.finalize().into_bytes())),
+                    ),
+                ])))
             },
         },
     );
-
     // @ntnt csrf_validate
     // @module std/crypto
-    // @signature csrf_validate(token: String, hash: String) -> Bool
+    // @signature csrf_validate(token: String, hash: String, session?: String, max_age?: Int) -> Bool
     // Validate a CSRF token against its HMAC hash.
     //
-    // Compares the provided token's HMAC-SHA256 against the provided hash
-    // using the same per-process secret used by `csrf_generate()`.
+    // Pass the same `session` that `csrf_generate` was given. The token is then
+    // valid only for that session, and for `max_age` seconds. A token made
+    // without a session is never valid for one, and the reverse.
+    //
+    // Tokens are signed with a secret this process makes when it starts, so
+    // they stop working after a restart and on other servers.
     // @param token The CSRF token from the form submission.
     // @param hash The HMAC hash from the form submission.
+    // @param session The value given to `csrf_generate`.
+    // @param max_age How many seconds a session's token lasts (default: 86400, one day).
     // @returns `true` if the token is valid, `false` otherwise.
+    // @error RuntimeError ~ "csrf_validate() session must not be empty" fix: "Refuse the request when the visitor has no session"
     // @see_also csrf_generate, hmac_sha256
     // @since v0.3.0
     // @tags #security
-    // @example csrf_validate("some-token", "some-hash") => false ~ "Invalid token returns false"
+    // @example csrf_validate("some-token", "some-hash", session_id) => false ~ "Invalid token returns false"
     module.insert(
         "csrf_validate".to_string(),
         Value::NativeFunction {
             name: "csrf_validate".to_string(),
             arity: 2,
-            max_arity: 2,
+            max_arity: 4,
             requires: None,
-            func: |args| match (&args[0], &args[1]) {
-                (Value::String(token), Value::String(hash)) => {
-                    let secret = get_csrf_secret();
-
-                    type HmacSha256 = Hmac<Sha256>;
-                    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret.as_bytes())
-                        .map_err(|e| IntentError::runtime_error(format!("HMAC error: {}", e)))?;
-                    mac.update(token.as_bytes());
-                    let expected = hex::encode(mac.finalize().into_bytes());
-
-                    Ok(Value::Bool(expected == *hash))
-                }
-                _ => Err(IntentError::type_error(
-                    "csrf_validate() requires two string arguments (token, hash)".to_string(),
-                )),
+            func: |args| {
+                let (Value::String(token), Value::String(hash)) = (&args[0], &args[1]) else {
+                    return Err(IntentError::type_error(
+                        "csrf_validate() requires two string arguments (token, hash)".to_string(),
+                    ));
+                };
+                let session = match args.get(2) {
+                    Some(session) => Some(csrf_session("csrf_validate", session)?),
+                    None => None,
+                };
+                let max_age = match args.get(3) {
+                    None => 86_400,
+                    Some(Value::Int(seconds)) => *seconds,
+                    Some(_) => {
+                        return Err(IntentError::type_error(
+                            "csrf_validate() max_age must be a number of seconds".to_string(),
+                        ))
+                    }
+                };
+                Ok(Value::Bool(csrf_valid(
+                    token,
+                    hash,
+                    session,
+                    max_age,
+                    csrf_now(),
+                )))
             },
         },
     );
@@ -1546,5 +1630,44 @@ mod tests {
             "argon2_verify",
             vec![Value::String("password".into()), bcrypt_hash],
         )));
+    }
+}
+
+#[cfg(test)]
+mod csrf_tests {
+    use super::*;
+
+    fn made(session: Option<&str>, token: &str) -> String {
+        hex::encode(csrf_mac(session, token).finalize().into_bytes())
+    }
+
+    #[test]
+    fn a_session_token_works_only_for_its_session_and_time() {
+        let hash = made(Some("ada"), "id.1000");
+        let valid = |session, max_age, now| csrf_valid("id.1000", &hash, session, max_age, now);
+        assert!(valid(Some("ada"), 60, 1000));
+        assert!(valid(Some("ada"), 60, 1060));
+        assert!(!valid(Some("ada"), 60, 1061));
+        assert!(!valid(Some("bob"), 60, 1000));
+        assert!(!valid(None, 60, 1000));
+        // A later time or another token needs a new signature.
+        assert!(!csrf_valid("id.2000", &hash, Some("ada"), 60, 2000));
+        // A token made for no session can't be used for one.
+        assert!(!csrf_valid(
+            "id.1000",
+            &made(None, "id.1000"),
+            Some("ada"),
+            60,
+            1000
+        ));
+    }
+
+    #[test]
+    fn a_token_without_a_session_works_as_before() {
+        let hash = made(None, "id");
+        assert!(csrf_valid("id", &hash, None, 0, i64::MAX));
+        assert!(!csrf_valid("id", "", None, 0, 0));
+        assert!(!csrf_valid("id", "not hex", None, 0, 0));
+        assert!(!csrf_valid("id", &hash[2..], None, 0, 0));
     }
 }

@@ -323,7 +323,8 @@ impl Value {
 
     /// Determine if a value is truthy for conditionals
     ///
-    /// Falsy values: false, Unit, None, empty strings, empty arrays, empty maps
+    /// Falsy values: false, Unit, None, empty strings, empty arrays, empty maps,
+    /// Err, and Ok(false): a check that failed or said no must not read as yes
     /// Truthy values: everything else (including 0 and 0.0 to avoid subtle bugs)
     pub fn is_truthy(&self) -> bool {
         match self {
@@ -337,12 +338,52 @@ impl Value {
             Value::Secret(_) => true,
             Value::Array(a) => !a.is_empty(),
             Value::Map(m) => !m.is_empty(),
-            // None is falsy, Some(x) is truthy
             Value::EnumValue {
-                enum_name, variant, ..
-            } => !(enum_name == "Option" && variant == "None"),
+                enum_name,
+                variant,
+                values,
+            } => match (enum_name.as_str(), variant.as_str(), values.first()) {
+                // None is falsy, Some(x) is truthy
+                ("Option", "None", _) | ("Result", "Err", _) => false,
+                ("Result", "Ok", Some(inner @ (Value::Bool(_) | Value::EnumValue { .. })))
+                    if inner.is_bool_or_result() =>
+                {
+                    inner.is_truthy()
+                }
+                _ => true,
+            },
             // Everything else is truthy
             _ => true,
+        }
+    }
+
+    /// The error that makes this value count as no, if one does. Text is
+    /// returned as it is; anything else only by its type, since it can be
+    /// large or hold a secret.
+    fn condition_error(&self) -> Option<&str> {
+        let Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } = self
+        else {
+            return None;
+        };
+        match (enum_name.as_str(), variant.as_str(), values.first()) {
+            ("Result", "Err", Some(Value::String(error))) => Some(error),
+            ("Result", "Err", other) => Some(other.map_or("Err", Value::type_name)),
+            ("Result", "Ok", Some(inner)) => inner.condition_error(),
+            _ => None,
+        }
+    }
+
+    /// The answers `Ok(...)` passes on to a condition. `Ok` around anything
+    /// else means the call succeeded.
+    fn is_bool_or_result(&self) -> bool {
+        match self {
+            Value::Bool(_) => true,
+            Value::EnumValue { enum_name, .. } => enum_name == "Result",
+            _ => false,
         }
     }
 
@@ -7286,28 +7327,7 @@ impl Interpreter {
             Statement::While { condition, body } => {
                 loop {
                     let cond = self.eval_expression(condition)?;
-                    // TypeMode gate (DD-009 Phase 4): Strict requires explicit Bool in while conditions.
-                    if !matches!(cond, Value::Bool(_)) {
-                        match get_type_mode() {
-                            TypeMode::Strict => {
-                                return Err(IntentError::type_error(format!(
-                                    "Non-boolean condition in if/while. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                    cond.type_name()
-                                )));
-                            }
-                            TypeMode::Warn => {
-                                type_warn_dedup(
-                                    &format!("non_bool_while:{}", cond.type_name()),
-                                    &format!(
-                                        "Non-boolean condition in if/while. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                        cond.type_name()
-                                    ),
-                                );
-                            }
-                            TypeMode::Forgiving => {}
-                        }
-                    }
-                    if !cond.is_truthy() {
+                    if !self.eval_as_bool(&cond, "condition in if/while", "non_bool_while")? {
                         break;
                     }
                     let result = self.eval_block_for_control(body)?;
@@ -7605,6 +7625,44 @@ impl Interpreter {
         }
     }
 
+    /// Read a value as yes or no. An error counts as no, and is logged here
+    /// because the condition is the last place that sees it.
+    pub(crate) fn reads_as_yes(&self, value: &Value) -> bool {
+        if let Some(error) = value.condition_error() {
+            let origin = Environment::source_origin(&self.environment);
+            let file = match &origin {
+                Some(origin) => origin.to_string_lossy(),
+                None => self.current_file.as_deref().unwrap_or_default().into(),
+            };
+            crate::config::warn_failed_condition(&file, self.current_line, error);
+        }
+        value.is_truthy()
+    }
+
+    /// Read a condition or a logical operand, applying the type mode to
+    /// anything but a Bool.
+    fn eval_as_bool(&self, value: &Value, place: &str, key: &str) -> Result<bool> {
+        if let Value::Bool(b) = value {
+            return Ok(*b);
+        }
+        let message = || {
+            let hint = if value.type_name() == "Result" {
+                "Unwrap it first (e.g., `let ok = check() otherwise { return ... }`)."
+            } else {
+                "Use explicit comparison (e.g., value != None, len(arr) > 0)."
+            };
+            format!("Non-boolean {place}. Got {}. {hint}", value.type_name())
+        };
+        match get_type_mode() {
+            TypeMode::Strict => return Err(IntentError::type_error(message())),
+            TypeMode::Warn => {
+                type_warn_dedup(&format!("{key}:{}", value.type_name()), &message());
+            }
+            TypeMode::Forgiving => {}
+        }
+        Ok(self.reads_as_yes(value))
+    }
+
     fn eval_if(
         &mut self,
         condition: &Expression,
@@ -7613,22 +7671,7 @@ impl Interpreter {
         control_context: bool,
     ) -> Result<Value> {
         let cond = self.eval_expression(condition)?;
-        if !matches!(cond, Value::Bool(_)) {
-            let message = || {
-                format!(
-                    "Non-boolean condition in if/while. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                    cond.type_name()
-                )
-            };
-            match get_type_mode() {
-                TypeMode::Strict => return Err(IntentError::type_error(message())),
-                TypeMode::Warn => {
-                    type_warn_dedup(&format!("non_bool_cond:{}", cond.type_name()), &message());
-                }
-                TypeMode::Forgiving => {}
-            }
-        }
-        let branch = if cond.is_truthy() {
+        let branch = if self.eval_as_bool(&cond, "condition in if/while", "non_bool_cond")? {
             Some(then_branch)
         } else {
             else_branch
@@ -8173,101 +8216,22 @@ impl Interpreter {
                 };
 
                 // Short-circuit evaluation for logical operators
-                // TypeMode gate (DD-009 Phase 4): Strict requires Bool operands for && and ||.
                 match operator {
                     BinaryOp::And => {
-                        if !matches!(lhs, Value::Bool(_)) {
-                            match get_type_mode() {
-                                TypeMode::Strict => {
-                                    return Err(IntentError::type_error(format!(
-                                        "Non-boolean operand for &&. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                        lhs.type_name()
-                                    )));
-                                }
-                                TypeMode::Warn => {
-                                    type_warn_dedup(
-                                        &format!("non_bool_and_lhs:{}", lhs.type_name()),
-                                        &format!(
-                                            "Non-boolean operand for &&. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                            lhs.type_name()
-                                        ),
-                                    );
-                                }
-                                TypeMode::Forgiving => {}
-                            }
-                        }
-                        if !lhs.is_truthy() {
+                        if !self.eval_as_bool(&lhs, "operand for &&", "non_bool_and_lhs")? {
                             return Ok(Value::Bool(false));
                         }
                         let rhs = self.eval_expression(right)?;
-                        if !matches!(rhs, Value::Bool(_)) {
-                            match get_type_mode() {
-                                TypeMode::Strict => {
-                                    return Err(IntentError::type_error(format!(
-                                        "Non-boolean operand for &&. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                        rhs.type_name()
-                                    )));
-                                }
-                                TypeMode::Warn => {
-                                    type_warn_dedup(
-                                        &format!("non_bool_and_rhs:{}", rhs.type_name()),
-                                        &format!(
-                                            "Non-boolean operand for &&. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                            rhs.type_name()
-                                        ),
-                                    );
-                                }
-                                TypeMode::Forgiving => {}
-                            }
-                        }
-                        return Ok(Value::Bool(rhs.is_truthy()));
+                        let yes = self.eval_as_bool(&rhs, "operand for &&", "non_bool_and_rhs")?;
+                        return Ok(Value::Bool(yes));
                     }
                     BinaryOp::Or => {
-                        if !matches!(lhs, Value::Bool(_)) {
-                            match get_type_mode() {
-                                TypeMode::Strict => {
-                                    return Err(IntentError::type_error(format!(
-                                        "Non-boolean operand for ||. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                        lhs.type_name()
-                                    )));
-                                }
-                                TypeMode::Warn => {
-                                    type_warn_dedup(
-                                        &format!("non_bool_or_lhs:{}", lhs.type_name()),
-                                        &format!(
-                                            "Non-boolean operand for ||. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                            lhs.type_name()
-                                        ),
-                                    );
-                                }
-                                TypeMode::Forgiving => {}
-                            }
-                        }
-                        if lhs.is_truthy() {
+                        if self.eval_as_bool(&lhs, "operand for ||", "non_bool_or_lhs")? {
                             return Ok(Value::Bool(true));
                         }
                         let rhs = self.eval_expression(right)?;
-                        if !matches!(rhs, Value::Bool(_)) {
-                            match get_type_mode() {
-                                TypeMode::Strict => {
-                                    return Err(IntentError::type_error(format!(
-                                        "Non-boolean operand for ||. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                        rhs.type_name()
-                                    )));
-                                }
-                                TypeMode::Warn => {
-                                    type_warn_dedup(
-                                        &format!("non_bool_or_rhs:{}", rhs.type_name()),
-                                        &format!(
-                                            "Non-boolean operand for ||. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                            rhs.type_name()
-                                        ),
-                                    );
-                                }
-                                TypeMode::Forgiving => {}
-                            }
-                        }
-                        return Ok(Value::Bool(rhs.is_truthy()));
+                        let yes = self.eval_as_bool(&rhs, "operand for ||", "non_bool_or_rhs")?;
+                        return Ok(Value::Bool(yes));
                     }
                     BinaryOp::NullCoalesce => {
                         // Return unwrapped left if it's Some/Ok, otherwise evaluate and return right.
@@ -8319,28 +8283,8 @@ impl Interpreter {
                         )),
                     },
                     UnaryOp::Not => {
-                        // TypeMode gate (DD-009 Phase 4): Strict requires Bool operand for !.
-                        if !matches!(val, Value::Bool(_)) {
-                            match get_type_mode() {
-                                TypeMode::Strict => {
-                                    return Err(IntentError::type_error(format!(
-                                        "Non-boolean operand for !. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                        val.type_name()
-                                    )));
-                                }
-                                TypeMode::Warn => {
-                                    type_warn_dedup(
-                                        &format!("non_bool_not:{}", val.type_name()),
-                                        &format!(
-                                            "Non-boolean operand for !. Got {}. Use explicit comparison (e.g., value != None, len(arr) > 0).",
-                                            val.type_name()
-                                        ),
-                                    );
-                                }
-                                TypeMode::Forgiving => {}
-                            }
-                        }
-                        Ok(Value::Bool(!val.is_truthy()))
+                        let yes = self.eval_as_bool(&val, "operand for !", "non_bool_not")?;
+                        Ok(Value::Bool(!yes))
                     }
                 }
             }
@@ -8949,7 +8893,7 @@ impl Interpreter {
                 else_branch,
             } => {
                 let cond = self.eval_expression(condition)?;
-                if cond.is_truthy() {
+                if self.reads_as_yes(&cond) {
                     self.eval_expression(then_branch)
                 } else {
                     self.eval_expression(else_branch)
@@ -9104,7 +9048,8 @@ impl Interpreter {
 
                         let result = self.with_environment(arm_env, |interpreter| {
                             if let Some(guard) = &arm.guard {
-                                if !interpreter.eval_expression(guard)?.is_truthy() {
+                                let guard = interpreter.eval_expression(guard)?;
+                                if !interpreter.reads_as_yes(&guard) {
                                     return Ok(None); // Try the next arm.
                                 }
                             }
@@ -9720,7 +9665,7 @@ impl Interpreter {
                 )?;
                 Ok(false)
             }
-            Ok(v) => Ok(v.is_truthy()),
+            Ok(v) => Ok(self.reads_as_yes(&v)),
             Err(IntentError::UndefinedVariable { .. }) => Ok(false),
             Err(e) => {
                 Self::handle_template_error(e, context, result)?;

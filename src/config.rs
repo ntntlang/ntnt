@@ -225,7 +225,8 @@ pub fn get_lint_mode() -> LintMode {
 }
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 thread_local! {
     /// Tracks already-warned type mismatch locations to prevent duplicate warnings
@@ -249,8 +250,64 @@ pub fn type_warn_dedup(key: &str, message: &str) -> bool {
     })
 }
 
+/// How often one condition logs the errors it counts as no.
+const FAILED_CONDITION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+thread_local! {
+    /// When each condition last logged an error, by file and line.
+    static FAILED_CONDITIONS: RefCell<HashMap<(String, usize), Instant>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Log an error that a condition counted as no. A condition logs at most once
+/// a minute, so a loop or a busy route can't fill the log.
+pub(crate) fn warn_failed_condition(file: &str, line: usize, error: &str) {
+    if failed_condition_is_due(file, line, Instant::now()) {
+        // The text can come from a request, so it must stay on one line.
+        let error: String = error
+            .chars()
+            .take(300)
+            .flat_map(char::escape_debug)
+            .collect();
+        eprintln!("[WARN] An error was used as a condition and counted as no: {error} ({file}, line {line})");
+    }
+}
+
+fn failed_condition_is_due(file: &str, line: usize, now: Instant) -> bool {
+    FAILED_CONDITIONS.with(|logged| {
+        let mut logged = logged.borrow_mut();
+        let key = (file.to_string(), line);
+        let due = logged
+            .get(&key)
+            .is_none_or(|last| now.duration_since(*last) >= FAILED_CONDITION_INTERVAL);
+        if due {
+            logged.insert(key, now);
+        }
+        due
+    })
+}
+
 /// Clear the warning dedup set. Call at the start of each request
 /// or evaluation to allow warnings to fire again for the next request.
 pub fn clear_type_warnings() {
     WARNED_LOCATIONS.with(|warned| warned.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod failed_condition_tests {
+    use super::*;
+
+    #[test]
+    fn a_condition_logs_its_errors_once_a_minute() {
+        let start = Instant::now();
+        let due = |line, seconds| {
+            let now = start + std::time::Duration::from_secs(seconds);
+            failed_condition_is_due("app.tnt", line, now)
+        };
+        assert!(due(1, 0));
+        assert!(!due(1, 59));
+        assert!(due(2, 59));
+        assert!(due(1, 60));
+        assert!(!due(1, 61));
+    }
 }
