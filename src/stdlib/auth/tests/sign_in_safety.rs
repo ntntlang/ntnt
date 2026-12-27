@@ -339,12 +339,13 @@ fn a_change_made_during_an_update_is_not_lost() {
     init_test_auth_with(store, |_| {});
     let email = format!("{}@example.com", uuid::Uuid::new_v4());
     let secret = enrolled(&email);
+    let code = code_now(&secret);
     // The first attempt read the record before this code was used.
     let mut attempts = 0;
     let used = storage::update_local_identity_by_identifier_record("email", &email, |identity| {
         attempts += 1;
         if attempts == 1 {
-            verify_local_totp_record("email", &email, &code_now(&secret)).unwrap();
+            verify_local_totp_record("email", &email, &code).unwrap();
         }
         identity.updated_at += 1;
         Ok(())
@@ -355,7 +356,7 @@ fn a_change_made_during_an_update_is_not_lost() {
         .metadata_json
         .contains("last_used_step"));
     assert_eq!(attempts, 2);
-    assert!(verify_local_totp_record("email", &email, &code_now(&secret)).is_err());
+    assert!(verify_local_totp_record("email", &email, &code).is_err());
     reset_auth_test_state();
 }
 
