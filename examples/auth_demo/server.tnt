@@ -257,7 +257,7 @@ fn change_password_page(req) {
     <label>Email</label><input name="email" value="{{data["email"]}}" readonly>
     <label>Current setup password</label><input name="current_password" type="password" autocomplete="current-password">
     <label>New password</label><input name="new_password" type="password" autocomplete="new-password">
-    <button type="submit">Rotate password and sign in</button>
+    <button type="submit">Change password</button>
   </form>
 </section>
 """)
@@ -280,7 +280,8 @@ fn change_password(req) {
     if !is_ok(user) {
         return redirect("/local/change-password?error=Password rotation failed")
     }
-    return complete_auth_challenge(redirect("/dashboard?success=password_changed"), req, session_for(unwrap(user)))
+    // Sign in normally, which also asks for a TOTP code if one is set up.
+    return redirect("/?success=password_changed")
 }
 
 fn local_totp_page(req) {

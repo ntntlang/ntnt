@@ -76,6 +76,23 @@ let ok = verify_password(password, hash) otherwise { return None }
 if !ok { return None }
 ```
 
+## Sign-in
+
+- **One browser per OAuth sign-in.** The last step of a sign-in with Google or another provider worked in any browser, so someone could send you theirs and leave you signed in to their account. It now works only where it started. The visitor needs cookies, as they did for the session. If `SITE_URL` is set and they start on another address, such as `www`, they move to the site's own address first. Sign-ins under way during the upgrade still finish.
+- **Magic links** can no longer be confirmed by a form on another site.
+- **TOTP codes work once.** `verify_local_totp` refuses a code that was already used, or an older one. Signing in twice within 30 seconds needs a new code. `verify_totp`, which takes the secret itself, can't remember codes and hasn't changed.
+- **Ending all sessions.** `logout_all` and `revoke_sessions` now also end sessions of a local user that were made with another `provider` name.
+- **Groups and claims.** Signing in again with an empty `claims` or `data` map now clears the old ones. Leave both out to keep them.
+- **Email sign-in limits** use `req.client_ip`, so with `NTNT_TRUSTED_PROXIES` set, one visitor no longer uses up the limit for everyone behind the proxy. `trusted_client_ip_header` still comes first.
+- **Passwords** for local users can be at most 72 bytes, because the rest was never checked. Longer ones already in use keep working.
+- Old sign-in attempts are cleared from SQLite and PostgreSQL as new ones start.
+
+**Check your own code** if it started from the guide:
+
+- After `consume_password_reset` or `set_local_password`, send the user to your login page instead of signing them in, so a second factor is still asked for.
+- Offer TOTP setup only when `user["provider"] == "local"`. Another provider's email address may be unverified.
+- `validate_csrf` returns `true` or a response map, and a map counts as yes. `if !validate_csrf(req)` never refuses anything, and `ntnt lint` now reports it. Use `if typeof(result) == "Map" { return result }`, or `verify_csrf`.
+
 ## CSRF tokens for a session
 
 A token from `csrf_generate()` in `std/crypto` worked for any visitor until the server restarted. Pass something only this visitor has, such as a session ID, and the token works only for them, for one day or the `max_age` you choose:

@@ -624,7 +624,42 @@ pub fn store_oauth_state(
     }
 }
 
+/// How often starting a sign-in also clears out old attempts, in seconds.
+const CLEANUP_INTERVAL: i64 = 60;
+static LAST_CLEANUP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[cfg(test)]
+pub(super) fn reset_old_attempt_cleanup() {
+    LAST_CLEANUP.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Anyone can start a sign-in, and most of those who don't finish never come
+/// back. Redis expires the attempts itself, and memory has its own cleanup.
+fn clear_old_attempts(now: i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let last = LAST_CLEANUP.load(Relaxed);
+    if !matches!(
+        active_auth_storage_backend(),
+        AuthStorageBackend::Sqlite | AuthStorageBackend::Postgres
+    ) || (0..CLEANUP_INTERVAL).contains(&(now - last))
+        || LAST_CLEANUP
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    for result in [
+        cleanup_expired_oauth_states(),
+        cleanup_expired_exchange_tokens(),
+    ] {
+        if let Err(error) = result {
+            eprintln!("[auth] Could not clear old sign-in attempts: {error}");
+        }
+    }
+}
+
 pub(super) fn persist_oauth_state(state: OAuthState) -> std::result::Result<(), String> {
+    clear_old_attempts(chrono::Utc::now().timestamp());
     write_transient(|backend| store_oauth_state_record(backend, &state))
 }
 
@@ -1991,10 +2026,19 @@ pub(super) fn list_session_records_for_user(
     }
 }
 
+/// The local account behind a session's user ID. `sign_in_session` puts the
+/// provider in front, so an app that names its own gets `email:local:<id>`.
+pub(super) fn account_id(user_id: &str) -> &str {
+    user_id
+        .find(":local:")
+        .map_or(user_id, |at| &user_id[at + 1..])
+}
+
 pub(super) fn delete_all_session_records_for_user(
     user_id: &str,
     keep_session_id: Option<&str>,
 ) -> std::result::Result<u64, String> {
+    let user_id = account_id(user_id);
     match active_auth_storage_backend() {
         AuthStorageBackend::Sqlite => delete_all_sessions_for_user_sqlite(user_id, keep_session_id),
         AuthStorageBackend::Postgres => {
@@ -3036,13 +3080,13 @@ fn delete_all_sessions_for_user_sqlite(
 
     let count = if let Some(keep_id) = keep_session_id {
         conn.execute(
-            "DELETE FROM auth_sessions WHERE user_id = ?1 AND id != ?2",
+            "DELETE FROM auth_sessions WHERE (user_id = ?1 OR (?1 LIKE 'local:%' AND substr(user_id, -length(?1) - 1) = ':' || ?1)) AND id != ?2",
             rusqlite::params![user_id, keep_id],
         )
         .map_err(|e| e.to_string())?
     } else {
         conn.execute(
-            "DELETE FROM auth_sessions WHERE user_id = ?1",
+            "DELETE FROM auth_sessions WHERE user_id = ?1 OR (?1 LIKE 'local:%' AND substr(user_id, -length(?1) - 1) = ':' || ?1)",
             rusqlite::params![user_id],
         )
         .map_err(|e| e.to_string())?
@@ -3063,13 +3107,16 @@ fn delete_all_sessions_for_user_postgres(
     let count = if let Some(keep_id) = keep_session_id {
         client
             .execute(
-                "DELETE FROM auth_sessions WHERE user_id = $1 AND id != $2",
+                "DELETE FROM auth_sessions WHERE (user_id = $1 OR ($1 LIKE 'local:%' AND right(user_id, length($1) + 1) = ':' || $1)) AND id != $2",
                 &[&user_id, &keep_id],
             )
             .map_err(|e| e.to_string())?
     } else {
         client
-            .execute("DELETE FROM auth_sessions WHERE user_id = $1", &[&user_id])
+            .execute(
+                "DELETE FROM auth_sessions WHERE user_id = $1 OR ($1 LIKE 'local:%' AND right(user_id, length($1) + 1) = ':' || $1)",
+                &[&user_id],
+            )
             .map_err(|e| e.to_string())?
     };
 
@@ -3106,7 +3153,7 @@ fn delete_all_sessions_for_user_redis(
                     let session_user_id = json["user_id"].as_str().unwrap_or("");
                     let session_id = json["id"].as_str().unwrap_or("");
 
-                    if session_user_id == user_id {
+                    if account_id(session_user_id) == user_id {
                         if keep_session_id.map(|k| k == session_id).unwrap_or(false) {
                             continue;
                         }

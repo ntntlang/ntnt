@@ -60,7 +60,7 @@ Environment variables that control NTNT runtime behavior. Host security policy (
 ### Examples
 
 ```bash
-# Allow `fetch()` to connect to private/internal IP ranges (10.x, 172.16-31.x, 192.168.x, 127.x)
+# Allow `fetch()` to connect to private/internal IP ranges, such as 10.x, 172.16-31.x, 192.168.x and 100.64-127.x (Tailscale)
 NTNT_ALLOW_PRIVATE_IPS=true ntnt run server.tnt
 
 # Header read from trusted proxies for `req.client_ip`

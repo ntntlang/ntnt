@@ -1,0 +1,336 @@
+//! Who a sign-in is for, and which sessions and codes stop working.
+use super::*;
+
+const EMAIL: &str = "ada@example.com";
+
+fn text(value: &str) -> Value {
+    Value::String(value.into())
+}
+
+fn map(entries: &[(&str, Value)]) -> HashMap<String, Value> {
+    entries
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect()
+}
+
+fn request(cookie: &str, query: &[(&str, &str)]) -> Value {
+    let raw: Vec<_> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let query: Vec<_> = query.iter().map(|(k, v)| (*k, text(v))).collect();
+    Value::Map(map(&[
+        ("method", text("GET")),
+        ("path", text("/")),
+        ("params", Value::Map(map(&[("provider", text("github"))]))),
+        ("query_params", Value::Map(map(&query))),
+        ("query", text(&raw.join("&"))),
+        (
+            "headers",
+            Value::Map(map(&[("host", text("app.test")), ("cookie", text(cookie))])),
+        ),
+    ]))
+}
+
+fn query_value(url: &str, name: &str) -> String {
+    let (_, query) = url.split_once('?').unwrap();
+    let value = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name);
+    urlencoding::decode(value.unwrap().1).unwrap().into_owned()
+}
+
+/// `name=value` of a Set-Cookie header.
+fn cookie_pair(response: &HashMap<String, Value>) -> String {
+    let cookie = header_string(response, "Set-Cookie");
+    cookie.split(';').next().unwrap().to_string()
+}
+
+fn github(config: &mut AuthConfig) {
+    config.providers = vec![ProviderConfig {
+        name: "github".into(),
+        authorize_url: "https://idp.invalid/authorize".into(),
+        token_url: "https://idp.invalid/token".into(),
+        ..ProviderConfig::default()
+    }];
+    config.success_url = "/in".into();
+    config.failure_url = "/failed".into();
+}
+
+fn stores() -> (tempfile::TempDir, [SessionStore; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = dir.path().join("auth.db").to_str().unwrap().to_string();
+    (dir, [SessionStore::Memory, SessionStore::Sqlite(sqlite)])
+}
+
+fn sign_in(cookie: &str, spec: &[(&str, Value)]) -> String {
+    let module = init();
+    let mut spec = map(spec);
+    spec.entry("subject_id".into())
+        .or_insert_with(|| text("user"));
+    let response = module_fn(&module, "sign_in_session")(&[
+        redirect_response("/", None),
+        request(cookie, &[]),
+        Value::Map(spec),
+    ])
+    .unwrap();
+    cookie_pair(&expect_map(response))
+}
+
+fn session(cookie: &str) -> Option<Session> {
+    get_session_by_id(&get_session_id_from_request(&request(cookie, &[]))?)
+}
+
+#[test]
+fn a_sign_in_finishes_only_in_the_browser_that_started_it() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let (_dir, stores) = stores();
+    for store in stores {
+        reset_auth_test_state();
+        init_test_auth_with(store, |config| {
+            github(config);
+            // Coming back from the provider, a Strict cookie would be missing.
+            config.cookie_same_site = "Strict".into();
+        });
+        let start = expect_map(handle_auth_start(&[request("", &[])]).unwrap());
+        let state = query_value(&header_string(&start, "Location"), "state");
+        let set_cookie = header_string(&start, "Set-Cookie");
+        for part in ["; HttpOnly", "; SameSite=Lax", "; Max-Age=600"] {
+            assert!(set_cookie.contains(part), "{set_cookie}");
+        }
+        let browser = cookie_pair(&start);
+
+        // A second tab keeps the value, so the first can still finish.
+        let again = expect_map(handle_auth_start(&[request(&browser, &[])]).unwrap());
+        assert_eq!(cookie_pair(&again), browser);
+
+        let other = format!("ntnt_session_oauth={}", uuid::Uuid::new_v4());
+        let callback = |cookie: &str| {
+            let request = request(cookie, &[("code", "x"), ("state", &state)]);
+            expect_map(handle_auth_callback(&[request]).unwrap())
+        };
+        for cookie in ["", other.as_str()] {
+            assert_eq!(header_string(&callback(cookie), "Location"), "/failed");
+        }
+        // Those attempts did not use up the state.
+        assert!(consume_oauth_state(&state).is_some());
+    }
+    reset_auth_test_state();
+}
+
+#[test]
+fn an_exchange_link_works_only_in_its_own_browser() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let (_dir, stores) = stores();
+    for store in stores {
+        reset_auth_test_state();
+        init_test_auth_with(store, github);
+        let signed_in = sign_in("", &[]);
+        let id = session(&signed_in).unwrap().id;
+        let config = get_auth_config().unwrap();
+        let (token, cookie) = browser_binding::bind("token", &request("", &[]), &config).unwrap();
+        let browser = cookie.split(';').next().unwrap();
+        store_exchange_token(&token, &id).unwrap();
+        let open = |cookie: &str| {
+            let request = request(cookie, &[("exchange", &token)]);
+            expect_map(handle_auth_callback(&[request]).unwrap())
+        };
+        let elsewhere = open("");
+        assert_eq!(header_string(&elsewhere, "Location"), "/failed");
+        let own = open(browser);
+        assert_eq!(header_string(&own, "Location"), "/in");
+        assert_eq!(session(&cookie_pair(&own)).unwrap().id, id);
+    }
+    reset_auth_test_state();
+}
+
+#[test]
+fn a_sign_in_on_another_address_moves_to_the_site_first() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let _env = TestEnvVarGuard::set("SITE_URL", "https://site.test");
+    reset_auth_test_state();
+    init_test_auth_with(SessionStore::Memory, github);
+    let start = |query: &[(&str, &str)]| {
+        let response = expect_map(handle_auth_start(&[request("", query)]).unwrap());
+        header_string(&response, "Location")
+    };
+    // The request came to app.test.
+    let moved = start(&[("return_to", "/x")]);
+    assert_eq!(
+        moved,
+        "https://site.test/auth/github?return_to=/x&on_site=1"
+    );
+    // A proxy that rewrites Host would look the same again. Go on.
+    let provider = start(&[("on_site", "1")]);
+    assert!(provider.starts_with("https://idp.invalid/"), "{provider}");
+    reset_auth_test_state();
+}
+
+#[test]
+fn another_site_cannot_confirm_a_magic_link() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    reset_auth_test_state();
+    clear_magic_link_flow_test_events();
+    init_test_auth_with(SessionStore::Memory, |_| {});
+    store_magic_flow_active_user(EMAIL);
+    let issued = issue_magic_link_record("email", EMAIL, None).unwrap();
+    let Some(Value::String(token)) = issued.get("token") else {
+        panic!("{issued:?}")
+    };
+    let confirm = |site: &str| {
+        let body = format!("token={token}");
+        let mut request = expect_map(magic_flow_request("POST", "/email-login/consume", &body));
+        if let Some(Value::Map(headers)) = request.get_mut("headers") {
+            headers.insert("sec-fetch-site".into(), text(site));
+        }
+        let options = magic_flow_options(test_flow_deliver, test_flow_authorize);
+        let args = [Value::Map(request), options];
+        expect_map(run_magic_link_flow(&args, &mut invoke_test_flow).unwrap())
+    };
+    let signed_in = |response: &HashMap<String, Value>| matches!(response.get("headers"), Some(Value::Map(h)) if h.contains_key("Set-Cookie"));
+    assert!(!signed_in(&confirm("cross-site")));
+    // The link itself still works from its own page.
+    assert!(signed_in(&confirm("same-origin")));
+    reset_auth_test_state();
+}
+
+#[test]
+fn ending_all_sessions_reaches_those_made_with_another_provider_name() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let (_dir, stores) = stores();
+    for store in stores {
+        reset_auth_test_state();
+        init_test_auth_with(store, |_| {});
+        let ada = ("subject_id", text("local:ada"));
+        let email = ("provider", text("email"));
+        let sessions = || {
+            [
+                sign_in("", std::slice::from_ref(&ada)),
+                sign_in("", &[ada.clone(), email.clone()]),
+                sign_in("", &[("subject_id", text("local:not-ada")), email.clone()]),
+                sign_in(
+                    "",
+                    &[("subject_id", text("ada")), ("provider", text("github"))],
+                ),
+            ]
+        };
+        let alive = |cookies: &[String]| -> Vec<bool> {
+            cookies.iter().map(|c| session(c).is_some()).collect()
+        };
+        let made = sessions();
+        assert_eq!(delete_all_sessions_for_user("local:ada", None).unwrap(), 2);
+        assert_eq!(alive(&made), [false, false, true, true]);
+        // `logout_all` starts from whichever session the visitor has.
+        let made = sessions();
+        let own = session(&made[1]).unwrap();
+        delete_all_sessions_for_user(&own.user_id, Some(&own.id)).unwrap();
+        assert_eq!(alive(&made), [false, true, true, true]);
+    }
+    reset_auth_test_state();
+}
+
+#[test]
+fn signing_in_with_no_groups_removes_the_old_ones() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    reset_auth_test_state();
+    init_test_auth_with(SessionStore::Memory, |_| {});
+    let admins = Value::Map(map(&[("group_ids", Value::array(vec![text("admins")]))]));
+    for (again, kept) in [
+        (vec![("claims", Value::Map(HashMap::new()))], false),
+        (vec![("data", Value::Map(HashMap::new()))], false),
+        // Without either, the app says nothing about them.
+        (vec![], true),
+    ] {
+        let first = sign_in("", &[("data", admins.clone())]);
+        let second = sign_in(&first, &again);
+        let data = session(&second).unwrap().data_json;
+        assert_eq!(data.contains("admins"), kept, "{again:?}");
+    }
+    reset_auth_test_state();
+}
+
+#[test]
+fn a_totp_code_works_once() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let (_dir, stores) = stores();
+    for store in stores {
+        reset_auth_test_state();
+        init_test_auth_with(store, |_| {});
+        store_magic_flow_active_user(EMAIL);
+        let setup = begin_totp_enrollment_record("email", EMAIL, None, None).unwrap();
+        let Some(Value::String(uri)) = setup.get("uri") else {
+            panic!("{setup:?}")
+        };
+        let secret = query_value(uri, "secret");
+        let codes = |now: i64| -> Vec<String> {
+            let totp = |step| primitives::totp_code_at(&secret, step * 30);
+            (now / 30 - 1..=now / 30 + 1).map(totp).collect()
+        };
+        let now = chrono::Utc::now().timestamp();
+        let current = codes(now)[1].clone();
+        confirm_totp_enrollment_record("email", EMAIL, &current).unwrap();
+        // The enrollment code can still finish the sign-in that follows it.
+        let status = verify_local_totp_record("email", EMAIL, &current).unwrap();
+        assert!(
+            !format!("{status:?}").contains("last_used"),
+            "internal: {status:?}"
+        );
+        assert!(verify_local_totp_record("email", EMAIL, &current).is_err());
+        // An older code that is still in its window is refused too.
+        assert!(verify_local_totp_record("email", EMAIL, &codes(now)[0]).is_err());
+        assert!(verify_local_totp_record("email", EMAIL, &codes(now)[2]).is_ok());
+    }
+    reset_auth_test_state();
+}
+
+#[test]
+fn a_password_longer_than_bcrypt_reads_is_refused() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    reset_auth_test_state();
+    init_test_auth_with(SessionStore::Memory, |_| {});
+    let long = "p".repeat(73);
+    let error = bootstrap_local_user_record("email", EMAIL, &long)
+        .err()
+        .unwrap();
+    assert!(error.contains("at most 72 bytes"), "{error}");
+    bootstrap_local_user_record("email", EMAIL, &long[..72]).unwrap();
+    let error = set_local_password_record("email", EMAIL, &long[..72], &long)
+        .err()
+        .unwrap();
+    assert!(error.contains("at most 72 bytes"), "{error}");
+    reset_auth_test_state();
+}
+
+#[test]
+fn starting_a_sign_in_clears_old_attempts() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let (_dir, stores) = stores();
+    reset_auth_test_state();
+    init_test_auth_with(stores[1].clone(), github);
+    let state = |name: &str, created_at| OAuthState {
+        state: name.into(),
+        nonce: None,
+        pkce_verifier: None,
+        provider: "github".into(),
+        redirect_url: "https://app.test/callback".into(),
+        remember_me: false,
+        device_name: None,
+        user_agent_hash: None,
+        last_ip_hash: None,
+        return_to: None,
+        created_at,
+    };
+    let now = chrono::Utc::now().timestamp();
+    for name in ["old", "older"] {
+        let old = state(name, now - OAUTH_STATE_TTL - 100);
+        storage::store_oauth_state_record(storage::AuthStorageBackend::Sqlite, &old).unwrap();
+    }
+    storage::reset_old_attempt_cleanup();
+    storage::persist_oauth_state(state("new", now)).unwrap();
+    assert_eq!(
+        storage::cleanup_expired_oauth_states().unwrap(),
+        0,
+        "already gone"
+    );
+    assert!(consume_oauth_state("new").is_some());
+    reset_auth_test_state();
+}
