@@ -706,11 +706,13 @@ fn expr_search_hint(expr: &Expression) -> String {
     }
 }
 
-/// `true`, or the response to send instead, as `validate_csrf` returns.
+/// Marks the result of `validate_csrf` inside its union: `true`, or the
+/// response to send instead. An app's own `Bool | Map` is an ordinary type.
+const CSRF_RESPONSE: &str = "std/auth::CsrfResponse";
+
 fn is_yes_or_response(ty: &Type) -> bool {
-    let Type::Union(types) = ty else { return false };
-    types.iter().any(|t| matches!(t, Type::Bool))
-        && types.iter().any(|t| matches!(t, Type::Map { .. }))
+    matches!(ty, Type::Union(types)
+        if types.iter().any(|t| matches!(t, Type::Named(name) if name == CSRF_RESPONSE)))
 }
 
 /// Generate an actionable hint for a non-Bool condition type.
@@ -1479,9 +1481,17 @@ impl TypeContext {
 
     /// Check if two types are compatible (delegates to Type::is_compatible)
     fn compatible(&self, actual: &Type, expected: &Type) -> bool {
-        // This one is only reported as a condition. Code that checked it with
-        // `typeof` or `== true` was right, and types can't follow that.
-        is_yes_or_response(actual) || actual.is_compatible(expected)
+        // Code that checked this one with `typeof` or `== true` was right, and
+        // types can't follow that. So either half may stand for the whole.
+        if is_yes_or_response(actual) {
+            return expected.is_compatible(actual);
+        }
+        actual.is_compatible(expected)
+    }
+
+    /// Whether `ty` can be used as a condition.
+    fn is_condition(&self, ty: &Type) -> bool {
+        !is_yes_or_response(ty) && self.compatible(ty, &Type::Bool)
     }
 
     /// Compute the union of two types
@@ -2097,9 +2107,7 @@ impl TypeContext {
                     // requires: check each expression evaluates to Bool
                     for req_clause in &contract.requires {
                         let req_type = self.infer_expression(&req_clause.expression);
-                        if !self.compatible(&req_type, &Type::Bool)
-                            && !matches!(req_type, Type::Any)
-                        {
+                        if !self.is_condition(&req_type) && !matches!(req_type, Type::Any) {
                             let line = if req_clause.line > 0 {
                                 req_clause.line
                             } else {
@@ -2124,9 +2132,7 @@ impl TypeContext {
 
                         for ens_clause in &contract.ensures {
                             let ens_type = self.infer_expression(&ens_clause.expression);
-                            if !self.compatible(&ens_type, &Type::Bool)
-                                && !matches!(ens_type, Type::Any)
-                            {
+                            if !self.is_condition(&ens_type) && !matches!(ens_type, Type::Any) {
                                 let line = if ens_clause.line > 0 {
                                     ens_clause.line
                                 } else {
@@ -2237,7 +2243,7 @@ impl TypeContext {
                 else_branch,
             } => {
                 let cond_type = self.infer_expression(condition);
-                if !self.compatible(&cond_type, &Type::Bool) && !matches!(cond_type, Type::Any) {
+                if !self.is_condition(&cond_type) && !matches!(cond_type, Type::Any) {
                     let hint_str = expr_search_hint(condition);
                     let needle = if hint_str.is_empty() {
                         "if ".to_string()
@@ -2280,7 +2286,7 @@ impl TypeContext {
 
             Statement::While { condition, body } => {
                 let cond_type = self.infer_expression(condition);
-                if !self.compatible(&cond_type, &Type::Bool) && !matches!(cond_type, Type::Any) {
+                if !self.is_condition(&cond_type) && !matches!(cond_type, Type::Any) {
                     let hint_str = expr_search_hint(condition);
                     let needle = if hint_str.is_empty() {
                         "while ".to_string()
@@ -2396,9 +2402,7 @@ impl TypeContext {
 
                     for inv_expr in invariants {
                         let inv_type = self.infer_expression(inv_expr);
-                        if !self.compatible(&inv_type, &Type::Bool)
-                            && !matches!(inv_type, Type::Any)
-                        {
+                        if !self.is_condition(&inv_type) && !matches!(inv_type, Type::Any) {
                             let line = self.find_line_near("invariant");
                             self.error(
                                 format!(
@@ -5464,7 +5468,7 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!(
                 "validate_csrf",
                 ["req" => Type::Any],
-                Type::Union(vec![Type::Bool, claims_map.clone()])
+                Type::Union(vec![Type::Bool, claims_map.clone(), Type::Named(CSRF_RESPONSE.into())])
             );
             sig!("oauth_validate", ["token" => Type::String, "options" => claims_map.clone()], Type::Generic { name: "Result".into(), args: vec![claims_map, Type::String] });
             // Destinations are strings, or None for a missing parameter.
@@ -7080,7 +7084,17 @@ mod tests {
         };
         // The response for a bad token is a map, so these let it through.
         assert_eq!(found("if !validate_csrf(req) { return 0 }"), 1);
+        assert_eq!(found("if validate_csrf(req) { return 0 }"), 1);
+        assert_eq!(found("while validate_csrf(req) { return 0 }"), 1);
         assert_eq!(found("let ok = validate_csrf(req)\nif !ok { return 0 }"), 1);
+        // It is a response or a Bool, and nothing else. An app's own union is
+        // checked as before.
+        for source in [
+            "import { validate_csrf } from \"std/auth\"\nfn n(x: Int) { return x }\nfn save(req) { return n(validate_csrf(req)) }",
+            "fn own(x) -> Bool | Map<String, Any> { return true }\nfn n(x: Int) { return x }\nfn save(req) { return n(own(req)) }",
+        ] {
+            assert!(!check(source).is_empty(), "{source}");
+        }
         // Correct checks, in code that declares its types.
         for check in [
             "let result = validate_csrf(req)\nif typeof(result) == \"Map\" { return result }",
