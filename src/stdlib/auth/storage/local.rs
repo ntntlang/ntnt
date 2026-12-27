@@ -2957,11 +2957,9 @@ mod tests {
         assert!(store.store_identity(second).is_err());
     }
 
-    #[cfg(feature = "redis-tests")]
     fn redis_test_connection() -> Option<redis::Connection> {
-        let url = std::env::var("NTNT_REDIS_TEST_URL")
-            .or_else(|_| std::env::var("REDIS_URL"))
-            .unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        // Without a build feature, so that a change can't leave these behind.
+        let url = std::env::var("NTNT_AUTH_TEST_REDIS_URL").ok()?;
         *REDIS_URL.lock().unwrap() = Some(url);
         match redis_store_connection() {
             Ok(mut conn) => {
@@ -2979,7 +2977,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "redis-tests")]
     fn unique_redis_test_suffix(name: &str) -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2988,7 +2985,6 @@ mod tests {
         format!("{name}-{nanos}")
     }
 
-    #[cfg(feature = "redis-tests")]
     fn redis_test_identity(id: &str) -> LocalIdentity {
         LocalIdentity {
             id: id.to_string(),
@@ -3002,7 +2998,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "redis-tests")]
     fn redis_test_credential(local_user_id: &str) -> LocalCredentialSecret {
         LocalCredentialSecret {
             local_user_id: local_user_id.to_string(),
@@ -3014,7 +3009,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "redis-tests")]
     fn cleanup_redis_local_auth_keys(
         conn: &mut redis::Connection,
         identity: &LocalIdentity,
@@ -3042,7 +3036,6 @@ mod tests {
         let _ = redis::cmd("DEL").arg(keys).query::<i64>(conn);
     }
 
-    #[cfg(feature = "redis-tests")]
     #[test]
     fn test_redis_password_reset_user_index_expires_and_does_not_shorten() {
         let Some(mut conn) = redis_test_connection() else {
@@ -3054,7 +3047,7 @@ mod tests {
         let selector_short = format!("{suffix}-short");
         cleanup_redis_local_auth_keys(&mut conn, &identity, &[&selector_long, &selector_short]);
 
-        store_local_identity_redis_with_connection(&mut conn, &identity).unwrap();
+        store_local_identity_redis_with_connection(&mut conn, &identity, None).unwrap();
         let now = chrono::Utc::now().timestamp();
         assert!(store_local_one_time_token_redis(&LocalOneTimeToken {
             purpose: LocalOneTimeTokenPurpose::PasswordReset,
@@ -3096,7 +3089,6 @@ mod tests {
         cleanup_redis_local_auth_keys(&mut conn, &identity, &[&selector_long, &selector_short]);
     }
 
-    #[cfg(feature = "redis-tests")]
     #[test]
     fn test_redis_password_reset_consume_rechecks_locked_state_atomically() {
         let Some(mut conn) = redis_test_connection() else {
@@ -3107,7 +3099,7 @@ mod tests {
         let selector = format!("{suffix}-selector");
         cleanup_redis_local_auth_keys(&mut conn, &identity, &[&selector]);
 
-        store_local_identity_redis_with_connection(&mut conn, &identity).unwrap();
+        store_local_identity_redis_with_connection(&mut conn, &identity, None).unwrap();
         let now = chrono::Utc::now().timestamp();
         let token_hash = "reset-token-hash";
         assert!(store_local_one_time_token_redis(&LocalOneTimeToken {
@@ -3123,7 +3115,7 @@ mod tests {
         let mut locked_identity = identity.clone();
         locked_identity.state = LocalAccountState::Locked;
         locked_identity.updated_at = now + 10;
-        store_local_identity_redis_with_connection(&mut conn, &locked_identity).unwrap();
+        store_local_identity_redis_with_connection(&mut conn, &locked_identity, None).unwrap();
 
         let credential = redis_test_credential(&identity.id);
         let consumed = invoke_redis_password_reset_consume_script(
