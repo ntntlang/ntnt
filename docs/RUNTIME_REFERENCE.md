@@ -32,6 +32,7 @@ Environment variables that control NTNT runtime behavior. Host security policy (
 | `NTNT_MAX_BODY_SIZE` | size: bytes, or a number with a KB, MB or GB suffix | 10MB | Default request body limit for `ntnt run` and `ntnt test`. Suffixes are multiples of 1024. Set it before `listen()`. Invalid or overflowing environment values fall back to 10MB. A route can raise or lower the limit with `max_body`, including on buffered routes. Invalid route limits fail registration. Excess bodies get `413` with `{"error":"payload_too_large","max_body_size":<bytes>,"message":"..."}` before middleware or the handler runs. With `body: "file"` or an explicit limit, the server refuses an oversized Content-Length before reading and stops an undeclared body at the first excess chunk. Ordinary buffered routes can drain and discard up to twice the limit before responding. A timeout or a connection closed while the client is sending may prevent it from seeing the response. Use `Expect: 100-continue` with Content-Length to receive an early refusal on any route. |
 | `NTNT_MAX_BODY_VALUES` | positive integer | 500000 | How many values a handler can parse from one request body. Each JSON value counts, including arrays, objects and what they contain, and so does each URL-encoded form field. Over the limit, `parse_json` returns `Err`, while `parse_form` and `parse_query` raise an error. The server logs a warning that names this setting. A long string or an uploaded file counts as one value. Text longer than the request body, such as a file or an API response, has no limit. Set it before `listen()`. Invalid values fall back to the default. |
 | `NTNT_MAX_RECURSION` | integer | 256 | Maximum recursion depth for function calls. Prevents stack overflow from runaway recursion. |
+| `NTNT_MAX_UPLOAD_MEMORY` | size: bytes, or a number with a KB, MB or GB suffix | a quarter of the container's or machine's memory, from 16MB to 512MB | Memory that all request bodies share while they arrive and are handled. The first 64KB of each body doesn't count. When the space is full, new uploads wait. One too slow to finish before `NTNT_TIMEOUT` is dropped with a 408, and one that finds no room gets a 503. The server logs a warning that names this setting. The largest body can go over the limit when it is the only one arriving. Routes using `body: "file"` write to disk instead. Set it before `listen()`. Invalid values fall back to the default. |
 | `NTNT_NETMON_ENABLE` | `1`, `true`, `yes`, `on` | unset (disabled — std/netmon protocol calls rejected) | Explicitly enables std/netmon protocol calls for the process. This gate is required for public and private targets. Private/internal targets additionally require NTNT_NET_ALLOW_PRIVATE=1 and per-call allow_private: true. |
 | `NTNT_NET_ALLOW_PRIVATE` | `1`, `true`, `yes` | unset (disabled — private targets blocked) | Process-level opt-in for `std/net` probes (`ping`, `tcp_connect`, `reachable`, `port_scan`, `tls_info`, `traceroute`) and `std/netmon` protocol calls against private/internal targets. Each call must also pass `allow_private: true`; std/netmon independently requires `NTNT_NETMON_ENABLE=1`. Special-purpose targets such as cloud metadata, multicast, broadcast, unspecified, and documentation ranges remain blocked. This is separate from `NTNT_ALLOW_PRIVATE_IPS`, which only applies to `fetch()`. |
 | `NTNT_POSTGRES_MAX_SHARED_POOLS` | `any positive integer` | 32 | Maximum shared PostgreSQL pools per process, including in-progress creation. Read once on first PostgreSQL connect; invalid values return Err. New targets evict the least-recently-connected unused pool. Live handles, operations and transactions prevent eviction; if all slots are in use, connect returns a recoverable capacity Err. Zero is invalid, not an unlimited mode. |
@@ -60,7 +61,7 @@ Environment variables that control NTNT runtime behavior. Host security policy (
 ### Examples
 
 ```bash
-# Allow `fetch()` to connect to private/internal IP ranges (10.x, 172.16-31.x, 192.168.x, 127.x)
+# Allow `fetch()` to connect to private/internal IP ranges, such as 10.x, 172.16-31.x, 192.168.x and 100.64-127.x (Tailscale)
 NTNT_ALLOW_PRIVATE_IPS=true ntnt run server.tnt
 
 # Header read from trusted proxies for `req.client_ip`
@@ -86,6 +87,9 @@ NTNT_MAX_BODY_VALUES=2000000 ntnt run server.tnt
 
 # Maximum recursion depth for function calls
 NTNT_MAX_RECURSION=512 ntnt run server.tnt
+
+# Memory that all request bodies share while they arrive and are handled
+NTNT_MAX_UPLOAD_MEMORY=256MB ntnt run server.tnt
 
 # Explicitly enables std/netmon protocol calls for the process
 NTNT_NETMON_ENABLE=1 NTNT_NET_ALLOW_PRIVATE=1 ntnt run monitor.tnt
@@ -284,9 +288,11 @@ Built-in HTTP server runtime behavior. Global listen(port, options?) supports li
 
 - **connections:** 10,000, or on Unix three quarters of the open file limit (`ulimit -n`) if that is lower. When all are in use, a new connection replaces the one that has gone longest without sending or receiving data. Connections whose request a handler is working on are kept.
 - **max_body_size:** 10MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)
+- **max_header_size:** 64KB for HTTP/1 request headers, including the request line
 - **port:** 8080 (convention, set in listen() call)
 - **send_file:** `application/octet-stream`, `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. File errors use `private, no-store`. Downloads support single byte ranges and weak ETag revalidation on Unix. `If-Range` falls back to the full file. Downloads are never gzipped.
 - **timeout:** 30 seconds (override with NTNT_TIMEOUT or --timeout)
+- **upload_memory:** All bodies in memory share a quarter of the container's or machine's memory, from 16MB to 512MB (set NTNT_MAX_UPLOAD_MEMORY)
 
 ---
 
@@ -306,7 +312,7 @@ Convention-based routing from directory structure
 
 ### Handler Functions
 
-Export functions named after HTTP methods. Use `export let body = "file"` and `export let max_body = "64MB"` for the whole file. Append a supported lowercase method for an individual handler, as in `body_put` or `max_body_post`. Only the exact value `"file"` opts in. Other body values and unrecognized suffixes such as `body_title` remain ordinary exports. Invalid limits on recognized names fail registration. In development, worker 0 normally refreshes upload policies before intake. While it runs application code, spare workers use the published policy and refuse stale uploads. Restart production listeners after changes.
+Export functions named after HTTP methods. Use `export let body = "file"` and `export let max_body = "64MB"` for the whole file. Append a supported lowercase method for an individual handler, as in `body_put` or `max_body_post`. Export a function named `before_body`, or `before_body_put` for one method, to refuse a request before its body is read. Only the exact value `"file"` opts in. Other body values and unrecognized suffixes such as `body_title` remain ordinary exports. Invalid limits on recognized names fail registration. In development, worker 0 normally refreshes upload policies before intake. While it runs application code, spare workers use the published policy and refuse stale uploads. Restart production listeners after changes.
 
 **Supported methods:** `get`, `post`, `put`, `delete`, `patch`, `head`, `options`
 

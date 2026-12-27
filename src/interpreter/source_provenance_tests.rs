@@ -595,6 +595,9 @@ async fn incomplete_reload_refuses_upload_before_polling_body() {
         routes: routes.clone(),
         is_production: false,
         csp_header: None,
+        uploads: crate::stdlib::upload_space::UploadSpace::from_env(
+            std::time::Duration::from_secs(30),
+        ),
     };
     let mut interpreter = Interpreter::new();
     interpreter.main_source_reload_incomplete = true;
@@ -659,6 +662,9 @@ async fn upload_cannot_cross_a_body_policy_reload() {
         routes: routes.clone(),
         is_production: false,
         csp_header: None,
+        uploads: crate::stdlib::upload_space::UploadSpace::from_env(
+            std::time::Duration::from_secs(30),
+        ),
     };
     let worker = async {
         while let Ok(work) = rx.recv_async().await {

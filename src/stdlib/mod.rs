@@ -47,6 +47,7 @@ pub mod template;
 pub mod time;
 pub(crate) mod tls_trust;
 pub(crate) mod unit_of_work;
+pub(crate) mod upload_space;
 pub mod url;
 pub mod validate;
 pub mod websocket;

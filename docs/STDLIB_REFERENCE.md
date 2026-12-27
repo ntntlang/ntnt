@@ -425,7 +425,7 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
-- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
 
 **Examples:**
 
@@ -655,7 +655,7 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
-- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
 
 **Examples:**
 
@@ -1286,7 +1286,7 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
-- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
 
 **Examples:**
 
@@ -1318,7 +1318,7 @@ The pattern can include path parameters using {param} syntax. The handler functi
 
 - `pattern` — The URL pattern to match (e.g. "/users")
 - `handler` — A function(req: Request) -> Response
-- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
 
 **Examples:**
 
@@ -1446,7 +1446,7 @@ With `body: "file"`, the server writes the raw bytes to `NTNT_UPLOAD_DIR` (the s
 
 - `pattern` — The URL pattern to match (e.g. "/users/{id}")
 - `handler` — A function(req: Request) -> Response
-- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty).
+- `options` — Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read).
 
 **Examples:**
 

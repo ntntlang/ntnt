@@ -153,6 +153,13 @@ description = "How many values a handler can parse from one request body. Each J
 example = "NTNT_MAX_BODY_VALUES=2000000 ntnt run server.tnt"
 affects = ["http-server", "security"]
 
+[env_vars.NTNT_MAX_UPLOAD_MEMORY]
+type = "size: bytes, or a number with a KB, MB or GB suffix"
+default = "a quarter of the container's or machine's memory, from 16MB to 512MB"
+description = "Memory that all request bodies share while they arrive and are handled. The first 64KB of each body doesn't count. When the space is full, new uploads wait. One too slow to finish before `NTNT_TIMEOUT` is dropped with a 408, and one that finds no room gets a 503. The server logs a warning that names this setting. The largest body can go over the limit when it is the only one arriving. Routes using `body: \"file\"` write to disk instead. Set it before `listen()`. Invalid values fall back to the default."
+example = "NTNT_MAX_UPLOAD_MEMORY=256MB ntnt run server.tnt"
+affects = ["http-server", "security"]
+
 [env_vars.NTNT_UPLOAD_DIR]
 type = "directory path"
 default = "system temporary directory"
@@ -370,6 +377,8 @@ port = "8080 (convention, set in listen() call)"
 connections = "10,000, or on Unix three quarters of the open file limit (`ulimit -n`) if that is lower. When all are in use, a new connection replaces the one that has gone longest without sending or receiving data. Connections whose request a handler is working on are kept."
 timeout = "30 seconds (override with NTNT_TIMEOUT or --timeout)"
 max_body_size = "10MB (set NTNT_MAX_BODY_SIZE or override per route with `max_body`)"
+upload_memory = "All bodies in memory share a quarter of the container's or machine's memory, from 16MB to 512MB (set NTNT_MAX_UPLOAD_MEMORY)"
+max_header_size = "64KB for HTTP/1 request headers, including the request line"
 send_file = "`application/octet-stream`, `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`. File errors use `private, no-store`. Downloads support single byte ranges and weak ETag revalidation on Unix. `If-Range` falls back to the full file. Downloads are never gzipped."
 
 # =============================================================================
@@ -387,7 +396,7 @@ dynamic_segment = "[param].tnt maps to {param} (e.g., [id].tnt -> /{id})"
 nested_dynamic = "Supports nested dynamics (e.g., users/[id]/posts/[postId].tnt)"
 
 [file_based_routing.handler_functions]
-description = "Export functions named after HTTP methods. Use `export let body = \"file\"` and `export let max_body = \"64MB\"` for the whole file. Append a supported lowercase method for an individual handler, as in `body_put` or `max_body_post`. Only the exact value `\"file\"` opts in. Other body values and unrecognized suffixes such as `body_title` remain ordinary exports. Invalid limits on recognized names fail registration. In development, worker 0 normally refreshes upload policies before intake. While it runs application code, spare workers use the published policy and refuse stale uploads. Restart production listeners after changes."
+description = "Export functions named after HTTP methods. Use `export let body = \"file\"` and `export let max_body = \"64MB\"` for the whole file. Append a supported lowercase method for an individual handler, as in `body_put` or `max_body_post`. Export a function named `before_body`, or `before_body_put` for one method, to refuse a request before its body is read. Only the exact value `\"file\"` opts in. Other body values and unrecognized suffixes such as `body_title` remain ordinary exports. Invalid limits on recognized names fail registration. In development, worker 0 normally refreshes upload policies before intake. While it runs application code, spare workers use the published policy and refuse stale uploads. Restart production listeners after changes."
 methods = ["get", "post", "put", "delete", "patch", "head", "options"]
 example = "fn get(req) { ... } in routes/users.tnt handles GET /users"
 
