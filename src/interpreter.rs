@@ -1398,7 +1398,7 @@ mod serve_wait_tests {
             reply_tx,
             guarded: None,
             held: None,
-            before_body: false,
+            before_body: None,
         }
     }
 
@@ -11467,8 +11467,14 @@ impl Interpreter {
                     crate::stdlib::http_bridge::BridgeResponse::from_value(
                         &Self::incomplete_reload_response(),
                     )
-                } else if request.before_body {
-                    self.run_before_body(request.request, prepared)
+                } else if let Some(approve) = request.before_body {
+                    match self.run_before_body(request.request, prepared) {
+                        Ok(code) => {
+                            let _ = approve.send(code);
+                            crate::stdlib::http_bridge::BridgeResponse::error(200, "")
+                        }
+                        Err(refusal) => *refusal,
+                    }
                 } else {
                     self.process_request(request.request, prepared, request.guarded)
                 };
@@ -11565,12 +11571,12 @@ impl Interpreter {
     }
 
     /// Ask a route's `before_body` function about a request whose body has not
-    /// been read. Status 100 means go on. Anything else is the answer.
+    /// been read. `Ok` is the version of the code that let it through.
     fn run_before_body(
         &mut self,
         request: crate::stdlib::http_bridge::BridgeRequest,
         prepared: Option<PreparedRoute>,
-    ) -> crate::stdlib::http_bridge::BridgeResponse {
+    ) -> std::result::Result<u64, Box<crate::stdlib::http_bridge::BridgeResponse>> {
         use crate::stdlib::http_bridge::BridgeResponse;
         use crate::stdlib::http_server::{
             create_error_response, create_error_response_with_context, RouteMatchResult,
@@ -11585,14 +11591,14 @@ impl Interpreter {
         } = self.server_state.find_route_typed(&method, &path)
         else {
             // A refused parameter, or a route a reload took away.
-            return self.process_request(request, prepared, None);
+            return Err(Box::new(self.process_request(request, prepared, None)));
         };
         let route = &self.server_state.routes[route_index].0;
         if prepared.is_some_and(|prepared| prepared.is_stale(route)) {
-            return BridgeResponse::route_changed();
+            return Err(Box::new(BridgeResponse::route_changed()));
         }
         let Some(check) = route.before_body.clone() else {
-            return BridgeResponse::go_on();
+            return Ok(self.code_generation);
         };
         let mut request = request;
         request.params.extend(params);
@@ -11601,9 +11607,10 @@ impl Interpreter {
         let _auth_dispatch = crate::stdlib::auth::RouteDispatch::enter(&handler);
         let refusal = match self.call_function(check, vec![request.into_value()]) {
             Ok(Value::Map(response)) if response.contains_key("status") => Value::Map(response),
-            Ok(Value::Unit) => return BridgeResponse::go_on(),
-            // `false`, an `Err` or `None` is a check that said no.
-            Ok(answer) if answer.is_truthy() => return BridgeResponse::go_on(),
+            Ok(Value::Unit) => return Ok(self.code_generation),
+            // `false`, an `Err`, `None` and other values that count as no in
+            // a condition are a check that said no.
+            Ok(answer) if answer.is_truthy() => return Ok(self.code_generation),
             Ok(_) => create_error_response(403, "Forbidden"),
             Err(e) => {
                 eprintln!("[ERROR] {method} {path} | before_body | {e}");
@@ -11619,7 +11626,7 @@ impl Interpreter {
         // It can answer, not open a connection of its own.
         response.ws = None;
         response.sse = None;
-        response
+        Err(Box::new(response))
     }
 
     /// Add the app's CORS and CSP headers and hand the response back.
@@ -17870,7 +17877,7 @@ if true { outer(); new_server() }
             reply_tx,
             guarded: None,
             held: None,
-            before_body: false,
+            before_body: None,
         };
         tx.send(WorkerRequest::Handle(Box::new(request), None))
             .unwrap();
@@ -18215,7 +18222,7 @@ listen(0)
                 reply_tx,
                 guarded: None,
                 held: None,
-                before_body: false,
+                before_body: None,
             };
             tx.send(WorkerRequest::Handle(Box::new(request), None))
                 .unwrap();

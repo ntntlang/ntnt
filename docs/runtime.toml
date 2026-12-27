@@ -156,7 +156,7 @@ affects = ["http-server", "security"]
 [env_vars.NTNT_MAX_UPLOAD_MEMORY]
 type = "size: bytes, or a number with a KB, MB or GB suffix"
 default = "a quarter of the container's or machine's memory, from 16MB to 512MB"
-description = "Memory that all request bodies share while they arrive and are handled. The first 64KB of each body doesn't count. When the space is full, new uploads wait. One too slow to finish before `NTNT_TIMEOUT` is dropped with a 408, and one that finds no room gets a 503. The server logs a warning that names this setting. The largest body can go over the limit when it is the only one arriving. Routes using `body: \"file\"` write to disk instead. Set it before `listen()`. Invalid values fall back to the default."
+description = "Memory that all request bodies share while they arrive and are handled. The first 64KB of each body doesn't count. When the space is full, new uploads wait. One too slow to finish before `NTNT_TIMEOUT` is dropped with a 408, and one that finds no room gets a 503. The server logs a warning that names this setting. The oldest upload that needs room can go over the limit while complete bodies haven't filled it, so uploads never all wait for each other. Routes using `body: \"file\"` write to disk instead. Set it before `listen()`. Invalid values fall back to the default."
 example = "NTNT_MAX_UPLOAD_MEMORY=256MB ntnt run server.tnt"
 affects = ["http-server", "security"]
 

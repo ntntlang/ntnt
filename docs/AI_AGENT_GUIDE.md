@@ -4669,8 +4669,8 @@ put("/original", fn(req: Request) {
 `before_body` runs as soon as the headers arrive, so use it to check sign-in on any route that takes large uploads. Without it, the whole upload arrives before middleware or the handler can refuse it. The function gets the request with its headers, params and query, and an empty body:
 
 - Return a response to refuse. The rest of the upload is not read, and the connection closes.
-- Return `false`, `Err` or `None` to refuse with a 403. If the function fails, the client gets a 500.
-- Return anything else, or nothing, to accept. The upload then arrives, and middleware and the handler run as usual. A changed request map is ignored.
+- Return `false`, `Err` or `None` to refuse with a 403, or anything else that counts as no in a condition, such as an empty string. If the function fails, the client gets a 500.
+- Return anything else, or nothing at all, to accept. The upload then arrives, and middleware and the handler run as usual. A changed request map is ignored.
 
 It runs on every request to the route, with or without a body, and before middleware. In a route file, write `export fn before_body(req)`, or `before_body_put` for one method.
 

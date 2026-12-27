@@ -25,6 +25,8 @@ fn check(req) {
     if req.path == "/none" { return None }
     if req.path == "/false" { return false }
     if req.path == "/true" { return true }
+    if req.path == "/continue" { return response(100, map {}, "") }
+    if req.path == "/empty" { return "" }
     if req.path == "/request" { return req }
     if req.headers["x-key"] != "open" {
         return response(401, map { "x-seen": "#{req.params["id"]} #{len(req.body)}" }, "sign in")
@@ -39,7 +41,7 @@ fn saved(req) {
     return text("saved #{req.body_file["size"]}")
 }
 let checked = map { "before_body": check }
-for path in ["/crash", "/err", "/none", "/false", "/true", "/request"] {
+for path in ["/crash", "/err", "/none", "/false", "/true", "/request", "/continue", "/empty"] {
     post(path, handle, checked)
 }
 post("/items/{id}", handle, checked)
@@ -129,6 +131,7 @@ fn a_refusal_does_not_wait_for_the_body() {
             ("POST /false", "403"),
             ("POST /err", "403"),
             ("POST /none", "403"),
+            ("POST /empty", "403"),
             ("POST /crash", "500"),
         ] {
             let reply = reply(send(addr, request, "", 1_000_000, b""));
@@ -241,6 +244,44 @@ fn a_check_changed_during_an_upload_needs_a_new_request() {
     upload.write_all(b"def").unwrap();
     let reply = reply(upload);
     assert!(reply.starts_with("http/1.1 503 "), "{reply}");
+}
+
+#[test]
+fn a_response_with_an_odd_status_is_still_a_refusal() {
+    let (server, addr) = start(&[("NTNT_ENV", "production")]);
+    // Status 100 is not a final answer, so what the client sees is up to the
+    // HTTP library. The body must not reach the handler.
+    let _ = ask(addr, "POST /true", "", b"abc");
+    let mut stream = send(addr, "POST /continue", "Connection: close\r\n", 3, b"abc");
+    let _ = stream.read_to_end(&mut Vec::new());
+    let out = server.stdout();
+    assert!(out.contains("handled /true 3"), "{out}");
+    assert!(!out.contains("handled /continue"), "{out}");
+}
+
+#[test]
+fn text_that_is_not_utf8_still_arrives_and_counts() {
+    let source = r##"
+import { text } from "std/http/server"
+import { parse_json } from "std/json"
+import { split } from "std/string"
+post("/len", fn(req) { return text("got #{len(req.body)} #{len(req.body_bytes)}") })
+post("/json", fn(req) {
+    // The JSON alone is longer than the bytes that arrived.
+    let parsed = parse_json(split(req.body, "|")[1])
+    return text(if is_ok(parsed) { "parsed" } else { "refused" })
+})
+listen(0, map { "fixture": true, "readiness": "json" })
+"##;
+    let mut server = Fixture::start(source, &["run"], &[("NTNT_MAX_BODY_VALUES", "10")]);
+    let addr = server.ready();
+    let reply = ask(addr, "POST /len", "", b"a\xff\xffb");
+    assert!(reply.contains("got 8 0"), "{reply}");
+    let mut body = b"x|[\"".to_vec();
+    body.extend([0xff; 100]);
+    body.extend(b"\",1,2,3,4,5,6,7,8,9,10,11,12]");
+    let reply = ask(addr, "POST /json", "", &body);
+    assert!(reply.contains("refused"), "{reply}");
 }
 
 #[test]

@@ -83,17 +83,19 @@ impl UploadSpace {
         Self::new(limit, timeout)
     }
 
-    /// Start reading a body of `expected` bytes. A body that didn't declare
-    /// its length is expected to be as long as its limit.
-    pub(crate) fn begin(self: &Arc<Self>, expected: u64) -> Upload {
+    /// Start reading a body of `expected` bytes, for a request that arrived at
+    /// `arrived`. A body that didn't declare its length is expected to be as
+    /// long as its limit.
+    pub(crate) fn begin(self: &Arc<Self>, expected: u64, arrived: Instant) -> Upload {
         let now = Instant::now();
         let mut state = self.lock();
         let id = state.next_id;
         state.next_id += 1;
         let dropped = CancellationToken::new();
-        state
-            .arriving
-            .insert(id, Progress::new(now, expected, dropped.clone()));
+        state.arriving.insert(
+            id,
+            Progress::new(now, arrived + self.timeout, expected, dropped.clone()),
+        );
         drop(state);
         Upload {
             space: self.clone(),
@@ -101,7 +103,7 @@ impl UploadSpace {
             held: 0,
             dropped,
             // Answer just before the request itself times out.
-            give_up: now + self.timeout.mul_f64(0.95),
+            give_up: arrived + self.timeout.mul_f64(0.95),
         }
     }
 
@@ -160,7 +162,6 @@ impl UploadSpace {
     /// largest goes. Only one goes at a time: what it frees may be enough.
     fn drop_slowest(&self) {
         let now = Instant::now();
-        let end = |progress: &Progress| progress.started + self.timeout;
         let mut state = self.lock();
         if state.arriving.values().any(|p| p.dropped.is_cancelled()) {
             return;
@@ -170,7 +171,7 @@ impl UploadSpace {
             .values_mut()
             .filter(|progress| progress.held > 0)
             .filter_map(|progress| {
-                let late = progress.late_by(now, end(progress))?;
+                let late = progress.late_by(now)?;
                 Some((late, progress))
             })
             .max_by(|(a, x), (b, y)| a.total_cmp(b).then(x.held.cmp(&y.held)));
@@ -201,6 +202,8 @@ impl UploadSpace {
 /// send, not time it waited for room.
 struct Progress {
     started: Instant,
+    /// When the request times out.
+    end: Instant,
     /// Whether it has asked for any of the space, and how much it holds.
     needs_space: bool,
     held: usize,
@@ -215,9 +218,10 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(now: Instant, expected: u64, dropped: CancellationToken) -> Self {
+    fn new(now: Instant, end: Instant, expected: u64, dropped: CancellationToken) -> Self {
         Self {
             started: now,
+            end,
             needs_space: false,
             held: 0,
             expected,
@@ -262,9 +266,9 @@ impl Progress {
         true
     }
 
-    /// How many seconds after `end` the rest would arrive at its recent
+    /// How many seconds after its end the rest would arrive at its recent
     /// speed, or `None` if it is on track or too new to judge.
-    fn late_by(&mut self, now: Instant, end: Instant) -> Option<f64> {
+    fn late_by(&mut self, now: Instant) -> Option<f64> {
         let sending = self.measure(now);
         let left = self.expected.saturating_sub(self.received);
         if sending < GRACE || left == 0 {
@@ -272,7 +276,7 @@ impl Progress {
         }
         let bytes = (self.received - self.earlier.1) as f64;
         let speed = bytes / (sending - self.earlier.0).as_secs_f64();
-        let late = left as f64 / speed - end.saturating_duration_since(now).as_secs_f64();
+        let late = left as f64 / speed - self.end.saturating_duration_since(now).as_secs_f64();
         (late > 0.0).then_some(late)
     }
 }
@@ -461,7 +465,7 @@ mod tests {
 
     /// An upload that has sent `sent` of `expected` bytes.
     async fn upload(space: &Arc<UploadSpace>, expected: usize, sent: usize) -> Upload {
-        let mut upload = space.begin(expected as u64);
+        let mut upload = space.begin(expected as u64, Instant::now());
         upload.receive(sent, sent).await.unwrap();
         upload
     }
@@ -486,7 +490,7 @@ mod tests {
     async fn an_upload_waits_for_room_and_then_goes_on() {
         let space = UploadSpace::new(MB, TIMEOUT);
         let first = upload(&space, 2 * MB, MB + FREE).await.complete();
-        let mut second = space.begin(MB as u64);
+        let mut second = space.begin(MB as u64, Instant::now());
         {
             let waiting = second.receive(MB, MB);
             tokio::pin!(waiting);
@@ -502,13 +506,31 @@ mod tests {
     async fn a_full_space_refuses_just_before_the_request_times_out() {
         let space = UploadSpace::new(MB, TIMEOUT);
         let _handled = upload(&space, 2 * MB, MB + FREE).await.complete();
-        let mut late = space.begin(MB as u64);
+        let mut late = space.begin(MB as u64, Instant::now());
         let waiting = late.receive(MB, MB);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         after(28.0).await;
         assert!(futures_util::poll!(&mut waiting).is_pending());
         after(1.0).await;
+        assert_eq!(
+            futures_util::poll!(&mut waiting),
+            std::task::Poll::Ready(Err(Refusal::Full))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_counts_from_when_the_request_arrived() {
+        let space = UploadSpace::new(MB, TIMEOUT);
+        let _handled = upload(&space, 2 * MB, MB + FREE).await.complete();
+        let arrived = Instant::now();
+        // The route's own check took this long.
+        after(20.0).await;
+        let mut late = space.begin(MB as u64, arrived);
+        let waiting = late.receive(MB, MB);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        after(9.0).await;
         assert_eq!(
             futures_util::poll!(&mut waiting),
             std::task::Poll::Ready(Err(Refusal::Full))
@@ -534,7 +556,7 @@ mod tests {
 
     /// Fill the space with one upload, then ask for more room.
     async fn dropped_for_room(space: &Arc<UploadSpace>, first: &Upload) -> bool {
-        let mut next = space.begin(MB as u64);
+        let mut next = space.begin(MB as u64, Instant::now());
         let waiting = next.receive(MB, MB);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
@@ -577,7 +599,7 @@ mod tests {
     async fn an_upload_that_will_finish_in_time_is_never_dropped() {
         // 10MB at 400KB/s takes 25.6 of its 30 seconds.
         let space = UploadSpace::new(MB, TIMEOUT);
-        let mut slow = space.begin(10 * MB as u64);
+        let mut slow = space.begin(10 * MB as u64, Instant::now());
         let mut sent = 0;
         while sent < 10 * MB {
             after(0.5).await;
@@ -591,7 +613,7 @@ mod tests {
     async fn waiting_for_room_does_not_count_as_slow() {
         let space = UploadSpace::new(MB, TIMEOUT);
         let handled = upload(&space, 2 * MB, MB + FREE).await.complete();
-        let mut waited = space.begin(2 * MB as u64);
+        let mut waited = space.begin(2 * MB as u64, Instant::now());
         {
             let waiting = waited.receive(MB, MB);
             tokio::pin!(waiting);
@@ -618,7 +640,7 @@ mod tests {
         assert!(dropped_for_room(&space, &stalled).await);
         assert!(!dropped_for_room(&space, &slow).await);
         drop(stalled);
-        let mut next = space.begin(MB as u64);
+        let mut next = space.begin(MB as u64, Instant::now());
         next.receive(MB / 4, MB / 4).await.unwrap();
         assert!(!slow.dropped.is_cancelled(), "there was room already");
     }
@@ -642,7 +664,9 @@ mod tests {
     async fn uploads_that_wait_have_a_limit_too() {
         let space = UploadSpace::new(MB, TIMEOUT);
         let handled = upload(&space, 2 * MB, MB + FREE).await.complete();
-        let mut uploads: Vec<_> = (0..6).map(|_| space.begin(MB as u64)).collect();
+        let mut uploads: Vec<_> = (0..6)
+            .map(|_| space.begin(MB as u64, Instant::now()))
+            .collect();
         let mut waiting: Vec<_> = uploads
             .iter_mut()
             .map(|upload| Box::pin(upload.receive(MB / 8, MB / 8)))

@@ -97,9 +97,16 @@ pub(crate) fn is_multipart_request(headers: &HashMap<String, String>) -> bool {
 }
 
 impl BridgeRequest {
-    /// Length of the body as received, whichever form it is kept in.
+    /// Length of `req.body`, including one whose text is not made yet.
     pub(crate) fn body_len(&self) -> usize {
-        self.body.len().max(self.body_bytes.len())
+        if !self.body.is_empty() {
+            return self.body.len();
+        }
+        // Each invalid sequence becomes a three-byte replacement character.
+        self.body_bytes
+            .utf8_chunks()
+            .map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
+            .sum()
     }
 
     /// Convert to NTNT Value for handler invocation
@@ -110,9 +117,10 @@ impl BridgeRequest {
     pub fn into_value(self) -> Value {
         let mut map: HashMap<String, Value> = HashMap::new();
         let multipart = is_multipart_request(&self.headers);
-        // A form with files arrives as bytes only. Its text can be three times
-        // as long, so make it here, when a worker is ready to use it.
-        let body = if multipart && self.body.is_empty() {
+        // A form with files, or a body that isn't valid UTF-8, arrives as
+        // bytes only. Its text can be three times as long, so make it here,
+        // when a worker is ready to use it.
+        let body = if self.body.is_empty() && !self.body_bytes.is_empty() {
             String::from_utf8_lossy(&self.body_bytes).into_owned()
         } else {
             self.body
@@ -199,11 +207,6 @@ pub struct BridgeResponse {
 }
 
 impl BridgeResponse {
-    /// A `before_body` function let the request through.
-    pub(crate) fn go_on() -> Self {
-        Self::error(100, "")
-    }
-
     pub(crate) fn route_changed() -> Self {
         Self::error(503, "Route changed during upload. Retry the request.")
     }
@@ -306,8 +309,10 @@ pub struct HandlerRequest {
     pub(crate) guarded: Option<super::http_server::GuardedFile>,
     /// The body's share of the memory for request bodies.
     pub(crate) held: Option<super::upload_space::CompleteBody>,
-    /// Run the route's `before_body` function instead of its handler.
-    pub(crate) before_body: bool,
+    /// Set to run the route's `before_body` function instead of its handler.
+    /// It gets the version of the code that let the request through. Without
+    /// one, the response is a refusal.
+    pub(crate) before_body: Option<oneshot::Sender<u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -325,7 +330,7 @@ pub(crate) struct PreparedRoute {
     pub refresh: RouteRefresh,
     pub id: Option<Arc<str>>,
     pub body: super::http_server::RouteBody,
-    /// The code whose `before_body` let this request through.
+    /// The version of the code whose `before_body` let this request through.
     pub approved_by: Option<u64>,
 }
 
@@ -463,16 +468,20 @@ impl InterpreterHandle {
         guarded: Option<super::http_server::GuardedFile>,
         held: Option<super::upload_space::CompleteBody>,
     ) -> Result<BridgeResponse> {
-        self.send(request, route, guarded, held, false).await
+        self.send(request, route, guarded, held, None).await
     }
 
     /// Ask the route's `before_body` function about a request without its body.
+    /// `Ok` is the version of the code that let it through, `Err` the refusal.
     pub(crate) async fn call_before_body(
         &self,
         request: BridgeRequest,
         route: Option<PreparedRoute>,
-    ) -> Result<BridgeResponse> {
-        self.send(request, route, None, None, true).await
+    ) -> Result<std::result::Result<u64, BridgeResponse>> {
+        let (approve, mut approved) = oneshot::channel();
+        let answer = self.send(request, route, None, None, Some(approve)).await?;
+        // Sent before the answer, if at all.
+        Ok(approved.try_recv().map_err(|_| answer))
     }
 
     async fn send(
@@ -481,7 +490,7 @@ impl InterpreterHandle {
         route: Option<PreparedRoute>,
         guarded: Option<super::http_server::GuardedFile>,
         held: Option<super::upload_space::CompleteBody>,
-        before_body: bool,
+        before_body: Option<oneshot::Sender<u64>>,
     ) -> Result<BridgeResponse> {
         let (reply_tx, reply_rx) = oneshot::channel();
         #[cfg(test)]

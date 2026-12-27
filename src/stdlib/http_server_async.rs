@@ -47,6 +47,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 use tower_http::{
     compression::{
         predicate::{DefaultPredicate, NotForContentType, Predicate},
@@ -685,6 +686,7 @@ async fn read_limited_body(
     limit: usize,
     refuse_immediately: bool,
     space: &Arc<UploadSpace>,
+    started: Instant,
 ) -> std::result::Result<(axum::body::Bytes, CompleteBody), BodyReadError> {
     use axum::body::HttpBody as _;
     use futures_util::StreamExt as _;
@@ -721,7 +723,7 @@ async fn read_limited_body(
     } else {
         limit as u64
     };
-    let mut upload = space.begin(expected);
+    let mut upload = space.begin(expected, started);
     let mut chunks = body.into_data_stream();
     while let Some(chunk) = upload
         .or_dropped(chunks.next())
@@ -772,12 +774,6 @@ async fn read_limited_body(
         Some(too_large) => Err(BodyReadError::TooLarge(too_large)),
         None => Ok((only.unwrap_or_else(|| rest.into()), upload.complete())),
     }
-}
-
-/// The body as text, without copying one that is valid UTF-8.
-fn body_text(body: axum::body::Bytes) -> String {
-    String::from_utf8(body.into())
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Create the private file on the blocking pool. The TempPath travels with
@@ -931,6 +927,10 @@ fn bridge_request_without_body(
     }
 }
 
+/// When a request arrived. Its timeout runs from here.
+#[derive(Clone, Copy)]
+struct RequestStart(Instant);
+
 /// Read the body into `request`, up to the route's limit or the server's.
 async fn read_body(
     req: Request<Body>,
@@ -938,6 +938,10 @@ async fn read_body(
     options: RouteBody,
     space: &Arc<UploadSpace>,
 ) -> std::result::Result<(BridgeRequest, Option<CompleteBody>), BodyReadError> {
+    let started = req
+        .extensions()
+        .get::<RequestStart>()
+        .map_or_else(Instant::now, |start| start.0);
     let limit = options
         .max_body
         .unwrap_or_else(|| super::http_server::get_security_config().max_body_size);
@@ -953,11 +957,16 @@ async fn read_body(
                 .get(header::EXPECT)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue")));
-    let (body, held) = read_limited_body(req.into_body(), limit, refuse_immediately, space).await?;
+    let (body, held) =
+        read_limited_body(req.into_body(), limit, refuse_immediately, space, started).await?;
     if super::http_bridge::is_multipart_request(&request.headers) {
         request.body_bytes = body.into();
     } else {
-        request.body = body_text(body);
+        // Valid text is not copied. The rest is made into text by the worker.
+        match String::from_utf8(body.into()) {
+            Ok(text) => request.body = text,
+            Err(bytes) => request.body_bytes = bytes.into_bytes(),
+        }
     }
     Ok((request, Some(held)))
 }
@@ -1604,7 +1613,7 @@ fn needs_body_refresh(
 ) -> bool {
     !empty
         || !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
-        || route.is_some_and(|r| r.body.file)
+        || route.is_some_and(|r| r.body.file || r.body.before_body)
 }
 
 /// Dispatch a dynamic route, a file behind middleware or a miss.
@@ -1626,7 +1635,7 @@ async fn dispatch_dynamic(
         Some(m) => (m.handler_name, m.params, Some(m.route_id), m.body),
         None => Default::default(),
     };
-    let prepared = (!state.is_production).then(|| PreparedRoute {
+    let mut prepared = (!state.is_production).then(|| PreparedRoute {
         id,
         body,
         refresh: req
@@ -1634,9 +1643,7 @@ async fn dispatch_dynamic(
             .get::<super::http_bridge::RouteRefresh>()
             .copied()
             .unwrap_or_default(),
-        approved_by: body
-            .before_body
-            .then(crate::stdlib::websocket::code_generation),
+        approved_by: None,
     });
     let accepts_json = accepts_json(req.headers());
     let request = bridge_request_without_body(&req, params, peer_addr);
@@ -1645,7 +1652,16 @@ async fn dispatch_dynamic(
             .interpreter
             .call_before_body(request.clone(), prepared.clone())
             .await;
-        (!matches!(&check, Ok(answer) if answer.status == 100)).then_some(check)
+        match check {
+            Ok(Ok(code)) => {
+                if let Some(prepared) = &mut prepared {
+                    prepared.approved_by = Some(code);
+                }
+                None
+            }
+            Ok(Err(refusal)) => Some(Ok(refusal)),
+            Err(error) => Some(Err(error)),
+        }
     } else {
         None
     };
@@ -1965,6 +1981,7 @@ pub(crate) async fn dispatch_request(
 
     use axum::body::HttpBody as _;
     let mut req = req;
+    req.extensions_mut().insert(RequestStart(Instant::now()));
     let mut route_match = state
         .routes
         .find_route_with_rate(method.as_str(), &path)
@@ -3283,9 +3300,15 @@ mod tests {
         limit: usize,
         refuse_immediately: bool,
     ) -> std::result::Result<axum::body::Bytes, BodyReadError> {
-        read_limited_body(body, limit, refuse_immediately, &test_space())
-            .await
-            .map(|(body, _)| body)
+        read_limited_body(
+            body,
+            limit,
+            refuse_immediately,
+            &test_space(),
+            Instant::now(),
+        )
+        .await
+        .map(|(body, _)| body)
     }
 
     fn refusal(read: std::result::Result<axum::body::Bytes, BodyReadError>) -> BodyTooLarge {
