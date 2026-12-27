@@ -135,14 +135,11 @@ impl Type {
                     value_type: v2,
                 },
             ) => k1.is_compatible(k2) && v1.is_compatible(v2),
-            // Code that checked this one with `typeof` or `== true` was right,
-            // and types can't follow that. So either half may stand for the
-            // whole, also inside a list or a map.
-            (Type::Union(types), other) if self.is_csrf_result() => {
-                types.iter().any(|t| t.is_compatible(other))
-            }
             // A union VALUE is compatible with a target only if ALL members fit
-            (Type::Union(types), other) => types.iter().all(|t| t.is_compatible(other)),
+            (Type::Union(types), other) => types
+                .iter()
+                .filter(|t| !t.is_csrf_marker())
+                .all(|t| t.is_compatible(other)),
             // A concrete value is compatible with a union TARGET if it matches ANY member
             (other, Type::Union(types)) => types.iter().any(|t| other.is_compatible(t)),
             (Type::Named(a), Type::Named(b)) => a == b,

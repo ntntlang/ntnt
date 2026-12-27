@@ -157,17 +157,13 @@ fn page(title, body) {
 }
 
 fn home(req) {
-    let user = current_user(req)
-    // After choosing a new password, sign in with it, even if another account
-    // is signed in here.
-    if !is_none(user) && query(req, "success") != "password_changed" {
-        // Still signed in after a password reset that kept this session.
-        if query(req, "success") == "password_reset" {
-            return redirect("/dashboard?success=password_reset")
-        }
-        return redirect("/dashboard")
-    }
+    if !is_none(current_user(req)) { return redirect("/dashboard") }
+    return sign_in_page(req)
+}
 
+// Always shows the form, so that someone who has just chosen a new password can
+// use it even if another account is signed in here.
+fn sign_in_page(req) {
     let oauth_html = if github_enabled {
         "<a class='btn secondary' href='/auth/github'>Continue with GitHub OAuth</a>"
     } else {
@@ -211,7 +207,7 @@ fn local_login(req) {
     let password = form["password"] ?? ""
     let verified = verify_local_password(email, password)
     if !is_ok(verified) {
-        return redirect("/?error=Invalid local credentials")
+        return redirect("/sign-in?error=Invalid local credentials")
     }
 
     let user = unwrap(verified)
@@ -287,7 +283,7 @@ fn change_password(req) {
         return redirect("/local/change-password?error=Password rotation failed")
     }
     // Sign in normally, which also asks for a TOTP code if one is set up.
-    return redirect("/?success=password_changed")
+    return redirect("/sign-in?success=password_changed")
 }
 
 fn local_totp_page(req) {
@@ -464,7 +460,7 @@ fn reset_finish(req) {
         return redirect("/password-reset/finish?error=Invalid or expired reset token")
     }
     // Sign in normally, which also asks for a TOTP code if one is set up.
-    return redirect("/?success=password_reset")
+    return redirect("/sign-in?success=password_reset")
 }
 
 fn sessions_page(req) {
@@ -506,6 +502,7 @@ fn api_me(req) {
 ensure_demo_user()
 
 get("/", home)
+get("/sign-in", sign_in_page)
 post("/local/login", local_login)
 get("/local/change-password", change_password_page)
 post("/local/change-password", change_password)
