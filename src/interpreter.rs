@@ -11043,6 +11043,11 @@ impl Interpreter {
             ));
         }
 
+        // Only this process's first worker gets here, so each is named once.
+        for hidden in self.server_state.hidden_routes() {
+            eprintln!("[WARN] {hidden}");
+        }
+
         let override_port = if self.intent_port_report.is_some() {
             Some(0)
         } else {

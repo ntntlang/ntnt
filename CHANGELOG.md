@@ -4,6 +4,7 @@
 
 - **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
 
+- **Hidden routes:** The server [names a route that can never answer](docs/release-notes/unreleased.md#hidden-routes) when it starts, such as `routes/blog/about.tnt` beside `routes/blog/[slug].tnt`.
 - **Your own 404 page:** `on_not_found(handler)` answers [addresses that match no route and no file](docs/release-notes/unreleased.md#your-own-404-page). Without it, the built-in page is unchanged.
 - **Middleware for static folders:** `serve_static("/members", "./members", map { "middleware": true })` runs middleware [before every file in the folder](docs/release-notes/unreleased.md#middleware-for-static-folders), so a sign-in check covers it. Other folders stay public, as before.
 - **Restarted workers:** In production, a crashed worker no longer restarts [with code that changed on disk](docs/release-notes/unreleased.md#restarted-workers) while the others run the old code.
