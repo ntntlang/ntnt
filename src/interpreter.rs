@@ -4713,7 +4713,8 @@ impl Interpreter {
         // Constrains a value between a minimum and maximum.
         //
         // Returns min_val if x < min_val, max_val if x > max_val,
-        // otherwise returns x. All three arguments must be the same numeric type.
+        // otherwise returns x. When all three arguments are Int, returns Int.
+        // If any is Float, returns Float.
         // @param x The value to clamp
         // @param min_val The minimum bound
         // @param max_val The maximum bound
@@ -4724,7 +4725,8 @@ impl Interpreter {
         // @example clamp(15, 0, 10) => 10 ~ "Clamped to maximum"
         // @example clamp(-5, 0, 10) => 0 ~ "Clamped to minimum"
         // @example clamp(5, 0, 10) => 5 ~ "Value within range"
-        // @error TypeError ~ "clamp() requires numbers of same type" fix: "Pass three numbers of the same type (all Int or all Float)"
+        // @example clamp(5, 0.0, 10.0) => 5.0 ~ "Mixed numbers return a Float"
+        // @error TypeError ~ "clamp() requires numbers" fix: "Pass three numbers"
         self.environment.borrow_mut().define(
             "clamp".to_string(),
             Value::NativeFunction {
@@ -4732,16 +4734,19 @@ impl Interpreter {
                 arity: 3,
                 max_arity: 3,
                 requires: None,
-                func: |args| match (&args[0], &args[1], &args[2]) {
-                    (Value::Int(val), Value::Int(min), Value::Int(max)) => {
-                        Ok(Value::Int(*val.max(min).min(max)))
+                func: |args| {
+                    if let (Value::Int(val), Value::Int(min), Value::Int(max)) =
+                        (&args[0], &args[1], &args[2])
+                    {
+                        return Ok(Value::Int(*val.max(min).min(max)));
                     }
-                    (Value::Float(val), Value::Float(min), Value::Float(max)) => {
-                        Ok(Value::Float(val.max(*min).min(*max)))
-                    }
-                    _ => Err(IntentError::type_error(
-                        "clamp() requires numbers of same type".to_string(),
-                    )),
+                    let float = |value: &Value| match value {
+                        Value::Int(n) => Ok(*n as f64),
+                        Value::Float(n) => Ok(*n),
+                        _ => Err(IntentError::type_error("clamp() requires numbers")),
+                    };
+                    let (val, min, max) = (float(&args[0])?, float(&args[1])?, float(&args[2])?);
+                    Ok(Value::Float(val.max(min).min(max)))
                 },
             },
         );
@@ -5986,6 +5991,16 @@ impl Interpreter {
     fn define_stdlib(&mut self) {
         use crate::stdlib;
         let mut modules = stdlib::init_all_modules();
+        // The math builtins need no import, but may be imported with the rest.
+        if let Some(math) = modules.get_mut("std/math") {
+            for name in [
+                "abs", "ceil", "clamp", "floor", "max", "min", "pow", "round", "sign", "sqrt",
+                "trunc",
+            ] {
+                let builtin = self.environment.borrow().get(name);
+                math.insert(name.to_string(), builtin.expect("a builtin function"));
+            }
+        }
         context_builtins::install_module_overrides(&mut modules);
         // Sort module names for deterministic insertion order
         let mut module_names: Vec<String> = modules.keys().cloned().collect();
@@ -12507,6 +12522,39 @@ impl Interpreter {
         }
     }
 
+    /// Int and Float together. The caller has widened both to Float.
+    fn mixed_arithmetic(&self, op: BinaryOp, a: f64, b: f64, types: (&str, &str)) -> Result<Value> {
+        let (symbol, value) = match op {
+            BinaryOp::Add => ("+", a + b),
+            BinaryOp::Sub => ("-", a - b),
+            BinaryOp::Mul => ("*", a * b),
+            _ => ("/", a / b),
+        };
+        let message = format!(
+            "Implicit Int\u{2192}Float promotion in arithmetic ({} {symbol} {}). Use float(intVal) for explicit conversion.",
+            types.0, types.1
+        );
+        match get_type_mode() {
+            TypeMode::Strict => return Err(IntentError::type_error(message)),
+            TypeMode::Warn => {
+                let origin = Environment::source_origin(&self.environment);
+                let file = match &origin {
+                    Some(origin) => origin.to_string_lossy(),
+                    None => self.current_file.as_deref().unwrap_or_default().into(),
+                };
+                let line = self.current_line;
+                let message = if file.is_empty() {
+                    format!("{message} (line {line})")
+                } else {
+                    format!("{message} ({file}, line {line})")
+                };
+                type_warn_dedup(&message, &message);
+            }
+            TypeMode::Forgiving => {}
+        }
+        Ok(Value::Float(value))
+    }
+
     fn eval_binary_op(&self, op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
         if lhs.contains_secret() || rhs.contains_secret() {
             return Err(binary_secret_error());
@@ -12591,86 +12639,16 @@ impl Interpreter {
             // TypeMode gate (DD-009 Phase 4): Strict rejects implicit promotion, Warn logs it,
             // Forgiving silently promotes (legacy behaviour). Note: mixed COMPARISONS (Eq, Ne,
             // Lt, Le, Gt, Ge) are NOT gated — comparing 3 == 3.0 is always valid.
-            (BinaryOp::Add, Value::Int(a), Value::Float(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:add", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a as f64 + b))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a as f64 + b)),
-            },
-            (BinaryOp::Add, Value::Float(a), Value::Int(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:add_r", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a + b as f64))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a + b as f64)),
-            },
-            (BinaryOp::Sub, Value::Int(a), Value::Float(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:sub", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a as f64 - b))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a as f64 - b)),
-            },
-            (BinaryOp::Sub, Value::Float(a), Value::Int(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:sub_r", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a - b as f64))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a - b as f64)),
-            },
-            (BinaryOp::Mul, Value::Int(a), Value::Float(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:mul", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a as f64 * b))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a as f64 * b)),
-            },
-            (BinaryOp::Mul, Value::Float(a), Value::Int(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:mul_r", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a * b as f64))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a * b as f64)),
-            },
-            (BinaryOp::Div, Value::Int(a), Value::Float(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:div", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a as f64 / b))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a as f64 / b)),
-            },
-            (BinaryOp::Div, Value::Float(a), Value::Int(b)) => match get_type_mode() {
-                TypeMode::Strict => Err(IntentError::type_error(
-                    "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.".to_string(),
-                )),
-                TypeMode::Warn => {
-                    type_warn_dedup("implicit_int_float:div_r", "Implicit Int\u{2192}Float promotion in arithmetic. Use float(intVal) for explicit conversion.");
-                    Ok(Value::Float(a / b as f64))
-                }
-                TypeMode::Forgiving => Ok(Value::Float(a / b as f64)),
-            },
+            (
+                op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div),
+                Value::Int(a),
+                Value::Float(b),
+            ) => self.mixed_arithmetic(op, a as f64, b, ("Int", "Float")),
+            (
+                op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div),
+                Value::Float(a),
+                Value::Int(b),
+            ) => self.mixed_arithmetic(op, a, b as f64, ("Float", "Int")),
 
             // String concatenation
             // String+String always works in all modes — this is unambiguous.
@@ -14495,6 +14473,19 @@ let pairs = map { "a": 1, "b": 2 }
         assert!(matches!(eval("clamp(5, 0, 10)").unwrap(), Value::Int(5)));
         assert!(matches!(eval("clamp(-5, 0, 10)").unwrap(), Value::Int(0)));
         assert!(matches!(eval("clamp(15, 0, 10)").unwrap(), Value::Int(10)));
+        for (call, expected) in [
+            ("clamp(5, 0.0, 10.0)", 5.0),
+            ("clamp(5.5, 0, 10)", 5.5),
+            ("clamp(15, 0, 9.5)", 9.5),
+            ("clamp(-1.0, 0, 10)", 0.0),
+        ] {
+            let value = eval(call).unwrap();
+            assert!(
+                matches!(value, Value::Float(n) if n == expected),
+                "{call}: {value:?}"
+            );
+        }
+        assert!(eval("clamp(\"5\", 0, 10)").is_err());
     }
 
     // ============================================

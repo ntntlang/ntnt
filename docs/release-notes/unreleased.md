@@ -50,6 +50,19 @@ A production worker now starts only with the code the server started with. Other
 
 Deployments that build an image or restart the server after changing files are not affected. Development is unchanged.
 
+## Failed sign-ins
+
+If a visitor cancelled an OAuth sign-in, or it failed, they lost the page they had asked for. With `return_to_requested_url: true`, `after_failure` now receives that page as `return_to`. A sign-in page that already passes `req.query_params.return_to` to `sign_in_url()` needs no changes.
+
+The page is added only when `after_failure` is a path in your app, never for another site.
+
+## Numbers and routes
+
+- `clamp()` accepts Int and Float together, as `min()` and `max()` do. The result is a Float if any argument is.
+- `abs`, `ceil`, `clamp`, `floor`, `max`, `min`, `pow`, `round`, `sign`, `sqrt` and `trunc` can be imported from `std/math`. They still work without an import.
+- The warning about mixing Int and Float in arithmetic names the types, the file and the line. Each place is reported once.
+- `ntnt lint` warns about a route such as `/users/:id`, which matches only that text. NTNT parameters are written `/users/{id}`.
+
 ## Crashes from odd input
 
 A few functions ended the whole server when an argument had the right type but an impossible value, for example a width or a date format taken from a request. They now return an ordinary error:

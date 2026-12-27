@@ -2,7 +2,9 @@ use super::cookies::{build_cleared_session_cookie, build_signed_session_cookie};
 use super::guards::{encode_url_path_segment, escape_html, request_target};
 use super::providers::{available_providers, suggest_provider};
 use super::request_helpers::{request_device_name, request_ip_hash, request_user_agent_hash};
-use super::return_to::{exchange_destination, exchange_url, safe_return_to, with_return_to};
+use super::return_to::{
+    exchange_destination, exchange_url, local_sign_in_path, safe_return_to, with_return_to,
+};
 use super::utils::set_response_header;
 use super::*;
 
@@ -473,6 +475,15 @@ pub fn handle_auth_index(args: &[Value]) -> Result<Value> {
     Ok(page)
 }
 
+/// Send a failed sign-in to `failure_url` with the page it was for, so that
+/// the next attempt can still end there. A page on another site is not told.
+fn sign_in_failed(config: &AuthConfig, page: Option<&str>) -> Value {
+    let page = page
+        .filter(|_| config.return_to_requested_url && local_sign_in_path(&config.failure_url))
+        .and_then(|page| safe_return_to(page, Some(config)));
+    redirect_response(&with_return_to(&config.failure_url, page.as_deref()), None)
+}
+
 pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     let req = &args[0];
 
@@ -483,7 +494,13 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     let code = query("code");
     if let Some(err) = query("error") {
         eprintln!("[auth] OAuth error: {}", err);
-        return Ok(redirect_response(&config.failure_url, None));
+        // A refused attempt is over. Use up its state, but keep the page the
+        // visitor asked for. Without the store, they lose only that page.
+        let attempt = query("state")
+            .and_then(|state| storage::try_consume_oauth_state(state).ok())
+            .flatten();
+        let page = attempt.and_then(|attempt| attempt.return_to);
+        return Ok(sign_in_failed(&config, page.as_deref()));
     }
 
     if let Some(exchange_token) = query("exchange") {
@@ -533,13 +550,15 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
         return Ok(redirect_response(&config.failure_url, None));
     };
 
+    let failed = || sign_in_failed(&config, oauth_state.return_to.as_deref());
+
     let provider = config
         .providers
         .iter()
         .find(|provider| provider.name == oauth_state.provider);
     if provider.is_none() {
         eprintln!("[auth] Provider not found: {}", oauth_state.provider);
-        return Ok(redirect_response(&config.failure_url, None));
+        return Ok(failed());
     }
     let provider = provider.unwrap();
     let provider_name = provider.name.clone();
@@ -553,7 +572,7 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
         Ok(tokens) => tokens,
         Err(error) => {
             eprintln!("{}", error);
-            return Ok(redirect_response(&config.failure_url, None));
+            return Ok(failed());
         }
     };
 
@@ -567,7 +586,7 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
                     oauth_state.nonce.as_deref(),
                 ) {
                     eprintln!("{}", error);
-                    return Ok(redirect_response(&config.failure_url, None));
+                    return Ok(failed());
                 }
                 claims
             }
@@ -580,7 +599,7 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
                     Ok(user_info) => user_info,
                     Err(error) => {
                         eprintln!("{}", error);
-                        return Ok(redirect_response(&config.failure_url, None));
+                        return Ok(failed());
                     }
                 }
             }
@@ -590,7 +609,7 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
             Ok(user_info) => user_info,
             Err(error) => {
                 eprintln!("{}", error);
-                return Ok(redirect_response(&config.failure_url, None));
+                return Ok(failed());
             }
         }
     };

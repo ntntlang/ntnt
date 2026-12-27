@@ -334,7 +334,7 @@ clamp(x: Int | Float, min_val: Int | Float, max_val: Int | Float) -> Int | Float
 
 Constrains a value between a minimum and maximum.
 
-Returns min_val if x < min_val, max_val if x > max_val, otherwise returns x. All three arguments must be the same numeric type.
+Returns min_val if x < min_val, max_val if x > max_val, otherwise returns x. When all three arguments are Int, returns Int. If any is Float, returns Float.
 
 **Parameters:**
 
@@ -350,11 +350,12 @@ Returns min_val if x < min_val, max_val if x > max_val, otherwise returns x. All
 clamp(15, 0, 10)  // => 10  // Clamped to maximum
 clamp(-5, 0, 10)  // => 0  // Clamped to minimum
 clamp(5, 0, 10)  // => 5  // Value within range
+clamp(5, 0.0, 10.0)  // => 5.0  // Mixed numbers return a Float
 ```
 
 **Errors:**
 
-- **TypeError**: clamp() requires numbers of same type — *Fix: Pass three numbers of the same type (all Int or all Float)*
+- **TypeError**: clamp() requires numbers — *Fix: Pass three numbers*
 
 **See also:** `min`, `max`, `abs`
 

@@ -4156,6 +4156,33 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
         None
     }
 
+    /// `:id` is a parameter in many frameworks, but plain text in NTNT.
+    fn check_route_params(
+        pattern: &str,
+        source_lines: &[&str],
+        issues: &mut Vec<serde_json::Value>,
+    ) {
+        if !pattern.starts_with('/') {
+            return;
+        }
+        for segment in pattern.split('/') {
+            let Some(name) = segment.strip_prefix(':') else {
+                continue;
+            };
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            issues.push(json!({
+                "severity": "warning",
+                "rule": "route_param_syntax",
+                "message": format!("Route segment '{segment}' matches only that text. NTNT route parameters use braces: '{{{name}}}'"),
+                "line": find_line_number(source_lines, &format!("/{segment}")),
+            }));
+        }
+    }
+
     fn check_expr_for_issues(
         expr: &Expression,
         source_lines: &[&str],
@@ -4173,15 +4200,23 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
                         // First argument should be a route pattern
                         if let Some(first_arg) = arguments.first() {
                             match first_arg {
-                                Expression::String(_s) => {
-                                    // Route builtins auto-detect {param} patterns at runtime,
-                                    // so raw strings are optional. No warning needed.
+                                // Raw strings are optional: route builtins read {param}
+                                // from plain and interpolated strings alike.
+                                Expression::String(pattern) if arguments.len() > 1 => {
+                                    check_route_params(pattern, source_lines, issues);
                                 }
-                                Expression::InterpolatedString(_parts) => {
-                                    // Route builtins auto-detect {param} patterns at runtime.
-                                    // InterpolatedString in route calls is handled by
-                                    // eval_route_pattern() which preserves {name} as literal
-                                    // route parameters. No warning needed.
+                                Expression::InterpolatedString(parts) if arguments.len() > 1 => {
+                                    let mut pattern = String::new();
+                                    for part in parts {
+                                        match part {
+                                            ntnt::ast::StringPart::Literal(text) => {
+                                                pattern.push_str(text)
+                                            }
+                                            // Stands for {name}, which can't follow a colon.
+                                            _ => pattern.push('{'),
+                                        }
+                                    }
+                                    check_route_params(&pattern, source_lines, issues);
                                 }
                                 _ => {}
                             }
