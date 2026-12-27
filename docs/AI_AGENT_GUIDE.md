@@ -3300,8 +3300,10 @@ job ProcessPayment on payments (
 }
 ```
 
-`rate` limits admission, not how long `perform` may run. The counter expires
-after two windows. If the charge reply is lost, the worker skips `perform`
+`rate` limits admission, not how long `perform` may run. A job over its `rate`
+or `concurrency` goes back in the queue with a later start time, and the worker
+takes the next job. So jobs of a limited type may not run in the order they were
+queued. The rate counter expires after two windows. If the charge reply is lost, the worker skips `perform`
 and tries to requeue the job while it still owns the lease. If the execution
 lease expires first, recovery records `outcome_unknown`. A later admission
 can consume another slot, so the counter does not tell you how many times
