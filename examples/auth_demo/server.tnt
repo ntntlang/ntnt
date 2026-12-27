@@ -436,10 +436,14 @@ fn request_password_reset(req) {
 }
 
 fn reset_finish_page(req) {
-    let token = query(req, "token")
+    return reset_form(query(req, "token"), "")
+}
+
+fn reset_form(token, error) {
+    let notice = if error != "" { "<div class='error'>#{html_escape(error)}</div>" } else { "" }
     return page("Finish password reset", """
 <h1>Finish password reset</h1>
-{{{notice_html(req)}}}
+{{{notice}}}
 <section class="card">
   <form method="post" action="/password-reset/finish">
     <input type="hidden" name="token" value="{{token}}">
@@ -456,8 +460,10 @@ fn reset_finish(req) {
     let reset = consume_password_reset(form["token"] ?? "", form["new_password"] ?? "", map {
         "revoke_sessions": form["logout_all_devices"] == "on"
     })
-    if !is_ok(reset) {
-        return redirect("/password-reset/finish?error=Invalid or expired reset token")
+    // A refused password leaves the token unused, so keep it for another try.
+    match reset {
+        Err(message) => { return reset_form(form["token"] ?? "", message) },
+        _ => {}
     }
     // Sign in normally, which also asks for a TOTP code if one is set up.
     return redirect("/sign-in?success=password_reset")
