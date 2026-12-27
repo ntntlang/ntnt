@@ -97,6 +97,20 @@ A few functions ended the whole server when an argument had the right type but a
 
 If a crash like this happens in the server's main worker, only that request fails, with a 500. Before, it ended the process. The server logs the request that caused it.
 
+## Whole numbers that don't fit
+
+An Int holds whole numbers up to 9,223,372,036,854,775,807. A larger result used to wrap around to an unrelated number. `+`, `-`, `*`, `pow()`, `abs()` and negation now stop with an error such as `Integer overflow in addition`, as division already did. If you want an approximate result, use Floats.
+
+A list of Ints sent to PostgreSQL was cut to 32 bits, and items that weren't Ints were dropped. Now:
+
+- `BIGINT[]` parameters work with any Int.
+- A number too large for an `INTEGER[]` or `SMALLINT[]` is an error.
+- A list that starts with an Int and holds anything else is an error.
+
+## Hidden files
+
+`serve_static` folders no longer serve files or folders whose name starts with a dot, such as `.env` or `.git/config`. They answer 404, like a file that isn't there. `.well-known` is still served, because other services look for files in it.
+
 ## Internal addresses
 
 `fetch()` blocks internal addresses unless you allow them. It now also blocks:

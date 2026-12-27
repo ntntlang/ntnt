@@ -1362,6 +1362,7 @@ pow(2.0, 0.5)  // => 1.4142135623730951  // Float power (square root)
 **Errors:**
 
 - **TypeError**: pow() requires numbers — *Fix: Pass two numbers*
+- **RuntimeError**: Integer overflow in pow() — *Fix: Pass a Float to get an approximate result*
 
 **See also:** `sqrt`, `abs`
 
@@ -1605,7 +1606,7 @@ Maps a URL path prefix to a local directory. For example, `serve_static("/assets
 
 Sets the MIME type from the file extension. For public folders, text is gzip-compressed. Video (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`) and audio (`.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.oga`, `.opus`, `.wav`, `.weba`) are never compressed and answer single byte-range requests (`Range`, HTTP 206), which Safari and iOS need to play them. Other files, including formats such as `.mkv`, are sent whole.
 
-Pass `map { "extensions": [...] }` to serve only files whose extension (case-insensitive, no leading dot) is listed; everything else under the prefix, including extensionless files and dotfiles, answers 404. Use it on public asset trees so a stray `.exe`, `.sh` or `.tnt` is never served. Without the option every file in the directory is served, as before.
+Pass `map { "extensions": [...] }` to serve only files whose extension (case-insensitive, no leading dot) is listed; everything else under the prefix, including extensionless files and dotfiles, answers 404. Use it on public asset trees so a stray `.exe`, `.sh` or `.tnt` is never served. Without the option every file in the directory is served, except hidden ones.
 
 Files are public by default: middleware does not run for them. Pass `map { "middleware": true }` to run it first, as it does for a route, so a sign-in check covers the folder. Middleware runs for every name under the prefix, with or without a file. Public folders answer under it only with a longer prefix of their own. These files are sent as `send_file()` sends them: uncompressed, with byte ranges for every type and `Cache-Control: private, no-cache`. Each request takes an interpreter worker while middleware runs and counts toward the rate limit.
 
@@ -1632,7 +1633,8 @@ serve_static("/members", "./members", map { "middleware": true })  // => Unit  /
 
 **Gotchas:**
 
-- With an allowlist, files without an extension and dotfiles are not served even if they exist.
+- Hidden files, such as `.env` or anything under `.git`, answer 404. `.well-known` is served.
+- With an allowlist, files without an extension are not served even if they exist.
 - Without `"middleware": true`, anyone can fetch any file in the folder, even where middleware checks that path.
 - With `"middleware": true`, symbolic links to other files and paths that don't spell the file's real name answer 404, and a public folder around this one doesn't serve its files. Mounting this same folder again under another prefix, without the option, does make it public.
 - With `"middleware": true`, hard links are served like any file, so middleware must cover their names too.

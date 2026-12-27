@@ -80,7 +80,7 @@ fn allowlist_enforced_by_async_server_in_development_and_production() {
             ("/assets/alias.css", 404),
             ("/assets/", 404),
             ("/open/run.sh", 200),
-            ("/open/.env", 200),
+            ("/open/.env", 404),
             ("/health", 200),
         ] {
             let (status, text) = request(addr, path);
