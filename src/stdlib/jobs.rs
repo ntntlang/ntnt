@@ -1444,7 +1444,7 @@ fn reenqueue_job(
 /// Put back a job that `rate` or `concurrency` refused, to run no earlier than
 /// `wait` from now, so the worker can take other jobs meanwhile. Jobs of one
 /// type get times at least `spacing` apart: a backlog would otherwise come due
-/// together, and most of it would be refused again.
+/// together, and most of it would be refused again. Returns the actual wait.
 fn defer_job(
     kv_handle: &Value,
     expected: &mut Option<kv::conditional::Snapshot>,
@@ -1453,7 +1453,7 @@ fn defer_job(
     wait: std::time::Duration,
     spacing: std::time::Duration,
     scope: &mut leases::Scope,
-) {
+) -> std::time::Duration {
     static LAST: Mutex<BTreeMap<String, u128>> = Mutex::new(BTreeMap::new());
     let now: u128 = timestamp_key().parse().unwrap_or_default();
     let earliest = now + wait.as_nanos();
@@ -1476,7 +1476,18 @@ fn defer_job(
     let mut deferred = job_data.clone();
     deferred.insert("_deferred".into(), Value::Bool(true));
     deferred.insert("scheduled_at".into(), Value::String(format!("{due:020}")));
+    // A new key each time. One already marked as scheduled keeps its old time,
+    // so the job would come up again at once.
+    let priority = match job_data.get("priority") {
+        Some(Value::Int(priority)) => *priority as u8,
+        _ => 50,
+    };
+    if let Some(Value::String(id)) = job_data.get("id") {
+        let key = format!("jobs:pending:{priority:02}:{due:020}:{id}");
+        deferred.insert("pending_key".into(), Value::String(key));
+    }
     reenqueue_job(kv_handle, expected, &deferred, "", scope);
+    std::time::Duration::from_nanos((due - now).try_into().unwrap_or(u64::MAX))
 }
 
 /// How long until a job refused by `rate` could run, in seconds. `current`
@@ -2241,7 +2252,7 @@ fn run_worker(
                                 current_count as f64,
                                 prev_count as f64,
                             );
-                            defer_job(
+                            let wait = defer_job(
                                 &kv_handle,
                                 &mut expected,
                                 &job_data,
@@ -2258,7 +2269,10 @@ fn run_worker(
                                     ("window", Value::String(rate_str.clone())),
                                     ("current", Value::Int(current_count)),
                                     ("weighted", Value::Float(weighted)),
-                                    ("retry_after_secs", Value::Int(wait as i64)),
+                                    (
+                                        "retry_after_secs",
+                                        Value::Int(wait.as_secs_f64().ceil() as i64),
+                                    ),
                                 ],
                             );
                             if is_current_task_cancelled() {

@@ -164,3 +164,54 @@ fn a_job_waiting_for_its_turn_does_not_hold_up_others() {
     }
     assert_eq!(count(&server, "single "), 5);
 }
+
+/// Every stored job that is waiting, as (key in the queue, start time).
+fn waiting(server: &Fixture) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open(server.dir.path().join("jobs.db")).unwrap();
+    let mut rows = db
+        .prepare("SELECT value FROM _kv WHERE key LIKE 'jobs:data:%'")
+        .unwrap();
+    let jobs = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    jobs.filter_map(|job| {
+        let job: serde_json::Value = serde_json::from_str(&job.unwrap()).unwrap();
+        let text = |name: &str| job[name].as_str().map(str::to_owned);
+        (text("status")? == "pending").then_some(())?;
+        Some((text("pending_key")?, text("scheduled_at")?))
+    })
+    .collect()
+}
+
+#[test]
+fn a_job_put_back_twice_moves_in_the_queue_both_times() {
+    let (server, addr) = start("1");
+    for n in 1..=3 {
+        get(addr, &format!("/enqueue/Single?n={n}"));
+    }
+    get(addr, "/work/2");
+    // One runs and holds the only place. Wait until the other two have been
+    // refused several times over.
+    let refused = || {
+        let mut times = std::collections::HashMap::new();
+        for line in (server.stdout() + &server.stderr()).lines() {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if event["event"] == "job.concurrency_limited" {
+                *times.entry(event["job_id"].to_string()).or_insert(0) += 1;
+            }
+        }
+        times.values().filter(|times| **times >= 3).count()
+    };
+    process_gate::until("repeated refusals", || (refused() == 2).then_some(()));
+    // Skip a moment when both are being looked at.
+    let jobs = process_gate::until("a waiting job", || {
+        Some(waiting(&server)).filter(|jobs| !jobs.is_empty())
+    });
+    for (key, start) in jobs {
+        assert!(key.contains(&format!(":s{start}:")), "{key} {start}");
+    }
+    std::fs::write(server.dir.path().join("release"), "").unwrap();
+    for n in 1..=3 {
+        wait_for(&server, &format!("single {n}"));
+    }
+}
