@@ -706,15 +706,6 @@ fn expr_search_hint(expr: &Expression) -> String {
     }
 }
 
-/// Marks the result of `validate_csrf` inside its union: `true`, or the
-/// response to send instead. An app's own `Bool | Map` is an ordinary type.
-const CSRF_RESPONSE: &str = "std/auth::CsrfResponse";
-
-fn is_yes_or_response(ty: &Type) -> bool {
-    matches!(ty, Type::Union(types)
-        if types.iter().any(|t| matches!(t, Type::Named(name) if name == CSRF_RESPONSE)))
-}
-
 /// Generate an actionable hint for a non-Bool condition type.
 fn condition_type_hint(cond_type: &Type) -> String {
     match cond_type {
@@ -727,7 +718,7 @@ fn condition_type_hint(cond_type: &Type) -> String {
             "An error counts as no here. Unwrap it first, e.g. `let ok = check() otherwise { return ... }`"
                 .to_string()
         }
-        ty if is_yes_or_response(ty) => {
+        ty if ty.is_csrf_result() => {
             "A response map counts as yes here. Return it first, e.g. `if typeof(result) == \"Map\" { return result }`".to_string()
         }
         _ => "Add an explicit comparison that evaluates to Bool".to_string(),
@@ -898,7 +889,7 @@ impl TypeContext {
                 _ => false,
             }
         }
-        if !is_result(operand_type) && !is_yes_or_response(operand_type) {
+        if !is_result(operand_type) && !operand_type.is_csrf_result() {
             return;
         }
         // Prefer the line that uses the operand to the one that declares it.
@@ -1481,17 +1472,12 @@ impl TypeContext {
 
     /// Check if two types are compatible (delegates to Type::is_compatible)
     fn compatible(&self, actual: &Type, expected: &Type) -> bool {
-        // Code that checked this one with `typeof` or `== true` was right, and
-        // types can't follow that. So either half may stand for the whole.
-        if is_yes_or_response(actual) {
-            return expected.is_compatible(actual);
-        }
         actual.is_compatible(expected)
     }
 
     /// Whether `ty` can be used as a condition.
     fn is_condition(&self, ty: &Type) -> bool {
-        !is_yes_or_response(ty) && self.compatible(ty, &Type::Bool)
+        !ty.is_csrf_result() && self.compatible(ty, &Type::Bool)
     }
 
     /// Compute the union of two types
@@ -5468,7 +5454,7 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             sig!(
                 "validate_csrf",
                 ["req" => Type::Any],
-                Type::Union(vec![Type::Bool, claims_map.clone(), Type::Named(CSRF_RESPONSE.into())])
+                Type::Union(vec![Type::Bool, claims_map.clone(), Type::Named(crate::types::CSRF_RESPONSE.into())])
             );
             sig!("oauth_validate", ["token" => Type::String, "options" => claims_map.clone()], Type::Generic { name: "Result".into(), args: vec![claims_map, Type::String] });
             // Destinations are strings, or None for a missing parameter.
@@ -7094,6 +7080,20 @@ mod tests {
             "fn own(x) -> Bool | Map<String, Any> { return true }\nfn n(x: Int) { return x }\nfn save(req) { return n(own(req)) }",
         ] {
             assert!(!check(source).is_empty(), "{source}");
+        }
+        // Passed on inside something else.
+        for (returns, value) in [
+            ("Array<Bool | Map<String, Any>>", "[validate_csrf(req)]"),
+            (
+                "Map<String, Bool | Map<String, Any>>",
+                "map { \"a\": validate_csrf(req) }",
+            ),
+            ("Bool | Map<String, Any>", "validate_csrf(req)"),
+        ] {
+            let found = check(&format!(
+                "import {{ validate_csrf }} from \"std/auth\"\nfn relay(req: Request) -> {returns} {{\nreturn {value}\n}}"
+            ));
+            assert!(found.is_empty(), "{returns}: {found:?}");
         }
         // Correct checks, in code that declares its types.
         for check in [
