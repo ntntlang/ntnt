@@ -103,7 +103,25 @@ fn a_sign_in_finishes_only_in_the_browser_that_started_it() {
         let again = expect_map(handle_auth_start(&[request(&browser, &[])]).unwrap());
         assert_eq!(cookie_pair(&again), browser);
 
-        let other = format!("ntnt_session_oauth={}", uuid::Uuid::new_v4());
+        // Two tabs can also start before either has an answer.
+        let tab = expect_map(handle_auth_start(&[request("", &[])]).unwrap());
+        let both = format!("{browser}; {}", cookie_pair(&tab));
+        let config = get_auth_config().unwrap();
+        let tab_state = query_value(&header_string(&tab, "Location"), "state");
+        for state in [&state, &tab_state] {
+            assert!(browser_binding::is_bound(
+                state,
+                &request(&both, &[]),
+                &config
+            ));
+        }
+        assert!(!browser_binding::is_bound(
+            &tab_state,
+            &request(&browser, &[]),
+            &config
+        ));
+
+        let other = cookie_pair(&tab);
         let callback = |cookie: &str| {
             let request = request(cookie, &[("code", "x"), ("state", &state)]);
             expect_map(handle_auth_callback(&[request]).unwrap())
@@ -216,8 +234,18 @@ fn ending_all_sessions_reaches_those_made_with_another_provider_name() {
         let alive = |cookies: &[String]| -> Vec<bool> {
             cookies.iter().map(|c| session(c).is_some()).collect()
         };
+        // An ID that starts with `local:` is whole, whatever it contains.
+        let tenant = sign_in("", &[("subject_id", text("local:tenant:local:ada"))]);
         let made = sessions();
+        let now = chrono::Utc::now().timestamp();
+        for id in ["local:ada", "email:local:ada"] {
+            assert_eq!(
+                list_session_records_for_user(id, None, now).unwrap().len(),
+                2
+            );
+        }
         assert_eq!(delete_all_sessions_for_user("local:ada", None).unwrap(), 2);
+        assert!(session(&tenant).is_some());
         assert_eq!(alive(&made), [false, false, true, true]);
         // `logout_all` starts from whichever session the visitor has.
         let made = sessions();
@@ -282,6 +310,131 @@ fn a_totp_code_works_once() {
     reset_auth_test_state();
 }
 
+/// A real Redis or Valkey, where CI provides one.
+fn redis_store() -> Option<SessionStore> {
+    let url = std::env::var("NTNT_AUTH_TEST_REDIS_URL").ok()?;
+    Some(SessionStore::Redis(url))
+}
+
+fn enrolled(email: &str) -> String {
+    store_magic_flow_active_user(email);
+    let setup = begin_totp_enrollment_record("email", email, None, None).unwrap();
+    let Some(Value::String(uri)) = setup.get("uri") else {
+        panic!("{setup:?}")
+    };
+    let secret = query_value(uri, "secret");
+    confirm_totp_enrollment_record("email", email, &code_now(&secret)).unwrap();
+    secret
+}
+
+fn code_now(secret: &str) -> String {
+    primitives::totp_code_at(secret, chrono::Utc::now().timestamp() / 30 * 30)
+}
+
+#[test]
+fn a_change_made_during_an_update_is_not_lost() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let Some(store) = redis_store() else { return };
+    reset_auth_test_state();
+    init_test_auth_with(store, |_| {});
+    let email = format!("{}@example.com", uuid::Uuid::new_v4());
+    let secret = enrolled(&email);
+    // The first attempt read the record before this code was used.
+    let mut attempts = 0;
+    let used = storage::update_local_identity_by_identifier_record("email", &email, |identity| {
+        attempts += 1;
+        if attempts == 1 {
+            verify_local_totp_record("email", &email, &code_now(&secret)).unwrap();
+        }
+        identity.updated_at += 1;
+        Ok(())
+    });
+    assert!(used
+        .unwrap()
+        .unwrap()
+        .metadata_json
+        .contains("last_used_step"));
+    assert_eq!(attempts, 2);
+    assert!(verify_local_totp_record("email", &email, &code_now(&secret)).is_err());
+    reset_auth_test_state();
+}
+
+#[test]
+fn a_new_password_keeps_what_changed_meanwhile() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let (_dir, stores) = stores();
+    for store in stores.into_iter().chain(redis_store()) {
+        reset_auth_test_state();
+        init_test_auth_with(store, |_| {});
+        let email = format!("{}@example.com", uuid::Uuid::new_v4());
+        enrolled(&email);
+        let get = || {
+            storage::get_local_identity_by_identifier_record("email", &email)
+                .unwrap()
+                .unwrap()
+        };
+        let update = |change: &dyn Fn(&mut storage::LocalIdentity)| {
+            storage::update_local_identity_by_identifier_record("email", &email, |identity| {
+                change(identity);
+                Ok(())
+            })
+            .unwrap();
+        };
+        let before = get();
+        let credential = storage::LocalCredentialSecret {
+            local_user_id: before.id.clone(),
+            password_hash: "new".into(),
+            password_hash_algorithm: "bcrypt".into(),
+            password_hash_params_json: "{}".into(),
+            password_changed_at: 1,
+            must_change_password: false,
+        };
+        // Both land while the new password is being hashed.
+        update(&|identity| {
+            identity.metadata_json = identity.metadata_json.replace("NTNT", "Changed");
+        });
+        storage::change_local_password_record(&before, &credential).unwrap();
+        assert!(get().metadata_json.contains("Changed"), "{:?}", get());
+        assert_eq!(get().state, storage::LocalAccountState::Active);
+        update(&|identity| identity.state = storage::LocalAccountState::Locked);
+        storage::change_local_password_record(&before, &credential).unwrap();
+        assert_eq!(get().state, storage::LocalAccountState::Locked);
+        assert_eq!((get().id, get().created_at), (before.id, before.created_at));
+    }
+    reset_auth_test_state();
+}
+
+#[test]
+fn plain_http_goes_to_the_site_before_a_sign_in_starts() {
+    let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    reset_auth_test_state();
+    init_test_auth_with(SessionStore::Memory, github);
+    let config = get_auth_config().unwrap();
+    std::env::set_var("SITE_URL", "https://app.test");
+    let go = |proto: Option<&str>, query: &[(&str, &str)]| {
+        let mut req = expect_map(request("", query));
+        if let (Some(proto), Some(Value::Map(headers))) = (proto, req.get_mut("headers")) {
+            headers.insert("x-forwarded-proto".into(), text(proto));
+        }
+        browser_binding::go_to_site(&Value::Map(req), &config, "github")
+            .map(|response| header_string(&expect_map(response), "Location"))
+    };
+    let on_http = go(Some("http"), &[("return_to", "/x")]);
+    let others = [
+        go(Some("https"), &[]),
+        go(None, &[]),
+        // A proxy that always says http must not send them round for ever.
+        go(Some("http"), &[("on_site", "1")]),
+    ];
+    std::env::remove_var("SITE_URL");
+    reset_auth_test_state();
+    assert_eq!(
+        on_http.as_deref(),
+        Some("https://app.test/auth/github?return_to=/x&on_site=1")
+    );
+    assert_eq!(others, [None, None, None]);
+}
+
 #[test]
 fn a_password_longer_than_bcrypt_reads_is_refused() {
     let _guard = AUTH_TEST_MUTEX.lock().unwrap();
@@ -293,6 +446,9 @@ fn a_password_longer_than_bcrypt_reads_is_refused() {
         .unwrap();
     assert!(error.contains("at most 72 bytes"), "{error}");
     bootstrap_local_user_record("email", EMAIL, &long[..72]).unwrap();
+    // The reset page can say what is wrong.
+    let shown = password_reset_error_response(error).to_string();
+    assert!(shown.contains("at most 72 bytes"), "{shown}");
     let error = set_local_password_record("email", EMAIL, &long[..72], &long)
         .err()
         .unwrap();

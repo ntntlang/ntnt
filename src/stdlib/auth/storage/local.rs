@@ -262,6 +262,13 @@ fn normalize_custom_identifier(identifier: &str) -> std::result::Result<String, 
     Ok(normalized.to_string())
 }
 
+fn is_blocked(state: LocalAccountState) -> bool {
+    matches!(
+        state,
+        LocalAccountState::Disabled | LocalAccountState::Locked
+    )
+}
+
 #[derive(Debug, Default, Clone)]
 pub(in crate::stdlib::auth) struct LocalAuthMemoryStore {
     identities_by_id: HashMap<String, LocalIdentity>,
@@ -330,10 +337,10 @@ impl LocalAuthMemoryStore {
         &mut self,
         identifier_kind: &str,
         identifier_normalized: &str,
-        updater: F,
+        mut updater: F,
     ) -> std::result::Result<Option<LocalIdentity>, String>
     where
-        F: FnOnce(&mut LocalIdentity) -> std::result::Result<(), String>,
+        F: FnMut(&mut LocalIdentity) -> std::result::Result<(), String>,
     {
         let lookup_key = local_identity_lookup_key(identifier_kind, identifier_normalized)?;
         let Some(identity_id) = self.identity_id_by_lookup_key.get(&lookup_key).cloned() else {
@@ -373,14 +380,14 @@ impl LocalAuthMemoryStore {
         identity: LocalIdentity,
         credential: LocalCredentialSecret,
     ) -> std::result::Result<(), String> {
-        self.store_identity_and_credential_with_token_revocation(identity, credential, false)
+        self.store_identity_and_credential_for_change(identity, credential, false)
     }
 
-    pub(in crate::stdlib::auth) fn store_identity_and_credential_with_token_revocation(
+    pub(in crate::stdlib::auth) fn store_identity_and_credential_for_change(
         &mut self,
         identity: LocalIdentity,
         credential: LocalCredentialSecret,
-        revoke_one_time_tokens: bool,
+        password_change: bool,
     ) -> std::result::Result<(), String> {
         let identity = normalize_local_identity_for_storage(identity)?;
         validate_local_credential_secret_for_storage(&credential)?;
@@ -397,6 +404,7 @@ impl LocalAuthMemoryStore {
             }
         }
 
+        let mut identity = identity;
         if let Some(previous) = self.identities_by_id.get(&identity.id) {
             let previous_lookup_key = local_identity_lookup_key(
                 &previous.identifier_kind,
@@ -404,6 +412,12 @@ impl LocalAuthMemoryStore {
             )?;
             if previous_lookup_key != lookup_key {
                 self.identity_id_by_lookup_key.remove(&previous_lookup_key);
+            }
+            if password_change {
+                identity.metadata_json = previous.metadata_json.clone();
+                if is_blocked(previous.state) {
+                    identity.state = previous.state;
+                }
             }
         }
 
@@ -413,7 +427,7 @@ impl LocalAuthMemoryStore {
             .insert(identity.id.clone(), identity.clone());
         self.credential_secrets_by_local_user_id
             .insert(identity.id.clone(), credential);
-        if revoke_one_time_tokens {
+        if password_change {
             self.one_time_tokens_by_selector
                 .retain(|_, token| token.local_user_id != identity.id);
         }
@@ -636,7 +650,10 @@ pub(in crate::stdlib::auth) fn store_local_identity_and_credential_record(
     store_local_identity_and_credential_record_inner(identity, credential, false)
 }
 
-pub(in crate::stdlib::auth) fn store_local_identity_and_credential_revoke_one_time_tokens_record(
+/// Store a new password and end every reset and magic link. The time spent
+/// checking and hashing passwords is long enough for another request to use a
+/// TOTP code or lock the account, so what it stored is kept.
+pub(in crate::stdlib::auth) fn change_local_password_record(
     identity: &LocalIdentity,
     credential: &LocalCredentialSecret,
 ) -> std::result::Result<(), String> {
@@ -646,28 +663,26 @@ pub(in crate::stdlib::auth) fn store_local_identity_and_credential_revoke_one_ti
 fn store_local_identity_and_credential_record_inner(
     identity: &LocalIdentity,
     credential: &LocalCredentialSecret,
-    revoke_one_time_tokens: bool,
+    password_change: bool,
 ) -> std::result::Result<(), String> {
     match active_auth_storage_backend() {
         AuthStorageBackend::Memory => SESSION_STORE
             .lock()
             .unwrap()
             .local_auth
-            .store_identity_and_credential_with_token_revocation(
+            .store_identity_and_credential_for_change(
                 identity.clone(),
                 credential.clone(),
-                revoke_one_time_tokens,
+                password_change,
             ),
         AuthStorageBackend::Sqlite => {
-            store_local_identity_and_credential_sqlite(identity, credential, revoke_one_time_tokens)
+            store_local_identity_and_credential_sqlite(identity, credential, password_change)
         }
-        AuthStorageBackend::Postgres => store_local_identity_and_credential_postgres(
-            identity,
-            credential,
-            revoke_one_time_tokens,
-        ),
+        AuthStorageBackend::Postgres => {
+            store_local_identity_and_credential_postgres(identity, credential, password_change)
+        }
         AuthStorageBackend::Redis => {
-            store_local_identity_and_credential_redis(identity, credential, revoke_one_time_tokens)
+            store_local_identity_and_credential_redis(identity, credential, password_change)
         }
     }
 }
@@ -715,7 +730,7 @@ pub(in crate::stdlib::auth) fn update_local_identity_by_identifier_record<F>(
     updater: F,
 ) -> std::result::Result<Option<LocalIdentity>, String>
 where
-    F: FnOnce(&mut LocalIdentity) -> std::result::Result<(), String>,
+    F: FnMut(&mut LocalIdentity) -> std::result::Result<(), String>,
 {
     match active_auth_storage_backend() {
         AuthStorageBackend::Memory => SESSION_STORE
@@ -888,7 +903,7 @@ fn store_local_identity_sqlite(identity: &LocalIdentity) -> std::result::Result<
 fn store_local_identity_and_credential_sqlite(
     identity: &LocalIdentity,
     credential: &LocalCredentialSecret,
-    revoke_one_time_tokens: bool,
+    password_change: bool,
 ) -> std::result::Result<(), String> {
     let identity = normalize_local_identity_for_storage(identity.clone())?;
     validate_local_credential_secret_for_storage(credential)?;
@@ -909,8 +924,10 @@ fn store_local_identity_and_credential_sqlite(
             identifier = excluded.identifier,
             identifier_normalized = excluded.identifier_normalized,
             updated_at = excluded.updated_at,
-            state = excluded.state,
-            metadata_json = excluded.metadata_json",
+            state = CASE WHEN ?9 AND auth_local_identities.state IN ('disabled', 'locked')
+                THEN auth_local_identities.state ELSE excluded.state END,
+            metadata_json = CASE WHEN ?9
+                THEN auth_local_identities.metadata_json ELSE excluded.metadata_json END",
         rusqlite::params![
             identity.id,
             identity.identifier_kind,
@@ -920,6 +937,7 @@ fn store_local_identity_and_credential_sqlite(
             identity.updated_at,
             identity.state.as_str(),
             identity.metadata_json,
+            password_change,
         ],
     )
     .map_err(|e| format!("[auth] failed to store local identity: {}", e))?;
@@ -945,7 +963,7 @@ fn store_local_identity_and_credential_sqlite(
     )
     .map_err(|e| format!("[auth] failed to store local credential: {}", e))?;
 
-    if revoke_one_time_tokens {
+    if password_change {
         tx.execute(
             "DELETE FROM auth_local_one_time_tokens WHERE local_user_id = ?1",
             rusqlite::params![identity.id],
@@ -1014,10 +1032,10 @@ fn get_local_identity_by_identifier_sqlite(
 fn update_local_identity_by_identifier_sqlite<F>(
     identifier_kind: &str,
     identifier_normalized: &str,
-    updater: F,
+    mut updater: F,
 ) -> std::result::Result<Option<LocalIdentity>, String>
 where
-    F: FnOnce(&mut LocalIdentity) -> std::result::Result<(), String>,
+    F: FnMut(&mut LocalIdentity) -> std::result::Result<(), String>,
 {
     let mut conn_guard = SQLITE_CONN.lock().unwrap();
     let conn = conn_guard.as_mut().ok_or("SQLite not initialized")?;
@@ -1527,7 +1545,7 @@ fn store_local_identity_postgres(identity: &LocalIdentity) -> std::result::Resul
 fn store_local_identity_and_credential_postgres(
     identity: &LocalIdentity,
     credential: &LocalCredentialSecret,
-    revoke_one_time_tokens: bool,
+    password_change: bool,
 ) -> std::result::Result<(), String> {
     let identity = normalize_local_identity_for_storage(identity.clone())?;
     validate_local_credential_secret_for_storage(credential)?;
@@ -1548,8 +1566,10 @@ fn store_local_identity_and_credential_postgres(
             identifier = EXCLUDED.identifier,
             identifier_normalized = EXCLUDED.identifier_normalized,
             updated_at = EXCLUDED.updated_at,
-            state = EXCLUDED.state,
-            metadata_json = EXCLUDED.metadata_json",
+            state = CASE WHEN $9 AND auth_local_identities.state IN ('disabled', 'locked')
+                THEN auth_local_identities.state ELSE EXCLUDED.state END,
+            metadata_json = CASE WHEN $9
+                THEN auth_local_identities.metadata_json ELSE EXCLUDED.metadata_json END",
         &[
             &identity.id,
             &identity.identifier_kind,
@@ -1559,6 +1579,7 @@ fn store_local_identity_and_credential_postgres(
             &identity.updated_at,
             &identity.state.as_str(),
             &identity.metadata_json,
+            &password_change,
         ],
     ).map_err(|e| format!("[auth] failed to store local identity: {}", e))?;
 
@@ -1582,7 +1603,7 @@ fn store_local_identity_and_credential_postgres(
         ],
     ).map_err(|e| format!("[auth] failed to store local credential: {}", e))?;
 
-    if revoke_one_time_tokens {
+    if password_change {
         tx.execute(
             "DELETE FROM auth_local_one_time_tokens WHERE local_user_id = $1",
             &[&identity.id],
@@ -1634,10 +1655,10 @@ fn get_local_identity_by_identifier_postgres(
 fn update_local_identity_by_identifier_postgres<F>(
     identifier_kind: &str,
     identifier_normalized: &str,
-    updater: F,
+    mut updater: F,
 ) -> std::result::Result<Option<LocalIdentity>, String>
 where
-    F: FnOnce(&mut LocalIdentity) -> std::result::Result<(), String>,
+    F: FnMut(&mut LocalIdentity) -> std::result::Result<(), String>,
 {
     let kind = identifier_kind.trim().to_ascii_lowercase();
     let normalized = identifier_normalized.trim().to_string();
@@ -2281,13 +2302,16 @@ fn consume_local_one_time_token_postgres(
 fn store_local_identity_redis(identity: &LocalIdentity) -> std::result::Result<(), String> {
     let identity = normalize_local_identity_for_storage(identity.clone())?;
     let mut conn = redis_store_connection()?;
-    store_local_identity_redis_with_connection(&mut conn, &identity)
+    store_local_identity_redis_with_connection(&mut conn, &identity, None).map(|_| ())
 }
 
+/// With `current`, store only if that is still the stored record. Returns
+/// whether it was stored.
 fn store_local_identity_redis_with_connection(
     conn: &mut redis::Connection,
     identity: &LocalIdentity,
-) -> std::result::Result<(), String> {
+    current: Option<&str>,
+) -> std::result::Result<bool, String> {
     let lookup_key =
         redis_local_identity_lookup_key(&identity.identifier_kind, &identity.identifier_normalized);
     let identity_key = redis_local_identity_key(&identity.id);
@@ -2299,6 +2323,9 @@ fn store_local_identity_redis_with_connection(
         end
 
         local previous_identity = redis.call('GET', KEYS[1])
+        if ARGV[3] and previous_identity ~= ARGV[3] then
+            return 0
+        end
         if previous_identity then
             local previous = cjson.decode(previous_identity)
             local previous_lookup_key = 'ntnt:local_identity_lookup:' .. previous.identifier_kind .. ':' .. previous.identifier_normalized
@@ -2316,6 +2343,7 @@ fn store_local_identity_redis_with_connection(
     .key(&lookup_key)
     .arg(&identity.id)
     .arg(local_identity_to_json(identity))
+    .arg(current)
     .invoke(conn)
     .map_err(|e| format!("Redis local identity store error: {}", e))?;
 
@@ -2325,13 +2353,13 @@ fn store_local_identity_redis_with_connection(
             identity.identifier_kind
         ));
     }
-    Ok(())
+    Ok(stored == 1)
 }
 
 fn store_local_identity_and_credential_redis(
     identity: &LocalIdentity,
     credential: &LocalCredentialSecret,
-    revoke_one_time_tokens: bool,
+    password_change: bool,
 ) -> std::result::Result<(), String> {
     let identity = normalize_local_identity_for_storage(identity.clone())?;
     validate_local_credential_secret_for_storage(credential)?;
@@ -2361,6 +2389,14 @@ fn store_local_identity_and_credential_redis(
             if previous_lookup_key ~= KEYS[2] then
                 redis.call('DEL', previous_lookup_key)
             end
+            if ARGV[4] == '1' then
+                local identity = cjson.decode(ARGV[2])
+                identity.metadata_json = previous.metadata_json
+                if previous.state == 'disabled' or previous.state == 'locked' then
+                    identity.state = previous.state
+                end
+                ARGV[2] = cjson.encode(identity)
+            end
         end
 
         redis.call('SET', KEYS[1], ARGV[2])
@@ -2388,7 +2424,7 @@ fn store_local_identity_and_credential_redis(
     .arg(&identity.id)
     .arg(local_identity_to_json(&identity))
     .arg(local_credential_to_json(credential))
-    .arg(if revoke_one_time_tokens { "1" } else { "0" })
+    .arg(if password_change { "1" } else { "0" })
     .invoke(&mut conn)
     .map_err(|e| format!("Redis local identity+credential store error: {}", e))?;
 
@@ -2429,33 +2465,42 @@ fn get_local_identity_by_identifier_redis(
 fn update_local_identity_by_identifier_redis<F>(
     identifier_kind: &str,
     identifier_normalized: &str,
-    updater: F,
+    mut updater: F,
 ) -> std::result::Result<Option<LocalIdentity>, String>
 where
-    F: FnOnce(&mut LocalIdentity) -> std::result::Result<(), String>,
+    F: FnMut(&mut LocalIdentity) -> std::result::Result<(), String>,
 {
     let mut conn = redis_store_connection()?;
     let lookup_key = redis_local_identity_lookup_key(identifier_kind, identifier_normalized);
-    let id: Option<String> = redis::cmd("GET")
-        .arg(lookup_key)
-        .query(&mut conn)
-        .map_err(|e| format!("Redis GET error: {}", e))?;
-    let Some(id) = id else {
-        return Ok(None);
-    };
-    let identity_json: Option<String> = redis::cmd("GET")
-        .arg(redis_local_identity_key(&id))
-        .query(&mut conn)
-        .map_err(|e| format!("Redis GET error: {}", e))?;
-    let Some(identity_json) = identity_json else {
-        return Ok(None);
-    };
-    let mut identity = local_identity_from_json(&identity_json)?;
-    updater(&mut identity)?;
-    let identity = normalize_local_identity_for_storage(identity)?;
-    store_local_identity_redis_with_connection(&mut conn, &identity)?;
-    Ok(Some(identity))
+    // Another request may change the record between the read and the write.
+    // Decide again from what it stored: a code it used is used.
+    for _ in 0..MAX_REDIS_UPDATE_ATTEMPTS {
+        let id: Option<String> = redis::cmd("GET")
+            .arg(&lookup_key)
+            .query(&mut conn)
+            .map_err(|e| format!("Redis GET error: {}", e))?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let identity_json: Option<String> = redis::cmd("GET")
+            .arg(redis_local_identity_key(&id))
+            .query(&mut conn)
+            .map_err(|e| format!("Redis GET error: {}", e))?;
+        let Some(identity_json) = identity_json else {
+            return Ok(None);
+        };
+        let mut identity = local_identity_from_json(&identity_json)?;
+        updater(&mut identity)?;
+        let identity = normalize_local_identity_for_storage(identity)?;
+        if store_local_identity_redis_with_connection(&mut conn, &identity, Some(&identity_json))? {
+            return Ok(Some(identity));
+        }
+    }
+    Err("[auth] local identity kept changing; try again".to_string())
 }
+
+/// Each failed attempt means that another request's change was stored.
+const MAX_REDIS_UPDATE_ATTEMPTS: usize = 100;
 
 fn store_local_credential_secret_redis(
     credential: &LocalCredentialSecret,
