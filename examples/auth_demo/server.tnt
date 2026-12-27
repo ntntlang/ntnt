@@ -158,7 +158,9 @@ fn page(title, body) {
 
 fn home(req) {
     let user = current_user(req)
-    if !is_none(user) {
+    // After choosing a new password, sign in with it, even if another account
+    // is signed in here.
+    if !is_none(user) && query(req, "success") != "password_changed" {
         // Still signed in after a password reset that kept this session.
         if query(req, "success") == "password_reset" {
             return redirect("/dashboard?success=password_reset")
