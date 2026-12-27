@@ -227,10 +227,11 @@ pub(super) fn build_signed_auth_challenge_cookie(
 /// back from another site, and a `Strict` cookie would be left out.
 pub(super) fn build_oauth_browser_cookie(
     config: &AuthConfig,
+    name: &str,
     value: &str,
 ) -> std::result::Result<String, String> {
     let mut settings = auth_cookie_settings(config, super::storage::OAUTH_STATE_TTL, None)?;
-    settings.name = validate_cookie_name(&super::browser_binding::browser_cookie_name(config))?;
+    settings.name = validate_cookie_name(name)?;
     settings.http_only = true;
     if settings.same_site == "Strict" {
         settings.same_site = "Lax".to_string();

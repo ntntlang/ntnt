@@ -4,11 +4,10 @@ use crate::stdlib::{redis_setup, redis_tls};
 mod local;
 
 pub(super) use local::{
-    consume_local_one_time_token_record,
+    change_local_password_record, consume_local_one_time_token_record,
     consume_local_password_reset_token_and_store_credential_record,
     get_local_credential_secret_record, get_local_identity_by_identifier_record,
     normalize_local_identifier, store_local_identity_and_credential_record,
-    store_local_identity_and_credential_revoke_one_time_tokens_record,
     store_local_one_time_token_record, update_local_identity_by_identifier_record,
     LocalAccountState, LocalAuthMemoryStore, LocalCredentialSecret, LocalIdentity,
     LocalOneTimeToken, LocalOneTimeTokenPurpose,
@@ -2011,6 +2010,7 @@ pub(super) fn list_session_records_for_user(
     current_session_id: Option<&str>,
     now: i64,
 ) -> std::result::Result<Vec<SessionInfo>, String> {
+    let user_id = account_id(user_id);
     match active_auth_storage_backend() {
         AuthStorageBackend::Sqlite => {
             get_sessions_for_user_sqlite(user_id, current_session_id, now)
@@ -2028,11 +2028,18 @@ pub(super) fn list_session_records_for_user(
 
 /// The local account behind a session's user ID. `sign_in_session` puts the
 /// provider in front, so an app that names its own gets `email:local:<id>`.
+/// Only one provider name counts: an ID that already starts with `local:` is
+/// whole, whatever follows. The SQL below applies the same rule.
 pub(super) fn account_id(user_id: &str) -> &str {
-    user_id
-        .find(":local:")
-        .map_or(user_id, |at| &user_id[at + 1..])
+    match user_id.split_once(':') {
+        Some((provider, id)) if provider != "local" && id.starts_with("local:") => id,
+        _ => user_id,
+    }
 }
+
+/// Sessions of the account in parameter 1.
+const OWN_SESSIONS_SQLITE: &str = "(user_id = ?1 OR (substr(?1, 1, 6) = 'local:' AND substr(user_id, 1, 6) <> 'local:' AND substr(user_id, instr(user_id, ':') + 1) = ?1))";
+const OWN_SESSIONS_POSTGRES: &str = "(user_id = $1 OR (left($1, 6) = 'local:' AND left(user_id, 6) <> 'local:' AND substr(user_id, strpos(user_id, ':') + 1) = $1))";
 
 pub(super) fn delete_all_session_records_for_user(
     user_id: &str,
@@ -2942,10 +2949,10 @@ fn get_sessions_for_user_sqlite(
     let conn = conn_guard.as_ref().ok_or("SQLite not initialized")?;
 
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, user_id, provider, device_name, created_at, expires_at FROM auth_sessions
-         WHERE user_id = ?1 AND expires_at > ?2 ORDER BY created_at DESC",
-        )
+         WHERE {OWN_SESSIONS_SQLITE} AND expires_at > ?2 ORDER BY created_at DESC"
+        ))
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
@@ -2987,8 +2994,8 @@ fn get_sessions_for_user_postgres(
 
     let rows = client
         .query(
-            "SELECT id, user_id, provider, device_name, created_at, expires_at FROM auth_sessions
-         WHERE user_id = $1 AND expires_at > $2 ORDER BY created_at DESC",
+            &format!("SELECT id, user_id, provider, device_name, created_at, expires_at FROM auth_sessions
+         WHERE {OWN_SESSIONS_POSTGRES} AND expires_at > $2 ORDER BY created_at DESC"),
             &[&user_id, &now],
         )
         .map_err(|e| e.to_string())?;
@@ -3042,7 +3049,7 @@ fn get_sessions_for_user_redis(
                     let session_user_id = json["user_id"].as_str().unwrap_or("");
                     let expires_at = json["expires_at"].as_i64().unwrap_or(0);
 
-                    if session_user_id == user_id && expires_at > now {
+                    if account_id(session_user_id) == user_id && expires_at > now {
                         let session_id = json["id"].as_str().unwrap_or("").to_string();
                         sessions.push(SessionInfo {
                             id: session_id.clone(),
@@ -3080,13 +3087,13 @@ fn delete_all_sessions_for_user_sqlite(
 
     let count = if let Some(keep_id) = keep_session_id {
         conn.execute(
-            "DELETE FROM auth_sessions WHERE (user_id = ?1 OR (?1 LIKE 'local:%' AND substr(user_id, -length(?1) - 1) = ':' || ?1)) AND id != ?2",
+            &format!("DELETE FROM auth_sessions WHERE {OWN_SESSIONS_SQLITE} AND id != ?2"),
             rusqlite::params![user_id, keep_id],
         )
         .map_err(|e| e.to_string())?
     } else {
         conn.execute(
-            "DELETE FROM auth_sessions WHERE user_id = ?1 OR (?1 LIKE 'local:%' AND substr(user_id, -length(?1) - 1) = ':' || ?1)",
+            &format!("DELETE FROM auth_sessions WHERE {OWN_SESSIONS_SQLITE}"),
             rusqlite::params![user_id],
         )
         .map_err(|e| e.to_string())?
@@ -3107,14 +3114,14 @@ fn delete_all_sessions_for_user_postgres(
     let count = if let Some(keep_id) = keep_session_id {
         client
             .execute(
-                "DELETE FROM auth_sessions WHERE (user_id = $1 OR ($1 LIKE 'local:%' AND right(user_id, length($1) + 1) = ':' || $1)) AND id != $2",
+                &format!("DELETE FROM auth_sessions WHERE {OWN_SESSIONS_POSTGRES} AND id != $2"),
                 &[&user_id, &keep_id],
             )
             .map_err(|e| e.to_string())?
     } else {
         client
             .execute(
-                "DELETE FROM auth_sessions WHERE user_id = $1 OR ($1 LIKE 'local:%' AND right(user_id, length($1) + 1) = ':' || $1)",
+                &format!("DELETE FROM auth_sessions WHERE {OWN_SESSIONS_POSTGRES}"),
                 &[&user_id],
             )
             .map_err(|e| e.to_string())?
