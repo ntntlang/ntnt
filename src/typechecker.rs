@@ -1479,7 +1479,9 @@ impl TypeContext {
 
     /// Check if two types are compatible (delegates to Type::is_compatible)
     fn compatible(&self, actual: &Type, expected: &Type) -> bool {
-        actual.is_compatible(expected)
+        // This one is only reported as a condition. Code that checked it with
+        // `typeof` or `== true` was right, and types can't follow that.
+        is_yes_or_response(actual) || actual.is_compatible(expected)
     }
 
     /// Compute the union of two types
@@ -2761,7 +2763,8 @@ impl TypeContext {
                         | BinaryOp::Le
                         | BinaryOp::Gt
                         | BinaryOp::Ge
-                ) && !left_type.is_compatible(&right_type)
+                ) && !self.compatible(&left_type, &right_type)
+                    && !self.compatible(&right_type, &left_type)
                 {
                     let is_eq_ne = matches!(operator, BinaryOp::Eq | BinaryOp::Ne);
                     let either_optional = matches!(&left_type, Type::Optional(_))
@@ -7078,12 +7081,17 @@ mod tests {
         // The response for a bad token is a map, so these let it through.
         assert_eq!(found("if !validate_csrf(req) { return 0 }"), 1);
         assert_eq!(found("let ok = validate_csrf(req)\nif !ok { return 0 }"), 1);
-        assert_eq!(
-            found(
-                "let result = validate_csrf(req)\nif typeof(result) == \"Map\" { return result }"
-            ),
-            0
-        );
+        // Correct checks, in code that declares its types.
+        for check in [
+            "let result = validate_csrf(req)\nif typeof(result) == \"Map\" { return result }",
+            "let result = validate_csrf(req)\nif result != true { return result }",
+            "if validate_csrf(req) == true { return map { \"status\": 201 } }",
+        ] {
+            let warnings = check_warnings(&format!(
+                "import {{ validate_csrf }} from \"std/auth\"\nfn save(req: Request) -> Map {{\n{check}\nreturn map {{ \"status\": 200 }}\n}}"
+            ));
+            assert!(warnings.is_empty(), "{check}: {warnings:?}");
+        }
     }
 
     #[test]
