@@ -787,8 +787,8 @@ pub(crate) enum SerializedValue {
     TaskHandle(u64),
     /// Sender handle — carries the Arc<Sender> so it disconnects naturally on drop.
     TxChannelHandle(u64, Arc<crossbeam::Sender<SerializedValue>>),
-    /// Receiver handle — just the ID; receiver lives in the registry.
-    RxChannelHandle(u64),
+    /// Receiver handle; the receiver itself lives in the registry.
+    RxChannelHandle(Arc<RxOwner>),
     /// Schedule handle — just the ID.
     ScheduleHandle(u64),
     /// Broadcast bus — shared native authority, explicitly capturable by tasks.
@@ -858,7 +858,7 @@ impl SerializedValue {
                     })?;
                 Ok(SerializedValue::TxChannelHandle(*id, sender_arc))
             }
-            Value::RxChannelHandle(id) => Ok(SerializedValue::RxChannelHandle(*id)),
+            Value::RxChannelHandle(rx) => Ok(SerializedValue::RxChannelHandle(Arc::clone(rx))),
             Value::ScheduleHandle(id) => Ok(SerializedValue::ScheduleHandle(*id)),
             Value::Broadcast(bus) => Ok(SerializedValue::Broadcast(Arc::clone(bus))),
             _ => Err(IntentError::type_error(
@@ -912,7 +912,7 @@ impl SerializedValue {
                     Arc::clone(sender_arc) as Arc<dyn std::any::Any + Send + Sync>
                 ),
             ),
-            SerializedValue::RxChannelHandle(id) => Value::RxChannelHandle(*id),
+            SerializedValue::RxChannelHandle(rx) => Value::RxChannelHandle(Arc::clone(rx)),
             SerializedValue::ScheduleHandle(id) => Value::ScheduleHandle(*id),
             SerializedValue::Broadcast(bus) => Value::Broadcast(Arc::clone(bus)),
         }
@@ -987,6 +987,8 @@ pub(crate) struct TaskArcs {
 // Channel entry — no `closed` flag, close = remove from map
 // =============================================================================
 
+type SharedReceiver = Arc<Mutex<crossbeam::Receiver<SerializedValue>>>;
+
 struct ChannelEntry {
     /// The receiver end. The sender lives entirely in TxChannelHandle values — when all
     /// TxChannelHandle clones for this channel are dropped, the Arc<Sender> refcount hits
@@ -997,7 +999,14 @@ struct ChannelEntry {
     /// becomes dead (upgrade() returns None). Used by the channel reaper to detect
     /// orphaned channels where close() was never called.
     sender_probe: Weak<dyn std::any::Any + Send + Sync>,
+    /// Dead once every copy of the receiver handle is gone, so nobody can read
+    /// what is left.
+    receiver_probe: Weak<RxOwner>,
 }
+
+/// The ID of a channel, shared by every copy of its receiver handle.
+#[derive(Debug)]
+pub struct RxOwner(pub(crate) u64);
 
 // =============================================================================
 // Schedule entry
@@ -1095,10 +1104,11 @@ impl ConcurrencyRuntime {
     ///
     /// A channel is considered dead when:
     /// 1. `sender_probe.upgrade()` returns None (all TxChannelHandle clones dropped), AND
-    /// 2. The crossbeam receiver is empty (no buffered messages to consume).
+    /// 2. The crossbeam receiver is empty (no buffered messages to consume), or
+    ///    every receiver handle is gone, so nobody can consume them.
     fn reap_disconnected_channels(&self) {
         // Step 1: Lock registry, find candidates where sender_probe is dead
-        let candidates: Vec<(u64, Arc<Mutex<crossbeam::Receiver<SerializedValue>>>)> = {
+        let candidates: Vec<(u64, bool, SharedReceiver)> = {
             let channels = match self.channels.lock() {
                 Ok(c) => c,
                 Err(_) => return,
@@ -1106,7 +1116,10 @@ impl ConcurrencyRuntime {
             channels
                 .iter()
                 .filter(|(_, entry)| entry.sender_probe.upgrade().is_none())
-                .map(|(id, entry)| (*id, Arc::clone(&entry.receiver)))
+                .map(|(id, entry)| {
+                    let unreadable = entry.receiver_probe.strong_count() == 0;
+                    (*id, unreadable, Arc::clone(&entry.receiver))
+                })
                 .collect()
         };
         // Registry lock dropped here
@@ -1117,9 +1130,9 @@ impl ConcurrencyRuntime {
 
         // Step 2: Check if channels are fully drained (sender dead + no messages remaining)
         let mut ids_to_remove = Vec::new();
-        for (id, receiver) in &candidates {
+        for (id, unreadable, receiver) in &candidates {
             if let Ok(rx) = receiver.lock() {
-                if rx.is_empty() {
+                if *unreadable || rx.is_empty() {
                     ids_to_remove.push(*id);
                 }
             }
@@ -1148,9 +1161,11 @@ impl ConcurrencyRuntime {
         // The Weak lets the channel reaper detect when all TxChannelHandle clones have dropped.
         let sender_arc: Arc<dyn std::any::Any + Send + Sync> = Arc::new(tx);
         let sender_probe = Arc::downgrade(&sender_arc);
+        let rx_owner = Arc::new(RxOwner(id));
         let entry = ChannelEntry {
             receiver: Arc::new(Mutex::new(rx)),
             sender_probe,
+            receiver_probe: Arc::downgrade(&rx_owner),
         };
         let mut channels = self
             .channels
@@ -1159,7 +1174,7 @@ impl ConcurrencyRuntime {
         channels.insert(id, entry);
         drop(channels);
         let tx_val = Value::TxChannelHandle(id, crate::interpreter::ChannelSender(sender_arc));
-        let rx_val = Value::RxChannelHandle(id);
+        let rx_val = Value::RxChannelHandle(rx_owner);
         Ok((tx_val, rx_val))
     }
 
@@ -1693,7 +1708,7 @@ fn get_handle_id(handle: &Value, expected_type: &str) -> Result<u64> {
     match (handle, expected_type) {
         (Value::TaskHandle(id), "Task") => Ok(*id),
         (Value::TxChannelHandle(id, _), "TxChannel") => Ok(*id),
-        (Value::RxChannelHandle(id), "RxChannel") => Ok(*id),
+        (Value::RxChannelHandle(rx), "RxChannel") => Ok(rx.0),
         (Value::ScheduleHandle(id), "Schedule") => Ok(*id),
         // Wrong handle type — helpful error messages
         (Value::TaskHandle(_), _) => Err(IntentError::type_error(format!(
@@ -3417,7 +3432,7 @@ fn concurrent_select(args: &[Value]) -> Result<Value> {
 
     for (i, ch_val) in channels_arr.iter().enumerate() {
         let id = match ch_val {
-            Value::RxChannelHandle(id) => *id,
+            Value::RxChannelHandle(rx) => rx.0,
             Value::TxChannelHandle(_, _) => {
                 return Err(IntentError::type_error(format!(
                     "select() channel at index {} is a TxChannel (sender). Pass RxChannel handles (the second element of channel()) to select().",
@@ -3522,10 +3537,7 @@ fn concurrent_select(args: &[Value]) -> Result<Value> {
                     Ok(serialized) => {
                         let mut result = HashMap::new();
                         result.insert("status".to_string(), Value::String("ok".to_string()));
-                        result.insert(
-                            "channel".to_string(),
-                            Value::RxChannelHandle(channel_ids[orig_index]),
-                        );
+                        result.insert("channel".to_string(), channels_arr[orig_index].clone());
                         result.insert("value".to_string(), serialized.to_value());
                         return Ok(Value::Map(result));
                     }
@@ -4175,6 +4187,44 @@ mod tests {
         assert!(module.contains_key("after"));
         assert!(module.contains_key("schedule"));
         assert!(module.contains_key("cancel_schedule"));
+    }
+
+    #[test]
+    fn a_late_message_is_freed_once_nobody_can_read_it() {
+        let runtime = ConcurrencyRuntime::new();
+        let open = |id: u64| runtime.channels.lock().unwrap().contains_key(&id);
+        let id = |rx: &Value| match rx {
+            Value::RxChannelHandle(rx) => rx.0,
+            other => panic!("{other:?}"),
+        };
+        let late = |tx: Value| {
+            concurrent_send(&tx, &Value::Int(1)).unwrap();
+        };
+
+        // The reader gave up before the message came.
+        let (tx, rx) = runtime.create_channel().unwrap();
+        let gone = id(&rx);
+        drop(rx);
+        late(tx);
+        // A copy of this one is still held by a task.
+        let (tx, rx) = runtime.create_channel().unwrap();
+        let kept = id(&rx);
+        let in_task = SerializedValue::from_value(&rx).unwrap();
+        drop(rx);
+        late(tx);
+        // Here the sender may still send.
+        let (sending, rx) = runtime.create_channel().unwrap();
+        let live = id(&rx);
+        drop(rx);
+
+        runtime.reap_disconnected_channels();
+        assert!(!open(gone));
+        assert!(open(kept));
+        assert!(open(live));
+        drop((in_task, sending));
+        runtime.reap_disconnected_channels();
+        assert!(!open(kept));
+        assert!(!open(live));
     }
 
     #[test]

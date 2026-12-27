@@ -150,6 +150,27 @@ A list of Ints sent to PostgreSQL was cut to 32 bits, and items that weren't Int
 
 There is nothing to set.
 
+## Live updates and stored data
+
+**Event streams**
+- A few clients that stopped reading could use up the memory for events, and `publish` then failed for everyone. Their connections are now closed to make room.
+- `sse()` takes `max_lifetime_ms`. Access is checked only when a stream opens, so set this for private events. The browser reconnects by itself and goes through sign-in again. Without it, streams stay open as before.
+
+**WebSockets**
+- When all 64 places for callbacks were taken, the next message closed its connection with 1013. It now waits its turn, so one visitor with many sockets can't disconnect the others.
+
+**HTTP/2**
+- Cookies sent in several fields all reach your code, and `req.headers["host"]` is set.
+
+**`std/kv`**
+- `list(kv, prefix)` returns only keys that start with exactly that text. `%` and `_` on SQLite, and `*`, `?` and `[` on Redis, used to match anything, and SQLite ignored case.
+- On Redis and Valkey, text that looks like NTNT's own stored format stays text. Keys can't end in `:__type`, which NTNT once used to mark a value's type.
+
+**Also**
+- `check_limit` keeps each rate's keys apart, so a daily limit filled with made-up keys doesn't affect your sign-in limit.
+- A channel message that arrives after its receiver is gone is freed.
+- `ntnt jobs inspect` shows control characters in job data as text.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.

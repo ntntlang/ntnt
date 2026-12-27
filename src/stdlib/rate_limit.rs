@@ -19,7 +19,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};
 use std::net::IpAddr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const SHARDS: usize = 64;
@@ -38,7 +38,7 @@ const SWEEP_INTERVAL_NS: u64 = 1_000_000_000;
 const LOGGED_BIT: u64 = 1;
 
 /// A rate such as `30/minute`: `count` requests per `period_ns`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RateSpec {
     pub count: u64,
     pub period_ns: u64,
@@ -458,11 +458,49 @@ impl Limiter {
 
 static LIMITER: OnceLock<Option<Limiter>> = OnceLock::new();
 
-/// Store behind `check_limit`: always available (an explicit call), separate
-/// from the built-in limiter, bounded by `NTNT_RATE_LIMIT_MAX_KEYS`.
+/// Stores behind `check_limit`: always available (an explicit call), separate
+/// from the built-in limiter, each bounded by `NTNT_RATE_LIMIT_MAX_KEYS`. One
+/// for each rate, so that made-up keys filling a daily limit leave sign-ins
+/// with a limit per minute alone.
 struct KeyLimits {
-    store: Store,
+    max_keys: usize,
+    stores: Mutex<HashMap<RateSpec, Arc<Store>>>,
     base: Instant,
+}
+
+/// Rates are normally written in code. Past this many they share a store.
+const MAX_RATES: usize = 32;
+
+impl KeyLimits {
+    fn new(max_keys: usize) -> Self {
+        Self {
+            max_keys,
+            stores: Mutex::default(),
+            base: Instant::now(),
+        }
+    }
+
+    fn store(&self, rate: RateSpec) -> Arc<Store> {
+        const SHARED: RateSpec = RateSpec {
+            count: 0,
+            period_ns: 0,
+        };
+        let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        let rate = if stores.len() >= MAX_RATES && !stores.contains_key(&rate) {
+            SHARED
+        } else {
+            rate
+        };
+        stores
+            .entry(rate)
+            .or_insert_with(|| Arc::new(Store::new(self.max_keys)))
+            .clone()
+    }
+
+    fn check(&self, key: &str, rate: RateSpec, now: u64) -> Decision {
+        let store = self.store(rate);
+        store.check(store.key((2u8, key)), OVERFLOW_WRITE, rate, rate.count, now)
+    }
 }
 
 static KEY_LIMITS: OnceLock<KeyLimits> = OnceLock::new();
@@ -474,10 +512,7 @@ fn key_limits() -> &'static KeyLimits {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| *n >= SHARDS && *n <= 100_000_000)
             .unwrap_or(100_000);
-        KeyLimits {
-            store: Store::new(max_keys),
-            base: Instant::now(),
-        }
+        KeyLimits::new(max_keys)
     })
 }
 
@@ -486,10 +521,7 @@ fn key_limits() -> &'static KeyLimits {
 pub fn check_key(key: &str, rate: RateSpec) -> Decision {
     let limits = key_limits();
     let now = limits.base.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64;
-    let hashed = limits.store.key((2u8, key));
-    limits
-        .store
-        .check(hashed, OVERFLOW_WRITE, rate, rate.count, now)
+    limits.check(key, rate, now)
 }
 
 /// A fresh store for one listener, independent of the process-wide budget.
@@ -527,6 +559,27 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| owned.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    #[test]
+    fn filling_one_limit_leaves_the_others_alone() {
+        let limits = KeyLimits::new(SHARDS);
+        let daily = RateSpec::parse("3/day").unwrap();
+        let sign_in = RateSpec::parse("5/minute").unwrap();
+        for n in 0..10_000 {
+            limits.check(&format!("made-up-{n}"), daily, 1);
+        }
+        assert!(!limits.check("new visitor", daily, 1).allowed);
+        assert!(limits.check("new visitor", sign_in, 1).allowed);
+        // Many different rates share a store instead of growing for ever.
+        for n in 1..200 {
+            let rate = RateSpec {
+                count: n,
+                period_ns: S,
+            };
+            limits.check("key", rate, 1);
+        }
+        assert_eq!(limits.stores.lock().unwrap().len(), MAX_RATES + 1);
     }
 
     #[test]

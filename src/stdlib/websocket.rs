@@ -1172,6 +1172,11 @@ struct Session {
     state: String,
     has_close: bool,
     inbox: Inbox,
+    /// `on_open` still has to run, before any message.
+    opening: bool,
+    /// A place in line for a callback, when all are taken. First come, first
+    /// served, so one visitor with many sockets can't shut out the others.
+    place: Option<PlaceInLine>,
     pending: Option<(oneshot::Receiver<CallbackOutcome>, Instant)>,
     /// True while the last started callback may still be executing.
     running: Arc<std::sync::atomic::AtomicBool>,
@@ -1180,13 +1185,42 @@ struct Session {
     generation: u64,
 }
 
+type PlaceInLine = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::result::Result<
+                    tokio::sync::OwnedSemaphorePermit,
+                    tokio::sync::AcquireError,
+                >,
+            > + Send,
+    >,
+>;
+
+async fn wait_place(
+    place: &mut Option<PlaceInLine>,
+) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+    match place {
+        Some(place) => place.await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Session {
     /// Admit one callback job without waiting. `false`: the pool is full.
     fn start(&mut self, handle: &WsHandle, event: CallbackEvent) -> bool {
+        match ADMISSION.clone().try_acquire_owned() {
+            Ok(admission) => self.start_admitted(handle, event, admission),
+            Err(_) => false,
+        }
+    }
+
+    fn start_admitted(
+        &mut self,
+        handle: &WsHandle,
+        event: CallbackEvent,
+        admission: tokio::sync::OwnedSemaphorePermit,
+    ) -> bool {
         let Some(tx) = callbacks() else {
-            return false;
-        };
-        let Ok(admission) = ADMISSION.clone().try_acquire_owned() else {
             return false;
         };
         let (reply, rx) = oneshot::channel();
@@ -1210,16 +1244,38 @@ impl Session {
         true
     }
 
-    /// Start the next queued message if idle.
+    /// Start the next callback if idle, or get in line for a place.
     fn advance(&mut self, handle: &WsHandle) -> std::result::Result<(), End> {
-        if self.pending.is_none() {
-            if let Some(data) = self.inbox.pop() {
-                if !self.start(handle, CallbackEvent::Message(data)) {
-                    return Err(overloaded());
-                }
+        let next = self.opening || !self.inbox.items.is_empty();
+        if self.pending.is_some() || self.place.is_some() || !next {
+            return Ok(());
+        }
+        match ADMISSION.clone().try_acquire_owned() {
+            Ok(admission) => self.run_next(handle, admission),
+            Err(_) => {
+                self.place = Some(Box::pin(ADMISSION.clone().acquire_owned()));
+                Ok(())
             }
         }
-        Ok(())
+    }
+
+    fn run_next(
+        &mut self,
+        handle: &WsHandle,
+        admission: tokio::sync::OwnedSemaphorePermit,
+    ) -> std::result::Result<(), End> {
+        let event = if std::mem::take(&mut self.opening) {
+            CallbackEvent::Open
+        } else if let Some(data) = self.inbox.pop() {
+            CallbackEvent::Message(data)
+        } else {
+            return Ok(());
+        };
+        if self.start_admitted(handle, event, admission) {
+            Ok(())
+        } else {
+            Err(overloaded())
+        }
     }
 }
 
@@ -1263,6 +1319,8 @@ pub(crate) async fn run(
             state: spec.state.clone(),
             has_close: spec.has_close,
             inbox: Inbox::default(),
+            opening: spec.has_open,
+            place: None,
             pending: None,
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline: spec.callback_deadline,
@@ -1294,8 +1352,8 @@ pub(crate) async fn run(
             break 'run End::Close(close_code::SERVICE_RESTART, "server code reloaded".into());
         }
         if let Some(session) = session.as_mut() {
-            if spec.has_open && !session.start(&handle, CallbackEvent::Open) {
-                break 'run overloaded();
+            if let Err(end) = session.advance(&handle) {
+                break 'run end;
             }
         }
         loop {
@@ -1306,10 +1364,12 @@ pub(crate) async fn run(
                 requested_close = Some((code, reason));
             }
             let pong_wait = pong_deadline;
-            let pending = session.as_mut().map(|s| &mut s.pending);
-            let has_pending = pending.as_ref().is_some_and(|p| p.is_some());
-            let mut no_pending = None;
-            let pending = pending.unwrap_or(&mut no_pending);
+            let (mut no_pending, mut no_place) = (None, None);
+            let (pending, place) = match session.as_mut() {
+                Some(session) => (&mut session.pending, &mut session.place),
+                None => (&mut no_pending, &mut no_place),
+            };
+            let (has_pending, has_place) = (pending.is_some(), place.is_some());
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -1359,6 +1419,17 @@ pub(crate) async fn run(
                         }
                     }
                     if let Err(end) = session.advance(&handle) {
+                        break 'run end;
+                    }
+                }
+                admission = wait_place(place), if has_place => {
+                    let session = session.as_mut().expect("a place implies a session");
+                    session.place = None;
+                    let started = match admission {
+                        Ok(admission) => session.run_next(&handle, admission),
+                        Err(_) => Err(overloaded()),
+                    };
+                    if let Err(end) = started {
                         break 'run end;
                     }
                 }
@@ -1482,6 +1553,7 @@ pub(crate) async fn run(
     // It never runs alongside an earlier callback for the same connection: a
     // callback past its deadline may still be executing, so then it is skipped.
     if let Some(mut session) = session {
+        session.place = None;
         if session.has_close && !*shutdown.borrow() {
             if let Some((rx, deadline)) = session.pending.take() {
                 let _ = tokio::time::timeout_at(deadline, rx).await;

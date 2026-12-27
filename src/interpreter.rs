@@ -212,7 +212,7 @@ pub enum Value {
 
     /// Channel receiver handle — the receiving end returned by channel().
     /// The receiver is held in the ConcurrencyRuntime registry by ID.
-    RxChannelHandle(u64),
+    RxChannelHandle(std::sync::Arc<crate::stdlib::concurrent::RxOwner>),
 
     /// Schedule handle (from schedule())
     ScheduleHandle(u64),
@@ -542,7 +542,7 @@ impl fmt::Display for Value {
             Value::TempFile(_) => f.write_str("<TempFile>"),
             Value::TempDir(_) => f.write_str("<TempDir>"),
             Value::TxChannelHandle(id, _) => write!(f, "TxChannel({})", id),
-            Value::RxChannelHandle(id) => write!(f, "RxChannel({})", id),
+            Value::RxChannelHandle(rx) => write!(f, "RxChannel({})", rx.0),
             Value::ScheduleHandle(id) => write!(f, "Schedule({})", id),
             Value::Broadcast(bus) => write!(f, "<broadcast {}>", bus.name()),
             Value::WebSocket(value) => write!(f, "{value}"),
@@ -12545,7 +12545,7 @@ impl Interpreter {
                 std::sync::Arc::ptr_eq(a, b)
             }
             (Value::TxChannelHandle(a, _), Value::TxChannelHandle(b, _)) => a == b,
-            (Value::RxChannelHandle(a), Value::RxChannelHandle(b)) => a == b,
+            (Value::RxChannelHandle(a), Value::RxChannelHandle(b)) => a.0 == b.0,
             (Value::ScheduleHandle(a), Value::ScheduleHandle(b)) => a == b,
             (Value::Broadcast(a), Value::Broadcast(b)) => std::sync::Arc::ptr_eq(a, b),
             (Value::WebSocket(a), Value::WebSocket(b)) => a.same(b),

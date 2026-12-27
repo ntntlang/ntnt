@@ -895,8 +895,23 @@ fn bridge_request_without_body(
             if key == "x-forwarded-for" {
                 client_ip = Some(v.split(',').next().unwrap_or(v).trim().to_string());
             }
+            // HTTP/2 lets a browser send its cookies in several fields.
+            if key == "cookie" {
+                let cookies: &mut String = headers.entry(key).or_default();
+                if !cookies.is_empty() {
+                    cookies.push_str("; ");
+                }
+                cookies.push_str(v);
+                continue;
+            }
             headers.insert(key, v.to_string());
         }
+    }
+    // HTTP/2 names the host in the request target instead.
+    if let Some(authority) = uri.authority() {
+        headers
+            .entry("host".to_string())
+            .or_insert_with(|| authority.to_string());
     }
 
     // Trusted client IP (NTNT_TRUSTED_PROXIES); `ip` keeps legacy behaviour.
@@ -926,6 +941,10 @@ fn bridge_request_without_body(
         protocol: "http".to_string(),
     }
 }
+
+/// Closes the connection a request came in on.
+#[derive(Clone)]
+struct CloseConnection(tokio_util::sync::CancellationToken);
 
 /// When a request arrived. Its timeout runs from here.
 #[derive(Clone, Copy)]
@@ -992,7 +1011,13 @@ async fn bridge_to_axum_response(
         // Denials, redirects and errors from middleware/handlers carry no
         // stream description, so they never subscribe.
         if status.is_success() && !request.is_head {
-            return sse_to_axum_response(spec, resp.headers, status, csp_header);
+            return sse_to_axum_response(
+                spec,
+                resp.headers,
+                status,
+                csp_header,
+                request.connection.clone(),
+            );
         }
     }
     if let Some(spec) = resp.file.as_deref().filter(|_| status == StatusCode::OK) {
@@ -1233,6 +1258,7 @@ fn sse_to_axum_response(
     headers: Vec<(String, String)>,
     status: StatusCode,
     csp_header: Option<(&str, &str)>,
+    connection: Option<tokio_util::sync::CancellationToken>,
 ) -> Response<Body> {
     use crate::stdlib::realtime::{open_stream, OpenError};
     // Application headers (cookies, CORS, custom) apply to the stream and to
@@ -1249,7 +1275,7 @@ fn sse_to_axum_response(
             builder = builder.header(name, val);
         }
     }
-    let stream = match open_stream(spec) {
+    let stream = match open_stream(spec, connection) {
         Ok(stream) => stream,
         Err(err) => {
             let message = match err {
@@ -1293,14 +1319,23 @@ struct FileRequest {
     if_none_match: Vec<header::HeaderValue>,
     range: Option<header::HeaderValue>,
     if_range: Option<header::HeaderValue>,
+    /// Closes the client's connection when cancelled.
+    connection: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl FileRequest {
     fn from_request(req: &Request<Body>) -> Self {
         use axum::http::Method;
         let is_head = req.method() == Method::HEAD;
+        let connection = req
+            .extensions()
+            .get::<CloseConnection>()
+            .map(|close| close.0.clone());
         if !is_head && req.method() != Method::GET {
-            return Self::default();
+            return Self {
+                connection,
+                ..Self::default()
+            };
         }
         let headers = req.headers();
         let mut ranges = headers.get_all(header::RANGE).iter();
@@ -1317,6 +1352,7 @@ impl FileRequest {
                 .collect(),
             range,
             if_range: headers.get(header::IF_RANGE).cloned(),
+            connection,
         }
     }
 
@@ -2683,6 +2719,8 @@ async fn serve_connections(
         let service_activity = activity.clone();
         let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(ConnectInfo(remote));
+            req.extensions_mut()
+                .insert(CloseConnection(service_activity.close_token()));
             let mut app = app.clone();
             let (head, body) = req.into_parts();
             let request = service_activity.request(body);
@@ -2908,6 +2946,29 @@ mod tests {
                 assert!(writer.await.unwrap_err().is_cancelled());
             }
         }
+    }
+
+    #[test]
+    fn http2_requests_keep_their_cookies_and_host() {
+        let peer = "198.51.100.7:1".parse().unwrap();
+        let headers = |request: Request<Body>| {
+            bridge_request_without_body(&request, HashMap::new(), peer).headers
+        };
+        let request = Request::builder()
+            .uri("https://app.example/x")
+            .header("cookie", "a=1")
+            .header("cookie", "b=2")
+            .body(Body::empty())
+            .unwrap();
+        let split = headers(request);
+        assert_eq!(split["cookie"], "a=1; b=2");
+        assert_eq!(split["host"], "app.example");
+        let request = Request::builder()
+            .uri("/x")
+            .header("host", "own.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(headers(request)["host"], "own.example");
     }
 
     #[tokio::test]

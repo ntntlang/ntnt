@@ -179,6 +179,11 @@ impl Activity {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Cancel this to close the connection whatever it is doing.
+    pub(crate) fn close_token(&self) -> CancellationToken {
+        self.close.clone()
+    }
+
     /// Close the connection unless the application has one of its requests.
     fn close_unless_handled(&self) -> bool {
         let mut state = self.state();

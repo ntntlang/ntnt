@@ -111,6 +111,33 @@ fn response(mut s: TcpStream) -> String {
     format!("{head}\r\n\r\n{decoded}")
 }
 
+/// One client that never reads must not stop everyone else's events.
+#[test]
+fn a_client_that_stops_reading_does_not_stop_publishing() {
+    let source = r#"
+import { text, sse } from "std/http/server"
+import { broadcast, publish } from "std/concurrent"
+import { repeat } from "std/string"
+let bus = broadcast("demo")
+get("/events", fn(req) { sse(bus) })
+get("/pub", fn(req) { text(str(is_ok(publish(bus, repeat("x", 60000))))) })
+listen(0, map { "readiness": "json", "host": "127.0.0.1", "realtime": map { "max_payload_bytes": 131072 } })
+"#;
+    let mut server = fixture::Fixture::start(source, &["run"], &[("NTNT_ENV", "production")]);
+    let addr = server.ready();
+    let mut stalled = open(addr, "/events", "GET");
+    let mut buf = Vec::new();
+    read_until(&mut stalled, &mut buf, b":\n\n");
+    // Far more than the socket can buffer. A few are refused until the client
+    // counts as stalled.
+    let end = Instant::now() + HANG_GUARD;
+    let mut sent = 0;
+    while sent < 400 {
+        sent += usize::from(get_body(addr, "/pub").ends_with("true"));
+        assert!(Instant::now() < end, "publishing stopped after {sent}");
+    }
+}
+
 #[test]
 fn sse_delivers_cross_worker_events_with_fixed_headers_and_denials_open_nothing() {
     for workers in ["1", "4"] {

@@ -220,6 +220,35 @@ fn serialize_value(value: &Value) -> Result<(String, String)> {
     })
 }
 
+/// Past every key that starts with `prefix`, in byte order. No text has these
+/// bytes, but a damaged key may, and must still be found and reported.
+fn prefix_end(prefix: &str) -> Vec<u8> {
+    [prefix.as_bytes(), &[0xff; 8]].concat()
+}
+
+/// A prefix is text, even where Redis would read a pattern.
+fn escape_pattern(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len());
+    for c in prefix.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// `:__type` keys said what another key held, and still do for old values. An
+/// app that stored one could change how the other key is read.
+fn check_key_name(key: &str) -> Result<()> {
+    if key.ends_with(":__type") {
+        return Err(IntentError::runtime_error(
+            "KV keys can't end in ':__type'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Serialize a Value to a JSON envelope for Redis storage.
 /// Non-string types get wrapped: {"__ntnt_t":"<type>","v":<json_value>}
 /// Plain strings are stored as-is for backward compatibility and efficiency.
@@ -231,6 +260,10 @@ fn serialize_value_envelope(value: &Value) -> Result<String> {
     }
 
     Ok(match value {
+        // Text that looks like an envelope would come back as what it describes.
+        Value::String(s) if decode_envelope(s).is_some() => {
+            serde_json::json!({"__ntnt_t": "string", "v": s}).to_string()
+        }
         Value::String(s) => s.clone(),
         Value::Int(i) => serde_json::json!({"__ntnt_t": "int", "v": i}).to_string(),
         Value::Float(f) => serde_json::json!({"__ntnt_t": "float", "v": f}).to_string(),
@@ -262,6 +295,7 @@ fn decode_envelope(data: &str) -> Option<Value> {
         "int" => v.as_i64().map(Value::Int).unwrap_or(Value::Unit),
         "float" => v.as_f64().map(Value::Float).unwrap_or(Value::Unit),
         "bool" => v.as_bool().map(Value::Bool).unwrap_or(Value::Unit),
+        "string" => Value::String(v.as_str().unwrap_or(data).to_string()),
         "array" | "map" => json_to_value(v.clone()),
         _ => Value::String(data.to_string()),
     })
@@ -514,7 +548,7 @@ impl SQLiteKV {
             Some(_) => self
                 .conn
                 .prepare(
-                    "SELECT key FROM _kv WHERE key LIKE ? AND (expires_at IS NULL OR expires_at > ?)",
+                    "SELECT key FROM _kv WHERE key >= ? AND key < CAST(? AS TEXT) AND (expires_at IS NULL OR expires_at > ?)",
                 )
                 .map_err(|e| IntentError::runtime_error(format!("KV list error: {}", e)))?,
             None => self
@@ -524,12 +558,10 @@ impl SQLiteKV {
         };
 
         let keys: Vec<String> = match prefix {
-            Some(p) => {
-                let pattern = format!("{}%", p);
-                stmt.query_map(params![pattern, now], |row| row.get(0))
-                    .map_err(|e| IntentError::runtime_error(format!("KV list error: {}", e)))?
-                    .collect::<rusqlite::Result<_>>()
-            }
+            Some(p) => stmt
+                .query_map(params![p, prefix_end(p), now], |row| row.get(0))
+                .map_err(|e| IntentError::runtime_error(format!("KV list error: {}", e)))?
+                .collect::<rusqlite::Result<_>>(),
             None => stmt
                 .query_map(params![now], |row| row.get(0))
                 .map_err(|e| IntentError::runtime_error(format!("KV list error: {}", e)))?
@@ -692,7 +724,7 @@ impl SQLiteKV {
         ceiling: Option<&str>,
     ) -> Result<Option<(String, Value)>> {
         let now = self.clock.now();
-        let pattern = format!("{}%", prefix);
+        let end = prefix_end(prefix);
 
         // BEGIN IMMEDIATE ensures no other writer can interleave
         self.conn
@@ -702,23 +734,23 @@ impl SQLiteKV {
         let row: std::result::Result<(String, String, String), rusqlite::Error> =
             match (floor, ceiling) {
                 (Some(fl), Some(ceil)) => self.conn.query_row(
-                    "SELECT key, value, type FROM _kv WHERE key LIKE ? AND key >= ? AND key <= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
-                    params![pattern, fl, ceil, now],
+                    "SELECT key, value, type FROM _kv WHERE key >= ? AND key < CAST(? AS TEXT) AND key >= ? AND key <= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
+                    params![prefix, end, fl, ceil, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ),
                 (Some(fl), None) => self.conn.query_row(
-                    "SELECT key, value, type FROM _kv WHERE key LIKE ? AND key >= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
-                    params![pattern, fl, now],
+                    "SELECT key, value, type FROM _kv WHERE key >= ? AND key < CAST(? AS TEXT) AND key >= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
+                    params![prefix, end, fl, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ),
                 (None, Some(ceil)) => self.conn.query_row(
-                    "SELECT key, value, type FROM _kv WHERE key LIKE ? AND key <= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
-                    params![pattern, ceil, now],
+                    "SELECT key, value, type FROM _kv WHERE key >= ? AND key < CAST(? AS TEXT) AND key <= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
+                    params![prefix, end, ceil, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ),
                 (None, None) => self.conn.query_row(
-                    "SELECT key, value, type FROM _kv WHERE key LIKE ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
-                    params![pattern, now],
+                    "SELECT key, value, type FROM _kv WHERE key >= ? AND key < CAST(? AS TEXT) AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1",
+                    params![prefix, end, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ),
             };
@@ -1036,7 +1068,7 @@ impl RedisKV {
     pub fn list(&mut self, prefix: Option<&str>) -> Result<Vec<String>> {
         self.conn.begin()?;
         let pattern = match prefix {
-            Some(p) => format!("{}*", p),
+            Some(p) => format!("{}*", escape_pattern(p)),
             None => "*".to_string(),
         };
 
@@ -1486,7 +1518,7 @@ fn counter_domain_error_message(error: &IntentError) -> Option<String> {
 
 fn parse_counter_key(args: &[Value], function_name: &str) -> Result<String> {
     match &args[1] {
-        Value::String(s) => Ok(s.clone()),
+        Value::String(s) => check_key_name(s).map(|()| s.clone()),
         _ => Err(IntentError::type_error(format!(
             "{}() requires a string key",
             function_name
@@ -2072,6 +2104,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                         ))
                     }
                 };
+                check_key_name(&key)?;
 
                 let value = &args[2];
 
@@ -2147,6 +2180,7 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                         ))
                     }
                 };
+                check_key_name(&key)?;
 
                 let ttl = if args.len() >= 4 {
                     match &args[3] {
@@ -3533,6 +3567,60 @@ mod tests {
         kv.conn.execute("INSERT INTO _kv(key,value) VALUES ('jobs:data:ok','x'), ('jobs:data:' || CAST(x'ff' AS TEXT), 'x')", []).unwrap();
         assert!(kv.list(Some("jobs:data:")).is_err());
         assert!(kv.list(None).is_err());
+    }
+
+    #[test]
+    fn a_prefix_is_text_and_not_a_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = SQLiteKV::new(dir.path().join("p.db").to_str().unwrap()).unwrap();
+        let names = [
+            "%", "___", "bob", "alice", "Alice", "john_doe", "johnxdoe", "é",
+        ];
+        for name in names {
+            kv.set(&format!("note:{name}:1"), &Value::Int(1), None)
+                .unwrap();
+        }
+        for name in names {
+            let prefix = format!("note:{name}:");
+            assert_eq!(kv.list(Some(&prefix)).unwrap(), [format!("{prefix}1")]);
+        }
+        assert_eq!(kv.list(Some("note:")).unwrap().len(), names.len());
+        assert_eq!(kv.list(Some("")).unwrap().len(), names.len());
+        let (key, _) = kv.claim("note:%:", None, None).unwrap().unwrap();
+        assert_eq!(key, "note:%:1");
+        assert!(kv.claim("note:%:", None, None).unwrap().is_none());
+        assert_eq!(escape_pattern(r"a*b?[c]\"), r"a\*b\?\[c\]\\");
+    }
+
+    #[test]
+    fn text_that_looks_like_an_envelope_stays_text() {
+        for text in [
+            r#"{"__ntnt_t":"map","v":{"role":"admin"}}"#,
+            r#"{"__ntnt_t":"string","v":"x"}"#,
+            r#"{"__ntnt_t":"int","v":1}"#,
+            "plain",
+            "{}",
+        ] {
+            let stored = serialize_value_envelope(&Value::String(text.to_string())).unwrap();
+            match decode_envelope(&stored) {
+                Some(Value::String(back)) => assert_eq!(back, text),
+                Some(other) => panic!("{other:?}"),
+                None => assert_eq!(stored, text),
+            }
+        }
+        // Ordinary text is still stored as it is, for older versions to read.
+        assert_eq!(
+            serialize_value_envelope(&Value::String("plain".into())).unwrap(),
+            "plain"
+        );
+    }
+
+    #[test]
+    fn an_app_cannot_write_the_type_of_another_key() {
+        for key in ["alice:__type", ":__type"] {
+            assert!(check_key_name(key).is_err());
+        }
+        check_key_name("alice:type").unwrap();
     }
 
     #[test]
