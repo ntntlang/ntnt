@@ -190,6 +190,13 @@ A constraint that never ran may now fail. Fix the page or the rule.
 
 Nothing changes if you start the app from its own folder, as most do. Otherwise, a file found only in the old place is still used, with a warning. If both places have it, the task now uses the one beside the script, also with a warning.
 
+## Speed
+
+- A partial without its own data, `{{> nav}}`, used to copy every value the page could see, including whole lists in `lib/`. It now reads them in place. An assignment inside such a partial still doesn't change the page's variables.
+- `items[i]`, `row["name"]` and `page.title` used to copy the whole list or map to read one value. They now copy only that value.
+
+In our test app with 2,000 records in `lib/` and one worker, compared with 0.6.11, page requests per second went from about 2,800 to 27,000, and a route that returns one record from about 240 to 26,000. The app also starts about a third faster and uses about half the memory. Apps with little data gain less.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.

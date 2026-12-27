@@ -683,6 +683,9 @@ pub struct Environment {
     /// creates it (`module_scope`); `None` for every other scope. Read only
     /// to name the file of a runtime error's line (#412).
     origin: Option<error_trace::SourceOrigin>,
+    /// Assignments stop here: they change a copy in this scope, not the
+    /// caller's variable. Used by a partial that shares its caller's scope.
+    isolated: bool,
 }
 
 impl Environment {
@@ -698,6 +701,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: None,
             origin: None,
+            isolated: false,
         }
     }
 
@@ -717,6 +721,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
+            isolated: false,
         }
     }
 
@@ -730,6 +735,7 @@ impl Environment {
             mutable_vars: std::collections::HashSet::new(),
             parent: Some(parent),
             origin: None,
+            isolated: false,
         }
     }
 
@@ -971,7 +977,32 @@ impl Environment {
         bindings
     }
 
+    /// Whether `name` is bound here or in an enclosing scope.
+    fn is_bound(&self, name: &str) -> bool {
+        self.with_binding(name, |_| ()).is_some()
+    }
+
+    /// Read a binding in place. `None` when `name` is not bound.
+    fn with_binding<T>(&self, name: &str, read: impl FnOnce(&Value) -> T) -> Option<T> {
+        if let Some(value) = self.values.get(name) {
+            return Some(read(value));
+        }
+        let mut next = self.parent.clone();
+        while let Some(env_rc) = next {
+            let env = env_rc.borrow();
+            if let Some(value) = env.values.get(name) {
+                return Some(read(value));
+            }
+            next = env.parent.clone();
+        }
+        None
+    }
+
     pub fn set(&mut self, name: &str, value: Value) -> bool {
+        if self.isolated && !self.values.contains_key(name) && self.is_bound(name) {
+            self.define(name.to_string(), value);
+            return true;
+        }
         if self.values.contains_key(name) {
             let _mutation = cycles::bindings_changed(
                 self as *const Self as usize,
@@ -992,6 +1023,7 @@ impl Environment {
         match self.values.get(name) {
             Some(Value::Array(array)) => kind == ArrayAppend::Add || array.dense_values().is_some(),
             Some(_) => false,
+            None if self.isolated => false,
             None => self
                 .parent
                 .as_ref()
@@ -1002,6 +1034,8 @@ impl Environment {
     fn binding_is_string(&self, name: &str) -> bool {
         if let Some(value) = self.values.get(name) {
             matches!(value, Value::String(_))
+        } else if self.isolated {
+            false
         } else if let Some(ref parent) = self.parent {
             parent.borrow().binding_is_string(name)
         } else {
@@ -1706,6 +1740,7 @@ struct FastPathHits {
     array_append: usize,
     string_concat: usize,
     len_binding: usize,
+    read_in_place: usize,
     import_exact: usize,
     import_canonical: usize,
 }
@@ -8455,6 +8490,10 @@ impl Interpreter {
             }
 
             Expression::Index { object, index } => {
+                if let Some(value) = self.read_in_place(expr) {
+                    self.suppress_index_warn.set(false);
+                    return Ok(value);
+                }
                 // Guard suppression applies to THIS index only: consume the
                 // flag before evaluating sub-expressions so a nested OOB
                 // (`arr[brr[99]] ?? d`) still gets its own clear diagnostic
@@ -8620,6 +8659,9 @@ impl Interpreter {
             }
 
             Expression::FieldAccess { object, field } => {
+                if let Some(value) = self.read_in_place(expr) {
+                    return Ok(value);
+                }
                 let obj = self.eval_expression(object)?;
                 match obj {
                     Value::Struct { fields, .. } => fields.get(field).cloned().ok_or_else(|| {
@@ -10102,7 +10144,7 @@ impl Interpreter {
                     // If data_expr is provided, use that map as the sole data scope for the partial.
                     let data_map = if let Some(expr) = data_expr {
                         match self.eval_expression(expr)? {
-                            Value::Map(m) => m,
+                            Value::Map(m) => Some(m),
                             other => {
                                 return Err(IntentError::type_error(format!(
                                     "Partial '{}' data expression must be a map, got {}",
@@ -10112,14 +10154,24 @@ impl Interpreter {
                             }
                         }
                     } else {
-                        // No data expr — collect current scope variables
-                        self.environment.borrow().all_bindings()
+                        // It reads the current scope's variables in place.
+                        None
                     };
 
                     // Render the partial template with data
                     let partial_parts = self.get_cached_template_parts_for_path(partial_path)?;
-                    let rendered =
-                        self.render_template_parts_with_data(partial_parts.as_slice(), &data_map)?;
+                    let rendered = match data_map {
+                        Some(data) => {
+                            self.render_template_parts_with_data(partial_parts.as_slice(), &data)?
+                        }
+                        None => {
+                            let mut scope = Environment::with_parent(Rc::clone(&self.environment));
+                            scope.isolated = true;
+                            self.with_template_environment(Environment::shared(scope), |interp| {
+                                interp.eval_template_parts(partial_parts.as_slice())
+                            })?
+                        }
+                    };
                     if let Value::String(s) = rendered {
                         result.push_str(&s);
                     }
@@ -12124,6 +12176,86 @@ impl Interpreter {
     /// the Index arm (`??`/`?`/`otherwise` on the direct index). Map
     /// missing-key access never routes here — None-for-missing is documented
     /// intentional DX there.
+    /// `items[i]["name"]` or `page.title`, copying only the value it finds.
+    /// Evaluating the parts one at a time copies every list and map on the way.
+    /// `None` for anything but a plain read that succeeds: the general path
+    /// then evaluates it from the start, with its errors and warnings.
+    fn read_in_place(&mut self, expr: &Expression) -> Option<Value> {
+        enum Step<'a> {
+            Field(&'a str),
+            Name(String),
+            Position(i64),
+        }
+        /// Safe to evaluate twice: no calls, assignments or warnings.
+        fn plain(expr: &Expression) -> bool {
+            match expr {
+                Expression::Integer(_) | Expression::String(_) | Expression::Identifier(_) => true,
+                Expression::Binary {
+                    left,
+                    operator: BinaryOp::Add | BinaryOp::Sub,
+                    right,
+                } => plain(left) && plain(right),
+                _ => false,
+            }
+        }
+        let mut path = Vec::new();
+        let mut current = expr;
+        let name = loop {
+            match current {
+                Expression::Identifier(name) => break name,
+                Expression::FieldAccess { object, field } => {
+                    path.push((None, field.as_str()));
+                    current = object.as_ref();
+                }
+                Expression::Index { object, index } if plain(index) => {
+                    path.push((Some(index.as_ref()), ""));
+                    current = object.as_ref();
+                }
+                _ => return None,
+            }
+        };
+        let container = |value: &Value| matches!(value, Value::Array(_) | Value::Map(_));
+        if !self.environment.borrow().with_binding(name, container)? {
+            return None;
+        }
+        let mut steps = Vec::with_capacity(path.len());
+        for (index, field) in path.into_iter().rev() {
+            steps.push(match index {
+                None => Step::Field(field),
+                Some(Expression::String(key)) => Step::Field(key),
+                Some(index) => match self.eval_expression(index).ok()? {
+                    Value::String(key) => Step::Name(key),
+                    Value::Int(position) => Step::Position(position),
+                    _ => return None,
+                },
+            });
+        }
+        let found = self.environment.borrow().with_binding(name, |value| {
+            let mut value = value;
+            for step in &steps {
+                value = match (value, step) {
+                    (Value::Map(map), Step::Field(key)) => map.get(*key)?,
+                    (Value::Map(map), Step::Name(key)) => map.get(key)?,
+                    (Value::Array(items), Step::Position(position)) => {
+                        let position = if *position < 0 {
+                            position.checked_add(items.len() as i64)?
+                        } else {
+                            *position
+                        };
+                        items.get(usize::try_from(position).ok()?)?
+                    }
+                    _ => return None,
+                };
+            }
+            Some(value.clone())
+        })??;
+        #[cfg(test)]
+        {
+            self.fast_path_hits.read_in_place += 1;
+        }
+        Some(found)
+    }
+
     fn index_oob_outcome(
         &self,
         suppressed: bool,

@@ -4394,10 +4394,7 @@ let response = fetch("https://example.com/object", map {
 
 The range starts at a zero-based byte offset (default 0) and returns up to
 `length` bytes. Omitting the options map reads the whole file. The other
-operations stream the file. In a task, `sha256_file`, `fetch` with `body_file`,
-`copy` with options and ranged `read_bytes` inherit the spawning script's directory.
-Older task calls such as two-argument `copy` and whole-file `read_bytes` keep their
-working-directory semantics. Use absolute paths when combining both styles in a task.
+operations stream the file. Relative paths start from the script's folder, also in a task.
 Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
 one-hour caller deadline and supports task cancellation. A blocked OS call can
 outlive the caller and occupies one of 32 reader slots until it returns.
