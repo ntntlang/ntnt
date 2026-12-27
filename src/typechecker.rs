@@ -706,6 +706,13 @@ fn expr_search_hint(expr: &Expression) -> String {
     }
 }
 
+/// `true`, or the response to send instead, as `validate_csrf` returns.
+fn is_yes_or_response(ty: &Type) -> bool {
+    let Type::Union(types) = ty else { return false };
+    types.iter().any(|t| matches!(t, Type::Bool))
+        && types.iter().any(|t| matches!(t, Type::Map { .. }))
+}
+
 /// Generate an actionable hint for a non-Bool condition type.
 fn condition_type_hint(cond_type: &Type) -> String {
     match cond_type {
@@ -717,6 +724,9 @@ fn condition_type_hint(cond_type: &Type) -> String {
         Type::Generic { name, .. } if name == "Result" => {
             "An error counts as no here. Unwrap it first, e.g. `let ok = check() otherwise { return ... }`"
                 .to_string()
+        }
+        ty if is_yes_or_response(ty) => {
+            "A response map counts as yes here. Return it first, e.g. `if typeof(result) == \"Map\" { return result }`".to_string()
         }
         _ => "Add an explicit comparison that evaluates to Bool".to_string(),
     }
@@ -886,7 +896,7 @@ impl TypeContext {
                 _ => false,
             }
         }
-        if !is_result(operand_type) {
+        if !is_result(operand_type) && !is_yes_or_response(operand_type) {
             return;
         }
         // Prefer the line that uses the operand to the one that declares it.
@@ -5448,6 +5458,11 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
                 key_type: Box::new(Type::String),
                 value_type: Box::new(Type::Any),
             };
+            sig!(
+                "validate_csrf",
+                ["req" => Type::Any],
+                Type::Union(vec![Type::Bool, claims_map.clone()])
+            );
             sig!("oauth_validate", ["token" => Type::String, "options" => claims_map.clone()], Type::Generic { name: "Result".into(), args: vec![claims_map, Type::String] });
             // Destinations are strings, or None for a missing parameter.
             sig!(
@@ -7049,6 +7064,27 @@ mod tests {
     }
 
     // ── Condition type warnings ─────────────────────────────────
+
+    #[test]
+    fn a_csrf_result_is_not_a_condition() {
+        let found = |check: &str| {
+            check_warnings(&format!(
+                "import {{ validate_csrf }} from \"std/auth\"\nfn save(req) {{\n{check}\nreturn 1\n}}"
+            ))
+            .iter()
+            .filter(|w| w.hint.as_deref().is_some_and(|h| h.contains("response map")))
+            .count()
+        };
+        // The response for a bad token is a map, so these let it through.
+        assert_eq!(found("if !validate_csrf(req) { return 0 }"), 1);
+        assert_eq!(found("let ok = validate_csrf(req)\nif !ok { return 0 }"), 1);
+        assert_eq!(
+            found(
+                "let result = validate_csrf(req)\nif typeof(result) == \"Map\" { return result }"
+            ),
+            0
+        );
+    }
 
     #[test]
     fn a_result_used_as_a_condition_is_reported() {

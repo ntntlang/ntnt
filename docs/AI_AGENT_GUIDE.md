@@ -2470,16 +2470,14 @@ fn post_password_reset_request(req) {
 
 fn post_password_reset(req) {
     let form = parse_form(req)
-    let user = consume_password_reset(
+    consume_password_reset(
         form["token"] ?? "",
         form["new_password"] ?? "",
         map { "revoke_sessions": form["logout_all_devices"] == "on" }
     )?
 
-    return sign_in_session(redirect("/dashboard"), req, map {
-        "subject_id": user["subject_id"],
-        "email": user["email"]
-    })
+    // Not signed in yet: the login page also asks for a TOTP code, if set up.
+    return redirect("/login")
 }
 
 fn post_logout_all(req) {
@@ -2506,6 +2504,8 @@ fn email_login_options() {
         "request_path": "/email-login",
         "consume_path": "/email-login/consume",
         "base_url": get_env("SITE_URL") ?? "",
+        // Behind Cloudflare. Leave this out if visitors connect directly.
+        "trusted_client_ip_header": "CF-Connecting-IP",
         "success_url": "/dashboard",
         "failure_url": "/email-login",
         "eligible": fn(email) { is_ok(local_user(email)) },
@@ -2534,6 +2534,8 @@ For administrator or tenant-specific sign-in, keep that policy in `authorize(ide
 
 **Migration — response padding is now opt-in.** `generic_response_floor_ms` defaults to **0** and accepts non-negative integers; an explicit `0` also disables padding. Applications that relied on the previous default can retain it with `"generic_response_floor_ms": 1200` in the options map. Positive values request best-effort minimum response timing, not a constant-time guarantee. Removing padding does not make delivery asynchronous or guarantee immediate acknowledgement: callback time still contributes to response latency. Generic public responses and client/identity rate limits remain unchanged; choose optional padding according to the application's threat model.
 
+Requests are limited per client address, 10 every 15 minutes by default. Behind a proxy or tunnel, every visitor shares the proxy's address, so ten requests from one person would stop email sign-in for everyone. Name the header your proxy sets in `trusted_client_ip_header`. Use only a header the proxy always overwrites, such as Cloudflare's `CF-Connecting-IP`, and only when nothing can reach the app without the proxy.
+
 Set `base_url` to a trusted site origin, or configure `SITE_URL`; `magic_link_flow` does not derive emailed link origins from request `Host` or forwarded headers.
 
 Use `issue_magic_link(...)` and `consume_magic_link(...)` only when you need the low-level token lifecycle directly. ntnt stores only verifier hashes, applies a 15-minute default TTL (one-hour maximum), replaces older links on issuance, and atomically rejects expiry and replay.
@@ -2546,20 +2548,19 @@ let issued = issue_magic_link(email)?
 
 let identity = consume_magic_link(submitted_token)?
 return sign_in_session(redirect("/dashboard"), req, map {
-    "provider": "email",
     "subject_id": identity["id"],
     "email": identity["identifier_normalized"]
 })
 ```
 
-`consume_magic_link(...)` verifies identity only; it does not create a session or grant roles. If you use the low-level APIs, the app must authorize the identity, send the email (prefer `std/email`), throttle requests, use a scanner-safe confirmation step, and call `sign_in_session(...)`. Keep bearer tokens out of URL paths and query strings; a fragment-to-POST confirmation flow avoids normal server and proxy URL logs.
+`consume_magic_link(...)` verifies identity only; it does not create a session or grant roles. If you use the low-level APIs, the app must authorize the identity, send the email (prefer `std/email`), throttle requests, use a scanner-safe confirmation step, and call `sign_in_session(...)`. Keep bearer tokens out of URL paths and query strings; a fragment-to-POST confirmation flow avoids normal server and proxy URL logs. Leave `provider` out for local users. With another value, `revoke_sessions` and `logout_all` treat the session as a different user's and don't end it.
 
 ### Local Credential Bootstrap and Setup Completion
 
 `std/auth` owns local identity/credential lifecycle state. Use `bootstrap_local_user(...)` to provision a setup credential, then call `set_local_password(...)` with that current setup/forced-change credential plus a different replacement password to rotate it and clear setup-required state before granting regular access. Both helpers return only safe local-user metadata; they never expose passwords, password hashes, hash parameters, tokens, or raw credential records.
 
 ```ntnt
-import { bootstrap_local_user, set_local_password, sign_in_session } from "std/auth"
+import { bootstrap_local_user, set_local_password } from "std/auth"
 import { parse_form, redirect } from "std/http/server"
 
 fn provision_first_admin(email, setup_password) {
@@ -2568,19 +2569,18 @@ fn provision_first_admin(email, setup_password) {
 
 fn complete_setup(req) {
     let form = parse_form(req)
-    let user = set_local_password(
+    set_local_password(
         form["email"] ?? "",
         form["setup_password"] ?? "",
         form["new_password"] ?? ""
     )?
 
-    return sign_in_session(redirect("/admin"), req, map {
-        "subject_id": user["subject_id"],
-        "email": user["email"],
-        "claims": app_claims_for_local_user(user)
-    })
+    // Not signed in yet: the login page also asks for a TOTP code, if set up.
+    return redirect("/login")
 }
 ```
+
+`set_local_password(...)` accepts any active user's current password, not only a setup password. So don't sign the user in after it, or after `consume_password_reset(...)`, without checking `totp_status(...)`. Other sessions stay active; call `logout_all(req, keep_current)` to end them.
 
 ### Local Credential Verification
 
@@ -2609,7 +2609,7 @@ Session claims, roles, profiles, and organization membership stay app-owned; loc
 Use `issue_password_reset(...)` and `consume_password_reset(...)` for reset links instead of storing reset state in app metadata or generic auth challenges. Issuance stores only a hashed verifier plus selector in auth-owned reset-token storage for resettable local identities. The raw `selector.verifier` token is returned once so the app can email it or render a setup link; syntactically valid requests receive the same response shape whether or not a matching account exists. Missing, malformed, disabled, locked, and expired accounts/tokens use generic responses/errors to avoid account enumeration.
 
 ```ntnt
-import { consume_password_reset, issue_password_reset, sign_in_session } from "std/auth"
+import { consume_password_reset, issue_password_reset } from "std/auth"
 import { parse_form, redirect } from "std/http/server"
 
 fn request_password_reset(req) {
@@ -2627,17 +2627,14 @@ fn request_password_reset(req) {
 
 fn finish_password_reset(req) {
     let form = parse_form(req)
-    let user = consume_password_reset(
+    consume_password_reset(
         form["token"] ?? "",
         form["new_password"] ?? "",
         map { "revoke_sessions": form["logout_all_devices"] == "on" }
     )?
 
-    return sign_in_session(redirect("/admin"), req, map {
-        "subject_id": user["subject_id"],
-        "email": user["email"],
-        "claims": app_claims_for_local_user(user)
-    })
+    // Not signed in yet: the login page also asks for a TOTP code, if set up.
+    return redirect("/login")
 }
 ```
 
@@ -2651,7 +2648,9 @@ The setup URI is secret-bearing because authenticator apps need it to enroll. Re
 
 Use `totp_qr_svg(setup["uri"])?` to create the QR image locally—never send enrollment URIs to a third-party QR service. `totp_qr_svg(uri: String) -> Result<String, String>` also accepts `totp_uri(...)` output and needs no auth initialization. It encodes the original URI bytes as black-on-white SVG geometry with Q-level error correction and a four-module quiet zone; no label, URI or seed is interpolated into XML. Inputs must be valid TOTP `otpauth://totp/` URIs of at most 2048 UTF-8 bytes; invalid input or QR capacity overflow returns a secret-free `Err`. Preserve the white border when resizing, and treat the SVG itself as secret-bearing too. In an NTNT template, render only this helper's returned SVG with `{{{qr_svg}}}` (ordinary interpolation escapes XML); never raw-render the input URI or arbitrary user SVG. See `examples/totp_qr.tnt` for a standalone, no-network example.
 
-For login, keep password-verified users in a staged auth challenge until TOTP verification succeeds. Do not call `sign_in_session(...)` for a TOTP-required account until the second factor is complete. Pair TOTP routes with the app's normal rate limiting/backoff; `verify_local_totp(...)` verifies the code but does not own account lockout policy.
+Offer setup only to users who signed in with a local account, as below. An OAuth provider may report an email address it never verified, and looking the local account up by that address would let its owner replace someone else's second factor.
+
+For login, keep password-verified users in a staged auth challenge until TOTP verification succeeds. Do not call `sign_in_session(...)` for a TOTP-required account until the second factor is complete. Pair TOTP routes with the app's normal rate limiting/backoff; `verify_local_totp(...)` verifies the code but does not own account lockout policy. Each code works once, so call it only once per submitted code.
 
 Staged auth challenges are not authenticated sessions, so session CSRF helpers (`csrf_field`, `verify_csrf`) are intentionally not enough for pre-session forms. `begin_auth_challenge(...)` creates a challenge-bound CSRF nonce automatically. Render it with `auth_challenge_csrf_field(req, kind)` and verify submissions with `verify_auth_challenge_csrf(req, form["_csrf"], kind)` before mutating credentials, MFA state, or sessions.
 
@@ -2675,6 +2674,7 @@ import { html, parse_form, redirect } from "std/http/server"
 
 fn start_totp_setup(req) {
     let user = current_user(req) otherwise return redirect("/login")
+    if user["provider"] != "local" { return redirect("/login") }
     let setup = begin_totp_enrollment(user["email"], map { "issuer": "Admin" })?
     let qr_svg = totp_qr_svg(setup["uri"])?
     return html(template("totp_setup.html", map { "qr_svg": qr_svg }))
@@ -2682,6 +2682,7 @@ fn start_totp_setup(req) {
 
 fn finish_totp_setup(req) {
     let user = current_user(req) otherwise return redirect("/login")
+    if user["provider"] != "local" { return redirect("/login") }
     let form = parse_form(req)
     confirm_totp_enrollment(user["email"], form["code"] ?? "")?
     return redirect("/admin/security")

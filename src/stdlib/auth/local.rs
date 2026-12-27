@@ -220,9 +220,27 @@ pub(in crate::stdlib::auth) fn verify_local_totp_record(
         _ => return invalid_local_totp_result(code),
     };
     let issuer = string_field(&totp, "issuer").unwrap_or_else(|| "NTNT".to_string());
-    if !super::verify_totp_code(&secret, code, &identity.identifier, &issuer) {
+    let now = chrono::Utc::now().timestamp();
+    let Some(step) =
+        super::primitives::matching_totp_step(&secret, code, &identity.identifier, &issuer, now)
+    else {
         return Err(INVALID_LOCAL_TOTP_CODE.to_string());
-    }
+    };
+    // Someone who saw the code must not be able to use it again.
+    update_local_identity_by_identifier_record(&kind, &identifier_normalized, |identity| {
+        let mut metadata = local_metadata_to_value_map(&identity.metadata_json)?;
+        let mut totp = auth_totp_metadata(&metadata)?;
+        if string_field(&totp, "secret").as_ref() != Some(&secret)
+            || int_field(&totp, "last_used_step").is_some_and(|last| step <= last)
+        {
+            return Err(INVALID_LOCAL_TOTP_CODE.to_string());
+        }
+        totp.insert("last_used_step".to_string(), Value::Int(step));
+        set_auth_totp_metadata(&mut metadata, Some(totp))?;
+        identity.metadata_json = local_metadata_to_json_string(&metadata)?;
+        Ok(())
+    })?
+    .ok_or_else(|| INVALID_LOCAL_TOTP_CODE.to_string())?;
     let mut status = totp_status_from_identity(&identity)?;
     status.insert("verified".to_string(), Value::Bool(true));
     Ok(status)
@@ -506,6 +524,7 @@ pub(in crate::stdlib::auth) fn bootstrap_local_user_record(
     if password.trim().is_empty() {
         return Err("[auth] local bootstrap password must not be empty".to_string());
     }
+    check_password_length(password)?;
 
     if get_local_identity_by_identifier_record(&kind, &identifier_normalized)?.is_some() {
         return Err(format!("[auth] local identity already exists for {}", kind));
@@ -542,6 +561,14 @@ pub(in crate::stdlib::auth) fn bootstrap_local_user_record(
     })
 }
 
+/// bcrypt ignores everything after 72 bytes, so the rest would add nothing.
+fn check_password_length(password: &str) -> std::result::Result<(), String> {
+    if password.len() > 72 {
+        return Err("[auth] local password must be at most 72 bytes".to_string());
+    }
+    Ok(())
+}
+
 pub(in crate::stdlib::auth) fn set_local_password_record(
     identifier_kind: &str,
     identifier: &str,
@@ -554,6 +581,7 @@ pub(in crate::stdlib::auth) fn set_local_password_record(
     if new_password.trim().is_empty() {
         return Err(EMPTY_LOCAL_PASSWORD.to_string());
     }
+    check_password_length(new_password)?;
 
     let verified = verify_local_password_record(&kind, identifier, current_password)?;
     if current_password == new_password {
@@ -639,6 +667,7 @@ pub(in crate::stdlib::auth) fn consume_password_reset_record(
     if new_password.trim().is_empty() {
         return Err(EMPTY_LOCAL_PASSWORD.to_string());
     }
+    check_password_length(new_password)?;
 
     let Some((selector, verifier)) = token.split_once('.') else {
         return Err(INVALID_PASSWORD_RESET_TOKEN.to_string());

@@ -1,6 +1,6 @@
 use super::*;
 
-fn request_header(request: &Value, name: &str) -> Option<String> {
+pub(super) fn request_header(request: &Value, name: &str) -> Option<String> {
     if let Value::Map(req_map) = request {
         if let Some(Value::Map(headers)) = req_map.get("headers") {
             return headers.get(name).and_then(|value| match value {
@@ -304,7 +304,7 @@ fn is_local_host(host: &str) -> bool {
         .is_ok_and(|address| address.is_loopback())
 }
 
-fn normalized_host(host: &str) -> Option<String> {
+pub(super) fn normalized_host(host: &str) -> Option<String> {
     let trimmed = host.trim();
     if trimmed.is_empty()
         || !trimmed

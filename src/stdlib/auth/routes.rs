@@ -8,7 +8,7 @@ use super::return_to::{
 use super::utils::set_response_header;
 use super::*;
 
-fn request_param<'a>(req: &'a Value, group: &str, name: &str) -> Option<&'a str> {
+pub(super) fn request_param<'a>(req: &'a Value, group: &str, name: &str) -> Option<&'a str> {
     let Value::Map(req) = req else { return None };
     let Value::Map(params) = req.get(group)? else {
         return None;
@@ -274,7 +274,12 @@ pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
         ));
     };
 
-    let state = generate_oauth_state();
+    if let Some(redirect) = browser_binding::go_to_site(req, &config, &provider.name) {
+        return Ok(redirect);
+    }
+
+    let (state, browser_cookie) = browser_binding::bind(&generate_oauth_state(), req, &config)
+        .map_err(IntentError::runtime_error)?;
     let nonce = if provider.supports_oidc {
         Some(generate_nonce())
     } else {
@@ -339,7 +344,7 @@ pub fn handle_auth_start(args: &[Value]) -> Result<Value> {
         pkce_challenge.as_deref(),
     );
 
-    let mut response = redirect_response(&auth_url, None);
+    let mut response = redirect_response(&auth_url, Some(&browser_cookie));
     if config.return_to_requested_url {
         // The page that linked here can name a destination in its URL. Keep
         // that URL out of the Referer the provider receives, whatever policy
@@ -504,6 +509,9 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     }
 
     if let Some(exchange_token) = query("exchange") {
+        if !browser_binding::is_bound(exchange_token, req, &config) {
+            return Ok(redirect_response(&config.failure_url, None));
+        }
         let exchanged = match consume_exchange_token(exchange_token) {
             Ok(value) => value,
             Err(_) => return Ok(store_unavailable()),
@@ -538,6 +546,9 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
         }
     }
 
+    if query("state").is_some_and(|state| !browser_binding::is_bound(state, req, &config)) {
+        return Ok(redirect_response(&config.failure_url, None));
+    }
     let state = match query("state")
         .map(storage::try_consume_oauth_state)
         .transpose()
@@ -635,7 +646,7 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     session.user_agent_hash = oauth_state.user_agent_hash.clone();
     session.last_ip_hash = oauth_state.last_ip_hash.clone();
     let session_id = session.id.clone();
-    match sessions::persist_for_request(req, session) {
+    match sessions::persist_for_request(req, session, true) {
         Ok(()) => {}
         Err(storage::SessionWriteError::Unavailable) => return Ok(store_unavailable()),
         Err(storage::SessionWriteError::Rotation(reason)) => {
@@ -645,7 +656,9 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
         }
     }
 
-    let exchange_token = generate_session_id();
+    let (exchange_token, browser_cookie) =
+        browser_binding::bind(&generate_session_id(), req, &config)
+            .map_err(IntentError::runtime_error)?;
     if store_exchange_token(&exchange_token, &session_id).is_err() {
         return Ok(store_unavailable());
     }
@@ -670,7 +683,8 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
         attribute_url = escape_html(&callback_url)
     );
 
-    Ok(html_response(&html))
+    add_set_cookie_header(&html_response(&html), &browser_cookie)
+        .map_err(IntentError::runtime_error)
 }
 
 fn auth_health_enabled(config: &AuthConfig) -> bool {

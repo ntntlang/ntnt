@@ -713,7 +713,8 @@ fn magic_link_flow_client_id(req: &Value, options: &MagicLinkFlowOptions) -> Str
         }
     }
     if let Value::Map(req_map) = req {
-        if let Some(Value::String(ip)) = req_map.get("peer_ip") {
+        // The same as `peer_ip`, unless NTNT_TRUSTED_PROXIES names the proxy.
+        if let Some(Value::String(ip)) = req_map.get("client_ip").or(req_map.get("peer_ip")) {
             let ip = ip.trim();
             if !ip.is_empty() && ip != "unknown" {
                 return ip.to_string();
@@ -853,6 +854,14 @@ pub(crate) fn run_magic_link_flow(
         return run_magic_link_request_flow(req, &options, invoke);
     }
     if method == "POST" && path == options.consume_path {
+        // The confirmation form is on this site. Another site could otherwise
+        // submit its own token and sign the visitor in to someone's account.
+        if super::request_helpers::request_header(req, "sec-fetch-site")
+            .is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+        {
+            eprintln!("[auth] Refused a magic-link confirmation sent from another site");
+            return Ok(redirect_response(&options.failure_url, None));
+        }
         return run_magic_link_consume_flow(req, &options, &config, invoke);
     }
 
@@ -1109,6 +1118,7 @@ fn run_magic_link_consume_flow(
         &redirect_response(&options.success_url, None),
         req,
         session,
+        super::gives_no_data(&session_spec),
         Some(&session_options),
         config,
     ) {
