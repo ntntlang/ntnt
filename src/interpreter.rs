@@ -6479,7 +6479,21 @@ impl Interpreter {
         }
 
         // Scan routes directory recursively
-        let routes = self.discover_routes(&base_dir, &base_dir, &lib_modules)?;
+        let mut routes = self.discover_routes(&base_dir, &base_dir, &lib_modules)?;
+        // The first match answers. `[` sorts before letters, so in file order
+        // `[slug].tnt` would answer for `about.tnt`. Compare from the left, with
+        // fixed text before a parameter. The sort is stable.
+        routes.sort_by_cached_key(|(_, pattern, ..)| {
+            crate::stdlib::http_server::parse_route_pattern(pattern)
+                .iter()
+                .map(|segment| {
+                    matches!(
+                        segment,
+                        crate::stdlib::http_server::RouteSegment::Param { .. }
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
 
         // Register all discovered routes with source info for hot-reload
         for (method, pattern, handler, file, imports, options) in &routes {

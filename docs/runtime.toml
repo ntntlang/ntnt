@@ -394,6 +394,7 @@ middleware_dir = "middleware/"
 index_file = "index.tnt maps to parent path (e.g., routes/index.tnt -> /)"
 dynamic_segment = "[param].tnt maps to {param} (e.g., [id].tnt -> /{id})"
 nested_dynamic = "Supports nested dynamics (e.g., users/[id]/posts/[postId].tnt)"
+order = "A file with fixed text answers before one with a parameter: blog/about.tnt before blog/[slug].tnt. The leftmost difference decides."
 
 [file_based_routing.handler_functions]
 description = "Export functions named after HTTP methods. Use `export let body = \"file\"` and `export let max_body = \"64MB\"` for the whole file. Append a supported lowercase method for an individual handler, as in `body_put` or `max_body_post`. Export a function named `before_body`, or `before_body_put` for one method, to refuse a request before its body is read. Only the exact value `\"file\"` opts in. Other body values and unrecognized suffixes such as `body_title` remain ordinary exports. Invalid limits on recognized names fail registration. In development, worker 0 normally refreshes upload policies before intake. While it runs application code, spare workers use the published policy and refuse stale uploads. Restart production listeners after changes."

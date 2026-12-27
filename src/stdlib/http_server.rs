@@ -1303,7 +1303,7 @@ impl Default for ServerState {
 
 /// Parse a route pattern into segments
 /// e.g., "/users/{id}/posts/{post_id}" -> [Static("users"), Param("id"), Static("posts"), Param("post_id")]
-fn parse_route_pattern(pattern: &str) -> Vec<RouteSegment> {
+pub(crate) fn parse_route_pattern(pattern: &str) -> Vec<RouteSegment> {
     pattern
         .split('/')
         .filter(|s| !s.is_empty())

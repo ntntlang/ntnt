@@ -57,20 +57,78 @@ fn startup_names_each_hidden_route_once() {
     );
 }
 
-#[test]
-fn a_hidden_file_route_is_named_with_its_file() {
+/// Write route files that each answer with their own name, and serve them.
+fn serve(files: &[&str], before: &str) -> (tempfile::TempDir, fixture::Fixture) {
     let dir = tempfile::tempdir().unwrap();
-    let blog = dir.path().join("routes").join("blog");
-    std::fs::create_dir_all(&blog).unwrap();
-    let page = "import { text } from \"std/http/server\"\nfn get(req) { return text(\"ok\") }\n";
-    for name in ["[slug].tnt", "about.tnt", "index.tnt"] {
-        std::fs::write(blog.join(name), page).unwrap();
+    let routes = dir.path().join("routes");
+    for name in files {
+        let file = routes.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let handlers: String = ["get", "put"]
+            .map(|method| format!("fn {method}(req) {{ return text(\"{method} {name}\") }}\n"))
+            .concat();
+        let page = format!("import {{ text }} from \"std/http/server\"\n{handlers}");
+        std::fs::write(file, page).unwrap();
     }
     let source = format!(
-        "routes(r\"{}\")\nlisten(0, map {{ \"readiness\": \"json\" }})\n",
-        dir.path().join("routes").display()
+        "import {{ text }} from \"std/http/server\"\n{before}\nroutes(r\"{}\")\nlisten(0, map {{ \"readiness\": \"json\", \"host\": \"127.0.0.1\" }})\n",
+        routes.display()
     );
-    let mut server = fixture::Fixture::start(&source, &["run"], &[]);
+    let server = fixture::Fixture::start(&source, &["run"], &[]);
+    (dir, server)
+}
+
+#[test]
+fn a_page_with_fixed_text_answers_before_a_parameter() {
+    let (_dir, mut server) = serve(
+        &[
+            "[page].tnt",
+            "about.tnt",
+            "blog/[slug].tnt",
+            "blog/about.tnt",
+            "blog/feed.xml.tnt",
+            "blog/index.tnt",
+            "[area]/list.tnt",
+            "teams/[id]/[tab].tnt",
+            "teams/[id]/edit.tnt",
+            "teams/mine/[tab].tnt",
+        ],
+        "",
+    );
+    let addr = server.ready();
+    let client = reqwest::blocking::Client::new();
+    for (path, file) in [
+        ("about", "about.tnt"),
+        ("other", "[page].tnt"),
+        ("blog", "blog/index.tnt"),
+        ("blog/about", "blog/about.tnt"),
+        ("blog/feed.xml", "blog/feed.xml.tnt"),
+        ("blog/a-post", "blog/[slug].tnt"),
+        // The leftmost difference decides.
+        ("blog/list", "blog/[slug].tnt"),
+        ("shop/list", "[area]/list.tnt"),
+        ("teams/7/edit", "teams/[id]/edit.tnt"),
+        ("teams/7/files", "teams/[id]/[tab].tnt"),
+        ("teams/mine/edit", "teams/mine/[tab].tnt"),
+    ] {
+        for method in ["get", "put"] {
+            let verb = method.to_uppercase().parse().unwrap();
+            let url = format!("http://{addr}/{path}");
+            let body = client.request(verb, url).send().unwrap().text().unwrap();
+            assert_eq!(body, format!("{method} {file}"), "{path}");
+        }
+    }
+    let err = server.stderr();
+    assert!(!err.contains("never runs"), "{err}");
+}
+
+#[test]
+fn a_hidden_file_route_is_named_with_its_file() {
+    // Routes registered in code still come first, in the order they are written.
+    let (_dir, mut server) = serve(
+        &["blog/about.tnt"],
+        "get(\"/blog/{slug}\", fn(req) { return text(\"code\") })",
+    );
     server.ready();
     let err = server.stderr();
     let hidden: Vec<_> = err.lines().filter(|l| l.contains("never runs")).collect();

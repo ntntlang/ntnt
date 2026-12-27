@@ -8,11 +8,13 @@
 
 `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches: `//api///items` arrives as `/api/items`. A trailing slash is kept, and `req.url` still holds the request target as sent. Code that needs the unmodified path should read `req.url`.
 
-## Hidden routes
+## Exact pages and hidden routes
 
-The first matching route answers a request, and `routes/blog/[slug].tnt` is registered before `routes/blog/about.tnt`. So `/blog/about` always went to `[slug].tnt`, and nothing said so. The server now logs a warning at startup for each route hidden this way, for file routes and for `get()`, `post()` and the others. It also reports a route hidden by a typed parameter: `/items/{id: Int}` refuses `/items/new` with a 400.
+**Change in `routes/`:** a file with fixed text now answers before one with a parameter. With `routes/blog/[slug].tnt` and `routes/blog/about.tnt`, `/blog/about` used to go to `[slug].tnt`, and nothing said so. It now goes to `about.tnt`. Where several files match, the leftmost difference decides: `teams/mine/[tab].tnt` comes before `teams/[id]/edit.tnt`.
 
-Which route answers has not changed. To fix a hidden file route, handle its name inside the parameter route, or move it to another directory. For routes in code, register the fixed one first.
+If you handled such a name inside the parameter file, the separate file now answers instead. Check that it does what you want, including its sign-in check, or delete it.
+
+Routes registered with `get()`, `post()` and the others still answer in the order you write them, before any file route registered later. The server now logs a warning at startup for each route that can never answer because of that. It also reports one hidden by a typed parameter: `/items/{id: Int}` refuses `/items/new` with a 400. Register the fixed route first.
 
 ## Your own 404 page
 

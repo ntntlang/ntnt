@@ -2266,7 +2266,7 @@ routes/
 │   └── [id].tnt       # GET /api/{id} (dynamic segment)
 ```
 
-Route files export `get`, `post`, etc. functions.
+Route files export `get`, `post`, etc. functions. A file with fixed text answers before one with a parameter, so `api/users.tnt` comes before `api/[id].tnt`. Routes registered in code answer in the order you write them, so put `/blog/about` before `/blog/{slug}`. The server warns at startup about a route that can never answer.
 
 > File-based route handlers return whatever your function returns. If you return `json(...)`, it's a JSON endpoint. If you return `html(template(...))`, it's a page. There is no auto-template-loading in this routing model. `routes/api/` is still a useful organizational convention for JSON endpoints, but not a runtime special case.
 
