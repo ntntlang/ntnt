@@ -25,7 +25,7 @@ pub fn fixture_request(
                 .map_err(|_| "HTTP test request timed out")?
         })
     };
-    // Studio and Rust callers may already be executing inside a Tokio runtime.
+    // Rust callers may already be executing inside a Tokio runtime.
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|scope| {
             scope

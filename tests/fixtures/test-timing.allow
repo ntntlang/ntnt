@@ -88,11 +88,8 @@ tests/host_ca_trust_tests.rs::TlsFixture::new | sleep Duration :: from_millis (2
 tests/host_policy_tests.rs::run_cli | sleep Duration :: from_millis (10)
 tests/http_body_limit_tests.rs::wait_until | sleep std :: time :: Duration :: from_millis (5)
 tests/integer_division_tests.rs::assert_server_survives_integer_division_errors | timeout 3s
-tests/intent_studio_tests.rs::test_async_server_respects_listen_port_env_var | sleep Duration :: from_secs (2)
-tests/intent_studio_tests.rs::test_intent_studio_custom_ports | sleep Duration :: from_secs (2)
-tests/intent_studio_tests.rs::test_intent_studio_server_endpoints | sleep Duration :: from_secs (1)
-tests/intent_studio_tests.rs::test_intent_studio_server_endpoints | sleep Duration :: from_secs (2)
-tests/intent_studio_tests.rs::wait_for_server | sleep Duration :: from_millis (200)
+tests/intent_cli_tests.rs::test_async_server_respects_listen_port_env_var | sleep Duration :: from_secs (2)
+tests/intent_cli_tests.rs::wait_for_server | sleep Duration :: from_millis (200)
 tests/job_claim_recovery_cli.rs::wait | deadline 25s
 tests/job_claim_recovery_cli.rs::wait | sleep Duration :: from_millis (25)
 tests/language_features_tests.rs::capture_http_request | set_read_timeout 2s

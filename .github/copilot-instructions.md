@@ -137,7 +137,7 @@ fn divide(a: Int, b: Int) -> Int
 1. **Draft** `.intent` file from requirements
 2. **Present** to user for approval — do NOT implement before approval
 3. **Implement** with `// @implements: feature.id` annotations
-4. **Verify** with `ntnt intent check` or `ntnt intent studio`
+4. **Verify** with `ntnt intent check`
 
 ---
 
@@ -172,7 +172,6 @@ ntnt lint <file>             # Check for errors
 ntnt lint --strict <file>    # Strict type warnings
 ntnt test <file> --get /     # Test HTTP endpoints
 ntnt intent check <file>     # Verify intent specs
-ntnt intent studio <intent>  # Visual studio
 ntnt docs [query]            # Search stdlib docs
 ntnt docs --generate         # Regenerate reference docs from source
 ntnt worker <file>           # Run background job workers

@@ -8,8 +8,7 @@
 //! # Resolution Traces
 //!
 //! For debugging and visualization, use `resolve_with_trace()` to get a step-by-step
-//! record of how a term was resolved. This is used by Intent Studio to show
-//! resolution chains in the UI.
+//! record of how a term was resolved.
 
 use std::collections::{HashMap, HashSet};
 

@@ -724,7 +724,7 @@ Scenario: Abandoned checkout
 
 IAL supports progressive disclosure—PM view for stakeholders, dev view for engineers.
 
-#### PM View (Default in Intent Studio)
+#### PM View (Default)
 
 ```
 Feature: User Authentication
@@ -748,24 +748,6 @@ Feature: User Authentication
        ├─ json path "token" matches /^[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+$/ ✓
        └─ header "Set-Cookie" contains "session=" ✓
 ```
-
-### 8.2 Intent Studio Rendering
-
-In Intent Studio, scenarios render as cards:
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│ ✓ Successful Login                                          │
-│                                                             │
-│   When a registered user logs in with valid credentials     │
-│   → they are authenticated                                  │
-│   → they see "Welcome back"                                 │
-│                                                             │
-│   [▶ Show Technical Details]                                │
-└─────────────────────────────────────────────────────────────┘
-```
-
-Clicking "Show Technical Details" expands the bindings.
 
 ---
 
@@ -1492,7 +1474,6 @@ This section maps IAL to the NTNT roadmap to ensure comprehensive coverage.
 | `body matches r"..."`     | `output matches /pattern/`    | ✅     |
 | `header "X" contains "Y"` | `header "X" contains "Y"`     | ✅     |
 | `@implements` annotations | Supported via `id: feature.X` | ✅     |
-| Intent Studio             | PM/Dev views supported        | ✅     |
 
 ### 13.2 Planned (Phase 6 Remaining)
 

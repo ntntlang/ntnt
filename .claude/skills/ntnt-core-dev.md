@@ -51,7 +51,6 @@ src/
 ├── types.rs                 # Type definitions (Type::Named for generic params)
 ├── error.rs                 # Error types E001-E012, TypeContext, at_line() builder
 ├── intent.rs                # IDD module
-├── intent_studio_server.rs  # Intent Studio HTML server
 ├── ial/                     # Intent Assertion Language engine
 └── stdlib/                  # Standard library (21 modules, 357 functions)
     ├── mod.rs               # Module registry
@@ -99,7 +98,7 @@ cargo test -- test_name                 # Specific test
 
 **Unit tests**: Inline `#[test]` — major concentrations in `interpreter.rs` (~160), `typechecker.rs` (~240), `intent.rs` (~31), `ial/` (~37).
 
-**Integration tests** (`tests/`): `language_features_tests.rs`, `type_checker_tests.rs`, `cli_tests.rs`, `intent_studio_tests.rs`.
+**Integration tests** (`tests/`): `language_features_tests.rs`, `type_checker_tests.rs`, `cli_tests.rs`, `intent_cli_tests.rs`.
 
 ---
 

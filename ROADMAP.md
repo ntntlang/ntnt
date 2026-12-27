@@ -277,85 +277,6 @@ fn home_handler(req) {
 - [ ] Database verification: `verify_db:` with SQL queries (execution pending)
 - [ ] State before/after comparison
 
-### 6.5 Intent Studio
-
-**Goal:** A collaborative workspace where humans and agents develop intent together.
-
-The `.intent` format is optimized for machine parsing and testing, but humans deserve a better experience when creating and refining intent. Intent Studio provides a beautiful HTML view that makes intent development feel like a creative collaboration, not a chore.
-
-**Phase 1: Basic Studio (MVP) ✅ COMPLETE**
-
-- [x] `ntnt intent studio <file.intent>` - Start studio server
-- [x] Rich HTML rendering with feature cards and visual hierarchy
-- [x] Auto-refresh via polling (page refreshes every 2 seconds)
-- [x] File watcher detects changes
-- [x] Auto-open browser on launch (with `--no-open` flag to disable)
-- [x] Beautiful dark theme with stats dashboard
-- [x] Feature icons based on feature name/type
-- [x] Error page with auto-retry when intent file has parse errors
-- [x] **Live test execution** - tests run against a running app
-- [x] **Pass/fail indicators** - visual ✓/✗ on every assertion
-- [x] **Run Tests button** - re-execute tests on demand
-- [x] **Default ports** - Studio on 3001, app on 8081
-- [x] **Native hot-reload** - edit .tnt file, changes apply on next request (no restart!)
-- [x] **Auto-start app** - Studio automatically starts the matching .tnt file
-
-**Phase 2: Intent Studio V2** (Mostly Complete)
-
-Design: [design-docs/studio-mockup-v2.html](design-docs/studio-mockup-v2.html)
-
-- [x] Health bar visualization (pass/fail/warning/skip percentages)
-- [x] Filter chips (All, Failing, Warnings, Skipped, Unlinked, Unit Tests)
-- [x] Search across features, scenarios, and assertions
-- [x] Expanded feature cards with scenarios and assertions
-- [x] Unit test section with test data, corpus testing, property checks
-- [x] Invariant bundles display
-- [x] Warning states for not-implemented features
-- [x] Skip states with precondition failure reasons
-- [ ] WebSocket-based instant live reload (currently polling at 10s interval)
-
-**Phase 3: IAL Explorer** ✅ COMPLETE
-
-Design: [design-docs/ial_explorer.html](design-docs/ial_explorer.html)
-
-- [x] Intent file viewer with syntax highlighting
-- [x] Interactive glossary term highlighting
-- [x] Hover popover showing full resolution chain
-- [x] Resolution depth visualization (Level 0 → 1 → 2 → primitive)
-- [x] Sidebar glossary reference panel
-- [x] Link between Studio and Explorer views
-
-**Phase 4: Enhanced Studio (Later)**
-
-- [ ] Implementation status indicators (linked to `@implements` annotations)
-- [ ] Diff highlighting when intent changes
-
-```bash
-# Start intent studio (default ports: studio on 3001, app on 8081)
-$ ntnt intent studio server.intent
-
-🎨 Intent Studio
-  File: server.intent
-  URL:  http://127.0.0.1:3001
-  App:  http://127.0.0.1:8081
-  ✅ Live test execution enabled!
-
-# Custom ports if needed
-$ ntnt intent studio server.intent --port 4000 --app-port 9000
-```
-
-**Workflow:** Human and AI collaborate on intent with live test feedback:
-
-1. Create or open an existing `.intent` file (`ntnt intent init` or edit directly)
-2. Start your app on port 8081 (or use `--app-port` for custom port)
-3. Start the studio: `ntnt intent studio server.intent`
-4. Human opens studio in browser (side-by-side with editor)
-5. Tests run automatically—see which assertions pass ✓ or fail ✗
-6. Human and AI collaborate—discussing, adding, removing, refining features
-7. AI updates `.intent` file, studio refreshes and re-runs tests
-8. Watch tests fail for new features, implement until they pass
-9. All tests green = intent is verified!
-
 ### 6.6 Test Execution for All Program Types
 
 - [x] HTTP servers (primary focus)
@@ -376,7 +297,6 @@ $ ntnt intent studio server.intent --port 4000 --app-port 9000
 - [ ] `ntnt intent history <feature>` - View feature evolution
 - [ ] `ntnt intent changelog v1 v2` - Generate release notes from intent diffs
 - [ ] `ntnt intent archaeology "<term>"` - Search intent history
-- [ ] Feature history timeline in Intent Studio
 - [ ] Removed feature archive - browse features that were removed
 - [ ] Shareable URLs for team review
 
@@ -422,11 +342,10 @@ $ ntnt intent studio server.intent --port 4000 --app-port 9000
 **Phase 6 Deliverables:**
 
 - `.intent` file format and parser
-- `ntnt intent check|init|coverage|diff|watch|studio` commands
+- `ntnt intent check|init|coverage|diff|watch` commands
 - `@implements` annotation system
 - Test execution engine for HTTP servers
 - Intent history and changelog generation
-- Intent Studio with WebSocket hot-reload for collaborative intent development
 - Applied to `snowgauge.tnt` and other examples
 
 ### 6.11 Modular Intent Files (Future)
@@ -1446,7 +1365,6 @@ FAIL: they see "Welcome"
 - [ ] Show actual HTTP response data on failure (status, body excerpt, headers)
 - [ ] Fuzzy match suggestions when `body contains` fails ("did you mean 'Welcom'?")
 - [ ] JSON output mode (`--json`) for agent consumption of failure details
-- [ ] Show resolution chain in Intent Studio failure cards
 
 ### 8.2 Offline Intent Validation (`ntnt intent validate`)
 
@@ -1521,7 +1439,6 @@ Resolution Trace:
 - [ ] Detect semantic misuse (glossary term used as literal text inside another term)
 - [ ] Show which scenarios use each glossary term (reverse lookup)
 - [ ] `--json` output for agent consumption
-- [ ] Integration with Intent Studio (glossary panel)
 
 ### 8.4 Feature Status Tracking
 
@@ -1545,9 +1462,9 @@ Feature: OAuth Integration
 
 **Behavior:**
 
-- `status: planned` — scenarios are **skipped** during `intent check` (not failed), shown as "planned" in Studio
+- `status: planned` — scenarios are **skipped** during `intent check` (not failed)
 - `status: implemented` — scenarios run normally (default if no status specified)
-- `status: deprecated` — scenarios still run but shown with deprecation warning in Studio
+- `status: deprecated` — scenarios still run but shown with a deprecation warning
 - `since:` — tracks when a feature was introduced (informational, used in changelog generation)
 
 **Implementation plan:**
@@ -1557,7 +1474,6 @@ Feature: OAuth Integration
 - [ ] Parse `reason:` field for deprecated features
 - [ ] `ntnt intent check` skips planned features with clear "SKIP (planned)" output
 - [ ] `ntnt intent check` shows deprecated warnings
-- [ ] Intent Studio renders status badges on feature cards
 - [ ] `ntnt intent check --include-planned` flag to run planned features (expect failures)
 
 ### 8.5 Decision Records
@@ -1602,7 +1518,6 @@ Feature: User Authentication
 - [ ] Fields: `date:`, `context:`, `decided_by:` (human | agent), `alternatives_considered:` (optional list)
 - [ ] `ntnt intent decisions <file.intent>` — list all decisions across features
 - [ ] `ntnt intent decisions <file.intent> --by human` — filter by decision maker
-- [ ] Intent Studio renders decisions as expandable sections on feature cards
 - [ ] Decision records are informational — they don't affect test execution
 
 **Deliverables:**

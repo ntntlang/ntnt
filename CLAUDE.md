@@ -158,12 +158,11 @@ Array/string out-of-bounds is different: it warns in warn mode and errors (E010)
 1. **Draft** `.intent` file from requirements
 2. **Present** to user for approval — do NOT implement before approval
 3. **Implement** with `// @implements: feature.id` annotations
-4. **Verify** with `ntnt intent check` or `ntnt intent studio`
+4. **Verify** with `ntnt intent check`
 
 ```bash
 ntnt intent lint server.intent     # Static glossary/scenario check — run after editing .intent
 ntnt intent check server.tnt       # Verify code matches intent
-ntnt intent studio server.intent   # Visual studio with live tests
 ntnt intent coverage server.tnt    # Feature coverage report
 ntnt intent init server.intent     # Generate scaffolding from intent
 ```
@@ -206,7 +205,6 @@ ntnt lint --strict <file>    # Strict type warnings
 ntnt test <file> --get /     # Test HTTP endpoints
 ntnt intent lint <intent>    # Static glossary/scenario validation
 ntnt intent check <file>     # Verify intent specs
-ntnt intent studio <intent>  # Visual studio
 ntnt docs [query]            # Search stdlib docs
 ntnt docs --generate         # Regenerate reference docs from source
 ntnt worker <file>           # Run background job workers

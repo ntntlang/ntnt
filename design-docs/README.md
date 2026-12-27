@@ -36,7 +36,6 @@ This folder contains planning and design documents for NTNT features.
 
 | File | Description |
 |------|-------------|
-| [studio-mockup-v2.html](studio-mockup-v2.html) | Intent Studio v2 interface mockup |
 | [ial_explorer.html](ial_explorer.html) | Interactive IAL term resolution explorer |
 
 ## Status Key

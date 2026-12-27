@@ -5148,7 +5148,7 @@ fn navigate_json_path<'a>(
     Some(current)
 }
 
-/// Results from running tests against a live server (for Intent Studio)
+/// Results from running tests against a live server
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveTestResults {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -5402,27 +5402,10 @@ fn unresolved_scenario(
     }
 }
 
-/// Run against an already-running HTTP server with in-process native functions.
-/// Source annotations are display-only traceability, never execution evidence.
-pub fn run_tests_against_server(
-    intent: &IntentFile,
-    port: u16,
-    source_files: &[(String, String)], // (path, content) pairs
-) -> LiveTestResults {
-    run_tests_with_native_runner(intent, port, source_files, None)
-}
-
-/// CLI uses process-isolated native cases; embedded callers can use the same
-/// loader in process, without claiming process/global/resource isolation.
-pub fn run_tests_with_native_runner(
-    intent: &IntentFile,
-    port: u16,
-    source_files: &[(String, String)],
-    native_exe: Option<&Path>,
-) -> LiveTestResults {
-    run_selected_tests(intent, port, source_files, native_exe, None)
-}
-
+/// Run against an already-running HTTP server. Source annotations are
+/// display-only traceability, never execution evidence. The CLI uses
+/// process-isolated native cases; without `native_exe` they run in process.
+///
 /// Journeys need the selected local app and a supervised CLI child. Embedded
 /// runners without that context report them as unsupported, never as passed.
 pub fn run_selected_tests(
@@ -6509,7 +6492,7 @@ pub fn lint_intent_file(intent: &IntentFile) -> IntentLintReport {
 /// - intent_path is always the .intent file (if found)
 /// - tnt_path is always the .tnt file (if found)
 ///
-/// This allows commands like `ntnt intent studio` and `ntnt intent check`
+/// This allows commands like `ntnt intent check` and `ntnt intent coverage`
 /// to work consistently with either file extension.
 pub fn resolve_intent_tnt_pair(
     input_path: &Path,

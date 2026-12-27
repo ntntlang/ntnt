@@ -208,28 +208,7 @@ ntnt intent check server.tnt
 ntnt intent coverage server.tnt
 
 # Generate code scaffolding from intent
-ntnt intent init server.intent -o server.tnt
-
-# Visual development with live tests
-ntnt intent studio server.intent</code></pre>
-
-        <h3>Intent Studio: Visual Development</h3>
-
-        <p>For the best experience, use Intent Studio:</p>
-
-        <pre><code>ntnt intent studio server.intent</code></pre>
-
-        <p>This opens a visual interface at <code>http://127.0.0.1:3001</code> that shows:</p>
-
-        <ul>
-            <li><strong>Health bar:</strong> Overall pass/fail percentage at a glance</li>
-            <li><strong>Feature cards:</strong> Expandable views of each feature and its scenarios</li>
-            <li><strong>Live test results:</strong> Pass/fail indicators update as you code</li>
-            <li><strong>Resolution chains:</strong> See how assertions expand from glossary to primitives</li>
-            <li><strong>Native hot-reload:</strong> Edit your code, changes apply on next request</li>
-        </ul>
-
-        <p>Your app runs on port 8081 while Studio runs on port 3001. Edit your <code>.tnt</code> file, refresh your browser, and see tests re-run instantly.</p>
+ntnt intent init server.intent -o server.tnt</code></pre>
 
         <h3>IAL Primitives</h3>
 
@@ -286,7 +265,6 @@ ntnt intent studio server.intent</code></pre>
             <li>Generate scaffolding: <code>ntnt intent init app.intent -o app.tnt</code></li>
             <li>Implement with <code>@implements</code> annotations</li>
             <li>Verify: <code>ntnt intent check app.tnt</code></li>
-            <li>Iterate with Intent Studio: <code>ntnt intent studio app.intent</code></li>
         </ol>
 
         <p>Check out the <a href="/learn">Learn</a> page for installation instructions and a complete walkthrough.</p>

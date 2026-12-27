@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Removed: Intent Studio.** `ntnt intent studio` [is gone](docs/release-notes/unreleased.md#intent-studio-is-removed). Intent files and every other `ntnt intent` command work as before.
 - **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
 
 - **Hidden routes:** The server [names a route that can never answer](docs/release-notes/unreleased.md#hidden-routes) when it starts, such as `routes/blog/about.tnt` beside `routes/blog/[slug].tnt`.

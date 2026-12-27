@@ -211,7 +211,6 @@ ntnt lint file.tnt           # ALWAYS run first
 ntnt run file.tnt            # Run the application
 ntnt intent check file.tnt   # Verify against intent
 ntnt intent coverage file.tnt # Show coverage
-ntnt intent studio file.intent # Visual preview (opens :3001)
 ```
 
 ## Execution

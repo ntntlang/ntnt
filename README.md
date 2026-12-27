@@ -184,13 +184,6 @@ $ ntnt intent check server.tnt
 Features: 1 passed | Scenarios: 1 passed | Assertions: 2 passed
 ```
 
-For visual development, use **Intent Studio**:
-
-```bash
-ntnt intent studio server.intent
-# Opens http://127.0.0.1:3001 with live ✓/✗ indicators
-```
-
 </details>
 
 <details>
@@ -291,7 +284,6 @@ Everything's built in. No package manager needed.
 | `ntnt test server.tnt --get /health` | Test HTTP endpoints (start, request, stop) |
 | `ntnt lint file.tnt` | Check for errors |
 | `ntnt intent check file.tnt` | Verify code matches intent |
-| `ntnt intent studio file.intent` | Live visual test feedback |
 | `ntnt intent coverage file.tnt` | Feature coverage report |
 | `ntnt validate file.tnt` | Validate with JSON output |
 | `ntnt inspect file.tnt` | Project structure as JSON |

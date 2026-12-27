@@ -290,31 +290,6 @@ listen(0)
 }
 
 #[test]
-fn studio_refuses_to_start_an_unisolated_fixture() {
-    let dir = tempfile::tempdir().unwrap();
-    let suite = dir.path().join("app.intent");
-    let marker = dir.path().join("started");
-    std::fs::write(&suite, ONE).unwrap();
-    std::fs::write(
-        suite.with_extension("tnt"),
-        format!(
-            "import {{ write_file }} from \"std/fs\"\nwrite_file({}, \"started\")",
-            serde_json::to_string(&marker).unwrap()
-        ),
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
-        .args(["intent", "studio", "--no-open"])
-        .arg(suite)
-        .bounded_output();
-    assert!(
-        !output.status.success()
-            && String::from_utf8_lossy(&output.stderr).contains("ntnt intent check"),
-        "{output:?}"
-    );
-    assert!(!marker.exists());
-}
-#[test]
 fn both_table_spellings_end_the_plan() {
     for name in ["Test Cases", "Test Data"] {
         let text = format!("{ONE}{name}: Inputs\nid: rows\n| name |\n|------|\n| test |\n");

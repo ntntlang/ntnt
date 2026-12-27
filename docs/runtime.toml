@@ -546,17 +546,6 @@ options = [
 ]
 example = "ntnt intent init project.intent -o server.tnt"
 
-# --- Intent Studio ---
-[cli.intent_studio]
-command = "ntnt intent studio <INTENT_FILE>"
-description = "Visual preview with live test execution"
-options = [
-    { name = "--port", short = "-p", type = "number", default = "3001", description = "Port for the studio server" },
-    { name = "--app-port", short = "-a", type = "number", default = "8081", description = "Port where the application server is running" },
-    { name = "--no-open", short = "", type = "flag", description = "Don't automatically open the browser" }
-]
-example = "ntnt intent studio server.intent"
-
 # --- Worker ---
 [cli.worker]
 command = "ntnt worker <FILE>"
