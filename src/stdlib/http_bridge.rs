@@ -325,12 +325,16 @@ pub(crate) struct PreparedRoute {
     pub refresh: RouteRefresh,
     pub id: Option<Arc<str>>,
     pub body: super::http_server::RouteBody,
+    /// The code whose `before_body` let this request through.
+    pub approved_by: Option<u64>,
 }
 
 impl PreparedRoute {
     /// Whether a reload has put a different route or body policy in its place.
     pub(crate) fn is_stale(&self, route: &super::http_server::Route) -> bool {
-        self.body != route.body
+        self.approved_by
+            .is_some_and(|code| code != super::websocket::code_generation())
+            || self.body != route.body
             || self.id.as_deref().and_then(|id| id.split_once(' '))
                 != Some((&route.method, &route.pattern))
     }

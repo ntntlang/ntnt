@@ -11713,12 +11713,13 @@ impl Interpreter {
                 let route = &self.server_state.routes[route_index].0;
                 // An empty read may discover a new text route at dispatch.
                 // A changed file mode still requires a new conversion.
-                // So does a new `before_body`, which has not run.
+                // So does `before_body`, which must have approved this request.
                 let empty_read = prepared.refresh
                     == crate::stdlib::http_bridge::RouteRefresh::AtDispatch
                     && !prepared.body.file
                     && !route.body.file
-                    && prepared.body.before_body == route.body.before_body;
+                    && !prepared.body.before_body
+                    && !route.body.before_body;
                 if !empty_read && prepared.is_stale(route) {
                     return BridgeResponse::route_changed();
                 }

@@ -202,22 +202,45 @@ listen(0, map { "fixture": true, "readiness": "json" })
     assert!(err.contains("`before_body` must be a function"), "{err}");
 }
 
+/// Save a file with a later time, which a coarse clock might not give it.
+fn save_later(file: &std::path::Path, text: &str) {
+    std::fs::write(file, text).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+}
+
 #[test]
 fn a_check_added_while_developing_applies_to_the_next_request() {
     let (server, addr) = start(&[("NTNT_ENV", "development"), ("NTNT_WORKERS", "1")]);
     assert!(ask(addr, "POST /parts", "", b"abc").contains("post 3"));
     let file = server.dir.path().join("routes/parts.tnt");
-    std::fs::write(&file, ROUTE.replace("before_body_put", "before_body")).unwrap();
-    // The file's time may not have moved on a coarse clock.
-    let later = std::time::SystemTime::now() + Duration::from_secs(5);
-    std::fs::File::options()
-        .write(true)
-        .open(&file)
-        .unwrap()
-        .set_modified(later)
-        .unwrap();
+    save_later(&file, &ROUTE.replace("before_body_put", "before_body"));
     let refused = reply(send(addr, "POST /parts", "", 1_000_000, b""));
     assert!(refused.starts_with("http/1.1 401 "), "{refused}");
+}
+
+#[test]
+fn a_check_changed_during_an_upload_needs_a_new_request() {
+    let (server, addr) = start(&[("NTNT_ENV", "development"), ("NTNT_WORKERS", "1")]);
+    let headers = "Connection: close\r\nX-Key: open\r\n";
+    let mut upload = send(addr, "PUT /parts", headers, 6, b"abc");
+    // A file in the upload folder means the first check has said yes.
+    let incoming = server.dir.path().join("incoming");
+    wait_until("the upload to start", || {
+        std::fs::read_dir(&incoming).unwrap().count() == 1
+    });
+    save_later(
+        &server.dir.path().join("routes/parts.tnt"),
+        &ROUTE.replace("!= \"open\"", "!= \"new\""),
+    );
+    assert!(ask(addr, "POST /parts", "", b"abc").contains("post 3"));
+    upload.write_all(b"def").unwrap();
+    let reply = reply(upload);
+    assert!(reply.starts_with("http/1.1 503 "), "{reply}");
 }
 
 #[test]

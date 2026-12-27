@@ -1634,6 +1634,9 @@ async fn dispatch_dynamic(
             .get::<super::http_bridge::RouteRefresh>()
             .copied()
             .unwrap_or_default(),
+        approved_by: body
+            .before_body
+            .then(crate::stdlib::websocket::code_generation),
     });
     let accepts_json = accepts_json(req.headers());
     let request = bridge_request_without_body(&req, params, peer_addr);
