@@ -296,7 +296,7 @@ values = ["true", "Some(x)", "non-empty string", "non-empty array", "non-empty m
 note = "0 is truthy to avoid subtle bugs like `if count { }` failing when count is legitimately 0"
 
 [truthy_falsy.falsy]
-values = ["false", "None", "\"\" (empty string)", "[] (empty array)", "map {} (empty map)"]
+values = ["false", "None", "\"\" (empty string)", "[] (empty array)", "map {} (empty map)", "Err(...)", "Ok(false)"]
 
 # =============================================================================
 # CONTRACTS

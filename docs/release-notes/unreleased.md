@@ -50,6 +50,36 @@ A production worker now starts only with the code the server started with. Other
 
 Deployments that build an image or restart the server after changing files are not affected. Development is unchanged.
 
+## Results in conditions
+
+Every `Result` used to count as yes in a condition, even an error or `Ok(false)`. So `if !verify_password(password, hash) { return None }` never returned. `Err(...)` and `Ok(false)` now count as no:
+
+- This covers `if`, `while`, `!`, `&&`, `||`, match guards, `assert`, contracts, template conditions and functions such as `filter` and `any`.
+- The server logs an error that counted as no, with its file and line, in all of these except `assert` and contracts.
+- `Ok` around any other value still counts as yes, and nothing changes for values that aren't a `Result`.
+- `ntnt lint` now reports a `Result` used with `if`, `while`, `!`, `&&` or `||`, and knows what `verify_password` and `hash_password` return.
+
+Strict mode still refuses a `Result` in `if`, `while`, `!`, `&&` and `||`. **If your app checks a `Result` this way, unwrap it**, so that you decide what an error means:
+
+```ntnt
+let ok = verify_password(password, hash) otherwise { return None }
+if !ok { return None }
+```
+
+## CSRF tokens for a session
+
+A token from `csrf_generate()` in `std/crypto` worked for any visitor until the server restarted. Pass something only this visitor has, such as a session ID, and the token works only for them, for one day or the `max_age` you choose:
+
+```ntnt
+let csrf = csrf_generate(session_id)
+// On submit:
+if !csrf_validate(form["token"], form["hash"], session_id, 3600) {
+    return html("This form expired. Reload the page and try again.", 403)
+}
+```
+
+Calls without a session work as before. Apps that use `std/auth` already have session tokens through `csrf_field` and `verify_csrf`.
+
 ## Crashes from odd input
 
 A few functions ended the whole server when an argument had the right type but an impossible value, for example a width or a date format taken from a request. They now return an ordinary error:

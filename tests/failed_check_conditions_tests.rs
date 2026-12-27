@@ -1,0 +1,90 @@
+//! A check that failed, or answered no, never reads as yes. Correct answers
+//! read as they always did.
+use std::process::Command;
+
+fn run(mode: &str, body: &str) -> (String, String, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.tnt");
+    std::fs::write(&file, body).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .arg("run")
+        .arg(&file)
+        .env("NTNT_TYPE_MODE", mode)
+        .output()
+        .unwrap();
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+        output.status.success(),
+    )
+}
+
+const PASSWORDS: &str = r#"
+import { hash_password, verify_password } from "std/crypto"
+let hash = unwrap(hash_password("right", 10))
+fn refuses(password, stored) {
+    if !verify_password(password, stored) { return "refused" }
+    return "accepted"
+}
+fn accepts(password, stored) {
+    if verify_password(password, stored) { return "accepted" }
+    return "refused"
+}
+for check in [refuses, accepts] {
+    print(check("right", hash) + " " + check("wrong", hash) + " " + check("right", "damaged"))
+}
+"#;
+
+#[test]
+fn a_wrong_password_is_refused_without_unwrapping_the_check() {
+    for mode in ["warn", "forgiving"] {
+        let (out, err, ok) = run(mode, PASSWORDS);
+        assert!(ok, "{mode}: {err}");
+        assert_eq!(
+            out, "accepted refused refused\naccepted refused refused\n",
+            "{mode}"
+        );
+        // The error that counted as no is named, with its place.
+        for line in [5, 9] {
+            assert!(
+                err.contains("counted as no") && err.contains(&format!("app.tnt, line {line})")),
+                "{mode}: {err}"
+            );
+        }
+    }
+    let (_, err, ok) = run("strict", PASSWORDS);
+    assert!(!ok && err.contains("Non-boolean operand for !"), "{err}");
+}
+
+#[test]
+fn every_condition_reads_a_result_the_same_way() {
+    let (out, err, ok) = run(
+        "warn",
+        r##"
+fn yes(value) { return if value { "yes" } else { "no" } }
+fn guarded(value) { return match 1 { n if value => "yes", _ => "no" } }
+fn looped(value) {
+    while value { return "yes" }
+    return "no"
+}
+fn either(value) { return if value || false { "yes" } else { "no" } }
+fn both(value) { return if true && value { "yes" } else { "no" } }
+fn not(value) { return if !value { "no" } else { "yes" } }
+fn kept(value) { return if len(filter([1], fn(n) { value })) == 1 { "yes" } else { "no" } }
+fn page(value) { return """{{#if value}}yes{{#else}}no{{/if}}""" }
+for read in [yes, guarded, looped, either, both, not, kept, page] {
+    let answers = [Ok(true), Ok(false), Ok(Ok(false)), Err("broken"), Ok(0), Ok(""), Ok(None), Some(false), None]
+    let mut line = []
+    for answer in answers { line = push(line, read(answer)) }
+    print(join(line, " "))
+}
+"##
+        .replace("fn yes", "import { join } from \"std/string\"\nfn yes")
+        .as_str(),
+    );
+    assert!(ok, "{err}");
+    // Only a refused or failed Result changed: Ok around any other value
+    // still means the call succeeded.
+    let expected = "yes no no no yes yes yes yes no\n";
+    assert_eq!(out, expected.repeat(8), "{err}");
+}

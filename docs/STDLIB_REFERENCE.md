@@ -5759,20 +5759,30 @@ base64url_encode_bytes([255])  // Convert exact bytes
 #### `csrf_generate`
 
 ```ntnt
-csrf_generate() -> Map<String, String>
+csrf_generate(session?: String) -> Map<String, String>
 ```
 
 Generate a CSRF token and its HMAC signature for stateless CSRF protection.
 
-Returns a map with `token` (random value) and `hash` (HMAC-SHA256 signature). Embed `token` in a hidden form field and `hash` in another hidden field or cookie. Validate on POST with `csrf_validate(token, hash)`.
+Returns a map with `token` (random value) and `hash` (HMAC-SHA256 signature). Embed both in hidden form fields and validate them on POST with `csrf_validate`.
+
+Pass something only this visitor has, such as a session ID, to tie the token to them. Without it, a token works for any visitor and until the server restarts. Apps that use `std/auth` should use `csrf_field(req)`.
+
+**Parameters:**
+
+- `session` — A value that identifies this visitor's session. It must not be empty.
 
 **Returns:** A map with keys `"token"` and `"hash"`.
 
 **Examples:**
 
 ```ntnt
-csrf_generate()  // Returns map { \"token\": \"...\", \"hash\": \"...\" }
+csrf_generate(session_id)  // Returns map { \"token\": \"...\", \"hash\": \"...\" }
 ```
+
+**Errors:**
+
+- **RuntimeError**: csrf_generate() session must not be empty — *Fix: Pass this visitor's session ID*
 
 **See also:** `csrf_validate`, `hmac_sha256`, `uuid`
 
@@ -5783,25 +5793,33 @@ csrf_generate()  // Returns map { \"token\": \"...\", \"hash\": \"...\" }
 #### `csrf_validate`
 
 ```ntnt
-csrf_validate(token: String, hash: String) -> Bool
+csrf_validate(token: String, hash: String, session?: String, max_age?: Int) -> Bool
 ```
 
 Validate a CSRF token against its HMAC hash.
 
-Compares the provided token's HMAC-SHA256 against the provided hash using the same per-process secret used by `csrf_generate()`.
+Pass the same `session` that `csrf_generate` was given. The token is then valid only for that session, and for `max_age` seconds. A token made without a session is never valid for one, and the reverse.
+
+Tokens are signed with a secret this process makes when it starts, so they stop working after a restart and on other servers.
 
 **Parameters:**
 
 - `token` — The CSRF token from the form submission.
 - `hash` — The HMAC hash from the form submission.
+- `session` — The value given to `csrf_generate`.
+- `max_age` — How many seconds a session's token lasts (default: 86400, one day).
 
 **Returns:** `true` if the token is valid, `false` otherwise.
 
 **Examples:**
 
 ```ntnt
-csrf_validate("some-token", "some-hash")  // => false  // Invalid token returns false
+csrf_validate("some-token", "some-hash", session_id)  // => false  // Invalid token returns false
 ```
+
+**Errors:**
+
+- **RuntimeError**: csrf_validate() session must not be empty — *Fix: Refuse the request when the visitor has no session*
 
 **See also:** `csrf_generate`, `hmac_sha256`
 

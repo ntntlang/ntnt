@@ -208,6 +208,8 @@ Values that evaluate to true/false in conditionals
 - `"" (empty string)`
 - `[] (empty array)`
 - `map {} (empty map)`
+- `Err(...)`
+- `Ok(false)`
 
 ---
 

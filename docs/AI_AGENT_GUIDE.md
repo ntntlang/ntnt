@@ -4987,7 +4987,14 @@ has_key(m, "b")   // false
 
 ### Truthy/Falsy Values
 
-⚠️ **`0` is truthy** — unlike JS/Python. All numbers (including 0) are truthy. Falsy values: `false`, `""`, `None`, `[]`, `map {}`. Check zero explicitly: `if value == 0 { ... }`.
+⚠️ **`0` is truthy** — unlike JS/Python. All numbers (including 0) are truthy. Falsy values: `false`, `""`, `None`, `[]`, `map {}`, `Err(...)` and `Ok(false)`. Check zero explicitly: `if value == 0 { ... }`.
+
+Don't use a `Result` as a condition. An error counts as no and is only logged, and strict mode refuses it. Unwrap it first:
+
+```ntnt
+let ok = verify_password(password, user["password_hash"]) otherwise { return None }
+if !ok { return None }
+```
 
 ### Map Iteration
 
