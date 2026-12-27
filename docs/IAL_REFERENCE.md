@@ -25,9 +25,9 @@ IAL primitives are the leaf nodes of term resolution - they execute directly
 | Primitive | Description | Context Sets | Status |
 |-----------|-------------|---------------|--------|
 | **Http** | Execute an HTTP request and capture response in context | `response.status`, `response.body`, `response.headers.*`, `response.time_ms` | Implemented |
-| **Cli** | Execute a CLI command and capture output | `cli.exit_code`, `cli.stdout`, `cli.stderr` | Implemented |
+| **Cli** | Execute a CLI command and capture output | `cli.exit_code`, `cli.stdout`, `cli.stderr` | Rust API only: no `When` form runs a command yet |
 | **CodeQuality** | Run lint/validation checks on source files | `code.quality.passed`, `code.quality.error_count`, `code.quality.warning_count`, `code.quality.errors` | Implemented |
-| **ReadFile** | Read file contents into context | `file.content`, `file.exists` | Implemented |
+| **ReadFile** | Read file contents into context | `file.content`, `file.exists` | Rust API only: no `When` form reads a file yet |
 | **FunctionCall** | Call an NTNT function for unit testing | `result` | Implemented |
 | **PropertyCheck** | Verify a function property (deterministic, idempotent, round-trips) | `property.passed`, `property.failures` | Implemented |
 | **Check** | Universal assertion - compare context value against expected |  | Implemented |
@@ -95,6 +95,7 @@ _HTTP response status assertions_
 | Term | Resolves To |
 |------|-------------|
 | `status 2xx` | `Check(InRange, response.status, 200-299)` |
+| `status 3xx` | `Check(InRange, response.status, 300-399)` |
 | `status 4xx` | `Check(InRange, response.status, 400-499)` |
 | `status 5xx` | `Check(InRange, response.status, 500-599)` |
 | `status: {code}` | `Check(Equals, response.status, {code})` |
@@ -144,7 +145,7 @@ _Response time assertions_
 
 ### CLI
 
-_CLI command assertions_
+_For the Rust API only. No `When` form runs a command yet, so an `.intent` file can't use these._
 
 | Term | Resolves To |
 |------|-------------|
@@ -423,7 +424,18 @@ Constraint: No Errors
   description: "Pages should not show error messages"
   applies_to: [feature.home_page, feature.about_page]
 
+  → they don't see "Internal Server Error"
+
 ```
+
+### Constraints
+
+A `Constraint:` is a rule for several features. Its `→` lines are checked on the response of every HTTP scenario in the features that `applies_to` lists, without sending a request again. The report shows each one under its scenario, marked with the constraint's name.
+
+- It can stand anywhere outside a feature, with or without `---` around it.
+- Scenarios that call a function or check code quality are left alone.
+- `intent lint` and `intent check` both fail if a constraint can't be checked: an unknown feature ID, no `applies_to`, a feature with no HTTP scenario, or a term that doesn't resolve. A constraint can't have its own `Scenario:`.
+- A constraint with no `→` lines only documents a rule. `intent lint` warns about it.
 
 ### File Linking
 

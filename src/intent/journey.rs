@@ -253,6 +253,7 @@ impl Plan {
                     "Test Cases:",
                     "Test Data:",
                     "Invariant:",
+                    "Constraint:",
                 ]
                 .iter()
                 .any(|key| text.starts_with(key))

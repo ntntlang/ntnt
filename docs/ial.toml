@@ -25,6 +25,7 @@ name = "Cli"
 description = "Execute a CLI command and capture output"
 parameters = ["command", "args (optional)"]
 context_sets = ["cli.exit_code", "cli.stdout", "cli.stderr"]
+status = "Rust API only: no `When` form runs a command yet"
 example = "Cli(ntnt lint file.tnt)"
 
 [primitives.code_quality]
@@ -39,6 +40,7 @@ name = "ReadFile"
 description = "Read file contents into context"
 parameters = ["path"]
 context_sets = ["file.content", "file.exists"]
+status = "Rust API only: no `When` form reads a file yet"
 example = "ReadFile(config.json)"
 
 [primitives.function_call]
@@ -118,6 +120,10 @@ example = "status: 200"
 [standard_terms.http_status."status 2xx"]
 resolves_to = "Check(InRange, response.status, 200-299)"
 example = "status 2xx"
+
+[standard_terms.http_status."status 3xx"]
+resolves_to = "Check(InRange, response.status, 300-399)"
+example = "status 3xx"
 
 [standard_terms.http_status."status 4xx"]
 resolves_to = "Check(InRange, response.status, 400-499)"
@@ -205,7 +211,7 @@ example = "response time < 2s"
 
 # CLI
 [standard_terms.cli]
-description = "CLI command assertions"
+description = "For the Rust API only. No `When` form runs a command yet, so an `.intent` file can't use these."
 
 [standard_terms.cli."exit code is {code}"]
 resolves_to = "Check(Equals, cli.exit_code, {code})"
@@ -523,6 +529,18 @@ Feature: About Page
 Constraint: No Errors
   description: \"Pages should not show error messages\"
   applies_to: [feature.home_page, feature.about_page]
+
+  → they don't see \"Internal Server Error\"
+"""
+
+[intent_file.constraints]
+description = """
+A `Constraint:` is a rule for several features. Its `→` lines are checked on the response of every HTTP scenario in the features that `applies_to` lists, without sending a request again. The report shows each one under its scenario, marked with the constraint's name.
+
+- It can stand anywhere outside a feature, with or without `---` around it.
+- Scenarios that call a function or check code quality are left alone.
+- `intent lint` and `intent check` both fail if a constraint can't be checked: an unknown feature ID, no `applies_to`, a feature with no HTTP scenario, or a term that doesn't resolve. A constraint can't have its own `Scenario:`.
+- A constraint with no `→` lines only documents a rule. `intent lint` warns about it.
 """
 
 [intent_file.linking]

@@ -300,6 +300,8 @@ Constraint: Responsive Design
   description: "Website should be mobile-friendly with proper viewport meta"
   applies_to: [feature.homepage, feature.learn_page, feature.blog_list, feature.blog_post]
 
+  → body contains "width=device-width"
+
 Constraint: Accessible
   description: "Use semantic HTML, proper heading hierarchy, and sufficient contrast"
   applies_to: [feature.homepage, feature.learn_page, feature.blog_list, feature.blog_post]

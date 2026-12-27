@@ -28,10 +28,13 @@
 //!     → they see "Welcome"
 //! ```
 
+mod constraint;
 mod fixture_http;
 mod focused;
 pub mod journey;
+mod terms;
 use colored::*;
+pub use constraint::Constraint;
 pub use fixture_http::fixture_request;
 pub use focused::{NativeFailure, Observation};
 use serde::Serialize;
@@ -1174,7 +1177,7 @@ impl Glossary {
                 (ial::CheckOp::InRange, "response.status") => {
                     // Status range like 2xx
                     if let ial::Value::Range(start, _) = expected {
-                        return Some(Assertion::Status(*start as u16));
+                        return Some(Assertion::StatusClass((*start / 100.0) as u16));
                     }
                 }
                 (ial::CheckOp::Contains, "response.body") => {
@@ -1238,6 +1241,9 @@ impl Glossary {
         if lower == "native assertions pass" {
             return Some(Assertion::NativeAssertions);
         }
+        if let Some(assertion) = terms::parse(text) {
+            return Some(assertion);
+        }
         for prefix in ["result is ", "result equals "] {
             if lower.starts_with(prefix) {
                 let value = text[prefix.len()..].trim();
@@ -1268,10 +1274,6 @@ impl Glossary {
             let num_str: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
             if let Ok(code) = num_str.parse::<u16>() {
                 return Some(Assertion::Status(code));
-            }
-            // "status 2xx"
-            if text_lower.contains("2xx") {
-                return Some(Assertion::Status(200));
             }
         }
 
@@ -1602,6 +1604,51 @@ impl Glossary {
         self.resolve_scenario_with_base_dir(scenario, components, &[], None)
     }
 
+    /// Resolve `→` lines, expanding components. Returns the checks, the
+    /// components used and the lines that resolve to nothing.
+    fn resolve_outcomes_list(
+        &self,
+        outcomes: &[String],
+        components: &[Component],
+        invariants: &[Invariant],
+    ) -> (Vec<Assertion>, Vec<String>, Vec<String>) {
+        let mut assertions = Vec::new();
+        let mut component_refs = Vec::new();
+        let mut unresolved = Vec::new();
+        for outcome in outcomes {
+            // First check if this outcome references a component
+            if let Some((component, params)) = self.resolve_component_reference(outcome, components)
+            {
+                // Add component to refs
+                component_refs.push(component.id.clone());
+
+                // Expand component's inherent behavior with parameter substitution
+                for behavior in &component.inherent_behavior {
+                    let substituted =
+                        Self::substitute_params(behavior, &component.parameters, &params);
+                    // Use resolve_outcomes_with_context for full invariant resolution
+                    let resolved =
+                        self.resolve_outcomes_with_context(&substituted, components, invariants);
+                    if !resolved.is_empty() {
+                        assertions.extend(resolved);
+                    } else {
+                        unresolved.push(substituted);
+                    }
+                }
+            } else {
+                // Use resolve_outcomes_with_context for full invariant resolution
+                let resolved = self.resolve_outcomes_with_context(outcome, components, invariants);
+                if !resolved.is_empty() {
+                    assertions.extend(resolved);
+                } else {
+                    // Track unresolved outcome
+                    unresolved.push(outcome.clone());
+                }
+            }
+        }
+        (assertions, component_refs, unresolved)
+    }
+
     /// Resolve a scenario to a TestCase with optional base directory for code quality checks.
     pub fn resolve_scenario_with_base_dir(
         &self,
@@ -1635,7 +1682,6 @@ impl Glossary {
 
         // Resolve each outcome to an assertion
         let mut assertions = Vec::new();
-        let mut component_refs = Vec::new();
 
         // Determine method/path/body based on action type
         let (method, path, body, is_http) = match &when_action {
@@ -1666,42 +1712,17 @@ impl Glossary {
             }
         };
 
-        for outcome in &scenario.outcomes {
-            // First check if this outcome references a component
-            if let Some((component, params)) = self.resolve_component_reference(outcome, components)
-            {
-                // Add component to refs
-                component_refs.push(component.id.clone());
-
-                // Expand component's inherent behavior with parameter substitution
-                for behavior in &component.inherent_behavior {
-                    let substituted =
-                        Self::substitute_params(behavior, &component.parameters, &params);
-                    // Use resolve_outcomes_with_context for full invariant resolution
-                    let resolved =
-                        self.resolve_outcomes_with_context(&substituted, components, invariants);
-                    if !resolved.is_empty() {
-                        assertions.extend(resolved);
-                    } else {
-                        unresolved.push(substituted);
-                    }
-                }
-            } else {
-                // Use resolve_outcomes_with_context for full invariant resolution
-                let resolved = self.resolve_outcomes_with_context(outcome, components, invariants);
-                if !resolved.is_empty() {
-                    assertions.extend(resolved);
-                } else {
-                    // Track unresolved outcome
-                    unresolved.push(outcome.clone());
-                }
-            }
-        }
+        let (resolved, component_refs, missing) =
+            self.resolve_outcomes_list(&scenario.outcomes, components, invariants);
+        assertions.extend(resolved);
+        unresolved.extend(missing);
 
         // For HTTP requests, add default status only if no explicit status assertion was provided
         // This allows scenarios to explicitly test error responses (like 404) without conflict
         if is_http {
-            let has_explicit_status = assertions.iter().any(|a| matches!(a, Assertion::Status(_)));
+            let has_explicit_status = assertions
+                .iter()
+                .any(|a| matches!(a, Assertion::Status(_) | Assertion::StatusClass(_)));
             if !has_explicit_status {
                 // Add appropriate default status based on HTTP method
                 // POST typically returns 201 (Created), others return 200
@@ -1889,7 +1910,14 @@ impl Glossary {
                 self.substitute_row_values(header, row),
                 self.substitute_row_values(value, row),
             ),
+            Assertion::ResponseTimeUnder(limit) => {
+                Assertion::ResponseTimeUnder(self.substitute_row_values(limit, row))
+            }
             // Unit test assertions that may have parameter placeholders
+            Assertion::StartsWith(s) => Assertion::StartsWith(self.substitute_row_values(s, row)),
+            Assertion::EndsWith(s) => Assertion::EndsWith(self.substitute_row_values(s, row)),
+            Assertion::AtLeast(s) => Assertion::AtLeast(self.substitute_row_values(s, row)),
+            Assertion::AtMost(s) => Assertion::AtMost(self.substitute_row_values(s, row)),
             Assertion::ResultEquals(expected) => {
                 Assertion::ResultEquals(self.substitute_row_values(expected, row))
             }
@@ -2337,6 +2365,18 @@ fn parse_header_assertion_text(text: &str) -> Option<Assertion> {
 pub enum Assertion {
     /// Check HTTP status code: `status: 200`
     Status(u16),
+    /// Check the class of the status code: `status 2xx`
+    StatusClass(u16),
+    /// `body is empty`
+    BodyIsEmpty,
+    /// `body is not empty`
+    BodyIsNotEmpty,
+    /// `response is valid JSON`
+    BodyIsJson,
+    /// `response time < 500ms` or `response time < 2s`
+    ResponseTimeUnder(String),
+    /// A check that a `Constraint:` block adds to a scenario
+    Constraint { name: String, check: Box<Assertion> },
     /// Check body contains text: `body contains "text"`
     BodyContains(String),
     /// Check body matches regex: `body matches r"pattern"`
@@ -2389,6 +2429,14 @@ pub enum Assertion {
     IsNonEmpty,
     /// Check result uses only allowed characters: `uses only [a-z0-9-]`
     UsesOnlyChars(String),
+    /// Check result starts with text: `starts with "http://"`
+    StartsWith(String),
+    /// Check result ends with text: `ends with ".json"`
+    EndsWith(String),
+    /// Check a number is no less than this: `is at least 0`
+    AtLeast(String),
+    /// Check a number is no more than this: `is at most 255`
+    AtMost(String),
     /// Check result does not start with character: `does not start with "-"`
     DoesNotStartWith(String),
     /// Check result does not end with character: `does not end with "-"`
@@ -2445,6 +2493,16 @@ impl Assertion {
     pub fn to_ial_term(&self) -> String {
         match self {
             Assertion::Status(code) => format!("status: {}", code),
+            Assertion::Constraint { check, .. } => check.to_ial_term(),
+            Assertion::StatusClass(class) => format!("status {}xx", class),
+            Assertion::BodyIsEmpty => "body is empty".to_string(),
+            Assertion::BodyIsNotEmpty => "body is not empty".to_string(),
+            Assertion::BodyIsJson => "response is valid JSON".to_string(),
+            Assertion::ResponseTimeUnder(limit) => format!("response time < {}", limit),
+            Assertion::StartsWith(s) => format!("starts with \"{}\"", s),
+            Assertion::EndsWith(s) => format!("ends with \"{}\"", s),
+            Assertion::AtLeast(n) => format!("is at least {}", n),
+            Assertion::AtMost(n) => format!("is at most {}", n),
             Assertion::BodyContains(text) => format!("body contains \"{}\"", text),
             Assertion::BodyMatches(pattern) => format!("body matches \"{}\"", pattern),
             Assertion::BodyNotContains(text) => format!("body not contains \"{}\"", text),
@@ -2739,6 +2797,12 @@ fn run_assertion_legacy(
                 },
             }
         }
+        Assertion::StatusClass(_)
+        | Assertion::BodyIsEmpty
+        | Assertion::BodyIsNotEmpty
+        | Assertion::BodyIsJson
+        | Assertion::ResponseTimeUnder(_)
+        | Assertion::Constraint { .. } => run_assertion(assertion, status, body, headers, None),
         // CLI assertions are not applicable in HTTP context
         Assertion::CliRun(_, _)
         | Assertion::CliExitCode(_)
@@ -2760,6 +2824,10 @@ fn run_assertion_legacy(
         | Assertion::IsLowercase
         | Assertion::IsNonEmpty
         | Assertion::UsesOnlyChars(_)
+        | Assertion::StartsWith(_)
+        | Assertion::EndsWith(_)
+        | Assertion::AtLeast(_)
+        | Assertion::AtMost(_)
         | Assertion::DoesNotStartWith(_)
         | Assertion::DoesNotEndWith(_)
         | Assertion::DoesNotContain(_)
@@ -2822,6 +2890,9 @@ pub struct IntentFile {
     /// Bundled assertion invariants
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub invariants: Vec<Invariant>,
+    /// Rules for every HTTP scenario in the features they list
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<Constraint>,
     /// Test data sections (for unit testing)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub test_data: Vec<TestDataSection>,
@@ -3015,6 +3086,8 @@ impl IntentFile {
         let mut current_component: Option<Component> = None;
         let mut current_invariant: Option<Invariant> = None;
         let mut current_test_data: Option<TestDataSection> = None;
+        let mut constraints: Vec<Constraint> = Vec::new();
+        let mut in_constraint = false;
         let mut current_test: Option<TestCase> = None;
         let mut current_scenario: Option<Scenario> = None;
         let mut in_assertions = false;
@@ -3031,6 +3104,46 @@ impl IntentFile {
         let mut lines = content.lines().enumerate().peekable();
         while let Some((index, line)) = lines.next() {
             let trimmed = line.trim();
+            in_constraint = in_constraint && !Constraint::ends_at(trimmed);
+            if in_constraint {
+                if let Some(constraint) = constraints.last_mut() {
+                    constraint.read_line(trimmed);
+                }
+                continue;
+            }
+            if let Some(name) = trimmed.strip_prefix("Constraint:") {
+                // Save previous feature
+                if let Some(mut feat) = current_feature.take() {
+                    if let Some(test) = current_test.take() {
+                        feat.tests.push(test);
+                    }
+                    if let Some(scenario) = current_scenario.take() {
+                        feat.scenarios.push(scenario);
+                    }
+                    features.push(feat);
+                }
+                // Save previous component
+                if let Some(mut comp) = current_component.take() {
+                    if let Some(scenario) = current_scenario.take() {
+                        comp.scenarios.push(scenario);
+                    }
+                    components.push(comp);
+                }
+                invariants.extend(current_invariant.take());
+                test_data_sections.extend(current_test_data.take());
+                if let Some((term, binding)) = current_binding_term.take() {
+                    glossary.set_binding(&term, binding);
+                }
+                in_assertions = false;
+                in_glossary = false;
+                in_component_inherent = false;
+                in_invariant_assertions = false;
+                in_test_data_table = false;
+                _in_glossary_bindings = false;
+                in_constraint = true;
+                constraints.push(Constraint::new(name.trim()));
+                continue;
+            }
             if let Some(name) = trimmed.strip_prefix("Journey:") {
                 let feature = current_feature
                     .as_mut()
@@ -3857,15 +3970,18 @@ impl IntentFile {
             test_data_sections.push(td);
         }
 
-        Ok(IntentFile {
+        let mut intent = IntentFile {
             features,
             source_path,
             title,
             glossary: if has_glossary { Some(glossary) } else { None },
             components,
             invariants,
+            constraints,
             test_data: test_data_sections,
-        })
+        };
+        intent.check_constraints();
+        Ok(intent)
     }
 
     /// Parse a single assertion line
@@ -3954,7 +4070,7 @@ impl IntentFile {
             }
         }
 
-        None
+        terms::parse(line)
     }
 }
 
@@ -3987,6 +4103,15 @@ pub fn run_intent_check_with_teardown(
             "Use ntnt intent check for isolated journeys",
         ));
     }
+    if let Some((name, problem)) = intent
+        .constraints
+        .iter()
+        .find_map(|c| Some((&c.name, c.problem.as_ref()?)))
+    {
+        return Err(IntentError::runtime_error(format!(
+            "Constraint {name:?}: {problem}"
+        )));
+    }
     // Read NTNT source
     let source = crate::source::SourceFile::read(ntnt_path)
         .map_err(|e| IntentError::runtime_error(format!("Failed to read NTNT file: {}", e)))?;
@@ -4005,7 +4130,16 @@ pub fn run_intent_check_with_teardown(
         .features
         .iter()
         .enumerate()
-        .flat_map(|(fi, feature)| feature.tests.iter().map(move |test| (fi, test)))
+        .flat_map(|(fi, feature)| {
+            let checks = intent.constraint_checks(feature);
+            feature.tests.iter().map(move |test| {
+                let mut test = test.clone();
+                if constraint::is_http(&test) {
+                    test.assertions.extend(checks.iter().cloned());
+                }
+                (fi, test)
+            })
+        })
         .collect::<Vec<_>>();
     let run = |port| {
         tests
@@ -4013,10 +4147,7 @@ pub fn run_intent_check_with_teardown(
             .map(|(fi, test)| (*fi, run_single_test(test, port)))
             .collect::<Vec<_>>()
     };
-    let (test_results, teardown) = if tests
-        .iter()
-        .any(|(_, test)| !matches!(test.method.as_str(), "FUNCTION_CALL" | "CODE_QUALITY"))
-    {
+    let (test_results, teardown) = if tests.iter().any(|(_, test)| constraint::is_http(test)) {
         Interpreter::run_http_test(&parsed, port, |addr| run(addr.port()))?
     } else {
         (run(port), Ok(()))
@@ -4584,6 +4715,8 @@ fn run_function_call_test(
             assertion,
             Assertion::NativeAssertions
                 | Assertion::ResultEquals(_)
+                | Assertion::AtLeast(_)
+                | Assertion::AtMost(_)
                 | Assertion::PropertyDeterministic
                 | Assertion::PropertyIdempotent
         ) && !matches!(result, NativeValue::String(_))
@@ -4689,6 +4822,39 @@ fn run_function_call_test(
                             .collect();
                         Some(format!("Result contains invalid characters: {:?}", invalid))
                     },
+                )
+            }
+            Assertion::StartsWith(text) | Assertion::EndsWith(text) => {
+                let start = matches!(assertion, Assertion::StartsWith(_));
+                let passed = if start {
+                    result_str.starts_with(text)
+                } else {
+                    result_str.ends_with(text)
+                };
+                let part = if start { "start" } else { "end" };
+                (
+                    passed,
+                    Some(result_str.clone()),
+                    (!passed).then(|| format!("Result should {part} with '{text}'")),
+                )
+            }
+            Assertion::AtLeast(bound) | Assertion::AtMost(bound) => {
+                let least = matches!(assertion, Assertion::AtLeast(_));
+                let passed = match terms::compare(&result, bound) {
+                    Ok(order) if least => order.is_some_and(|order| order.is_ge()),
+                    Ok(order) => order.is_some_and(|order| order.is_le()),
+                    Err(reason) => {
+                        return make_error(Observation {
+                            step: Some(index + 1),
+                            ..Observation::new("predicate", reason)
+                        })
+                    }
+                };
+                let side = if least { "least" } else { "most" };
+                (
+                    passed,
+                    Some(result_str.clone()),
+                    (!passed).then(|| format!("Result should be at {side} {bound}")),
                 )
             }
             Assertion::DoesNotStartWith(prefix) => {
@@ -4832,6 +4998,7 @@ fn run_single_test_with_base_dir(
         return run_function_call_test(test, base_dir, runner);
     }
 
+    let started = std::time::Instant::now();
     let reason = match fixture_request(
         port,
         &test.method,
@@ -4839,6 +5006,7 @@ fn run_single_test_with_base_dir(
         test.body.as_deref().unwrap_or_default(),
     ) {
         Ok(response) => {
+            let elapsed = started.elapsed();
             let status = response.status().as_u16();
             let headers = response
                 .headers()
@@ -4851,7 +5019,8 @@ fn run_single_test_with_base_dir(
                 })
                 .collect();
             let body = response.into_body();
-            let assertion_results = run_assertions(&test.assertions, status, &body, &headers);
+            let assertion_results =
+                run_assertions(&test.assertions, status, &body, &headers, Some(elapsed));
             return TestResult {
                 native_failure: None,
                 test: test.clone(),
@@ -4888,208 +5057,242 @@ fn run_assertions(
     status: u16,
     body: &str,
     headers: &HashMap<String, String>,
+    elapsed: Option<std::time::Duration>,
 ) -> Vec<AssertionResult> {
     assertions
         .iter()
-        .map(|assertion| match assertion {
-            Assertion::Status(expected) => {
-                let passed = status == *expected;
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: Some(status.to_string()),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!("Expected status {}, got {}", expected, status))
-                    },
-                }
-            }
-            Assertion::BodyContains(text) => {
-                let passed = body.contains(text);
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: Some(safe_truncate(body, 100)),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!("Body does not contain \"{}\"", text))
-                    },
-                }
-            }
-            Assertion::BodyNotContains(text) => {
-                let passed = !body.contains(text);
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: Some(safe_truncate(body, 100)),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!("Body contains \"{}\" (should not)", text))
-                    },
-                }
-            }
-            Assertion::BodyMatches(pattern) => {
-                let passed = match regex::Regex::new(pattern) {
-                    Ok(re) => re.is_match(body),
-                    Err(_) => false,
-                };
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: Some(safe_truncate(body, 100)),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!("Body does not match pattern \"{}\"", pattern))
-                    },
-                }
-            }
-            Assertion::HeaderExists(header_name) => {
-                let actual = headers.get(&header_name.to_lowercase());
-                let passed = actual.is_some();
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: actual.cloned(),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!("Header \"{}\" is missing", header_name))
-                    },
-                }
-            }
-            Assertion::HeaderEquals(header_name, expected_value) => {
-                let actual = headers.get(&header_name.to_lowercase());
-                let passed = actual.map(|v| v == expected_value).unwrap_or(false);
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: actual.cloned(),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!(
-                            "Header \"{}\" expected \"{}\", got {:?}",
-                            header_name, expected_value, actual
-                        ))
-                    },
-                }
-            }
-            Assertion::HeaderContains(header_name, expected_value) => {
-                let actual = headers.get(&header_name.to_lowercase());
-                let passed = actual.map(|v| v.contains(expected_value)).unwrap_or(false);
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: actual.cloned(),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!(
-                            "Header \"{}\" does not contain \"{}\"",
-                            header_name, expected_value
-                        ))
-                    },
-                }
-            }
-            Assertion::JsonPathExists(path) => {
-                let passed = json_path_exists(body, path);
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: Some(safe_truncate(body, 100)),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!("JSON path \"{}\" does not exist", path))
-                    },
-                }
-            }
-            Assertion::JsonPathEquals(path, expected) => {
-                let actual_value = json_path_value(body, path);
-                let passed = actual_value
-                    .as_ref()
-                    .map(|v| v == expected)
-                    .unwrap_or(false);
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: actual_value.clone(),
-                    message: if passed {
-                        None
-                    } else {
-                        Some(format!(
-                            "JSON path \"{}\" expected \"{}\", got {:?}",
-                            path, expected, actual_value
-                        ))
-                    },
-                }
-            }
-            Assertion::RedirectsTo(expected_path) => {
-                let is_redirect = (300..400).contains(&status);
-                let location = headers.get("location");
-                let passed =
-                    is_redirect && location.map(|l| l.contains(expected_path)).unwrap_or(false);
-                AssertionResult {
-                    assertion: assertion.clone(),
-                    passed,
-                    actual: location.cloned(),
-                    message: if passed {
-                        None
-                    } else if !is_redirect {
-                        Some(format!("Expected redirect, got status {}", status))
-                    } else {
-                        Some(format!(
-                            "Expected redirect to \"{}\", got {:?}",
-                            expected_path, location
-                        ))
-                    },
-                }
-            }
-            // CLI assertions are not applicable in HTTP context
-            Assertion::CliRun(_, _)
-            | Assertion::CliExitCode(_)
-            | Assertion::CliOutputContains(_)
-            | Assertion::CliOutputNotContains(_)
-            | Assertion::CliErrorContains(_) => AssertionResult {
-                assertion: assertion.clone(),
-                passed: false,
-                actual: None,
-                message: Some("CLI assertion not applicable in HTTP test".to_string()),
-            },
-            // Code quality assertions are not applicable in HTTP context
-            Assertion::CodeQualityPassed
-            | Assertion::CodeQualityNoErrors
-            | Assertion::CodeQualityNoWarnings
-            | Assertion::CodeQualityErrorCount(_) => AssertionResult {
-                assertion: assertion.clone(),
-                passed: false,
-                actual: None,
-                message: Some("Code quality assertion not applicable in HTTP test".to_string()),
-            },
-            // Unit test assertions are handled in run_function_call_test
-            Assertion::NativeAssertions
-            | Assertion::ResultEquals(_)
-            | Assertion::IsLowercase
-            | Assertion::IsNonEmpty
-            | Assertion::UsesOnlyChars(_)
-            | Assertion::DoesNotStartWith(_)
-            | Assertion::DoesNotEndWith(_)
-            | Assertion::DoesNotContain(_)
-            | Assertion::LengthAtMost(_)
-            | Assertion::EndsWithEllipsisOrOriginal
-            | Assertion::PropertyDeterministic
-            | Assertion::PropertyIdempotent => AssertionResult {
-                assertion: assertion.clone(),
-                passed: false,
-                actual: None,
-                message: Some("Unit test assertion not applicable in HTTP test".to_string()),
-            },
-        })
+        .map(|assertion| run_assertion(assertion, status, body, headers, elapsed))
         .collect()
+}
+
+fn run_assertion(
+    assertion: &Assertion,
+    status: u16,
+    body: &str,
+    headers: &HashMap<String, String>,
+    elapsed: Option<std::time::Duration>,
+) -> AssertionResult {
+    match assertion {
+        Assertion::StatusClass(_)
+        | Assertion::BodyIsEmpty
+        | Assertion::BodyIsNotEmpty
+        | Assertion::BodyIsJson
+        | Assertion::ResponseTimeUnder(_) => {
+            let (passed, message) = terms::check_response(assertion, status, body, elapsed);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: Some(match assertion {
+                    Assertion::StatusClass(_) => status.to_string(),
+                    _ => safe_truncate(body, 100),
+                }),
+                message: (!passed).then_some(message),
+            }
+        }
+        Assertion::Constraint { check, .. } => AssertionResult {
+            assertion: assertion.clone(),
+            ..run_assertion(check, status, body, headers, elapsed)
+        },
+        Assertion::Status(expected) => {
+            let passed = status == *expected;
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: Some(status.to_string()),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!("Expected status {}, got {}", expected, status))
+                },
+            }
+        }
+        Assertion::BodyContains(text) => {
+            let passed = body.contains(text);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: Some(safe_truncate(body, 100)),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!("Body does not contain \"{}\"", text))
+                },
+            }
+        }
+        Assertion::BodyNotContains(text) => {
+            let passed = !body.contains(text);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: Some(safe_truncate(body, 100)),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!("Body contains \"{}\" (should not)", text))
+                },
+            }
+        }
+        Assertion::BodyMatches(pattern) => {
+            let (passed, message) = match regex::Regex::new(pattern) {
+                Ok(re) => (
+                    re.is_match(body),
+                    format!("Body does not match pattern \"{}\"", pattern),
+                ),
+                Err(error) => (false, format!("Invalid pattern: {error}")),
+            };
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: Some(safe_truncate(body, 100)),
+                message: (!passed).then_some(message),
+            }
+        }
+        Assertion::HeaderExists(header_name) => {
+            let actual = headers.get(&header_name.to_lowercase());
+            let passed = actual.is_some();
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: actual.cloned(),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!("Header \"{}\" is missing", header_name))
+                },
+            }
+        }
+        Assertion::HeaderEquals(header_name, expected_value) => {
+            let actual = headers.get(&header_name.to_lowercase());
+            let passed = actual.map(|v| v == expected_value).unwrap_or(false);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: actual.cloned(),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!(
+                        "Header \"{}\" expected \"{}\", got {:?}",
+                        header_name, expected_value, actual
+                    ))
+                },
+            }
+        }
+        Assertion::HeaderContains(header_name, expected_value) => {
+            let actual = headers.get(&header_name.to_lowercase());
+            let passed = actual.map(|v| v.contains(expected_value)).unwrap_or(false);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: actual.cloned(),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!(
+                        "Header \"{}\" does not contain \"{}\"",
+                        header_name, expected_value
+                    ))
+                },
+            }
+        }
+        Assertion::JsonPathExists(path) => {
+            let passed = json_path_exists(body, path);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: Some(safe_truncate(body, 100)),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!("JSON path \"{}\" does not exist", path))
+                },
+            }
+        }
+        Assertion::JsonPathEquals(path, expected) => {
+            let actual_value = json_path_value(body, path);
+            let passed = actual_value
+                .as_ref()
+                .map(|v| v == expected)
+                .unwrap_or(false);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: actual_value.clone(),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!(
+                        "JSON path \"{}\" expected \"{}\", got {:?}",
+                        path, expected, actual_value
+                    ))
+                },
+            }
+        }
+        Assertion::RedirectsTo(expected_path) => {
+            let is_redirect = (300..400).contains(&status);
+            let location = headers.get("location");
+            let passed =
+                is_redirect && location.map(|l| l.contains(expected_path)).unwrap_or(false);
+            AssertionResult {
+                assertion: assertion.clone(),
+                passed,
+                actual: location.cloned(),
+                message: if passed {
+                    None
+                } else if !is_redirect {
+                    Some(format!("Expected redirect, got status {}", status))
+                } else {
+                    Some(format!(
+                        "Expected redirect to \"{}\", got {:?}",
+                        expected_path, location
+                    ))
+                },
+            }
+        }
+        // CLI assertions are not applicable in HTTP context
+        Assertion::CliRun(_, _)
+        | Assertion::CliExitCode(_)
+        | Assertion::CliOutputContains(_)
+        | Assertion::CliOutputNotContains(_)
+        | Assertion::CliErrorContains(_) => AssertionResult {
+            assertion: assertion.clone(),
+            passed: false,
+            actual: None,
+            message: Some("CLI assertion not applicable in HTTP test".to_string()),
+        },
+        // Code quality assertions are not applicable in HTTP context
+        Assertion::CodeQualityPassed
+        | Assertion::CodeQualityNoErrors
+        | Assertion::CodeQualityNoWarnings
+        | Assertion::CodeQualityErrorCount(_) => AssertionResult {
+            assertion: assertion.clone(),
+            passed: false,
+            actual: None,
+            message: Some("Code quality assertion not applicable in HTTP test".to_string()),
+        },
+        // Unit test assertions are handled in run_function_call_test
+        Assertion::NativeAssertions
+        | Assertion::ResultEquals(_)
+        | Assertion::IsLowercase
+        | Assertion::IsNonEmpty
+        | Assertion::UsesOnlyChars(_)
+        | Assertion::StartsWith(_)
+        | Assertion::EndsWith(_)
+        | Assertion::AtLeast(_)
+        | Assertion::AtMost(_)
+        | Assertion::DoesNotStartWith(_)
+        | Assertion::DoesNotEndWith(_)
+        | Assertion::DoesNotContain(_)
+        | Assertion::LengthAtMost(_)
+        | Assertion::EndsWithEllipsisOrOriginal
+        | Assertion::PropertyDeterministic
+        | Assertion::PropertyIdempotent => AssertionResult {
+            assertion: assertion.clone(),
+            passed: false,
+            actual: None,
+            message: Some("Unit test assertion not applicable in HTTP test".to_string()),
+        },
+    }
 }
 
 /// Check if a JSON path exists in the body
@@ -5361,12 +5564,10 @@ pub const MIXED_HTTP_JOURNEY: &str = "Ordinary HTTP cases start the app outside 
 /// Whether the selected declarations need the existing HTTP application runner.
 /// Unresolved actions are reported by execution, not guessed to be HTTP.
 pub fn requires_http(intent: &IntentFile) -> bool {
-    let http_test =
-        |test: &TestCase| !matches!(test.method.as_str(), "FUNCTION_CALL" | "CODE_QUALITY");
     intent
         .features
         .iter()
-        .any(|feature| feature.tests.iter().any(http_test))
+        .any(|feature| feature.tests.iter().any(constraint::is_http))
         || intent.glossary.as_ref().is_some_and(|glossary| {
             intent
                 .features
@@ -5449,6 +5650,7 @@ pub fn run_selected_tests(
         let mut test_results = Vec::new();
         let mut scenario_results = Vec::new();
         let mut feature_passed = true;
+        let constraint_checks = intent.constraint_checks(feature);
 
         // Check if any annotation implements this feature
         let has_impl = annotations.iter().any(|a| {
@@ -5498,9 +5700,14 @@ pub fn run_selected_tests(
                     }
                     // For test data scenarios, we may have multiple test cases
                     // Process each one
-                    for (row_index, resolved_test) in resolved_tests.into_iter().enumerate() {
+                    for (row_index, mut resolved_test) in resolved_tests.into_iter().enumerate() {
                         if interrupted() {
                             break;
+                        }
+                        if constraint::is_http(&resolved_test) {
+                            resolved_test
+                                .assertions
+                                .extend(constraint_checks.iter().cloned());
                         }
                         // First, check preconditions if any exist
                         let mut precondition_results = Vec::new();
@@ -5678,7 +5885,11 @@ pub fn run_selected_tests(
             if interrupted() {
                 break;
             }
-            let result = run_single_test_with_base_dir(test, port, base_path, runner);
+            let mut test = test.clone();
+            if constraint::is_http(&test) {
+                test.assertions.extend(constraint_checks.iter().cloned());
+            }
+            let result = run_single_test_with_base_dir(&test, port, base_path, runner);
             let mut assertion_results = Vec::new();
             let mut test_passed = result.passed;
 
@@ -5742,6 +5953,8 @@ pub fn run_selected_tests(
             has_implementation: has_impl,
         });
     }
+
+    feature_results.extend(intent.constraint_failures());
 
     // Calculate coverage stats
     let linked_features = feature_results
@@ -6117,6 +6330,18 @@ pub fn print_intent_results(result: &IntentCheckResult) {
 fn format_assertion(assertion: &Assertion) -> String {
     match assertion {
         Assertion::Status(code) => format!("status: {}", code),
+        Assertion::Constraint { name, check } => {
+            format!("{} (Constraint: {})", format_assertion(check), name)
+        }
+        Assertion::StatusClass(class) => format!("status {}xx", class),
+        Assertion::BodyIsEmpty => "body is empty".to_string(),
+        Assertion::BodyIsNotEmpty => "body is not empty".to_string(),
+        Assertion::BodyIsJson => "response is valid JSON".to_string(),
+        Assertion::ResponseTimeUnder(limit) => format!("response time < {}", limit),
+        Assertion::StartsWith(s) => format!("starts with \"{}\"", s),
+        Assertion::EndsWith(s) => format!("ends with \"{}\"", s),
+        Assertion::AtLeast(n) => format!("is at least {}", n),
+        Assertion::AtMost(n) => format!("is at most {}", n),
         Assertion::BodyContains(text) => format!("body contains \"{}\"", text),
         Assertion::BodyNotContains(text) => format!("body not contains \"{}\"", text),
         Assertion::BodyMatches(pattern) => format!("body matches \"{}\"", pattern),
@@ -6349,6 +6574,25 @@ pub fn lint_intent_file(intent: &IntentFile) -> IntentLintReport {
         }
     }
 
+    for constraint in &intent.constraints {
+        let finding = |kind: &str, detail: String| IntentLintFinding {
+            kind: kind.to_string(),
+            feature: "Constraint".to_string(),
+            scenario: constraint.name.clone(),
+            text: constraint.name.clone(),
+            suggestions: Vec::new(),
+            detail,
+        };
+        if let Some(problem) = &constraint.problem {
+            errors.push(finding("constraint", problem.clone()));
+        } else if constraint.assertions.is_empty() {
+            warnings.push(finding(
+                "vacuous_constraint",
+                "constraint has no outcome (→) lines, so it checks nothing".to_string(),
+            ));
+        }
+    }
+
     // Component scenarios pass vacuously without outcomes for the same
     // reason feature scenarios do — warn symmetrically
     for component in &intent.components {
@@ -6442,6 +6686,9 @@ pub fn lint_intent_file(intent: &IntentFile) -> IntentLintReport {
     }
     for invariant in &intent.invariants {
         usage_corpus.extend(invariant.assertions.iter().cloned());
+    }
+    for constraint in &intent.constraints {
+        usage_corpus.extend(constraint.assertions.iter().cloned());
     }
 
     for (key, term) in &glossary.terms {
@@ -6851,6 +7098,14 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
                     Assertion::Status(code) => {
                         output.push_str(&format!("    //   - Return status {}\n", code));
                     }
+                    Assertion::StatusClass(_)
+                    | Assertion::BodyIsEmpty
+                    | Assertion::BodyIsNotEmpty
+                    | Assertion::BodyIsJson
+                    | Assertion::ResponseTimeUnder(_)
+                    | Assertion::Constraint { .. } => {
+                        output.push_str(&format!("    //   - {}\n", format_assertion(assertion)));
+                    }
                     Assertion::BodyContains(text) => {
                         output.push_str(&format!("    //   - Body should contain: \"{}\"\n", text));
                     }
@@ -6915,6 +7170,10 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
                     | Assertion::IsLowercase
                     | Assertion::IsNonEmpty
                     | Assertion::UsesOnlyChars(_)
+                    | Assertion::StartsWith(_)
+                    | Assertion::EndsWith(_)
+                    | Assertion::AtLeast(_)
+                    | Assertion::AtMost(_)
                     | Assertion::DoesNotStartWith(_)
                     | Assertion::DoesNotEndWith(_)
                     | Assertion::DoesNotContain(_)

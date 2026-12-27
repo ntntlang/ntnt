@@ -228,7 +228,11 @@ Feature: Home Page
 Constraint: Security Headers
   description: "All pages include security headers"
   applies_to: [feature.home]
+
+  → header "X-Content-Type-Options" equals "nosniff"
 ```
+
+A `Constraint:` checks its `→` lines on every HTTP scenario in the features it lists. If it can't, for example because an ID is misspelled, `intent lint` and `intent check` fail.
 
 ### Code Annotations
 
@@ -304,13 +308,14 @@ These work in `→` lines without needing glossary entries:
 
 | Category | Examples |
 |----------|---------|
-| **HTTP status** | `status: 200`, `status 2xx`, `status 4xx` |
+| **HTTP status** | `status: 200`, `status 2xx`, `status 3xx`, `status 4xx`, `status 5xx` |
 | **HTTP body** | `body contains {text}`, `body not contains {text}`, `body matches {pattern}`, `body is empty`, `body has field {name}`, `response is valid JSON` |
 | **Headers** | `header {name} exists`, `header {name} equals {value}`, `content-type is json` |
 | **Function result** | `result is {expected}`, `is lowercase`, `is non-empty`, `starts with {prefix}`, `ends with {suffix}`, `does not contain {text}` |
 | **Properties** | `is deterministic`, `is idempotent` |
 | **Code quality** | `code passes lint`, `no syntax errors`, `no lint warnings` |
-| **Response time** | `response time < {ms}ms` |
+| **Response time** | `response time < 500ms`, `response time < 2s` |
+| **Bounds** | `is at least {min}`, `is at most {max}`, `length is at most {max}` |
 
 For the complete list, see [IAL_REFERENCE.md](IAL_REFERENCE.md).
 

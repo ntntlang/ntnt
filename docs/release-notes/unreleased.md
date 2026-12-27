@@ -171,6 +171,15 @@ There is nothing to set.
 - A channel message that arrives after its receiver is gone is freed.
 - `ntnt jobs inspect` shows control characters in job data as text.
 
+## Intent checks
+
+- `Constraint:` blocks were never checked, and without a `---` their lines joined the scenario above them. They now apply to every HTTP scenario in the features they list. One that can't be checked fails `intent lint` and `intent check`.
+- `status 2xx`, `4xx` and `5xx` accept any code in their range. They used to accept only 200, 400 and 500. `status 3xx` is new.
+- Every built-in term in the reference now works in a `→` line, except the command-line ones. Until now `body is not empty`, `body matches`, `response is valid JSON`, `response time <`, `starts with`, `ends with`, `does not contain`, `is lowercase`, `is non-empty`, `is at least`, `is at most`, `length is at most`, `code passes lint` and a few others were refused as unknown.
+- The reference now says that `.intent` files can't run commands or read files.
+
+A constraint that never ran may now fail. Fix the page or the rule.
+
 ## Connection limit
 
 Every open connection uses one of the process's open files. A server could use them all and stop accepting visitors, opening database connections or reading files. It now keeps a quarter of them for that other work and limits connections to the rest, up to 10,000. With a limit of 1,024 open files, that is 768 connections.

@@ -4837,6 +4837,10 @@ fn run_intent_check_command(
         intent_file
             .features
             .retain(|feature| !feature.scenarios.is_empty());
+        let selected = &intent_file.features;
+        intent_file
+            .constraints
+            .retain(|constraint| selected.iter().any(|feature| constraint.covers(feature)));
         // Keep component definitions available for outcome resolution.
         for component in &mut intent_file.components {
             component.scenarios.retain(|scenario| scenario.name == name);
@@ -7643,6 +7647,14 @@ fn generate_ial_markdown(docs_dir: &std::path::Path) -> anyhow::Result<()> {
                 md.push_str(example);
                 md.push_str("\n```\n\n");
             }
+        }
+
+        if let Some(constraints) = intent_file
+            .get("constraints")
+            .and_then(|v| v.get("description"))
+            .and_then(|v| v.as_str())
+        {
+            md.push_str(&format!("### Constraints\n\n{}\n\n", constraints.trim()));
         }
 
         if let Some(linking) = intent_file.get("linking") {
