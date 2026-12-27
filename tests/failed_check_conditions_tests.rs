@@ -73,7 +73,7 @@ fn not(value) { return if !value { "no" } else { "yes" } }
 fn kept(value) { return if len(filter([1], fn(n) { value })) == 1 { "yes" } else { "no" } }
 fn page(value) { return """{{#if value}}yes{{#else}}no{{/if}}""" }
 for read in [yes, guarded, looped, either, both, not, kept, page] {
-    let answers = [Ok(true), Ok(false), Ok(Ok(false)), Err("broken"), Ok(0), Ok(""), Ok(None), Some(false), None]
+    let answers = [Ok(true), Ok(false), Ok(Ok(false)), Err("broken"), Ok(Err("broken")), Ok(0), Ok(""), Ok(None), Some(false), None]
     let mut line = []
     for answer in answers { line = push(line, read(answer)) }
     print(join(line, " "))
@@ -85,6 +85,41 @@ for read in [yes, guarded, looped, either, both, not, kept, page] {
     assert!(ok, "{err}");
     // Only a refused or failed Result changed: Ok around any other value
     // still means the call succeeded.
-    let expected = "yes no no no yes yes yes yes no\n";
+    let expected = "yes no no no no yes yes yes yes no\n";
     assert_eq!(out, expected.repeat(8), "{err}");
+}
+
+#[test]
+fn the_log_names_the_file_that_holds_the_condition() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("checks.tnt"),
+        "fn fails() {\n    let detail = \"first\\nsecond\"\n    return Err(detail)\n}\nfn allowed() {\n    let unused = 1\n    if fails() { return true }\n    return false\n}\n",
+    )
+    .unwrap();
+    let main = dir.path().join("app.tnt");
+    std::fs::write(
+        &main,
+        "import { allowed } from \"./checks\"\nprint(str(allowed()))\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .arg("run")
+        .arg(&main)
+        .env("NTNT_TYPE_MODE", "forgiving")
+        .output()
+        .unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "false\n",
+        "{err}"
+    );
+    let logged: Vec<_> = err
+        .lines()
+        .filter(|l| l.contains("counted as no"))
+        .collect();
+    assert_eq!(logged.len(), 1, "{err}");
+    assert!(logged[0].contains(r"first\nsecond"), "{err}");
+    assert!(logged[0].contains("checks.tnt, line 7)"), "{err}");
 }

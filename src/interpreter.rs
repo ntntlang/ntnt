@@ -357,6 +357,26 @@ impl Value {
         }
     }
 
+    /// The error that makes this value count as no, if one does. Text is
+    /// returned as it is; anything else only by its type, since it can be
+    /// large or hold a secret.
+    fn condition_error(&self) -> Option<&str> {
+        let Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } = self
+        else {
+            return None;
+        };
+        match (enum_name.as_str(), variant.as_str(), values.first()) {
+            ("Result", "Err", Some(Value::String(error))) => Some(error),
+            ("Result", "Err", other) => Some(other.map_or("Err", Value::type_name)),
+            ("Result", "Ok", Some(inner)) => inner.condition_error(),
+            _ => None,
+        }
+    }
+
     /// The answers `Ok(...)` passes on to a condition. `Ok` around anything
     /// else means the call succeeded.
     fn is_bool_or_result(&self) -> bool {
@@ -7608,24 +7628,13 @@ impl Interpreter {
     /// Read a value as yes or no. An error counts as no, and is logged here
     /// because the condition is the last place that sees it.
     pub(crate) fn reads_as_yes(&self, value: &Value) -> bool {
-        if let Value::EnumValue {
-            enum_name,
-            variant,
-            values,
-        } = value
-        {
-            if enum_name == "Result" && variant == "Err" && !value.contains_secret() {
-                let file = self.current_file.as_deref().unwrap_or("");
-                let line = self.current_line;
-                let error: String = values
-                    .first()
-                    .map(|error| error.to_string().chars().take(300).collect())
-                    .unwrap_or_default();
-                type_warn_dedup(
-                    &format!("err_condition:{file}:{line}"),
-                    &format!("An error was used as a condition and counted as no: {error} ({file}, line {line})"),
-                );
-            }
+        if let Some(error) = value.condition_error() {
+            let origin = Environment::source_origin(&self.environment);
+            let file = match &origin {
+                Some(origin) => origin.to_string_lossy(),
+                None => self.current_file.as_deref().unwrap_or_default().into(),
+            };
+            crate::config::warn_failed_condition(&file, self.current_line, error);
         }
         value.is_truthy()
     }

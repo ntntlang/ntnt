@@ -20,6 +20,15 @@ use uuid::Uuid;
 /// Per-process secret for CSRF token generation/validation
 static CSRF_SECRET: OnceLock<String> = OnceLock::new();
 
+/// The time for CSRF tokens. Setting the server's clock back must not revive
+/// an expired token, so only the first reading comes from that clock.
+fn csrf_now() -> i64 {
+    static START: OnceLock<(std::time::Instant, i64)> = OnceLock::new();
+    let (start, time) =
+        START.get_or_init(|| (std::time::Instant::now(), chrono::Utc::now().timestamp()));
+    time + start.elapsed().as_secs() as i64
+}
+
 fn get_csrf_secret() -> &'static str {
     CSRF_SECRET.get_or_init(|| Uuid::new_v4().to_string())
 }
@@ -1210,7 +1219,7 @@ pub fn init() -> HashMap<String, Value> {
                     }
                     Some(session) => {
                         let session = csrf_session("csrf_generate", session)?;
-                        let token = format!("{id}.{}", chrono::Utc::now().timestamp());
+                        let token = format!("{id}.{}", csrf_now());
                         let hash = csrf_mac(Some(session), &token);
                         (token, hash)
                     }
@@ -1272,8 +1281,13 @@ pub fn init() -> HashMap<String, Value> {
                         ))
                     }
                 };
-                let now = chrono::Utc::now().timestamp();
-                Ok(Value::Bool(csrf_valid(token, hash, session, max_age, now)))
+                Ok(Value::Bool(csrf_valid(
+                    token,
+                    hash,
+                    session,
+                    max_age,
+                    csrf_now(),
+                )))
             },
         },
     );

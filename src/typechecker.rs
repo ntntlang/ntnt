@@ -879,10 +879,29 @@ impl TypeContext {
     /// `!check()` on a Result looks like it tests the answer. Name it, since
     /// the check may fail with an error the code never sees.
     fn warn_result_operand(&mut self, operator: &str, operand: &Expression, operand_type: &Type) {
-        if !matches!(operand_type, Type::Generic { name, .. } if name == "Result") {
+        fn is_result(ty: &Type) -> bool {
+            match ty {
+                Type::Generic { name, .. } => name == "Result",
+                Type::Union(members) => members.iter().any(is_result),
+                _ => false,
+            }
+        }
+        if !is_result(operand_type) {
             return;
         }
-        let line = self.find_line_near(&expr_search_hint(operand));
+        // Prefer the line that uses the operand to the one that declares it.
+        let operand = expr_search_hint(operand);
+        let used = [
+            format!("!{operand}"),
+            format!("{operand} {operator}"),
+            format!("{operator} {operand}"),
+        ];
+        let used = used.into_iter().find(|used| {
+            self.source_lines[self.search_after..]
+                .iter()
+                .any(|line| line.contains(used))
+        });
+        let line = self.find_line_near(&used.unwrap_or(operand));
         self.warning(
             format!(
                 "Operand of {operator} has type {} instead of Bool",
@@ -7041,12 +7060,13 @@ mod tests {
             "if verify_password(password, hash) { return true }",
             "if true && verify_password(password, hash) { return true }",
             "let checked = verify_password(password, hash)\nif !checked { return false }",
+            "let checked: Result<Bool, String> | Bool = verify_password(password, hash)\nif !checked { return false }",
         ] {
             let warnings = check_warnings(&program(check));
             assert!(
                 warnings.iter().any(|w| w.message.contains("Result")
                     && w.message.contains("instead of Bool")
-                    && w.line >= 3),
+                    && w.line == 2 + check.lines().count()),
                 "{check}: {warnings:?}"
             );
         }

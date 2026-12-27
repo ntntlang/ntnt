@@ -55,8 +55,8 @@ Deployments that build an image or restart the server after changing files are n
 Every `Result` used to count as yes in a condition, even an error or `Ok(false)`. So `if !verify_password(password, hash) { return None }` never returned. `Err(...)` and `Ok(false)` now count as no:
 
 - This covers `if`, `while`, `!`, `&&`, `||`, match guards, `assert`, contracts, template conditions and functions such as `filter` and `any`.
-- The server logs an error that counted as no, with its file and line, in all of these except `assert` and contracts.
-- `Ok` around any other value still counts as yes, and nothing changes for values that aren't a `Result`.
+- The server logs an error that counted as no, with its file and line, in all of these except `assert` and contracts. Each condition logs at most once a minute.
+- `Ok` around another `Result` counts as that one does. `Ok` around any other value still counts as yes, and nothing changes for values that aren't a `Result`.
 - `ntnt lint` now reports a `Result` used with `if`, `while`, `!`, `&&` or `||`, and knows what `verify_password` and `hash_password` return.
 
 Strict mode still refuses a `Result` in `if`, `while`, `!`, `&&` and `||`. **If your app checks a `Result` this way, unwrap it**, so that you decide what an error means:
