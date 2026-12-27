@@ -308,6 +308,7 @@ Convention-based routing from directory structure
 | `index_file` | index.tnt maps to parent path (e.g., routes/index.tnt -> /) |
 | `middleware_dir` | middleware/ |
 | `nested_dynamic` | Supports nested dynamics (e.g., users/[id]/posts/[postId].tnt) |
+| `order` | A file with fixed text answers before one with a parameter: blog/about.tnt before blog/[slug].tnt. The leftmost difference decides. |
 | `routes_dir` | routes/ |
 
 ### Handler Functions
