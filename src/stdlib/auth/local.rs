@@ -7,21 +7,21 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use super::storage::{
-    consume_local_one_time_token_record,
+    change_local_password_record, consume_local_one_time_token_record,
     consume_local_password_reset_token_and_store_credential_record,
     delete_all_session_records_for_user, get_local_credential_secret_record,
     get_local_identity_by_identifier_record, normalize_local_identifier,
-    store_local_identity_and_credential_record,
-    store_local_identity_and_credential_revoke_one_time_tokens_record,
-    store_local_one_time_token_record, update_local_identity_by_identifier_record,
-    LocalAccountState, LocalCredentialSecret, LocalIdentity, LocalOneTimeToken,
-    LocalOneTimeTokenPurpose,
+    store_local_identity_and_credential_record, store_local_one_time_token_record,
+    update_local_identity_by_identifier_record, LocalAccountState, LocalCredentialSecret,
+    LocalIdentity, LocalOneTimeToken, LocalOneTimeTokenPurpose,
 };
 
 const INVALID_LOCAL_CREDENTIALS: &str = "Invalid local credentials";
 const INVALID_LOCAL_TOTP_CODE: &str = "Invalid local TOTP code";
 pub(in crate::stdlib::auth) const INVALID_PASSWORD_RESET_TOKEN: &str =
     "Invalid password reset token";
+pub(in crate::stdlib::auth) const LONG_LOCAL_PASSWORD: &str =
+    "[auth] local password must be at most 72 bytes";
 pub(in crate::stdlib::auth) const EMPTY_LOCAL_PASSWORD: &str =
     "[auth] local password must not be empty";
 pub(in crate::stdlib::auth) const PASSWORD_RESET_ISSUANCE_UNAVAILABLE: &str =
@@ -564,7 +564,7 @@ pub(in crate::stdlib::auth) fn bootstrap_local_user_record(
 /// bcrypt ignores everything after 72 bytes, so the rest would add nothing.
 fn check_password_length(password: &str) -> std::result::Result<(), String> {
     if password.len() > 72 {
-        return Err("[auth] local password must be at most 72 bytes".to_string());
+        return Err(LONG_LOCAL_PASSWORD.to_string());
     }
     Ok(())
 }
@@ -606,7 +606,7 @@ pub(in crate::stdlib::auth) fn set_local_password_record(
         must_change_password: false,
     };
 
-    store_local_identity_and_credential_revoke_one_time_tokens_record(&identity, &credential)?;
+    change_local_password_record(&identity, &credential)?;
 
     Ok(VerifiedLocalPassword {
         identity,
