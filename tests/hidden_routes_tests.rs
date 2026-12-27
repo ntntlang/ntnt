@@ -4,6 +4,9 @@ mod fixture;
 
 const SOURCE: &str = r#"
 import { text } from "std/http/server"
+import { broadcast } from "std/concurrent"
+// Makes readiness wait until every worker has run this file.
+let bus = broadcast("ready")
 fn page(req) { return text("ok") }
 get("/blog/{slug}", page)
 get("/blog/about", page)
@@ -16,6 +19,12 @@ get("/{area}/{page}/x", page)
 get("/{area}/list/{id}", page)
 get("/items/{id}", page)
 get("/items/{name}", page)
+get("/orders/{id: Int}", page)
+get("/orders/new", page)
+get("/orders/7", page)
+get("/{year: Int}/a/b/c", page)
+get("/about/x/y/z", page)
+get("/2026/x/y/z", page)
 listen(0, map { "readiness": "json" })
 "#;
 
@@ -40,6 +49,9 @@ fn startup_names_each_hidden_route_once() {
         [
             "[WARN] GET /blog/about never runs: GET /blog/{slug} is registered first and answers it",
             "[WARN] GET /teams/{id}/edit never runs: GET /teams/{id}/{tab} is registered first and answers it",
+            "[WARN] GET /orders/new never runs: GET /orders/{id: Int} is registered first and refuses it with a 400",
+            "[WARN] GET /orders/7 never runs: GET /orders/{id: Int} is registered first and answers it",
+            "[WARN] GET /about/x/y/z never runs: GET /{year: Int}/a/b/c is registered first and refuses it with a 400",
         ],
         "{err}"
     );

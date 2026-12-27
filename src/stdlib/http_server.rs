@@ -1011,23 +1011,6 @@ impl ServerState {
     /// Routes that can never answer, because one registered earlier has a
     /// parameter where they have fixed text: `/blog/{slug}` before `/blog/about`.
     pub(crate) fn hidden_routes(&self) -> Vec<String> {
-        let covers = |earlier: &Route, later: &Route| {
-            let mut wider = false;
-            earlier
-                .segments
-                .iter()
-                .zip(&later.segments)
-                .all(|segments| match segments {
-                    (RouteSegment::Static(a), RouteSegment::Static(b)) => a == b,
-                    (RouteSegment::Static(_), RouteSegment::Param { .. }) => false,
-                    (RouteSegment::Param { .. }, RouteSegment::Static(_)) => {
-                        wider = true;
-                        true
-                    }
-                    (RouteSegment::Param { .. }, RouteSegment::Param { .. }) => true,
-                })
-                && wider
-        };
         let mut hidden = Vec::new();
         for (index, (route, _, source)) in self.routes.iter().enumerate() {
             let key = (route.method.clone(), route.segments.len());
@@ -1035,14 +1018,14 @@ impl ServerState {
                 .iter()
                 .take_while(|&&earlier| earlier < index)
                 .map(|&earlier| &self.routes[earlier].0)
-                .find(|earlier| covers(earlier, route));
-            if let Some(first) = first {
+                .find_map(|earlier| Some((earlier, hides(earlier, route)?)));
+            if let Some((first, outcome)) = first {
                 let file = source
                     .file_path
                     .as_ref()
                     .map_or(String::new(), |path| format!(" ({path})"));
                 hidden.push(format!(
-                    "{method} {}{file} never runs: {method} {} is registered first and answers it",
+                    "{method} {}{file} never runs: {method} {} is registered first and {outcome}",
                     route.pattern,
                     first.pattern,
                     method = route.method,
@@ -1417,6 +1400,32 @@ pub fn request_path(path: &str) -> String {
         seen.push('/');
     }
     seen
+}
+
+/// What `earlier` does with every request for `later`, if none gets past it.
+/// Follows `match_route_typed`, which stops at the first segment that is not
+/// of its parameter's type.
+fn hides(earlier: &Route, later: &Route) -> Option<&'static str> {
+    let mut wider = false;
+    for segments in earlier.segments.iter().zip(&later.segments) {
+        match segments {
+            (RouteSegment::Static(a), RouteSegment::Static(b)) if a == b => {}
+            (RouteSegment::Static(_), _) => return None,
+            (RouteSegment::Param { param_type, .. }, RouteSegment::Static(text)) => {
+                let accepted = match param_type.as_deref() {
+                    Some("Int") => text.parse::<i64>().is_ok(),
+                    Some("Float") => text.parse::<f64>().is_ok(),
+                    _ => true,
+                };
+                if !accepted {
+                    return Some("refuses it with a 400");
+                }
+                wider = true;
+            }
+            (RouteSegment::Param { .. }, RouteSegment::Param { .. }) => {}
+        }
+    }
+    wider.then_some("answers it")
 }
 
 /// Match a URL path with type validation, returning detailed result

@@ -6,9 +6,9 @@
 
 ## Hidden routes
 
-The first matching route answers a request, and `routes/blog/[slug].tnt` is registered before `routes/blog/about.tnt`. So `/blog/about` always went to `[slug].tnt`, and nothing said so. The server now logs a warning at startup for each route hidden this way, for file routes and for `get()`, `post()` and the others.
+The first matching route answers a request, and `routes/blog/[slug].tnt` is registered before `routes/blog/about.tnt`. So `/blog/about` always went to `[slug].tnt`, and nothing said so. The server now logs a warning at startup for each route hidden this way, for file routes and for `get()`, `post()` and the others. It also reports a route hidden by a typed parameter: `/items/{id: Int}` refuses `/items/new` with a 400.
 
-Which route answers has not changed. To fix a hidden route, handle its name inside the parameter route, or move it to another directory. For routes in code, register the fixed one first.
+Which route answers has not changed. To fix a hidden file route, handle its name inside the parameter route, or move it to another directory. For routes in code, register the fixed one first.
 
 ## Your own 404 page
 
