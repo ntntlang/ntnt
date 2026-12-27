@@ -1472,6 +1472,12 @@ impl TypeContext {
 
     /// Check if two types are compatible (delegates to Type::is_compatible)
     fn compatible(&self, actual: &Type, expected: &Type) -> bool {
+        // Code that checked this one with `typeof` or `== true` was right, and
+        // types can't follow that. So either half may stand for the whole. Inside
+        // a list or a map nobody has checked it yet, so there both must fit.
+        if let (Type::Union(types), true) = (actual, actual.is_csrf_result()) {
+            return types.iter().any(|t| t.is_compatible(expected));
+        }
         actual.is_compatible(expected)
     }
 
@@ -7077,6 +7083,7 @@ mod tests {
         // checked as before.
         for source in [
             "import { validate_csrf } from \"std/auth\"\nfn n(x: Int) { return x }\nfn save(req) { return n(validate_csrf(req)) }",
+            "import { validate_csrf } from \"std/auth\"\nfn save(req) {\nlet all: Array<Bool> = [validate_csrf(req)]\nreturn all[0]\n}",
             "fn own(x) -> Bool | Map<String, Any> { return true }\nfn n(x: Int) { return x }\nfn save(req) { return n(own(req)) }",
         ] {
             assert!(!check(source).is_empty(), "{source}");
