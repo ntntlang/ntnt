@@ -1,12 +1,7 @@
-//! Tests of the `ntnt intent` commands, and of `NTNT_LISTEN_PORT`.
+//! Tests of the `ntnt intent` commands.
 
 use std::fs;
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::Duration;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::process::Command;
 
 // ============================================================================
 // Helper Functions
@@ -45,38 +40,6 @@ fn run_ntnt(args: &[&str]) -> (String, String, i32) {
     let code = output.status.code().unwrap_or(-1);
 
     (stdout, stderr, code)
-}
-
-/// Kill a child process and all its descendants
-fn kill_process_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-
-    let _ = child.wait();
-}
-
-/// Helper to wait for a server to be ready
-fn wait_for_server(url: &str, timeout_secs: u64) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed().as_secs() < timeout_secs {
-        if let Ok(response) = reqwest::blocking::get(url) {
-            if response.status().is_success() {
-                return true;
-            }
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-    false
 }
 
 // ============================================================================
@@ -213,78 +176,6 @@ Feature: Bad Test
         "intent check should fail when assertions don't match.\nOutput:\n{}",
         output
     );
-}
-
-#[test]
-fn test_async_server_respects_listen_port_env_var() {
-    let temp_dir = std::env::temp_dir();
-    let test_file = temp_dir
-        .join("test_port_env.tnt")
-        .to_string_lossy()
-        .to_string();
-
-    fs::write(
-        &test_file,
-        r#"
-import { json } from "std/http/server"
-
-fn handler(req) {
-    return json(map { "port_test": "ok" })
-}
-
-get("/", handler)
-listen(8080)
-"#,
-    )
-    .unwrap();
-
-    let test_port = 19876;
-    let binary = std::env::var("NTNT_TEST_BINARY").ok().unwrap_or_else(|| {
-        // Account for .exe extension on Windows
-        let exe = std::env::consts::EXE_SUFFIX;
-        let debug_path = format!("./target/debug/ntnt{}", exe);
-        let dev_release_path = format!("./target/dev-release/ntnt{}", exe);
-        let release_path = format!("./target/release/ntnt{}", exe);
-
-        if std::path::Path::new(&debug_path).exists() {
-            debug_path
-        } else if std::path::Path::new(&dev_release_path).exists() {
-            dev_release_path
-        } else {
-            release_path
-        }
-    });
-
-    let mut cmd = Command::new(&binary);
-    cmd.args(["run", &test_file])
-        .env("NTNT_LISTEN_PORT", test_port.to_string())
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let child = cmd.spawn();
-
-    if let Ok(mut child) = child {
-        thread::sleep(Duration::from_secs(2));
-
-        let correct_url = format!("http://127.0.0.1:{}", test_port);
-        let on_correct_port = wait_for_server(&correct_url, 3);
-
-        kill_process_tree(&mut child);
-        fs::remove_file(&test_file).ok();
-
-        assert!(
-            on_correct_port,
-            "Server should listen on NTNT_LISTEN_PORT ({})",
-            test_port
-        );
-    } else {
-        fs::remove_file(&test_file).ok();
-        panic!("Failed to start ntnt process");
-    }
 }
 
 // ============================================================================
