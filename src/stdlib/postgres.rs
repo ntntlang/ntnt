@@ -218,6 +218,9 @@ enum SqlParam {
     Bool(bool),
     Null,
     IntArray(Vec<i64>),
+    /// A value PostgreSQL can't take. Binding it fails like any value that
+    /// doesn't fit its column, so the caller gets an `Err`.
+    Unsendable(String),
     StringArray(Vec<String>),
 }
 
@@ -352,6 +355,7 @@ impl ToSql for SqlParam {
                 _ => int_list::<i32>(v, "INTEGER")?.to_sql(ty, out),
             },
             SqlParam::StringArray(v) => v.to_sql(ty, out),
+            SqlParam::Unsendable(problem) => Err(problem.as_str().into()),
         }
     }
 
@@ -394,17 +398,17 @@ fn value_to_sql_param(value: &Value) -> Result<SqlParam> {
             } else {
                 match &arr[0] {
                     Value::Int(_) => {
-                        let ints: Result<Vec<i64>> = arr
-                            .iter()
-                            .map(|v| match v {
-                                Value::Int(i) => Ok(*i),
-                                other => Err(IntentError::type_error(format!(
+                        let mut ints = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Value::Int(i) = item else {
+                                return Ok(SqlParam::Unsendable(format!(
                                     "A PostgreSQL list that starts with an Int must hold only Ints, got {}",
-                                    other.type_name()
-                                ))),
-                            })
-                            .collect();
-                        SqlParam::IntArray(ints?)
+                                    item.type_name()
+                                )));
+                            };
+                            ints.push(*i);
+                        }
+                        SqlParam::IntArray(ints)
                     }
                     _ => {
                         let strings: Vec<String> = arr
@@ -554,6 +558,11 @@ fn postgres_value_to_intent(
         },
 
         // Integer arrays
+        Type::INT2_ARRAY => match row.try_get::<_, Option<Vec<i16>>>(idx) {
+            Ok(Some(v)) => Value::array(v.into_iter().map(|i| Value::Int(i.into())).collect()),
+            Ok(None) => sql_none(),
+            Err(_) => Value::Unit,
+        },
         Type::INT4_ARRAY => match row.try_get::<_, Option<Vec<i32>>>(idx) {
             Ok(Some(v)) => Value::Array(v.into_iter().map(|i| Value::Int(i as i64)).collect()),
             Ok(None) => sql_none(),
@@ -1869,6 +1878,38 @@ mod tests {
             panic!("expected handle result")
         };
         values.remove(0)
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn int_lists_come_back_as_they_were_sent() {
+        let conn = pooled_handle(1);
+        let big = i64::from(i32::MAX) + 1;
+        let select = |column: &str, items: Vec<Value>| {
+            let sql = format!("SELECT $1::{column}[] AS xs");
+            pg_query_one(&conn, &sql, &[Value::array(items)]).unwrap()
+        };
+        for (column, numbers) in [
+            ("smallint", [1, 300]),
+            ("integer", [1, -70_000]),
+            ("bigint", [1, big]),
+        ] {
+            let row = select(column, numbers.map(Value::Int).to_vec()).to_string();
+            let expected = format!("[{}, {}]", numbers[0], numbers[1]);
+            assert!(row.contains(&expected), "{column}: {row}");
+        }
+        for (column, items) in [
+            ("smallint", vec![Value::Int(40_000)]),
+            ("integer", vec![Value::Int(big)]),
+            ("integer", vec![Value::Int(1), Value::Float(2.5)]),
+        ] {
+            let refused = select(column, items);
+            assert!(
+                matches!(&refused, Value::EnumValue { variant, .. } if variant == "Err"),
+                "{column}: {refused}"
+            );
+        }
+        pg_close(&conn).unwrap();
     }
 
     #[test]

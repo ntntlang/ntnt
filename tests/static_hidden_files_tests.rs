@@ -23,7 +23,7 @@ fn hidden_files_are_not_served() {
     }
     let source = format!(
         r#"serve_static("/", r"{}")
-listen(0, map {{ "readiness": "json" }})"#,
+listen(0, map {{ "fixture": true, "readiness": "json" }})"#,
         public.display()
     );
     let mut server = fixture::Fixture::start(&source, &["run"], &[]);
