@@ -84,9 +84,9 @@ use local::{
     reset_totp_record, set_local_password_record, totp_status_record,
     update_local_user_metadata_record, verified_local_password_to_value,
     verify_local_password_record, verify_local_totp_record, EMPTY_LOCAL_PASSWORD,
-    INVALID_MAGIC_LINK_TOKEN, INVALID_PASSWORD_RESET_TOKEN, MAGIC_LINK_ISSUANCE_UNAVAILABLE,
-    MAGIC_LINK_VERIFICATION_UNAVAILABLE, PASSWORD_RESET_ISSUANCE_UNAVAILABLE,
-    PASSWORD_RESET_VERIFICATION_UNAVAILABLE,
+    INVALID_MAGIC_LINK_TOKEN, INVALID_PASSWORD_RESET_TOKEN, LONG_LOCAL_PASSWORD,
+    MAGIC_LINK_ISSUANCE_UNAVAILABLE, MAGIC_LINK_VERIFICATION_UNAVAILABLE,
+    PASSWORD_RESET_ISSUANCE_UNAVAILABLE, PASSWORD_RESET_VERIFICATION_UNAVAILABLE,
 };
 pub(crate) use magic_link_flow::run_magic_link_flow;
 #[cfg(test)]
@@ -607,7 +607,7 @@ impl InMemoryStore {
         let mut sessions: Vec<SessionInfo> = self
             .sessions
             .values()
-            .filter(|s| s.user_id == user_id && s.expires_at > now)
+            .filter(|s| storage::account_id(&s.user_id) == user_id && s.expires_at > now)
             .map(|s| SessionInfo {
                 id: s.id.clone(),
                 user_id: s.user_id.clone(),
@@ -888,6 +888,10 @@ fn password_reset_error_response(message: String) -> Value {
         Value::err(Value::String(message))
     } else if message == EMPTY_LOCAL_PASSWORD {
         Value::err(Value::String("Password must not be empty".to_string()))
+    } else if message == LONG_LOCAL_PASSWORD {
+        Value::err(Value::String(
+            "Password must be at most 72 bytes".to_string(),
+        ))
     } else {
         Value::err(Value::String(
             PASSWORD_RESET_VERIFICATION_UNAVAILABLE.to_string(),

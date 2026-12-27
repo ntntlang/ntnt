@@ -2553,7 +2553,7 @@ return sign_in_session(redirect("/dashboard"), req, map {
 })
 ```
 
-`consume_magic_link(...)` verifies identity only; it does not create a session or grant roles. If you use the low-level APIs, the app must authorize the identity, send the email (prefer `std/email`), throttle requests, use a scanner-safe confirmation step, and call `sign_in_session(...)`. Keep bearer tokens out of URL paths and query strings; a fragment-to-POST confirmation flow avoids normal server and proxy URL logs. Leave `provider` out for local users. With another value, `revoke_sessions` and `logout_all` treat the session as a different user's and don't end it.
+`consume_magic_link(...)` verifies identity only; it does not create a session or grant roles. If you use the low-level APIs, the app must authorize the identity, send the email (prefer `std/email`), throttle requests, use a scanner-safe confirmation step, and call `sign_in_session(...)`. Keep bearer tokens out of URL paths and query strings; a fragment-to-POST confirmation flow avoids normal server and proxy URL logs. Leave `provider` out for local users. `user_sessions`, `revoke_sessions` and `logout_all` also cover a session whose `subject_id` is a local user's ID and that names another provider.
 
 ### Local Credential Bootstrap and Setup Completion
 
