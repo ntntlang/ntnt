@@ -9,7 +9,7 @@ use clap_complete::{generate, Shell};
 use colored::*;
 use ntnt::{
     error::{ErrorOrigin, IntentError, OriginStep},
-    intent, intent_studio_server,
+    intent,
     interpreter::{ExecutionMode, Interpreter},
     lexer::Lexer,
     parser::Parser as IntentParser,
@@ -513,31 +513,6 @@ enum IntentCommands {
         /// Output file (default: prints to stdout)
         #[arg(long = "output", short = 'o')]
         output: Option<PathBuf>,
-    },
-    /// Start Intent Studio - a visual workspace for developing intent
-    ///
-    /// Opens a beautiful HTML view of your intent file that auto-refreshes
-    /// as you edit. Perfect for collaborative intent development with AI.
-    ///
-    /// Examples:
-    ///   ntnt intent studio server.intent
-    ///   ntnt intent studio server.intent --port 4000 --app-port 9000
-    Studio {
-        /// The intent file to visualize
-        #[arg(value_name = "INTENT_FILE")]
-        intent_file: PathBuf,
-
-        /// Port to run the studio server on (default: 3001)
-        #[arg(long = "port", short = 'p', default_value = "3001")]
-        port: u16,
-
-        /// Port where the application server is running (default: 8081)
-        #[arg(long = "app-port", short = 'a', default_value = "8081")]
-        app_port: u16,
-
-        /// Don't automatically open the browser
-        #[arg(long = "no-open")]
-        no_open: bool,
     },
 }
 
@@ -4649,12 +4624,6 @@ fn run_intent_command(cmd: IntentCommands) -> anyhow::Result<()> {
             intent_file,
             output,
         } => run_intent_init_command(&intent_file, output.as_ref()),
-        IntentCommands::Studio {
-            intent_file,
-            port,
-            app_port,
-            no_open,
-        } => run_intent_studio_command(&intent_file, port, app_port, no_open),
     }
 }
 
@@ -5368,200 +5337,6 @@ fn run_intent_init_command(input_path: &Path, output_path: Option<&PathBuf>) -> 
     Ok(())
 }
 
-/// Run the intent studio command - starts a visual preview server AND the app server
-fn run_intent_studio_command(
-    input_path: &Path,
-    port: u16,
-    app_port: u16,
-    no_open: bool,
-) -> anyhow::Result<()> {
-    use std::process::{Child, Command};
-    use std::sync::Arc;
-
-    // Verify the file exists
-    if !input_path.exists() {
-        anyhow::bail!("File not found: {}", input_path.display());
-    }
-
-    // Resolve both .intent and .tnt paths from either input
-    let (intent_path_opt, tnt_path_opt) = intent::resolve_intent_tnt_pair(input_path);
-
-    // We need an .intent file to show features/tests in Studio
-    let intent_path = match intent_path_opt {
-        Some(p) => p,
-        None => {
-            let stem = input_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            eprintln!();
-            eprintln!("{}", "  ⚠️  No .intent file found".yellow().bold());
-            eprintln!();
-            eprintln!("  Intent Studio requires a .intent file to display features and run tests.");
-            eprintln!(
-                "  Expected: {}.intent",
-                input_path
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join(&stem)
-                    .display()
-            );
-            eprintln!();
-            eprintln!("  {} Create one with:", "💡".yellow());
-            eprintln!("     ntnt intent init {}.intent", stem);
-            eprintln!();
-            anyhow::bail!("No .intent file found for Intent Studio");
-        }
-    };
-
-    // Studio launches an ordinary app in the caller's environment, not a fixture.
-    if intent::IntentFile::parse(&intent_path)?.has_journeys() {
-        anyhow::bail!(
-            "Journeys require an isolated fixture. Use ntnt intent check instead of Studio."
-        );
-    }
-    // .tnt file is optional (Studio can still show intent without running tests)
-    let tnt_path = tnt_path_opt;
-
-    let addr = format!("127.0.0.1:{}", port);
-
-    println!();
-    println!("{}", "  🎨 Intent Studio".cyan().bold());
-    println!();
-    println!("  {} {}", "File:".dimmed(), intent_path.display());
-    println!("  {} http://{}", "URL:".dimmed(), addr);
-    println!("  {} http://127.0.0.1:{}", "App:".dimmed(), app_port);
-    println!();
-
-    // Start the app server if .tnt file exists
-    let mut app_process: Option<Child> = None;
-
-    if let Some(ref tnt_file) = tnt_path {
-        // Get the current executable path to run ntnt
-        let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ntnt"));
-
-        // Set up environment to override the listen port
-        println!(
-            "  {} Starting app from {}",
-            "🚀".green(),
-            tnt_file.display()
-        );
-
-        match Command::new(&current_exe)
-            .arg("run")
-            .arg(tnt_file)
-            .env("NTNT_LISTEN_PORT", app_port.to_string())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .spawn()
-        {
-            Ok(child) => {
-                app_process = Some(child);
-                println!(
-                    "  {} App server starting on port {}",
-                    "✅".green(),
-                    app_port
-                );
-
-                // Give it a moment to start
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            Err(e) => {
-                println!("  {} Failed to start app: {}", "⚠️".yellow(), e);
-                println!(
-                    "  {} You can start it manually: ntnt run {}",
-                    "💡".dimmed(),
-                    tnt_file.display()
-                );
-            }
-        }
-    } else {
-        let expected_tnt = intent_path.with_extension("tnt");
-        println!(
-            "  {} No .tnt file found at {}",
-            "⚠️".yellow(),
-            expected_tnt.display()
-        );
-        println!(
-            "  {} Start your app manually: ntnt run <your-app>.tnt",
-            "💡".dimmed()
-        );
-    }
-
-    println!();
-    println!("  {} Live test execution enabled!", "✅".green());
-    println!();
-    println!(
-        "  {} Watching for changes (auto-refresh every 2s)",
-        "👀".dimmed()
-    );
-    println!("  {} Press Ctrl+C to stop", "📝".dimmed());
-    println!();
-
-    // Open browser before starting server
-    if !no_open {
-        let url = format!("http://{}", addr);
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("open").arg(&url).spawn();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", &url])
-                .spawn();
-        }
-    }
-
-    // Create async server state
-    let state = Arc::new(intent_studio_server::StudioState::new(
-        intent_path.clone(),
-        tnt_path.clone(),
-        app_port,
-    ));
-
-    // Build Tokio runtime for the async server
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| anyhow::anyhow!("Failed to create Tokio runtime: {}", e))?;
-
-    // Run the async server with graceful shutdown
-    let server_result = runtime.block_on(async {
-        use tokio::signal;
-
-        let app = intent_studio_server::create_router(state);
-        let listener = tokio::net::TcpListener::bind(&addr)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to bind to {}: {}", addr, e))?;
-
-        // Serve with graceful shutdown on Ctrl+C
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                signal::ctrl_c()
-                    .await
-                    .expect("Failed to install Ctrl+C handler");
-                println!();
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("Server error: {}", e))
-    });
-
-    // Clean up: kill the app process if we started it
-    if let Some(mut child) = app_process {
-        println!("  {} Stopping app server...", "🛑".red());
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    println!("  {} Intent Studio stopped", "👋".dimmed());
-
-    server_result
-}
 /// Read project config from ntnt.toml (searches path's directory and ancestors)
 fn read_project_config_strict(path: &Path) -> Result<bool, ntnt::config::ProjectManifestError> {
     let start = if path.is_file() {
@@ -7962,7 +7737,7 @@ fn generate_ial_markdown(docs_dir: &std::path::Path) -> anyhow::Result<()> {
         md.push_str("| Command | Description |\n");
         md.push_str("|---------|-------------|\n");
 
-        let cmd_names = ["check", "lint", "coverage", "init", "studio"];
+        let cmd_names = ["check", "lint", "coverage", "init"];
         for cmd in &cmd_names {
             if let Some(c) = commands.get(*cmd) {
                 let command = c.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -8288,7 +8063,6 @@ fn generate_runtime_markdown(docs_dir: &std::path::Path) -> anyhow::Result<()> {
             ("intent_check", "Intent Check"),
             ("intent_coverage", "Intent Coverage"),
             ("intent_init", "Intent Init"),
-            ("intent_studio", "Intent Studio"),
         ];
 
         for (key, title) in &commands {

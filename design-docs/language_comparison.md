@@ -108,7 +108,6 @@ listen(8080)
 | **Intent files (.intent)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **@implements annotations** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **Intent-driven testing** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| **Intent Studio (visual)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | JSON introspection | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Self-documenting contracts | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Machine-readable errors | ✅* | ✅* | ✅* | ❌ | ✅ | ❌ | ❌ | ❌ |
@@ -334,7 +333,6 @@ let result = recv(ch)
 
 1. **Contract System**: First-class preconditions, postconditions, and invariants
 2. **Intent-Driven Development**: `.intent` files bridge requirements and implementation
-3. **Intent Studio**: Visual tool for collaborative intent development
 4. **AI-Native Design**: Built for AI agent collaboration from the ground up
 5. **Zero-Config Web**: Built-in HTTP server with file-based routing
 6. **Hot Reload**: Development changes apply instantly

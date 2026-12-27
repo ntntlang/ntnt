@@ -16,7 +16,6 @@ pub mod error;
 mod http_peer;
 pub mod ial;
 pub mod intent;
-pub mod intent_studio_server;
 pub mod interpreter;
 pub mod lexer;
 pub mod migrations;

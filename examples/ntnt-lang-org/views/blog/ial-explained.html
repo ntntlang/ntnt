@@ -139,10 +139,6 @@ Test Cases: Slugify Examples
                 <td style="padding: 0.5rem;"><code>@implements</code> annotations linking code to intent</td>
                 <td style="padding: 0.5rem;">Available</td>
             </tr>
-            <tr style="border-bottom: 1px solid var(--border);">
-                <td style="padding: 0.5rem;">Intent Studio visualization</td>
-                <td style="padding: 0.5rem;">Available</td>
-            </tr>
             <tr>
                 <td style="padding: 0.5rem;">Term composition (terms referencing other terms)</td>
                 <td style="padding: 0.5rem;">Available</td>
@@ -333,7 +329,7 @@ result                   # Return value from function calls</code></pre>
 
         <p><strong>The system is extensible without code changes.</strong> New assertions are vocabulary entries, not new primitive implementations. The engine is fixed; all customization happens in the glossary.</p>
 
-        <p><strong>Resolution chains are inspectable.</strong> Intent Studio shows exactly how each assertion expands, making it easy to debug when tests fail.</p>
+        <p><strong>Resolution chains are inspectable.</strong> Each assertion expands step by step from its glossary term to a primitive, so you can follow why a test failed.</p>
 
         <p><strong>AI agents can work at the right level.</strong> Agents write natural language terms that match human requirements, not low-level test code. The system handles the translation.</p>
 
@@ -382,7 +378,6 @@ Feature: User Registration
             <li>Define your domain terms</li>
             <li>Write scenarios using your terms and standard terms</li>
             <li>Run <code>ntnt intent check</code> to execute</li>
-            <li>Use <code>ntnt intent studio</code> to visualize resolution chains</li>
         </ol>
 
         <h3>What's Next for IAL</h3>

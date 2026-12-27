@@ -114,7 +114,6 @@ After trying NTNT, set up persistent agent knowledge so every future session wri
 - Write `.intent` files describing features in plain English
 - Annotate code with `// @implements: feature.id`
 - Verify with `ntnt intent check` — automated testing from natural language specs
-- Use `ntnt intent studio file.intent` for live visual feedback
 
 ## Full Reference
 - Syntax & patterns: `docs/AI_AGENT_GUIDE.md`
@@ -197,7 +196,7 @@ IDD is **the core workflow** for NTNT development. Write requirements as `.inten
 1. **Draft** a `.intent` file from user requirements
 2. **Present** to user for approval — **do NOT implement before approval**
 3. **Implement** with `@implements: feature.id` annotations
-4. **Verify** with `ntnt intent check` or `ntnt intent studio`
+4. **Verify** with `ntnt intent check`
 
 ### Intent File Format
 
@@ -335,7 +334,6 @@ For the complete list, see [IAL_REFERENCE.md](IAL_REFERENCE.md).
 ntnt intent check server.tnt       # Verify code matches intent
 ntnt intent check server.tnt --port 0  # Ordinary HTTP checks on a fresh loopback port
 ntnt intent lint server.intent     # Static glossary/scenario validation (no server)
-ntnt intent studio server.intent   # Live visual feedback (opens :3001)
 ntnt intent coverage server.tnt    # Feature coverage report
 ntnt intent init server.intent     # Generate scaffolding from intent
 ```
@@ -4819,7 +4817,6 @@ ntnt inspect <file>          # Project structure as JSON
 ntnt test <file> --get /     # Test HTTP server (start, request, shutdown)
 ntnt test <file> --post /api --body '{"key":"val"}'  # POST with body
 ntnt intent check <file>     # Verify code matches intent
-ntnt intent studio <intent>  # Visual studio with live tests
 ntnt intent coverage <file>  # Show feature coverage
 ntnt intent init <intent>    # Generate scaffolding from intent
 ntnt docs [query]            # Search stdlib documentation
@@ -4902,7 +4899,6 @@ When using `ntnt lint` or `NTNT_STRICT=1`, you may see type diagnostics:
 1. `ntnt lint file.tnt` — catches 90% of issues
 2. `print("Debug: #{variable}")` / `print("Type: #{type(variable)}")`
 3. Add type annotations and contracts for precise error locations
-4. Use Intent Studio for live feedback
 
 ## Common Patterns & Gotchas
 

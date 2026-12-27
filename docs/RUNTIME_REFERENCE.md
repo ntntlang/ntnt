@@ -719,24 +719,3 @@ Generate code scaffolding from intent file
 ntnt intent init project.intent -o server.tnt
 ```
 
-### Intent Studio
-
-```
-ntnt intent studio <INTENT_FILE>
-```
-
-Visual preview with live test execution
-
-**Options:**
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `--port`, `-p` | number | 3001 | Port for the studio server |
-| `--app-port`, `-a` | number | 8081 | Port where the application server is running |
-| `--no-open` | flag | - | Don't automatically open the browser |
-
-**Example:**
-```bash
-ntnt intent studio server.intent
-```
-

@@ -64,7 +64,6 @@ Security issues in the following are in scope:
 - NTNT interpreter (`ntnt run`)
 - NTNT CLI commands
 - Standard library modules (especially `std/http/server`, `std/db/postgres`, `std/fs`)
-- Intent Studio web interface
 
 ## Out of Scope
 

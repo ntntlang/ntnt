@@ -110,7 +110,6 @@ ntnt test server.tnt --get /api/status --post /users --body 'name=Alice'
 ntnt intent check server.tnt       # Verify code matches intent
 ntnt intent coverage server.tnt    # Show feature coverage
 ntnt intent init app.intent -o app.tnt  # Generate scaffolding
-ntnt intent studio app.intent      # Visual preview with live tests
 ```
 
 ### Testing Your Changes

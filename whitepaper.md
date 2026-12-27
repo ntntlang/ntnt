@@ -25,7 +25,7 @@ of v0.4.12. The authoritative, always-current status lives in
 - **Intent verification (IAL)** — `.intent` files with a glossary-driven term
   rewriting engine resolve natural-language scenarios ("a visitor goes to the
   home page → they see 'Bear Lake'") down to executable HTTP/CLI/unit-test
-  probes: `ntnt intent check`, `ntnt intent lint`, Intent Studio. This is the
+  probes: `ntnt intent check` and `ntnt intent lint`. This is the
   paper's "intent encoding" idea, realized at the specification level.
 - **Runtime contracts** — `requires`/`ensures`/`old()`/`result` and struct
   invariants, enforced at runtime with rich diagnostics (clause source

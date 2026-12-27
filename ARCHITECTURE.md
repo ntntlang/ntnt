@@ -120,7 +120,6 @@ src/
 ├── config.rs                # Runtime config (TypeMode, LintMode from env vars)
 ├── error.rs                 # Error types and formatting
 ├── intent.rs                # Intent-Driven Development module
-├── intent_studio_server.rs  # Async Axum server for Intent Studio UI
 ├── control_socket.rs        # Unix domain socket for live worker management
 │
 ├── ial/                     # Intent Assertion Language engine
@@ -175,7 +174,6 @@ src/
 | `ntnt intent check <file>` | Verify implementation against intent spec |
 | `ntnt intent coverage <file>` | Show feature implementation coverage |
 | `ntnt intent init <file>` | Generate code scaffolding from intent |
-| `ntnt intent studio <file>` | Visual preview with live tests (Axum server) |
 | `ntnt docs [query]` | Search stdlib documentation |
 | `ntnt docs --generate` | Generate reference docs + sync agent files |
 | `ntnt docs --validate` | Validate documentation completeness |
@@ -409,8 +407,6 @@ IAL is a term rewriting system that translates natural language assertions into 
 
 **Key design principle:** The engine is fixed; all new assertions are vocabulary entries.
 
-**Intent Studio** (`intent_studio_server.rs`) provides a browser-based UI for writing and running intents with live test feedback via an Axum server.
-
 ## Auth System (`std/auth`)
 
 `std/auth` is the shared authentication subsystem for OAuth/OIDC and local app auth. The public module registers the API surface; focused internal modules own OAuth, sessions, cookies, guards, request helpers, local identity/credential lifecycle, storage backends, and route handlers.
@@ -505,7 +501,7 @@ Available without import:
 ```
 ┌─────────────────────────────────────────────────┐
 │  Intent-Driven Development                      │
-│  (.intent files, IAL assertions, Studio UI)     │
+│  (.intent files, IAL assertions)                │
 ├─────────────────────────────────────────────────┤
 │  Job System                                     │
 │  Job DSL, priority queues, batches, workers     │
@@ -552,7 +548,7 @@ without changing NTNT's timestamp or formatting API.
 ## Testing
 
 - **~1,375 tests** across 5 integration test files and inline unit tests
-- Integration tests: `tests/language_features_tests.rs`, `tests/concurrency_tests.rs`, `tests/cli_tests.rs`, `tests/intent_studio_tests.rs`, `tests/type_checker_tests.rs`
+- Integration tests: `tests/language_features_tests.rs`, `tests/concurrency_tests.rs`, `tests/cli_tests.rs`, `tests/intent_cli_tests.rs`, `tests/type_checker_tests.rs`
 - CI uses `dorny/paths-filter` to skip heavy test jobs for docs-only changes
 - Redis integration tests gated behind `--features redis-tests`
 

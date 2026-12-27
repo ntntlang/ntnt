@@ -108,7 +108,6 @@ Feature: Homepage
     → they see "Why NTNT?"
     → they see "Full-Featured Language"
     → they see "Design by Contract"
-    → they see "Intent Studio"
 
 ---
 
@@ -150,7 +149,6 @@ Feature: Learn Page
     → they see "Intent-Driven Development"
     → they see "@implements"
     → they see "ntnt intent check"
-    → they see "Intent Studio"
 
   Scenario: Developer sees standard library overview
     description: "The learn page shows available stdlib modules"
