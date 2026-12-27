@@ -7055,8 +7055,12 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
 
     output.push_str("import { html, json, text, status } from \"std/http/server\"\n\n");
 
+    // A route can be used by several features, but has one handler.
+    let cases = scaffolding_cases(intent);
+    let mut seen_routes = HashSet::new();
+
     // Generate stubs for each feature
-    for feature in &intent.features {
+    for (feature, cases) in intent.features.iter().zip(&cases) {
         let feature_id = feature
             .id
             .clone()
@@ -7075,9 +7079,7 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
         );
 
         // Generate handler for each test's route
-        let mut seen_routes: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        for test in &feature.tests {
+        for test in cases {
             let route_key = format!("{} {}", test.method, test.path);
             if seen_routes.contains(&route_key) {
                 continue;
@@ -7202,8 +7204,8 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
 
     let mut seen_routes: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for feature in &intent.features {
-        for test in &feature.tests {
+    for cases in &cases {
+        for test in cases {
             let route_key = format!("{} {}", test.method, test.path);
             if seen_routes.contains(&route_key) {
                 continue;
@@ -7229,25 +7231,46 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
     output
 }
 
-/// Generate a function name from a route path and method
-fn generate_function_name(path: &str, method: &str) -> String {
-    let clean_path = path
-        .trim_start_matches('/')
-        .replace('/', "_")
-        .replace(['{', '}'], "")
-        .replace('?', "_query")
-        .replace(['&', '='], "_");
-
-    let base = if clean_path.is_empty() {
-        "index".to_string()
-    } else {
-        clean_path
+/// The HTTP cases of each feature: its `test:` blocks and its scenarios.
+fn scaffolding_cases(intent: &IntentFile) -> Vec<Vec<TestCase>> {
+    let glossary = intent.glossary.clone().unwrap_or_default();
+    let cases = |feature: &Feature| {
+        let scenarios = feature.scenarios.iter().filter_map(|scenario| {
+            let (test, _, _) = glossary.resolve_scenario_with_base_dir(
+                scenario,
+                &intent.components,
+                &intent.invariants,
+                None,
+            )?;
+            Some(test)
+        });
+        let mut cases: Vec<_> = feature.tests.iter().cloned().chain(scenarios).collect();
+        cases.retain(constraint::is_http);
+        for case in &mut cases {
+            // The route has no query string.
+            let path = case.path.split(['?', '#']).next().unwrap_or_default();
+            case.path = path.to_string();
+        }
+        cases
     };
+    intent.features.iter().map(cases).collect()
+}
 
-    if method == "GET" {
-        base
-    } else {
-        format!("{}_{}", base, method.to_lowercase())
+/// A name for the handler of a route. The ending keeps `/status` apart from
+/// the imported `status`.
+fn generate_function_name(path: &str, method: &str) -> String {
+    let words: Vec<_> = path
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let base = match words.join("_") {
+        name if name.is_empty() => "index".to_string(),
+        name if name.starts_with(|c: char| c.is_ascii_digit()) => format!("page_{name}"),
+        name => name.to_lowercase(),
+    };
+    match method {
+        "GET" => format!("{base}_page"),
+        _ => format!("{base}_{}", method.to_lowercase()),
     }
 }
 

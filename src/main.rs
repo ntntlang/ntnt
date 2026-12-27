@@ -3,6 +3,7 @@
 //! Command-line interface for the NTNT (Intent) programming language.
 
 mod intent_app;
+mod lint_copies;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
@@ -4485,6 +4486,16 @@ fn lint_ast(ast: &ntnt::ast::Program, source: &str, _filename: &str) -> Vec<serd
                 }
             }
         }
+    }
+
+    for (name, line) in lint_copies::discarded(ast) {
+        issues.push(json!({
+            "severity": "warning",
+            "rule": "discarded_change",
+            "message": format!("`{name}` is a copy, and nothing uses it after this function changes it"),
+            "line": line,
+            "hint": format!("Store it back, e.g. `items[i] = {name}`, or change the original directly: `items[i][\"key\"] = value`"),
+        }));
     }
 
     // Also run the existing unused import analysis

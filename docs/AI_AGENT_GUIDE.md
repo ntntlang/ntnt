@@ -528,6 +528,18 @@ let counter = 0
 counter = 1  // ERROR: immutable
 ```
 
+Lists and maps are copied when you assign or pass them. Changing the copy leaves the original alone:
+
+```ntnt
+let mut players = [map { "x": 1 }]
+let mut p = players[0]
+p["x"] = 42                 // changes only p
+players[0] = p              // store it back,
+players[0]["x"] = 42        // or change the original directly
+```
+
+`ntnt lint` warns when a function changes a copy and never uses it.
+
 ### 8. Anonymous Functions / Closures
 
 Use `fn(params) { body }` in expression position for inline callbacks:
