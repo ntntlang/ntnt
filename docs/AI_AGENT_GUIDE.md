@@ -2258,7 +2258,7 @@ routes/
 ├── index.tnt          # GET /
 ├── api/
 │   ├── users.tnt      # GET/POST /api/users
-│   └── [id].tnt       # GET /api/:id (dynamic segment)
+│   └── [id].tnt       # GET /api/{id} (dynamic segment)
 ```
 
 Route files export `get`, `post`, etc. functions.

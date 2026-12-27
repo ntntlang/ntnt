@@ -1008,6 +1008,50 @@ impl ServerState {
         self.route_index.entry(key).or_default().push(route_idx);
     }
 
+    /// Routes that can never answer, because one registered earlier has a
+    /// parameter where they have fixed text: `/blog/{slug}` before `/blog/about`.
+    pub(crate) fn hidden_routes(&self) -> Vec<String> {
+        let covers = |earlier: &Route, later: &Route| {
+            let mut wider = false;
+            earlier
+                .segments
+                .iter()
+                .zip(&later.segments)
+                .all(|segments| match segments {
+                    (RouteSegment::Static(a), RouteSegment::Static(b)) => a == b,
+                    (RouteSegment::Static(_), RouteSegment::Param { .. }) => false,
+                    (RouteSegment::Param { .. }, RouteSegment::Static(_)) => {
+                        wider = true;
+                        true
+                    }
+                    (RouteSegment::Param { .. }, RouteSegment::Param { .. }) => true,
+                })
+                && wider
+        };
+        let mut hidden = Vec::new();
+        for (index, (route, _, source)) in self.routes.iter().enumerate() {
+            let key = (route.method.clone(), route.segments.len());
+            let first = self.route_index[&key]
+                .iter()
+                .take_while(|&&earlier| earlier < index)
+                .map(|&earlier| &self.routes[earlier].0)
+                .find(|earlier| covers(earlier, route));
+            if let Some(first) = first {
+                let file = source
+                    .file_path
+                    .as_ref()
+                    .map_or(String::new(), |path| format!(" ({path})"));
+                hidden.push(format!(
+                    "{method} {}{file} never runs: {method} {} is registered first and answers it",
+                    route.pattern,
+                    first.pattern,
+                    method = route.method,
+                ));
+            }
+        }
+        hidden
+    }
+
     pub fn route_count(&self) -> usize {
         self.routes.len()
     }

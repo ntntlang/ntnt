@@ -4,6 +4,12 @@
 
 `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches: `//api///items` arrives as `/api/items`. A trailing slash is kept, and `req.url` still holds the request target as sent. Code that needs the unmodified path should read `req.url`.
 
+## Hidden routes
+
+The first matching route answers a request, and `routes/blog/[slug].tnt` is registered before `routes/blog/about.tnt`. So `/blog/about` always went to `[slug].tnt`, and nothing said so. The server now logs a warning at startup for each route hidden this way, for file routes and for `get()`, `post()` and the others.
+
+Which route answers has not changed. To fix a hidden route, handle its name inside the parameter route, or move it to another directory. For routes in code, register the fixed one first.
+
 ## Your own 404 page
 
 An address that matched nothing always got NTNT's built-in 404 page. `on_not_found` lets the app send its own:
