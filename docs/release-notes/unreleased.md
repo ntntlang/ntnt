@@ -81,7 +81,7 @@ if !ok { return None }
 - **One browser per OAuth sign-in.** The last step of a sign-in with Google or another provider worked in any browser, so someone could send you theirs and leave you signed in to their account. It now works only where it started. The visitor needs cookies, as they did for the session. If `SITE_URL` is set and they start on another address, such as `www`, they move to the site's own address first. Sign-ins under way during the upgrade still finish.
 - **Magic links** can no longer be confirmed by a form on another site.
 - **TOTP codes work once.** `verify_local_totp` refuses a code that was already used, or an older one. Signing in twice within 30 seconds needs a new code. `verify_totp`, which takes the secret itself, can't remember codes and hasn't changed.
-- **Ending all sessions.** `logout_all` and `revoke_sessions` now also end sessions of a local user that were made with another `provider` name.
+- **Ending all sessions.** `logout_all` and `revoke_sessions` now also end sessions of a local user that were made with another `provider` name, and `user_sessions` lists them.
 - **Groups and claims.** Signing in again with an empty `claims` or `data` map now clears the old ones. Leave both out to keep them.
 - **Email sign-in limits** use `req.client_ip`, so with `NTNT_TRUSTED_PROXIES` set, one visitor no longer uses up the limit for everyone behind the proxy. `trusted_client_ip_header` still comes first.
 - **Passwords** for local users can be at most 72 bytes, because the rest was never checked. Longer ones already in use keep working.

@@ -17,17 +17,22 @@ use sha2::{Digest, Sha256};
 /// that rewrites `Host` can't make it happen forever.
 const ON_SITE: &str = "on_site";
 
-pub(super) fn browser_cookie_name(config: &AuthConfig) -> String {
-    format!("{}_oauth", config.cookie_name)
+/// Each value has its own cookie. If two tabs start at once, neither has a
+/// cookie yet, and the second response must not replace the first one's.
+fn cookie_name(config: &AuthConfig, browser: &str) -> String {
+    format!("{}_oauth_{}", config.cookie_name, &digest(browser)[..8])
 }
 
-fn from_request(req: &Value, config: &AuthConfig) -> Option<String> {
-    let name = browser_cookie_name(config);
-    request_header(req, "cookie")?
+/// The values this browser was given. Normally there is one.
+fn from_request(req: &Value, config: &AuthConfig) -> Vec<String> {
+    let header = request_header(req, "cookie").unwrap_or_default();
+    header
         .split(';')
         .filter_map(|cookie| cookie.trim().split_once('='))
-        .find(|(key, value)| *key == name && uuid::Uuid::parse_str(value).is_ok())
+        .filter(|(_, value)| uuid::Uuid::parse_str(value).is_ok())
+        .filter(|(key, value)| *key == cookie_name(config, value))
         .map(|(_, value)| value.to_string())
+        .collect()
 }
 
 fn digest(browser: &str) -> String {
@@ -38,14 +43,17 @@ fn digest(browser: &str) -> String {
 }
 
 /// `token` for the browser that made this request, and the cookie to send it.
-/// A second sign-in in another tab keeps the same value, so both can finish.
+/// A later sign-in in the same browser keeps its value.
 pub(super) fn bind(
     token: &str,
     req: &Value,
     config: &AuthConfig,
 ) -> Result<(String, String), String> {
-    let browser = from_request(req, config).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let cookie = build_oauth_browser_cookie(config, &browser)?;
+    let browser = from_request(req, config)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let cookie = build_oauth_browser_cookie(config, &cookie_name(config, &browser), &browser)?;
     Ok((format!("{token}.{}", digest(&browser)), cookie))
 }
 
@@ -56,7 +64,9 @@ pub(super) fn is_bound(token: &str, req: &Value, config: &AuthConfig) -> bool {
     let Some((_, hash)) = token.rsplit_once('.') else {
         return true;
     };
-    let bound = from_request(req, config).is_some_and(|browser| hash == digest(&browser));
+    let bound = from_request(req, config)
+        .iter()
+        .any(|browser| hash == digest(browser));
     if !bound {
         eprintln!("[auth] Sign-in refused: this browser didn't start it, or it blocks cookies");
     }
@@ -64,12 +74,17 @@ pub(super) fn is_bound(token: &str, req: &Value, config: &AuthConfig) -> bool {
 }
 
 /// The provider sends the visitor back to `SITE_URL`. If they are on another
-/// address of the same site, such as `www`, send them there first: a cookie
-/// set here would be missing when they return.
+/// address of the same site, such as `www`, or on plain HTTP, send them there
+/// first: a cookie set here would be missing when they return.
 pub(super) fn go_to_site(req: &Value, config: &AuthConfig, provider: &str) -> Option<Value> {
     let (host, proto) = get_host_and_proto(req);
     let here = normalized_host(&request_header(req, "host")?)?;
-    if here.eq_ignore_ascii_case(&host) || request_param(req, "query_params", ON_SITE).is_some() {
+    // Only a proxy knows. Without its header, assume the address is right.
+    let on_http = request_header(req, "x-forwarded-proto")
+        .and_then(|proto| Some(proto.split(',').next()?.trim().eq_ignore_ascii_case("http")))
+        .unwrap_or(false);
+    let at_site = here.eq_ignore_ascii_case(&host) && !(on_http && proto == "https");
+    if at_site || request_param(req, "query_params", ON_SITE).is_some() {
         return None;
     }
     let query = match req {

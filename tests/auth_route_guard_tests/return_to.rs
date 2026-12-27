@@ -253,7 +253,7 @@ impl Browser {
             let pair = cookie.split(';').next().unwrap().trim();
             if let Some(value) = pair.strip_prefix("ntnt_session=") {
                 self.session = (!value.is_empty()).then(|| pair.to_owned());
-            } else if pair.starts_with("ntnt_session_oauth=") {
+            } else if pair.starts_with("ntnt_session_oauth_") {
                 self.sign_in = Some(pair.to_owned());
             }
         }
