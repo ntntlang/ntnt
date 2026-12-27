@@ -365,6 +365,8 @@ fn start_totp_setup(req) {
     let form = parse_form(req)
     if !verify_csrf(req, form["_csrf"] ?? "") { return html("CSRF token missing or invalid", 403) }
     let value = unwrap(user)
+    // An OAuth provider's email address is not proof of owning a local account.
+    if value["provider"] != "local" { return redirect("/dashboard?error=TOTP is for local accounts") }
     let email = value["email"] ?? ""
     let setup = begin_totp_enrollment(email, map { "issuer": "NTNT Auth Demo", "label": email })
     if !is_ok(setup) {
@@ -388,6 +390,7 @@ fn start_totp_setup(req) {
 fn confirm_totp_setup(req) {
     let user = current_user(req)
     if is_none(user) { return redirect("/") }
+    if unwrap(user)["provider"] != "local" { return redirect("/dashboard?error=TOTP is for local accounts") }
     let email = unwrap(user)["email"] ?? ""
     let form = parse_form(req)
     if !verify_csrf(req, form["_csrf"] ?? "") { return html("CSRF token missing or invalid", 403) }
@@ -453,7 +456,8 @@ fn reset_finish(req) {
     if !is_ok(reset) {
         return redirect("/password-reset/finish?error=Invalid or expired reset token")
     }
-    return sign_in_session(redirect("/dashboard?success=password_reset"), req, session_for(unwrap(reset)))
+    // Sign in normally, which also asks for a TOTP code if one is set up.
+    return redirect("/?success=password_reset")
 }
 
 fn sessions_page(req) {
