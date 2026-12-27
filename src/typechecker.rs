@@ -891,16 +891,17 @@ impl TypeContext {
         }
         // Prefer the line that uses the operand to the one that declares it.
         let operand = expr_search_hint(operand);
-        let used = [
-            format!("!{operand}"),
-            format!("{operand} {operator}"),
-            format!("{operator} {operand}"),
-        ];
-        let used = used.into_iter().find(|used| {
-            self.source_lines[self.search_after..]
-                .iter()
-                .any(|line| line.contains(used))
-        });
+        let uses = if operator == "!" {
+            vec![format!("!{operand}")]
+        } else {
+            vec![
+                format!("{operand} {operator}"),
+                format!("{operator} {operand}"),
+            ]
+        };
+        let used = self.source_lines[self.search_after..]
+            .iter()
+            .find_map(|line| uses.iter().find(|used| line.contains(*used)).cloned());
         let line = self.find_line_near(&used.unwrap_or(operand));
         self.warning(
             format!(
@@ -7070,6 +7071,14 @@ mod tests {
                 "{check}: {warnings:?}"
             );
         }
+        let lines: Vec<_> = check_warnings(&program(
+            "let both = true && verify_password(password, hash)\nif !verify_password(password, hash) { return false }",
+        ))
+        .iter()
+        .filter(|w| w.message.contains("Operand of"))
+        .map(|w| w.line)
+        .collect();
+        assert_eq!(lines, [3, 4]);
         for check in [
             "let ok = verify_password(password, hash) otherwise { return false }\nif !ok { return false }",
             "if !(verify_password(password, hash) ?? false) { return false }",
