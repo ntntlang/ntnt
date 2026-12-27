@@ -56,10 +56,23 @@ fn github(config: &mut AuthConfig) {
     config.failure_url = "/failed".into();
 }
 
-fn stores() -> (tempfile::TempDir, [SessionStore; 2]) {
+/// Every store there is: memory and SQLite always, PostgreSQL and Redis where a
+/// server is given. CI gives both. A server keeps its data between tests, so use
+/// new names.
+fn stores() -> (tempfile::TempDir, Vec<SessionStore>) {
     let dir = tempfile::tempdir().unwrap();
     let sqlite = dir.path().join("auth.db").to_str().unwrap().to_string();
-    (dir, [SessionStore::Memory, SessionStore::Sqlite(sqlite)])
+    let mut stores = vec![SessionStore::Memory, SessionStore::Sqlite(sqlite)];
+    for (server, name) in [
+        (auth_test_postgres_store(), "PostgreSQL"),
+        (auth_test_redis_store(), "Redis"),
+    ] {
+        match server {
+            Some(store) => stores.push(store),
+            None => eprintln!("[auth-test] skipping {name}: no server given"),
+        }
+    }
+    (dir, stores)
 }
 
 fn sign_in(cookie: &str, spec: &[(&str, Value)]) -> String {
@@ -218,7 +231,8 @@ fn ending_all_sessions_reaches_those_made_with_another_provider_name() {
     for store in stores {
         reset_auth_test_state();
         init_test_auth_with(store, |_| {});
-        let ada = ("subject_id", text("local:ada"));
+        let id = format!("local:{}", uuid::Uuid::new_v4());
+        let ada = ("subject_id", text(&id));
         let email = ("provider", text("email"));
         let sessions = || {
             [
@@ -235,16 +249,16 @@ fn ending_all_sessions_reaches_those_made_with_another_provider_name() {
             cookies.iter().map(|c| session(c).is_some()).collect()
         };
         // An ID that starts with `local:` is whole, whatever it contains.
-        let tenant = sign_in("", &[("subject_id", text("local:tenant:local:ada"))]);
+        let tenant = sign_in("", &[("subject_id", text(&format!("local:tenant:{id}")))]);
         let made = sessions();
         let now = chrono::Utc::now().timestamp();
-        for id in ["local:ada", "email:local:ada"] {
+        for id in [id.clone(), format!("email:{id}")] {
             assert_eq!(
-                list_session_records_for_user(id, None, now).unwrap().len(),
+                list_session_records_for_user(&id, None, now).unwrap().len(),
                 2
             );
         }
-        assert_eq!(delete_all_sessions_for_user("local:ada", None).unwrap(), 2);
+        assert_eq!(delete_all_sessions_for_user(&id, None).unwrap(), 2);
         assert!(session(&tenant).is_some());
         assert_eq!(alive(&made), [false, false, true, true]);
         // `logout_all` starts from whichever session the visitor has.
@@ -283,8 +297,9 @@ fn a_totp_code_works_once() {
     for store in stores {
         reset_auth_test_state();
         init_test_auth_with(store, |_| {});
-        store_magic_flow_active_user(EMAIL);
-        let setup = begin_totp_enrollment_record("email", EMAIL, None, None).unwrap();
+        let email = &format!("{}@example.com", uuid::Uuid::new_v4());
+        store_magic_flow_active_user(email);
+        let setup = begin_totp_enrollment_record("email", email, None, None).unwrap();
         let Some(Value::String(uri)) = setup.get("uri") else {
             panic!("{setup:?}")
         };
@@ -295,25 +310,19 @@ fn a_totp_code_works_once() {
         };
         let now = chrono::Utc::now().timestamp();
         let current = codes(now)[1].clone();
-        confirm_totp_enrollment_record("email", EMAIL, &current).unwrap();
+        confirm_totp_enrollment_record("email", email, &current).unwrap();
         // The enrollment code can still finish the sign-in that follows it.
-        let status = verify_local_totp_record("email", EMAIL, &current).unwrap();
+        let status = verify_local_totp_record("email", email, &current).unwrap();
         assert!(
             !format!("{status:?}").contains("last_used"),
             "internal: {status:?}"
         );
-        assert!(verify_local_totp_record("email", EMAIL, &current).is_err());
+        assert!(verify_local_totp_record("email", email, &current).is_err());
         // An older code that is still in its window is refused too.
-        assert!(verify_local_totp_record("email", EMAIL, &codes(now)[0]).is_err());
-        assert!(verify_local_totp_record("email", EMAIL, &codes(now)[2]).is_ok());
+        assert!(verify_local_totp_record("email", email, &codes(now)[0]).is_err());
+        assert!(verify_local_totp_record("email", email, &codes(now)[2]).is_ok());
     }
     reset_auth_test_state();
-}
-
-/// A real Redis or Valkey, where CI provides one.
-fn redis_store() -> Option<SessionStore> {
-    let url = std::env::var("NTNT_AUTH_TEST_REDIS_URL").ok()?;
-    Some(SessionStore::Redis(url))
 }
 
 fn enrolled(email: &str) -> String {
@@ -334,7 +343,9 @@ fn code_now(secret: &str) -> String {
 #[test]
 fn a_change_made_during_an_update_is_not_lost() {
     let _guard = AUTH_TEST_MUTEX.lock().unwrap();
-    let Some(store) = redis_store() else { return };
+    let Some(store) = auth_test_redis_store() else {
+        return;
+    };
     reset_auth_test_state();
     init_test_auth_with(store, |_| {});
     let email = format!("{}@example.com", uuid::Uuid::new_v4());
@@ -364,7 +375,7 @@ fn a_change_made_during_an_update_is_not_lost() {
 fn a_new_password_keeps_what_changed_meanwhile() {
     let _guard = AUTH_TEST_MUTEX.lock().unwrap();
     let (_dir, stores) = stores();
-    for store in stores.into_iter().chain(redis_store()) {
+    for store in stores {
         reset_auth_test_state();
         init_test_auth_with(store, |_| {});
         let email = format!("{}@example.com", uuid::Uuid::new_v4());
@@ -461,8 +472,6 @@ fn a_password_longer_than_bcrypt_reads_is_refused() {
 fn starting_a_sign_in_clears_old_attempts() {
     let _guard = AUTH_TEST_MUTEX.lock().unwrap();
     let (_dir, stores) = stores();
-    reset_auth_test_state();
-    init_test_auth_with(stores[1].clone(), github);
     let state = |name: &str, created_at| OAuthState {
         state: name.into(),
         nonce: None,
@@ -477,17 +486,29 @@ fn starting_a_sign_in_clears_old_attempts() {
         created_at,
     };
     let now = chrono::Utc::now().timestamp();
-    for name in ["old", "older"] {
-        let old = state(name, now - OAUTH_STATE_TTL - 100);
-        storage::store_oauth_state_record(storage::AuthStorageBackend::Sqlite, &old).unwrap();
+    for store in stores {
+        let backend = match &store {
+            SessionStore::Sqlite(_) => storage::AuthStorageBackend::Sqlite,
+            SessionStore::Postgres(_) => storage::AuthStorageBackend::Postgres,
+            // Memory is cleaned on every read, and Redis expires them itself.
+            _ => continue,
+        };
+        reset_auth_test_state();
+        init_test_auth_with(store, github);
+        for _ in 0..2 {
+            let name = uuid::Uuid::new_v4().to_string();
+            let old = state(&name, now - OAUTH_STATE_TTL - 100);
+            storage::store_oauth_state_record(backend, &old).unwrap();
+        }
+        storage::reset_old_attempt_cleanup();
+        let new = uuid::Uuid::new_v4().to_string();
+        storage::persist_oauth_state(state(&new, now)).unwrap();
+        assert_eq!(
+            storage::cleanup_expired_oauth_states().unwrap(),
+            0,
+            "already gone"
+        );
+        assert!(consume_oauth_state(&new).is_some());
     }
-    storage::reset_old_attempt_cleanup();
-    storage::persist_oauth_state(state("new", now)).unwrap();
-    assert_eq!(
-        storage::cleanup_expired_oauth_states().unwrap(),
-        0,
-        "already gone"
-    );
-    assert!(consume_oauth_state("new").is_some());
     reset_auth_test_state();
 }
