@@ -202,6 +202,104 @@ fn test_intent_subcommand_help() {
 // ============================================================================
 
 #[test]
+fn intent_init_writes_a_handler_for_each_scenario_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let intent = dir.path().join("app.intent");
+    let app = dir.path().join("app.tnt");
+    let features = r#"## Glossary
+
+| Term | Means |
+|------|-------|
+| a user visits {path} | GET {path} |
+| a user searches for {word} | GET /search?q={word} |
+| a user saves {body} | POST /api/v1.0/two-words body {body} |
+
+---
+
+Feature: Site
+  id: feature.site
+
+  Scenario: Home
+    When a user visits /
+    → status 200
+    → body contains "Welcome"
+
+  Scenario: Status
+    When a user visits /status
+    → status 200
+
+  Scenario: Another status
+    When a user visits /Status
+    → status 200
+
+  Scenario: Search
+    When a user searches for tea
+    → status 200
+
+Feature: Saving
+  id: feature.saving
+
+  Scenario: Save
+    When a user saves {"a": 1}
+    → status: 201
+
+  Scenario: Home again
+    When a user visits /
+    → status 200
+
+  Scenario: Named method
+    When POST /search
+    → status 200
+"#;
+    fs::write(&intent, features).unwrap();
+    let paths = [intent.to_str().unwrap(), app.to_str().unwrap()];
+    let (stdout, stderr, code) = run_ntnt(&["intent", "init", paths[0], "-o", paths[1]]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let source = fs::read_to_string(&app).unwrap();
+    let routes: Vec<_> = source
+        .lines()
+        .filter(|line| line.starts_with("get(") || line.starts_with("post("))
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "get(\"/\", index_page)",
+            "get(\"/status\", status_page)",
+            "get(\"/Status\", status_page_2)",
+            "get(\"/search\", search_page)",
+            "post(\"/api/v1.0/two-words\", api_v1_0_two_words_post)",
+            "post(\"/search\", search_post)",
+        ],
+        "{source}"
+    );
+    for name in [
+        "index_page",
+        "status_page",
+        "status_page_2",
+        "search_page",
+        "api_v1_0_two_words_post",
+        "search_post",
+    ] {
+        let handler = format!("fn {name}(req)");
+        assert_eq!(source.matches(&handler).count(), 1, "{source}");
+    }
+    // Both features use the home page, and its one handler names both.
+    assert!(
+        source.contains(
+            "// @implements: feature.site\n// @implements: feature.saving\nfn index_page(req)"
+        ),
+        "{source}"
+    );
+    assert!(
+        source.contains("Body should contain: \"Welcome\""),
+        "{source}"
+    );
+    // The result is a valid app.
+    let (stdout, stderr, code) = run_ntnt(&["lint", paths[1]]);
+    assert_eq!(code, 0, "{stdout}{stderr}\n{source}");
+}
+
+#[test]
 fn test_intent_init_generates_stub() {
     let temp_dir = std::env::temp_dir();
     let test_intent = temp_dir

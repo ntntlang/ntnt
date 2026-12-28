@@ -15,6 +15,8 @@ const GLOSSARY: &str = r#"## Glossary
 | safe page | status 2xx, looks nice |
 | empty panel | component.empty_panel |
 | nested page | safe page, content-type is html |
+| loose page | status 2xx, page as json |
+| page as json | looks nice |
 
 ---
 "#;
@@ -268,6 +270,8 @@ fn a_constraint_that_cannot_apply_is_never_a_pass() {
         // One part of a term is unknown, however deep it is.
         (SITE, rule("feature.home", "→ safe page"), "looks nice"),
         (SITE, rule("feature.home", "→ nested page"), "looks nice"),
+        // The file defines `page as json`, so a loose match is no substitute.
+        (SITE, rule("feature.home", "→ loose page"), "looks nice"),
         (
             SITE,
             rule("feature.home", "→ code passes lint"),
@@ -341,4 +345,14 @@ fn the_reason_a_constraint_cannot_apply_is_printed() {
         let reason = "no feature has the id `feature.typo`";
         assert_eq!(text.matches(reason).count(), 1, "{verbosity:?} {text}");
     }
+}
+
+#[test]
+fn a_scenario_can_name_its_method() {
+    let cases = [
+        ("GET /created", "status 201"),
+        ("POST /created", "status 202"),
+    ];
+    let (report, success) = check(&scenarios(&cases));
+    assert!(success, "{report:#}");
 }

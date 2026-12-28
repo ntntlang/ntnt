@@ -579,8 +579,14 @@ impl Glossary {
             }
         }
 
-        // Fallback: identify action verb and path separately
-        let mut method = "GET".to_string();
+        // Fallback: identify action verb and path separately. A clause can name
+        // the method itself, as in `When POST /tasks`.
+        let named = when_clause
+            .split_once(' ')
+            .filter(|(_, rest)| rest.trim_start().starts_with('/'))
+            .map(|(first, _)| first)
+            .filter(|first| ["GET", "POST", "PUT", "DELETE", "PATCH"].contains(first));
+        let mut method = named.unwrap_or("GET").to_string();
 
         for term in self.terms.values() {
             let term_lower = term.term.to_lowercase();
@@ -978,7 +984,6 @@ impl Glossary {
         if assertions.is_empty() {
             if let Some(assertion) = self.resolve_outcome_direct(outcome) {
                 assertions.push(assertion);
-                unknown.clear();
             }
         }
 
@@ -1092,7 +1097,6 @@ impl Glossary {
                                 self.resolve_outcome_direct(&substituted.text)
                             {
                                 assertions.push(assertion);
-                                unknown.truncate(known);
                             } else if unknown.len() == known {
                                 unknown.push(substituted.text.clone());
                             }
@@ -7077,13 +7081,30 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
 
     output.push_str("import { html, json, text, status } from \"std/http/server\"\n\n");
 
-    // Generate stubs for each feature
-    for feature in &intent.features {
-        let feature_id = feature
+    // A route can be used by several features, but has one handler.
+    let cases = scaffolding_cases(intent);
+    let names = handler_names(&cases);
+    let mut seen_routes = HashSet::new();
+
+    // The handler names every feature that uses its route.
+    let mut implements: HashMap<String, Vec<String>> = HashMap::new();
+    for (feature, cases) in intent.features.iter().zip(&cases) {
+        let id = feature
             .id
             .clone()
             .unwrap_or_else(|| feature.name.to_lowercase().replace(' ', "_"));
+        for test in cases {
+            let ids = implements
+                .entry(format!("{} {}", test.method, test.path))
+                .or_default();
+            if !ids.contains(&id) {
+                ids.push(id.clone());
+            }
+        }
+    }
 
+    // Generate stubs for each feature
+    for (feature, cases) in intent.features.iter().zip(&cases) {
         // Add feature comment block
         output.push_str(
             "// =============================================================================\n",
@@ -7097,19 +7118,17 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
         );
 
         // Generate handler for each test's route
-        let mut seen_routes: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        for test in &feature.tests {
+        for test in cases {
             let route_key = format!("{} {}", test.method, test.path);
             if seen_routes.contains(&route_key) {
                 continue;
             }
+            let fn_name = &names[&route_key];
+            for id in &implements[&route_key] {
+                output.push_str(&format!("// @implements: {id}\n"));
+            }
             seen_routes.insert(route_key);
 
-            // Generate function name from path
-            let fn_name = generate_function_name(&test.path, &test.method);
-
-            output.push_str(&format!("// @implements: {}\n", feature_id));
             output.push_str(&format!("fn {}(req) {{\n", fn_name));
             output.push_str("    // TODO: Implement this handler\n");
 
@@ -7224,15 +7243,14 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
 
     let mut seen_routes: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for feature in &intent.features {
-        for test in &feature.tests {
+    for cases in &cases {
+        for test in cases {
             let route_key = format!("{} {}", test.method, test.path);
             if seen_routes.contains(&route_key) {
                 continue;
             }
+            let fn_name = &names[&route_key];
             seen_routes.insert(route_key);
-
-            let fn_name = generate_function_name(&test.path, &test.method);
             let method_fn = test.method.to_lowercase();
 
             // Use raw string for paths with parameters
@@ -7251,25 +7269,67 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
     output
 }
 
-/// Generate a function name from a route path and method
-fn generate_function_name(path: &str, method: &str) -> String {
-    let clean_path = path
-        .trim_start_matches('/')
-        .replace('/', "_")
-        .replace(['{', '}'], "")
-        .replace('?', "_query")
-        .replace(['&', '='], "_");
-
-    let base = if clean_path.is_empty() {
-        "index".to_string()
-    } else {
-        clean_path
+/// The HTTP cases of each feature: its `test:` blocks and its scenarios.
+fn scaffolding_cases(intent: &IntentFile) -> Vec<Vec<TestCase>> {
+    let glossary = intent.glossary.clone().unwrap_or_default();
+    let cases = |feature: &Feature| {
+        let scenarios = feature.scenarios.iter().filter_map(|scenario| {
+            let (test, _, _) = glossary.resolve_scenario_with_base_dir(
+                scenario,
+                &intent.components,
+                &intent.invariants,
+                None,
+            )?;
+            Some(test)
+        });
+        let mut cases: Vec<_> = feature.tests.iter().cloned().chain(scenarios).collect();
+        cases.retain(constraint::is_http);
+        for case in &mut cases {
+            // The route has no query string.
+            let path = case.path.split(['?', '#']).next().unwrap_or_default();
+            case.path = path.to_string();
+        }
+        cases
     };
+    intent.features.iter().map(cases).collect()
+}
 
-    if method == "GET" {
-        base
-    } else {
-        format!("{}_{}", base, method.to_lowercase())
+/// One handler name for each route. `/Users` and `/users` are two routes, and
+/// their words give the same name.
+fn handler_names(cases: &[Vec<TestCase>]) -> HashMap<String, String> {
+    let (mut names, mut taken) = (HashMap::new(), HashSet::new());
+    for test in cases.iter().flatten() {
+        names
+            .entry(format!("{} {}", test.method, test.path))
+            .or_insert_with(|| {
+                let first = generate_function_name(&test.path, &test.method);
+                let mut name = first.clone();
+                let mut number = 2;
+                while !taken.insert(name.clone()) {
+                    name = format!("{first}_{number}");
+                    number += 1;
+                }
+                name
+            });
+    }
+    names
+}
+
+/// A name for the handler of a route. The ending keeps `/status` apart from
+/// the imported `status`.
+fn generate_function_name(path: &str, method: &str) -> String {
+    let words: Vec<_> = path
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let base = match words.join("_") {
+        name if name.is_empty() => "index".to_string(),
+        name if name.starts_with(|c: char| c.is_ascii_digit()) => format!("page_{name}"),
+        name => name.to_lowercase(),
+    };
+    match method {
+        "GET" => format!("{base}_page"),
+        _ => format!("{base}_{}", method.to_lowercase()),
     }
 }
 

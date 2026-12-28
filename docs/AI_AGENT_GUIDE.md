@@ -528,6 +528,18 @@ let counter = 0
 counter = 1  // ERROR: immutable
 ```
 
+Lists and maps are copied when you assign or pass them. Changing the copy leaves the original alone:
+
+```ntnt
+let mut players = [map { "x": 1 }]
+let mut p = players[0]
+p["x"] = 42                 // changes only p
+players[0] = p              // store it back,
+players[0]["x"] = 42        // or change the original directly
+```
+
+`ntnt lint` warns when a function changes a copy and never uses it.
+
 ### 8. Anonymous Functions / Closures
 
 Use `fn(params) { body }` in expression position for inline callbacks:
@@ -4394,12 +4406,11 @@ let response = fetch("https://example.com/object", map {
 
 The range starts at a zero-based byte offset (default 0) and returns up to
 `length` bytes. Omitting the options map reads the whole file. The other
-operations stream the file. In a task, `sha256_file`, `fetch` with `body_file`,
-`copy` with options and ranged `read_bytes` inherit the spawning script's directory.
-So do two-argument `copy` and whole-file `read_bytes`, except that they still use a
-file found only in the working directory, with a warning. `write_bytes`,
-`write_file_exclusive` and `write_file_atomic` start from the working directory
-everywhere, in a task or not, so give them absolute paths.
+operations stream the file. Relative paths start from the script's folder, also in a
+task. The exceptions are `write_bytes`, `write_file_exclusive` and `write_file_atomic`,
+which start from the working directory everywhere, so give them absolute paths.
+In a task, whole-file reads and two-argument `copy` still use a file found only in
+the working directory, with a warning.
 Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
 one-hour caller deadline and supports task cancellation. A blocked OS call can
 outlive the caller and occupies one of 32 reader slots until it returns.

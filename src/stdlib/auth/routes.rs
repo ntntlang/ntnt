@@ -498,7 +498,7 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     let query = |name: &str| request_param(req, "query_params", name);
     let code = query("code");
     if let Some(err) = query("error") {
-        eprintln!("[auth] OAuth error: {}", err);
+        eprintln!("[auth] OAuth error: {err:?}");
         // A refused attempt is over. Use up its state, but keep the page the
         // visitor asked for. Without the store, they lose only that page.
         let attempt = query("state")

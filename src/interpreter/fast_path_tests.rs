@@ -488,3 +488,94 @@ fn template_cache_dispatch_reuses_asts_in_production() {
         "interpreter::fast_path_tests::template_cache_dispatch_reuses_asts_in_production",
     );
 }
+
+#[test]
+fn reads_copy_only_the_value_they_find() {
+    let mut interpreter = Interpreter::new();
+    let result = run(
+        &mut interpreter,
+        r#"
+let items = [map { "name": "a", "tags": ["x", "y"] }, map { "name": "b", "tags": [] }]
+let page = map { "title": "T", "rows": items }
+let i = 1
+let key = "name"
+let result = [items[0]["name"], items[i][key], items[i - 1]["tags"][-1], page.title, page.rows[0].name]
+result
+"#,
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "[a, b, y, T, a]");
+    assert_eq!(interpreter.fast_path_hits.read_in_place, 5);
+}
+
+/// Whatever the short path can't answer has to end as it always did.
+#[test]
+fn other_reads_take_the_general_path() {
+    for (source, expected) in [
+        (r#"items[5] ?? "none""#, "none"),
+        (r#"items[-3] ?? "none""#, "none"),
+        (r#"page["missing"] ?? "none""#, "none"),
+        (r#"page.missing ?? "none""#, "none"),
+        (r#"word[1]"#, "o"),
+        (r#"point.x"#, "3"),
+        (r#"Ok(page).title ?? "none""#, "T"),
+        (r#"items[next()]"#, "2"),
+    ] {
+        let mut interpreter = Interpreter::new();
+        let result = run(
+            &mut interpreter,
+            &format!(
+                r#"
+struct Point {{ x: Int }}
+let items = [1, 2]
+let page = map {{ "title": "T" }}
+let word = "word"
+let point = Point {{ x: 3 }}
+let mut calls = 0
+fn next() {{
+    calls = calls + 1
+    return calls
+}}
+let result = {source}
+assert(calls <= 1)
+result
+"#
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(result.to_string(), expected, "{source}");
+        assert_eq!(interpreter.fast_path_hits.read_in_place, 0, "{source}");
+    }
+    let mut interpreter = Interpreter::new();
+    let error = run(&mut interpreter, "let m = map { \"a\": 1 }\nm[missing]").unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+}
+
+#[test]
+fn a_partial_reads_its_callers_scope_and_cannot_change_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let views = dir.path().join("views/partials");
+    std::fs::create_dir_all(&views).unwrap();
+    std::fs::write(
+        dir.path().join("views/page.html"),
+        "{{#for row in rows}}{{> cell}}{{/for}}{{title}}{{shared}}",
+    )
+    .unwrap();
+    std::fs::write(
+        views.join("cell.html"),
+        "[{{title}}:{{row}}:{{shared}}{{title = \"changed\"}}{{shared = shared + \"!\"}}]",
+    )
+    .unwrap();
+    let mut interpreter = Interpreter::new();
+    interpreter.set_current_file(&dir.path().join("app.tnt").to_string_lossy());
+    let result = run(
+        &mut interpreter,
+        r#"
+let mut shared = "s"
+let page = template("views/page.html", map { "title": "T", "rows": [1, 2] })
+page + "|" + shared
+"#,
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "[T:1:schangeds!][T:2:schangeds!]Ts|s");
+}

@@ -2750,6 +2750,37 @@ impl TypeContext {
 
                 let right_type = self.infer_expression(right);
 
+                // Strict type mode refuses this when it runs.
+                if self.strict_lint
+                    && matches!(
+                        operator,
+                        BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::Div
+                            | BinaryOp::Mod
+                            | BinaryOp::Pow
+                    )
+                    && matches!(
+                        (&left_type, &right_type),
+                        (Type::Int, Type::Float) | (Type::Float, Type::Int)
+                    )
+                {
+                    let op = binary_op_str(operator);
+                    let line = self.find_line_near(&format!("{} {op}", expr_search_hint(left)));
+                    let message = format!(
+                        "'{op}' mixes {} and {}, so the Int becomes a Float",
+                        left_type.name(),
+                        right_type.name()
+                    );
+                    // The last expression of a function is checked twice.
+                    let known = |d: &TypeDiagnostic| d.line == line && d.message == message;
+                    if !self.diagnostics.iter().any(known) {
+                        let hint = "Convert it yourself, e.g. `unwrap(float(count)) * 1.5`";
+                        self.warning(message, line, Some(hint.to_string()));
+                    }
+                }
+
                 // Validate comparison operand compatibility
                 if matches!(
                     operator,
@@ -7063,6 +7094,20 @@ mod tests {
     }
 
     // ── Condition type warnings ─────────────────────────────────
+
+    #[test]
+    fn strict_lint_reports_mixed_arithmetic() {
+        let source =
+            "fn f(n: Int, x: Float) -> Float {\nlet a = n + n\nlet b = x * x\nreturn n * x\n}";
+        let mixed = |found: Vec<TypeDiagnostic>| -> Vec<usize> {
+            let mixed = found
+                .iter()
+                .filter(|d| d.message.contains("mixes Int and Float"));
+            mixed.map(|d| d.line).collect()
+        };
+        assert_eq!(mixed(check_strict(source)), [4]);
+        assert_eq!(mixed(check(source)), [0; 0]);
+    }
 
     #[test]
     fn a_csrf_result_is_not_a_condition() {
