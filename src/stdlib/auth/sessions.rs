@@ -20,17 +20,20 @@ pub(super) fn try_store_session(session: &Session) -> std::result::Result<(), St
 }
 
 // Manual, staged and OAuth completions share the same storage decision. An
-// unavailable old session is not proof there is nothing to rotate.
+// unavailable old session is not proof there is nothing to rotate. `keep_data`
+// carries the old session's data over to a new one for the same user.
 pub(super) fn persist_for_request(
     req: &Value,
     mut session: Session,
+    keep_data: bool,
 ) -> std::result::Result<(), SessionWriteError> {
     if let Some(old_id) = get_session_id_from_request(req) {
         let (existing, _) =
             try_session_for_request(&old_id).map_err(|_| SessionWriteError::Unavailable)?;
         if let Some(old) = existing {
             if old_id != session.id {
-                if old.user_id == session.user_id
+                if keep_data
+                    && old.user_id == session.user_id
                     && session.data_json == "{}"
                     && old.data_json != "{}"
                 {

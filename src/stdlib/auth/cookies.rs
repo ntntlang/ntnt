@@ -223,6 +223,22 @@ pub(super) fn build_signed_auth_challenge_cookie(
     Ok(build_auth_cookie_string(&signed_challenge_id, &settings))
 }
 
+/// The value that ties an OAuth sign-in to this browser. The visitor comes
+/// back from another site, and a `Strict` cookie would be left out.
+pub(super) fn build_oauth_browser_cookie(
+    config: &AuthConfig,
+    name: &str,
+    value: &str,
+) -> std::result::Result<String, String> {
+    let mut settings = auth_cookie_settings(config, super::storage::OAUTH_STATE_TTL, None)?;
+    settings.name = validate_cookie_name(name)?;
+    settings.http_only = true;
+    if settings.same_site == "Strict" {
+        settings.same_site = "Lax".to_string();
+    }
+    Ok(build_auth_cookie_string(value, &settings))
+}
+
 pub(super) fn build_cleared_auth_challenge_cookie(
     config: &AuthConfig,
 ) -> std::result::Result<String, String> {

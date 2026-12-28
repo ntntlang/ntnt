@@ -220,6 +220,7 @@ impl App {
         Browser {
             addr: self.addr,
             session: None,
+            sign_in: None,
         }
     }
 }
@@ -234,16 +235,26 @@ impl Reply {
 struct Browser {
     addr: SocketAddr,
     session: Option<String>,
+    /// Ties an attempt to this browser.
+    sign_in: Option<String>,
 }
 
 impl Browser {
     fn get(&mut self, target: &str) -> Reply {
-        let cookie = self.session.as_deref().map(|value| ("Cookie", value));
-        let reply = send(self.addr, "GET", target, cookie.as_slice());
+        let cookies: Vec<_> = [&self.session, &self.sign_in]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let cookies = cookies.join("; ");
+        let header = (!cookies.is_empty()).then_some(("Cookie", cookies.as_str()));
+        let reply = send(self.addr, "GET", target, header.as_slice());
         if let Some(cookie) = reply.header("set-cookie") {
             let pair = cookie.split(';').next().unwrap().trim();
             if let Some(value) = pair.strip_prefix("ntnt_session=") {
                 self.session = (!value.is_empty()).then(|| pair.to_owned());
+            } else if pair.starts_with("ntnt_session_oauth_") {
+                self.sign_in = Some(pair.to_owned());
             }
         }
         reply

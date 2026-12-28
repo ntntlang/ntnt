@@ -3897,12 +3897,14 @@ user_sessions(req)  // List all user's active sessions
 #### `validate_csrf`
 
 ```ntnt
-validate_csrf(req: Request) -> Result<Bool, Map>
+validate_csrf(req: Request) -> Bool | Map
 ```
 
 Validate CSRF token on state-changing requests (POST, PUT, DELETE, PATCH).
 
 Compares the CSRF token from the request (form field `_csrf_token` or header `X-CSRF-Token`) against the token stored in the session. Returns `true` if valid. Returns an error response map (403) if invalid, which can be returned directly from a route handler.
+
+The response map counts as yes in a condition, so never write `if !validate_csrf(req)`. Check the type, or use `verify_csrf`, which returns a plain Bool.
 
 Skips validation for: - GET, HEAD, OPTIONS requests (safe methods) - API key auth (Bearer token) — CSRF only applies to cookie-based sessions - Requests with no session (will fail auth check separately)
 

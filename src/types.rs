@@ -107,6 +107,10 @@ impl Default for TypeEnv {
     }
 }
 
+/// Marks the result of `validate_csrf` inside its union: `true`, or the
+/// response to send instead.
+pub(crate) const CSRF_RESPONSE: &str = "std/auth::CsrfResponse";
+
 impl Type {
     /// Check if two types are compatible
     pub fn is_compatible(&self, other: &Type) -> bool {
@@ -132,7 +136,10 @@ impl Type {
                 },
             ) => k1.is_compatible(k2) && v1.is_compatible(v2),
             // A union VALUE is compatible with a target only if ALL members fit
-            (Type::Union(types), other) => types.iter().all(|t| t.is_compatible(other)),
+            (Type::Union(types), other) => types
+                .iter()
+                .filter(|t| !t.is_csrf_marker())
+                .all(|t| t.is_compatible(other)),
             // A concrete value is compatible with a union TARGET if it matches ANY member
             (other, Type::Union(types)) => types.iter().any(|t| other.is_compatible(t)),
             (Type::Named(a), Type::Named(b)) => a == b,
@@ -176,6 +183,15 @@ impl Type {
         }
     }
 
+    /// The result of `validate_csrf`. An app's own `Bool | Map` is not one.
+    pub(crate) fn is_csrf_result(&self) -> bool {
+        matches!(self, Type::Union(types) if types.iter().any(Type::is_csrf_marker))
+    }
+
+    fn is_csrf_marker(&self) -> bool {
+        matches!(self, Type::Named(name) if name == CSRF_RESPONSE)
+    }
+
     /// Get a human-readable name for the type
     pub fn name(&self) -> String {
         match self {
@@ -211,7 +227,8 @@ impl Type {
                 format!("Map<{}, {}>", key_type.name(), value_type.name())
             }
             Type::Union(types) => {
-                let names: Vec<_> = types.iter().map(|t| t.name()).collect();
+                let shown = types.iter().filter(|t| !t.is_csrf_marker());
+                let names: Vec<_> = shown.map(|t| t.name()).collect();
                 names.join(" | ")
             }
             Type::Any => "Any".to_string(),

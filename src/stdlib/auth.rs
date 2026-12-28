@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex};
 use totp_rs::{Algorithm as TotpAlgorithm, Secret, TOTP};
 
 mod bearer;
+mod browser_binding;
 mod config;
 mod cookies;
 mod guards;
@@ -83,9 +84,9 @@ use local::{
     reset_totp_record, set_local_password_record, totp_status_record,
     update_local_user_metadata_record, verified_local_password_to_value,
     verify_local_password_record, verify_local_totp_record, EMPTY_LOCAL_PASSWORD,
-    INVALID_MAGIC_LINK_TOKEN, INVALID_PASSWORD_RESET_TOKEN, MAGIC_LINK_ISSUANCE_UNAVAILABLE,
-    MAGIC_LINK_VERIFICATION_UNAVAILABLE, PASSWORD_RESET_ISSUANCE_UNAVAILABLE,
-    PASSWORD_RESET_VERIFICATION_UNAVAILABLE,
+    INVALID_MAGIC_LINK_TOKEN, INVALID_PASSWORD_RESET_TOKEN, LONG_LOCAL_PASSWORD,
+    MAGIC_LINK_ISSUANCE_UNAVAILABLE, MAGIC_LINK_VERIFICATION_UNAVAILABLE,
+    PASSWORD_RESET_ISSUANCE_UNAVAILABLE, PASSWORD_RESET_VERIFICATION_UNAVAILABLE,
 };
 pub(crate) use magic_link_flow::run_magic_link_flow;
 #[cfg(test)]
@@ -606,7 +607,7 @@ impl InMemoryStore {
         let mut sessions: Vec<SessionInfo> = self
             .sessions
             .values()
-            .filter(|s| s.user_id == user_id && s.expires_at > now)
+            .filter(|s| storage::account_id(&s.user_id) == user_id && s.expires_at > now)
             .map(|s| SessionInfo {
                 id: s.id.clone(),
                 user_id: s.user_id.clone(),
@@ -631,7 +632,8 @@ impl InMemoryStore {
         let before = self.sessions.len();
         self.sessions.retain(|id, s| {
             // Keep if not this user, or if it's the session we want to keep
-            s.user_id != user_id || keep_session_id.map(|k| k == id).unwrap_or(false)
+            storage::account_id(&s.user_id) != user_id
+                || keep_session_id.map(|k| k == id).unwrap_or(false)
         });
         before - self.sessions.len()
     }
@@ -886,6 +888,10 @@ fn password_reset_error_response(message: String) -> Value {
         Value::err(Value::String(message))
     } else if message == EMPTY_LOCAL_PASSWORD {
         Value::err(Value::String("Password must not be empty".to_string()))
+    } else if message == LONG_LOCAL_PASSWORD {
+        Value::err(Value::String(
+            "Password must be at most 72 bytes".to_string(),
+        ))
     } else {
         Value::err(Value::String(
             PASSWORD_RESET_VERIFICATION_UNAVAILABLE.to_string(),
@@ -1089,10 +1095,16 @@ fn prepare_request_aware_manual_session(req: &Value, mut session: Session) -> Se
     session
 }
 
+/// An empty map is an answer: this user has no groups or claims now.
+fn gives_no_data(session: &HashMap<String, Value>) -> bool {
+    !session.contains_key("claims") && !session.contains_key("data")
+}
+
 fn persist_request_aware_manual_session(
     response: &Value,
     req: &Value,
     session: Session,
+    keep_data: bool,
     options: Option<&HashMap<String, Value>>,
     config: &AuthConfig,
 ) -> Result<Value> {
@@ -1100,7 +1112,7 @@ fn persist_request_aware_manual_session(
     let cookie = build_signed_session_cookie(config, &session.id, options)
         .map_err(IntentError::type_error)?;
     let response = add_set_cookie_header(response, &cookie).map_err(IntentError::type_error)?;
-    sessions::persist_for_request(req, session).map_err(IntentError::runtime_error)?;
+    sessions::persist_for_request(req, session, keep_data).map_err(IntentError::runtime_error)?;
     Ok(response)
 }
 
@@ -2295,7 +2307,8 @@ pub fn init() -> HashMap<String, Value> {
                     ));
                 }
 
-                sessions::persist_for_request(&args[1], session).map_err(IntentError::runtime_error)?;
+                sessions::persist_for_request(&args[1], session, gives_no_data(&merged_session))
+                    .map_err(IntentError::runtime_error)?;
                 Ok(response)
             },
         },
@@ -2395,13 +2408,17 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt validate_csrf
     // @module std/auth
-    // @signature validate_csrf(req: Request) -> Result<Bool, Map>
+    // @signature validate_csrf(req: Request) -> Bool | Map
     // Validate CSRF token on state-changing requests (POST, PUT, DELETE, PATCH).
     //
     // Compares the CSRF token from the request (form field `_csrf_token` or header
     // `X-CSRF-Token`) against the token stored in the session. Returns `true` if
     // valid. Returns an error response map (403) if invalid, which can be returned
     // directly from a route handler.
+    //
+    // The response map counts as yes in a condition, so never write
+    // `if !validate_csrf(req)`. Check the type, or use `verify_csrf`, which
+    // returns a plain Bool.
     //
     // Skips validation for:
     // - GET, HEAD, OPTIONS requests (safe methods)
@@ -4827,6 +4844,7 @@ pub fn init() -> HashMap<String, Value> {
                     &args[0],
                     &args[1],
                     session,
+                    gives_no_data(&session_spec),
                     options.as_ref(),
                     &config,
                 )
@@ -5802,6 +5820,7 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
 mod tests {
     mod redis_authority;
     mod return_to_flows;
+    mod sign_in_safety;
     use super::storage::active_auth_storage_backend as backend;
 
     use super::storage::{

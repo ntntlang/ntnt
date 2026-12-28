@@ -7,12 +7,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use super::storage::{
-    consume_local_one_time_token_record,
+    change_local_password_record, consume_local_one_time_token_record,
     consume_local_password_reset_token_and_store_credential_record,
     delete_all_session_records_for_user, get_local_credential_secret_record,
-    get_local_identity_by_identifier_record, normalize_local_identifier,
-    store_local_identity_and_credential_record,
-    store_local_identity_and_credential_revoke_one_time_tokens_record,
+    get_local_identity_by_id_record, get_local_identity_by_identifier_record,
+    normalize_local_identifier, store_local_identity_and_credential_record,
     store_local_one_time_token_record, update_local_identity_by_identifier_record,
     LocalAccountState, LocalCredentialSecret, LocalIdentity, LocalOneTimeToken,
     LocalOneTimeTokenPurpose,
@@ -22,6 +21,8 @@ const INVALID_LOCAL_CREDENTIALS: &str = "Invalid local credentials";
 const INVALID_LOCAL_TOTP_CODE: &str = "Invalid local TOTP code";
 pub(in crate::stdlib::auth) const INVALID_PASSWORD_RESET_TOKEN: &str =
     "Invalid password reset token";
+pub(in crate::stdlib::auth) const LONG_LOCAL_PASSWORD: &str =
+    "[auth] local password must be at most 72 bytes";
 pub(in crate::stdlib::auth) const EMPTY_LOCAL_PASSWORD: &str =
     "[auth] local password must not be empty";
 pub(in crate::stdlib::auth) const PASSWORD_RESET_ISSUANCE_UNAVAILABLE: &str =
@@ -220,9 +221,27 @@ pub(in crate::stdlib::auth) fn verify_local_totp_record(
         _ => return invalid_local_totp_result(code),
     };
     let issuer = string_field(&totp, "issuer").unwrap_or_else(|| "NTNT".to_string());
-    if !super::verify_totp_code(&secret, code, &identity.identifier, &issuer) {
+    let now = chrono::Utc::now().timestamp();
+    let Some(step) =
+        super::primitives::matching_totp_step(&secret, code, &identity.identifier, &issuer, now)
+    else {
         return Err(INVALID_LOCAL_TOTP_CODE.to_string());
-    }
+    };
+    // Someone who saw the code must not be able to use it again.
+    update_local_identity_by_identifier_record(&kind, &identifier_normalized, |identity| {
+        let mut metadata = local_metadata_to_value_map(&identity.metadata_json)?;
+        let mut totp = auth_totp_metadata(&metadata)?;
+        if string_field(&totp, "secret").as_ref() != Some(&secret)
+            || int_field(&totp, "last_used_step").is_some_and(|last| step <= last)
+        {
+            return Err(INVALID_LOCAL_TOTP_CODE.to_string());
+        }
+        totp.insert("last_used_step".to_string(), Value::Int(step));
+        set_auth_totp_metadata(&mut metadata, Some(totp))?;
+        identity.metadata_json = local_metadata_to_json_string(&metadata)?;
+        Ok(())
+    })?
+    .ok_or_else(|| INVALID_LOCAL_TOTP_CODE.to_string())?;
     let mut status = totp_status_from_identity(&identity)?;
     status.insert("verified".to_string(), Value::Bool(true));
     Ok(status)
@@ -506,6 +525,7 @@ pub(in crate::stdlib::auth) fn bootstrap_local_user_record(
     if password.trim().is_empty() {
         return Err("[auth] local bootstrap password must not be empty".to_string());
     }
+    check_password_length(password)?;
 
     if get_local_identity_by_identifier_record(&kind, &identifier_normalized)?.is_some() {
         return Err(format!("[auth] local identity already exists for {}", kind));
@@ -542,6 +562,14 @@ pub(in crate::stdlib::auth) fn bootstrap_local_user_record(
     })
 }
 
+/// bcrypt ignores everything after 72 bytes, so the rest would add nothing.
+fn check_password_length(password: &str) -> std::result::Result<(), String> {
+    if password.len() > 72 {
+        return Err(LONG_LOCAL_PASSWORD.to_string());
+    }
+    Ok(())
+}
+
 pub(in crate::stdlib::auth) fn set_local_password_record(
     identifier_kind: &str,
     identifier: &str,
@@ -554,6 +582,7 @@ pub(in crate::stdlib::auth) fn set_local_password_record(
     if new_password.trim().is_empty() {
         return Err(EMPTY_LOCAL_PASSWORD.to_string());
     }
+    check_password_length(new_password)?;
 
     let verified = verify_local_password_record(&kind, identifier, current_password)?;
     if current_password == new_password {
@@ -578,7 +607,11 @@ pub(in crate::stdlib::auth) fn set_local_password_record(
         must_change_password: false,
     };
 
-    store_local_identity_and_credential_revoke_one_time_tokens_record(&identity, &credential)?;
+    change_local_password_record(&identity, &credential)?;
+    // As stored: the account may have been locked while this was hashed. The
+    // new password is saved, so a failure here must not report otherwise.
+    let stored = get_local_identity_by_id_record(&identity.id);
+    let identity = stored.ok().flatten().unwrap_or(identity);
 
     Ok(VerifiedLocalPassword {
         identity,
@@ -639,6 +672,7 @@ pub(in crate::stdlib::auth) fn consume_password_reset_record(
     if new_password.trim().is_empty() {
         return Err(EMPTY_LOCAL_PASSWORD.to_string());
     }
+    check_password_length(new_password)?;
 
     let Some((selector, verifier)) = token.split_once('.') else {
         return Err(INVALID_PASSWORD_RESET_TOKEN.to_string());

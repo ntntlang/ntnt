@@ -151,6 +151,27 @@ pub(super) fn render_totp_qr_svg(uri: &str) -> std::result::Result<String, Strin
     Ok(svg)
 }
 
+/// The 30-second step a code belongs to, if it is valid now.
+pub(super) fn matching_totp_step(
+    secret: &str,
+    code: &str,
+    email: &str,
+    issuer: &str,
+    now: i64,
+) -> Option<i64> {
+    let totp = create_totp(secret, email, issuer).ok()?;
+    let step = now / 30;
+    (step - 1..=step + 1)
+        .find(|step| u64::try_from(step * 30).is_ok_and(|time| totp.generate(time) == code))
+}
+
+#[cfg(test)]
+pub(super) fn totp_code_at(secret: &str, time: i64) -> String {
+    create_totp(secret, "test", "test")
+        .unwrap()
+        .generate(time.try_into().unwrap())
+}
+
 /// Verify a TOTP code
 pub fn verify_totp_code(secret: &str, code: &str, email: &str, issuer: &str) -> bool {
     match create_totp(secret, email, issuer) {
