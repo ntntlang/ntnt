@@ -2776,7 +2776,7 @@ impl TypeContext {
                     // The last expression of a function is checked twice.
                     let known = |d: &TypeDiagnostic| d.line == line && d.message == message;
                     if !self.diagnostics.iter().any(known) {
-                        let hint = "Convert it yourself, e.g. `float(count) * 1.5`";
+                        let hint = "Convert it yourself, e.g. `unwrap(float(count)) * 1.5`";
                         self.warning(message, line, Some(hint.to_string()));
                     }
                 }

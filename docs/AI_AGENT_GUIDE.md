@@ -4409,6 +4409,8 @@ The range starts at a zero-based byte offset (default 0) and returns up to
 operations stream the file. Relative paths start from the script's folder, also in a
 task. The exceptions are `write_bytes`, `write_file_exclusive` and `write_file_atomic`,
 which start from the working directory everywhere, so give them absolute paths.
+In a task, whole-file reads and two-argument `copy` still use a file found only in
+the working directory, with a warning.
 Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
 one-hour caller deadline and supports task cancellation. A blocked OS call can
 outlive the caller and occupies one of 32 reader slots until it returns.

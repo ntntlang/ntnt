@@ -346,3 +346,13 @@ fn the_reason_a_constraint_cannot_apply_is_printed() {
         assert_eq!(text.matches(reason).count(), 1, "{verbosity:?} {text}");
     }
 }
+
+#[test]
+fn a_scenario_can_name_its_method() {
+    let cases = [
+        ("GET /created", "status 201"),
+        ("POST /created", "status 202"),
+    ];
+    let (report, success) = check(&scenarios(&cases));
+    assert!(success, "{report:#}");
+}
