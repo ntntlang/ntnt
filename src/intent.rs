@@ -7060,6 +7060,7 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
 
     // A route can be used by several features, but has one handler.
     let cases = scaffolding_cases(intent);
+    let names = handler_names(&cases);
     let mut seen_routes = HashSet::new();
 
     // Generate stubs for each feature
@@ -7087,10 +7088,8 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
             if seen_routes.contains(&route_key) {
                 continue;
             }
+            let fn_name = &names[&route_key];
             seen_routes.insert(route_key);
-
-            // Generate function name from path
-            let fn_name = generate_function_name(&test.path, &test.method);
 
             output.push_str(&format!("// @implements: {}\n", feature_id));
             output.push_str(&format!("fn {}(req) {{\n", fn_name));
@@ -7213,9 +7212,8 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
             if seen_routes.contains(&route_key) {
                 continue;
             }
+            let fn_name = &names[&route_key];
             seen_routes.insert(route_key);
-
-            let fn_name = generate_function_name(&test.path, &test.method);
             let method_fn = test.method.to_lowercase();
 
             // Use raw string for paths with parameters
@@ -7257,6 +7255,27 @@ fn scaffolding_cases(intent: &IntentFile) -> Vec<Vec<TestCase>> {
         cases
     };
     intent.features.iter().map(cases).collect()
+}
+
+/// One handler name for each route. `/Users` and `/users` are two routes, and
+/// their words give the same name.
+fn handler_names(cases: &[Vec<TestCase>]) -> HashMap<String, String> {
+    let (mut names, mut taken) = (HashMap::new(), HashSet::new());
+    for test in cases.iter().flatten() {
+        names
+            .entry(format!("{} {}", test.method, test.path))
+            .or_insert_with(|| {
+                let first = generate_function_name(&test.path, &test.method);
+                let mut name = first.clone();
+                let mut number = 2;
+                while !taken.insert(name.clone()) {
+                    name = format!("{first}_{number}");
+                    number += 1;
+                }
+                name
+            });
+    }
+    names
 }
 
 /// A name for the handler of a route. The ending keeps `/status` apart from

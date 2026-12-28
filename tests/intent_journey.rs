@@ -267,6 +267,16 @@ listen(0)"#;
 }
 
 #[test]
+fn a_constraint_on_a_journey_says_where_the_check_belongs() {
+    let app = "import { text } from \"std/http/server\"\nget(\"/\", fn(req) { text(\"ready\") })\nlisten(0)";
+    let feature = ONE.replacen("Fixture\n", "Fixture\n  id: feature.fixture\n", 1);
+    let plan =
+        format!("{feature}\nConstraint: Rule\n  applies_to: [feature.fixture]\n  → status 200\n");
+    let data = report(fixture(app, &plan, &["--json"]), false);
+    assert!(data.to_string().contains("has only journeys"), "{data}");
+}
+
+#[test]
 fn repeated_cookie_fields_are_checked_individually() {
     let app = r#"
 import { text, with_cookie } from "std/http/server"

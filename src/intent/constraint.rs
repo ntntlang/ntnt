@@ -133,7 +133,12 @@ impl IntentFile {
                         )
                 });
             if !http {
-                return Some(format!("`{id}` has no HTTP scenario for it to check"));
+                let journeys = feature.scenarios.iter().any(|s| s.journey.is_some());
+                return Some(if journeys {
+                    format!("`{id}` has only journeys; put the check in their steps instead")
+                } else {
+                    format!("`{id}` has no HTTP scenario for it to check")
+                });
             }
         }
         let (_, _, unresolved) = glossary.resolve_outcomes_list(
