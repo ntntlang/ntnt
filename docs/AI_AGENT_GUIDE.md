@@ -5199,8 +5199,9 @@ get("/ws", fn(req) {
 - Options: `on_open(conn, state) -> state`, `on_close(state, info)` (best effort,
   after the socket is gone), `origins`, `allow_missing_origin`,
   `callback_timeout_ms` (default 30000).
-- `callback_timeout_ms` counts from when the message is queued, so under load a
-  callback can time out before it starts (it is then skipped). Past the limit the
+- `callback_timeout_ms` counts from when a callback is next on its connection,
+  including any wait for a free worker, so under load it can time out before it
+  starts (it is then skipped). Past the limit the
   connection closes with 1011; a callback already running is not interrupted and
   runs to completion. `on_close` never runs at the same time as another callback
   for that connection: it is skipped if an earlier callback is still running when
