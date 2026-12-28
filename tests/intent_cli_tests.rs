@@ -228,6 +228,10 @@ Feature: Site
     When a user visits /status
     → status 200
 
+  Scenario: Another status
+    When a user visits /Status
+    → status 200
+
   Scenario: Search
     When a user searches for tea
     → status 200
@@ -257,12 +261,16 @@ Feature: Saving
         [
             "get(\"/\", index_page)",
             "get(\"/status\", status_page)",
+            "get(\"/Status\", status_page_2)",
             "get(\"/search\", search_page)",
             "post(\"/api/v1.0/two-words\", api_v1_0_two_words_post)",
         ],
         "{source}"
     );
-    assert_eq!(source.matches("fn index_page(req)").count(), 1, "{source}");
+    for name in ["index_page", "status_page", "status_page_2"] {
+        let handler = format!("fn {name}(req)");
+        assert_eq!(source.matches(&handler).count(), 1, "{source}");
+    }
     assert!(
         source.contains("Body should contain: \"Welcome\""),
         "{source}"
