@@ -579,17 +579,23 @@ impl Glossary {
             }
         }
 
-        // Fallback: identify action verb and path separately. A clause can name
-        // the method itself, as in `When POST /tasks`.
-        let named = when_clause
-            .split_once(' ')
-            .filter(|(_, rest)| rest.trim_start().starts_with('/'))
-            .map(|(first, _)| first)
-            .filter(|first| ["GET", "POST", "PUT", "DELETE", "PATCH"].contains(first));
-        let mut method = named.unwrap_or("GET").to_string();
+        // `When POST /tasks` says it all. No word of the path is looked up.
+        if let Some((method, rest)) = when_clause.trim().split_once(' ') {
+            let path = rest.split_whitespace().next().unwrap_or_default();
+            if ["GET", "POST", "PUT", "DELETE", "PATCH"].contains(&method) && path.starts_with('/')
+            {
+                return Some(WhenAction::Http {
+                    method: method.to_string(),
+                    path: path.to_string(),
+                    body: Self::extract_body_from_clause(when_clause),
+                });
+            }
+        }
 
-        // A word of the path can also be a term. It doesn't change the method.
-        for term in self.terms.values().filter(|_| named.is_none()) {
+        // Fallback: identify action verb and path separately
+        let mut method = "GET".to_string();
+
+        for term in self.terms.values() {
             let term_lower = term.term.to_lowercase();
             if when_lower.contains(&term_lower) {
                 // First check technical binding for action
