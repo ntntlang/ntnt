@@ -978,7 +978,6 @@ impl Glossary {
         if assertions.is_empty() {
             if let Some(assertion) = self.resolve_outcome_direct(outcome) {
                 assertions.push(assertion);
-                unknown.clear();
             }
         }
 
@@ -1092,7 +1091,6 @@ impl Glossary {
                                 self.resolve_outcome_direct(&substituted.text)
                             {
                                 assertions.push(assertion);
-                                unknown.truncate(known);
                             } else if unknown.len() == known {
                                 unknown.push(substituted.text.clone());
                             }

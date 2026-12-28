@@ -248,9 +248,9 @@ fn escape_pattern(prefix: &str) -> String {
 /// app that stored one could change how the other key is read.
 fn check_key_name(key: &str) -> Result<()> {
     if key.ends_with(":__type") {
-        return Err(IntentError::runtime_error(
-            "KV keys can't end in ':__type'".to_string(),
-        ));
+        return Err(IntentError::runtime_error(format!(
+            "KV keys can't end in ':__type', got {key:?}"
+        )));
     }
     Ok(())
 }
