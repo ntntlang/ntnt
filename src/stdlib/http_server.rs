@@ -1729,9 +1729,10 @@ pub fn init() -> HashMap<String, Value> {
     // if an earlier callback is still running or after a development reload),
     // `origins` (exact allowed
     // Origins), `allow_missing_origin` (for non-browser clients),
-    // `callback_timeout_ms` (100-300000, default 30000, counted from when the
-    // message is queued: past it the connection closes with 1011; a callback
-    // already running is not interrupted), `max_lifetime_ms` (1000-86400000,
+    // `callback_timeout_ms` (100-300000, default 30000, counted from when a
+    // callback is next on its connection, including any wait for a free worker:
+    // past it the connection closes with 1011; a callback already running is
+    // not interrupted), `max_lifetime_ms` (1000-86400000,
     // default 300000: the connection then closes with 1001 and the client
     // reconnects through the normal HTTP pipeline; never unlimited). In
     // development, a successful hot reload (main file, route file, middleware
