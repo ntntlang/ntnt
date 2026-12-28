@@ -3279,6 +3279,12 @@ impl Interpreter {
     /// directory. Tasks used to use the working directory. Where that still
     /// finds something and the script's folder doesn't, keep using it.
     fn path_base(&self, path: &str) -> Option<String> {
+        self.path_base_for(path, false)
+    }
+
+    /// `makes_parents`: the call creates missing folders itself, so one that
+    /// exists only in the working directory is no reason to go there.
+    fn path_base_for(&self, path: &str, makes_parents: bool) -> Option<String> {
         let Some(script) = self
             .task_script
             .as_ref()
@@ -3312,8 +3318,9 @@ impl Interpreter {
         };
         let old = found(beside_working_directory);
         let new = found(&beside_script);
-        let keep_old =
-            !new && (old || (has_folder(beside_working_directory) && !has_folder(&beside_script)));
+        let only_old_has_folder =
+            !makes_parents && has_folder(beside_working_directory) && !has_folder(&beside_script);
+        let keep_old = !new && (old || only_old_has_folder);
         if old || keep_old {
             let (used, other) = if keep_old {
                 (beside_working_directory, beside_script.as_path())
@@ -9543,6 +9550,32 @@ impl Interpreter {
         self.get_cached_template_parts_for_path(resolved_path)
     }
 
+    /// Like `path_base`: the script's own partial first, then the one a task
+    /// used to find, with a warning wherever that makes a difference.
+    fn task_partial_path(
+        &self,
+        name: &str,
+        new: Result<std::path::PathBuf>,
+    ) -> Result<std::path::PathBuf> {
+        let Ok(old) = self.resolve_partial_path(name, None) else {
+            return new;
+        };
+        match new {
+            Ok(new) => {
+                if old.canonicalize().ok() != new.canonicalize().ok() {
+                    warn_about_task_path(name, &new, &old);
+                }
+                Ok(new)
+            }
+            Err(_) => {
+                let script = self.task_script.as_deref().unwrap_or_default();
+                let folder = std::path::Path::new(script).parent();
+                warn_about_task_path(name, &old, folder.unwrap_or(old.as_path()));
+                Ok(old)
+            }
+        }
+    }
+
     /// Resolve a partial name to a file path.
     /// Resolution order:
     /// 1. views/partials/{name}.html (relative to project root)
@@ -10091,15 +10124,14 @@ impl Interpreter {
                 TemplatePart::Partial { name, data_expr } => {
                     // Resolve partial file path
                     let base_path = self.resource_script().map(str::to_owned);
-                    let partial_path = self
-                        .resolve_partial_path(name, base_path.as_deref())
-                        .or_else(|error| {
-                            if self.current_file.is_some() || self.task_script.is_none() {
-                                return Err(error);
-                            }
-                            // Tasks used to look only here.
-                            self.resolve_partial_path(name, None).map_err(|_| error)
-                        })?;
+                    let new = self.resolve_partial_path(name, base_path.as_deref());
+                    let partial_path = if self.current_file.is_some() || self.task_script.is_none()
+                    {
+                        new?
+                    } else {
+                        // Tasks used to look only in the working directory.
+                        self.task_partial_path(name, new)?
+                    };
 
                     // Build data map: start with current scope variables
                     // If data_expr is provided, use that map as the sole data scope for the partial.

@@ -945,9 +945,21 @@ impl Glossary {
         components: &[Component],
         invariants: &[Invariant],
     ) -> Vec<Assertion> {
+        self.resolve_outcome_parts(outcome, components, invariants)
+            .0
+    }
+
+    /// The checks of an outcome, and the parts of its glossary terms that
+    /// resolve to nothing.
+    fn resolve_outcome_parts(
+        &self,
+        outcome: &str,
+        components: &[Component],
+        invariants: &[Invariant],
+    ) -> (Vec<Assertion>, Vec<String>) {
         // Build IAL vocabulary from glossary, components, and invariants
         if let Some(predicate) = self.native_predicate(outcome) {
-            return vec![predicate];
+            return (vec![predicate], vec![]);
         }
         let vocab = self.to_ial_vocabulary_full(components, invariants);
 
@@ -956,18 +968,21 @@ impl Glossary {
 
         // Initialize cycle detection state
         let mut visited = HashSet::new();
+        let mut unknown = Vec::new();
 
         // Try to resolve through IAL vocabulary first
-        let mut assertions = self.resolve_outcomes_via_ial(&ial_outcome, &vocab, &mut visited, 0);
+        let mut assertions =
+            self.resolve_outcomes_via_ial(&ial_outcome, &vocab, &mut visited, &mut unknown, 0);
 
         // If no IAL resolution, fall back to direct pattern matching
         if assertions.is_empty() {
             if let Some(assertion) = self.resolve_outcome_direct(outcome) {
                 assertions.push(assertion);
+                unknown.clear();
             }
         }
 
-        assertions
+        (assertions, unknown)
     }
 
     /// Maximum recursion depth for glossary resolution (safety limit)
@@ -1017,6 +1032,7 @@ impl Glossary {
         outcome: &str,
         vocab: &Vocabulary,
         visited: &mut HashSet<String>,
+        unknown: &mut Vec<String>,
         depth: usize,
     ) -> Vec<Assertion> {
         // Safety: max depth check
@@ -1061,21 +1077,24 @@ impl Glossary {
                             assertions.push(assertion);
                         } else {
                             // Recursively resolve through vocabulary (this handles nested terms)
+                            let known = unknown.len();
                             let nested = self.resolve_outcomes_via_ial(
                                 &substituted.text,
                                 vocab,
                                 visited,
+                                unknown,
                                 depth + 1,
                             );
                             if !nested.is_empty() {
                                 assertions.extend(nested);
-                            } else {
+                            } else if let Some(assertion) =
                                 // Try direct pattern matching as final fallback
-                                if let Some(assertion) =
-                                    self.resolve_outcome_direct(&substituted.text)
-                                {
-                                    assertions.push(assertion);
-                                }
+                                self.resolve_outcome_direct(&substituted.text)
+                            {
+                                assertions.push(assertion);
+                                unknown.truncate(known);
+                            } else if unknown.len() == known {
+                                unknown.push(substituted.text.clone());
                             }
                         }
                     }

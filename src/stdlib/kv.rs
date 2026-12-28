@@ -220,10 +220,16 @@ fn serialize_value(value: &Value) -> Result<(String, String)> {
     })
 }
 
-/// Past every key that starts with `prefix`, in byte order. No text has these
-/// bytes, but a damaged key may, and must still be found and reported.
+/// The first text after every key that starts with `prefix`, in byte order. A
+/// damaged key with that prefix must still be found and reported. No byte of
+/// valid text is 0xff, so the last one can always be raised.
 fn prefix_end(prefix: &str) -> Vec<u8> {
-    [prefix.as_bytes(), &[0xff; 8]].concat()
+    let mut end = prefix.as_bytes().to_vec();
+    match end.last_mut() {
+        Some(last) => *last += 1,
+        None => end = vec![0xff; 8],
+    }
+    end
 }
 
 /// A prefix is text, even where Redis would read a pattern.
@@ -3564,7 +3570,7 @@ mod tests {
     #[test]
     fn sqlite_key_decode_failure_does_not_shorten_the_list() {
         let kv = SQLiteKV::new(":memory:").unwrap();
-        kv.conn.execute("INSERT INTO _kv(key,value) VALUES ('jobs:data:ok','x'), ('jobs:data:' || CAST(x'ff' AS TEXT), 'x')", []).unwrap();
+        kv.conn.execute("INSERT INTO _kv(key,value) VALUES ('jobs:data:ok','x'), ('jobs:data:' || CAST(x'ffffffffffffffffff' AS TEXT), 'x')", []).unwrap();
         assert!(kv.list(Some("jobs:data:")).is_err());
         assert!(kv.list(None).is_err());
     }

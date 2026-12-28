@@ -364,7 +364,7 @@ fn path_call(
             let script = if from_script {
                 interp.resource_script().map(str::to_owned)
             } else {
-                interp.path_base(path)
+                interp.path_base_for(path, name == "mkdir_all")
             };
             resolved[i] = Value::String(Interpreter::resolve_file_path(
                 script.as_deref(),

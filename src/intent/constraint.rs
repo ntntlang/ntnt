@@ -85,6 +85,39 @@ pub(super) fn is_http(test: &TestCase) -> bool {
     !matches!(test.method.as_str(), "FUNCTION_CALL" | "CODE_QUALITY")
 }
 
+/// Whether an HTTP response can pass or fail this check. The others belong to
+/// commands, code quality and function calls, and an HTTP case refuses them.
+fn checks_a_response(check: &Assertion) -> bool {
+    !matches!(
+        check,
+        Assertion::CliRun(..)
+            | Assertion::CliExitCode(_)
+            | Assertion::CliOutputContains(_)
+            | Assertion::CliOutputNotContains(_)
+            | Assertion::CliErrorContains(_)
+            | Assertion::CodeQualityPassed
+            | Assertion::CodeQualityNoErrors
+            | Assertion::CodeQualityNoWarnings
+            | Assertion::CodeQualityErrorCount(_)
+            | Assertion::NativeAssertions
+            | Assertion::ResultEquals(_)
+            | Assertion::IsLowercase
+            | Assertion::IsNonEmpty
+            | Assertion::UsesOnlyChars(_)
+            | Assertion::StartsWith(_)
+            | Assertion::EndsWith(_)
+            | Assertion::AtLeast(_)
+            | Assertion::AtMost(_)
+            | Assertion::DoesNotStartWith(_)
+            | Assertion::DoesNotEndWith(_)
+            | Assertion::DoesNotContain(_)
+            | Assertion::LengthAtMost(_)
+            | Assertion::EndsWithEllipsisOrOriginal
+            | Assertion::PropertyDeterministic
+            | Assertion::PropertyIdempotent
+    )
+}
+
 /// Add the checks of constraints to an HTTP case. A status they ask for takes
 /// the place of the usual one, but not of one the scenario names.
 pub(super) fn apply(test: &mut TestCase, checks: &[Assertion]) {
@@ -141,14 +174,40 @@ impl IntentFile {
                 });
             }
         }
-        let (_, _, unresolved) = glossary.resolve_outcomes_list(
-            &constraint.assertions,
-            &self.components,
-            &self.invariants,
-        );
-        unresolved
-            .first()
-            .map(|check| format!("`{check}` is not in the glossary or the built-in terms"))
+        constraint
+            .assertions
+            .iter()
+            .find_map(|outcome| self.outcome_problem(outcome, glossary))
+    }
+
+    /// A check is applied whole or not at all. A scenario may drop the part of
+    /// a glossary term it doesn't know; a rule must not.
+    fn outcome_problem(&self, outcome: &str, glossary: &Glossary) -> Option<String> {
+        let (components, invariants) = (&self.components, &self.invariants);
+        let lines = match glossary.resolve_component_reference(outcome, components) {
+            Some((component, params)) => component
+                .inherent_behavior
+                .iter()
+                .map(|line| Glossary::substitute_params(line, &component.parameters, &params))
+                .collect(),
+            None => vec![outcome.to_string()],
+        };
+        let mut checks = Vec::new();
+        for line in &lines {
+            let (found, unknown) = glossary.resolve_outcome_parts(line, components, invariants);
+            if found.is_empty() || !unknown.is_empty() {
+                let part = unknown.first().unwrap_or(line);
+                return Some(format!(
+                    "`{part}` is not in the glossary or the built-in terms"
+                ));
+            }
+            checks.extend(found);
+        }
+        if checks.is_empty() {
+            return Some(format!("`{outcome}` checks nothing"));
+        }
+        (!checks.iter().all(checks_a_response))
+            .then(|| format!("`{outcome}` can't be checked on an HTTP response"))
     }
 
     /// The checks that constraints add to every HTTP case of `feature`.
