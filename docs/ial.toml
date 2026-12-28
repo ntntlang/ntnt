@@ -540,7 +540,7 @@ A `Constraint:` is a rule for several features. Its `→` lines are checked on t
 - It can stand anywhere outside a feature, with or without `---` around it.
 - Scenarios that call a function or check code quality are left alone.
 - A scenario that names no status is expected to return 200, or 201 for POST. A status in a constraint takes its place, so `status 2xx` also accepts 204.
-- `intent lint` and `intent check` both fail if a constraint can't be checked: an unknown feature ID, no `applies_to`, a feature with no HTTP scenario, or a term that doesn't resolve. A constraint can't have its own `Scenario:`.
+- `intent lint` and `intent check` both fail if a constraint can't be checked: an unknown feature ID, no `applies_to`, a feature with no HTTP scenario, or a term that doesn't resolve. Constraints don't cover journeys, which check their own steps. A constraint can't have its own `Scenario:`.
 - A constraint with no `→` lines only documents a rule. `intent lint` warns about it.
 """
 
