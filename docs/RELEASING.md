@@ -51,7 +51,9 @@ Check the exit status, overall `passed` in JSON and nonzero assertion counts.
 The named case must read the message back, not just accept the POST. The CLI
 owns the disposable SQLite path. Do not supply a deployed app’s configuration.
 For HTTP or storage changes, also run a representative app in an isolated copy
-with fresh data on both the previous published binary and the candidate. Record
+with fresh data on both the previous published binary and the candidate. Build a
+Linux candidate on Ubuntu 22.04, as the release workflow does: one built on a
+newer system needs a newer glibc and won't start in older base images. Record
 intentional differences in the upgrade guidance. Do not replace a running
 service as part of the release check.
 
@@ -83,6 +85,11 @@ CLI evaluates that file. Keep worker definitions and startup actions separate.
   store with the candidate writer, repeat the ordering check there and run a
   tracked batch. Never copy job keys into the new store or add a format marker
   by hand.
+
+For a compatible format, also share one queue between the two versions, both
+ways round. Let one version enqueue jobs and finish some of them, then let the
+other finish the rest. Include retries, delayed jobs, `rate` and `concurrency`.
+Every job must run exactly once, or an upgrade or rollback can lose work.
 
 For rollback, stop the new writers and reconcile their effects. Keep the new
 store and matching reader for inspection. Restore the old snapshot separately
