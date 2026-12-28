@@ -8663,7 +8663,7 @@ check_limit(key: String, rate: String) -> Map
 
 Count one event against an app-defined rate-limit key in this process.
 
-For limits the server cannot see, such as per email address, account or form + client IP. Uses the same GCRA store design as the built-in limiter (process memory, bounded by NTNT_RATE_LIMIT_MAX_KEYS, resets on restart, not shared across hosts) but works whether or not NTNT_RATE_LIMIT is on: calling it is the opt-in. Keys are hashed; the raw key is not retained. Shared across all HTTP worker interpreters in the process.
+For limits the server cannot see, such as per email address, account or form + client IP. Uses the same GCRA store design as the built-in limiter (process memory, up to NTNT_RATE_LIMIT_MAX_KEYS keys for each rate, with one shared store past 32 different rates; resets on restart, not shared across hosts) but works whether or not NTNT_RATE_LIMIT is on: calling it is the opt-in. Keys are hashed; the raw key is not retained. Shared across all HTTP worker interpreters in the process.
 
 **Parameters:**
 
