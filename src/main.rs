@@ -2490,7 +2490,7 @@ fn run_jobs_inspect_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> 
     }
     if status == "outcome_unknown" {
         if let Some(admissions @ Value::Array(_)) = job_data.get("child_admissions") {
-            print_job_field("Child Admissions", &jobs_pretty_value(admissions, 2));
+            print_job_block("Child Admissions", &jobs_pretty_value(admissions, 2));
         }
         if let Some(Value::Int(ms)) = job_data.get("recovered_at_ms") {
             print_job_field(
@@ -2951,8 +2951,13 @@ fn printable(text: &str) -> String {
 
 /// Print a labeled key-value pair in the inspect output with consistent column width.
 fn print_job_field(label: &str, value: &str) {
+    print_job_block(label, &printable(value));
+}
+
+/// The same for text that may span lines, already escaped by `jobs_pretty_value`.
+fn print_job_block(label: &str, block: &str) {
     let label_col = format!("{:<20}", format!("{}:", label));
-    println!("  {} {}", label_col.dimmed(), printable(value));
+    println!("  {} {}", label_col.dimmed(), block);
 }
 
 /// Recursively pretty-print a Value as JSON-like indented text.
