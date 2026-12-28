@@ -2949,6 +2949,19 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+/// Why a `Constraint:` can't be checked. It has no assertions to show instead.
+fn print_constraint_problem(feature: &intent::LiveFeatureResult) {
+    if feature.feature_name.starts_with("Constraint: ") {
+        for problem in feature
+            .scenarios
+            .iter()
+            .flat_map(|s| &s.unresolved_outcomes)
+        {
+            println!("      ✗ {}", printable(problem).red());
+        }
+    }
+}
+
 /// Print a labeled key-value pair in the inspect output with consistent column width.
 fn print_job_field(label: &str, value: &str) {
     print_job_block(label, &printable(value));
@@ -4842,6 +4855,12 @@ fn run_intent_check_command(
         intent_file
             .features
             .retain(|feature| !feature.scenarios.is_empty());
+        let selected = &intent_file.features;
+        // A rule that can't be checked covers nothing, but still fails.
+        intent_file.constraints.retain(|constraint| {
+            constraint.problem.is_some()
+                || selected.iter().any(|feature| constraint.covers(feature))
+        });
         // Keep component definitions available for outcome resolution.
         for component in &mut intent_file.components {
             component.scenarios.retain(|scenario| scenario.name == name);
@@ -5018,6 +5037,7 @@ fn run_intent_check_command(
                     passed_count,
                     scenario_count
                 );
+                print_constraint_problem(feature);
             }
         }
         for component in &results.components {
@@ -5042,6 +5062,7 @@ fn run_intent_check_command(
                 "✗".red()
             };
             println!("{} Feature: {}", status_icon, feature.feature_name.bold());
+            print_constraint_problem(feature);
 
             for scenario in &feature.scenarios {
                 let icon = match scenario.status.as_str() {
@@ -7648,6 +7669,14 @@ fn generate_ial_markdown(docs_dir: &std::path::Path) -> anyhow::Result<()> {
                 md.push_str(example);
                 md.push_str("\n```\n\n");
             }
+        }
+
+        if let Some(constraints) = intent_file
+            .get("constraints")
+            .and_then(|v| v.get("description"))
+            .and_then(|v| v.as_str())
+        {
+            md.push_str(&format!("### Constraints\n\n{}\n\n", constraints.trim()));
         }
 
         if let Some(linking) = intent_file.get("linking") {

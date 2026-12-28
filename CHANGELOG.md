@@ -5,7 +5,7 @@
 - **Removed: Intent Studio.** `ntnt intent studio` [is gone](docs/release-notes/unreleased.md#intent-studio-is-removed). Intent files and every other `ntnt intent` command work as before.
 - **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
 
-- **Hidden routes:** The server [names a route that can never answer](docs/release-notes/unreleased.md#hidden-routes) when it starts, such as `routes/blog/about.tnt` beside `routes/blog/[slug].tnt`.
+- **Exact pages:** `routes/blog/about.tnt` now [answers before `routes/blog/[slug].tnt`](docs/release-notes/unreleased.md#exact-pages-and-hidden-routes). The server also names any route that can never answer when it starts.
 - **Your own 404 page:** `on_not_found(handler)` answers [addresses that match no route and no file](docs/release-notes/unreleased.md#your-own-404-page). Without it, the built-in page is unchanged.
 - **Middleware for static folders:** `serve_static("/members", "./members", map { "middleware": true })` runs middleware [before every file in the folder](docs/release-notes/unreleased.md#middleware-for-static-folders), so a sign-in check covers it. Other folders stay public, as before.
 - **Restarted workers:** In production, a crashed worker no longer restarts [with code that changed on disk](docs/release-notes/unreleased.md#restarted-workers) while the others run the old code.
@@ -18,6 +18,8 @@
 - **Internal addresses:** `fetch()` and `std/net` [treat more addresses as private](docs/release-notes/unreleased.md#internal-addresses), including the 100.64-127.x range that Tailscale uses.
 - **Busy servers and workers:** A request whose visitor has left [no longer runs](docs/release-notes/unreleased.md#busy-servers-and-workers), a job over its `rate` or `concurrency` no longer holds up other jobs, and very deep recursion fails one request or job instead of the process.
 - **Live updates and stored data:** A client that stops reading no longer stops everyone's events, busy WebSocket servers make messages wait instead of disconnecting, and `list()` in `std/kv` [reads its prefix as plain text](docs/release-notes/unreleased.md#live-updates-and-stored-data).
+- **Intent checks:** `Constraint:` rules are now checked, `status 2xx` accepts any 2xx code, and every built-in term in the reference [works](docs/release-notes/unreleased.md#intent-checks).
+- **Tasks:** `parallel()` returns the first failure at once, and relative file paths mean [the same in a task](docs/release-notes/unreleased.md#tasks) as in the code around it.
 - **Connection limit:** A server with too many open connections now [closes the most silent ones](docs/release-notes/unreleased.md#connection-limit) instead of running out of files. No settings to change.
 - **Unfinished transactions:** A request, task, job or WebSocket callback that ends with a database transaction still open now [rolls it back](docs/release-notes/unreleased.md#unfinished-transactions). Closing a PostgreSQL handle rolls back too.
 - **Uploads:** All request bodies now [share a limited part of memory](docs/release-notes/unreleased.md#uploads), so unfinished uploads can't use all of it. A route's new `before_body` function can refuse an upload before it arrives.

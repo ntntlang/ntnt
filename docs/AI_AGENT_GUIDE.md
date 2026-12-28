@@ -228,7 +228,11 @@ Feature: Home Page
 Constraint: Security Headers
   description: "All pages include security headers"
   applies_to: [feature.home]
+
+  → header "X-Content-Type-Options" equals "nosniff"
 ```
+
+A `Constraint:` checks its `→` lines on every HTTP scenario in the features it lists. If it can't, for example because an ID is misspelled, `intent lint` and `intent check` fail.
 
 ### Code Annotations
 
@@ -304,13 +308,14 @@ These work in `→` lines without needing glossary entries:
 
 | Category | Examples |
 |----------|---------|
-| **HTTP status** | `status: 200`, `status 2xx`, `status 4xx` |
+| **HTTP status** | `status: 200`, `status 2xx`, `status 3xx`, `status 4xx`, `status 5xx` |
 | **HTTP body** | `body contains {text}`, `body not contains {text}`, `body matches {pattern}`, `body is empty`, `body has field {name}`, `response is valid JSON` |
 | **Headers** | `header {name} exists`, `header {name} equals {value}`, `content-type is json` |
 | **Function result** | `result is {expected}`, `is lowercase`, `is non-empty`, `starts with {prefix}`, `ends with {suffix}`, `does not contain {text}` |
 | **Properties** | `is deterministic`, `is idempotent` |
 | **Code quality** | `code passes lint`, `no syntax errors`, `no lint warnings` |
-| **Response time** | `response time < {ms}ms` |
+| **Response time** | `response time < 500ms`, `response time < 2s` |
+| **Bounds** | `is at least {min}`, `is at most {max}`, `length is at most {max}` |
 
 For the complete list, see [IAL_REFERENCE.md](IAL_REFERENCE.md).
 
@@ -2261,7 +2266,7 @@ routes/
 │   └── [id].tnt       # GET /api/{id} (dynamic segment)
 ```
 
-Route files export `get`, `post`, etc. functions.
+Route files export `get`, `post`, etc. functions. A file with fixed text answers before one with a parameter, so `api/users.tnt` comes before `api/[id].tnt`. Routes registered in code answer in the order you write them, so put `/blog/about` before `/blog/{slug}`. The server warns at startup about a route that can never answer.
 
 > File-based route handlers return whatever your function returns. If you return `json(...)`, it's a JSON endpoint. If you return `html(template(...))`, it's a page. There is no auto-template-loading in this routing model. `routes/api/` is still a useful organizational convention for JSON endpoints, but not a runtime special case.
 
@@ -3223,7 +3228,7 @@ let cpus = thread_count()  // Available CPU threads
 import { parallel, race } from "std/concurrent"
 
 // Run N functions concurrently, wait for all, return results in input order
-// If any task fails (crash or returned Err), cancels all and returns that Err
+// The first task to fail (crash or returned Err) cancels the rest, and its Err is returned at once
 let [a, b, c] = parallel([fn() { fetch(url1) }, fn() { fetch(url2) }, fn() { fetch(url3) }])
 let results = parallel([]) // Empty array → []
 
@@ -4391,8 +4396,10 @@ The range starts at a zero-based byte offset (default 0) and returns up to
 `length` bytes. Omitting the options map reads the whole file. The other
 operations stream the file. In a task, `sha256_file`, `fetch` with `body_file`,
 `copy` with options and ranged `read_bytes` inherit the spawning script's directory.
-Older task calls such as two-argument `copy` and whole-file `read_bytes` keep their
-working-directory semantics. Use absolute paths when combining both styles in a task.
+So do two-argument `copy` and whole-file `read_bytes`, except that they still use a
+file found only in the working directory, with a warning. `write_bytes`,
+`write_file_exclusive` and `write_file_atomic` start from the working directory
+everywhere, in a task or not, so give them absolute paths.
 Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
 one-hour caller deadline and supports task cancellation. A blocked OS call can
 outlive the caller and occupies one of 32 reader slots until it returns.
@@ -4934,7 +4941,7 @@ This is intentional — explicit imports make dependencies clear and prevent hid
 
 **File paths:** `./` and `../` imports resolve relative to the file containing the import, including imports inside functions, callbacks, jobs, and concurrent tasks. Running from another working directory or invoking a helper from another module does not change that base. Imports remain lazy: an import inside a function or branch runs only when execution reaches it.
 
-Bare file paths such as `"lib/helper.tnt"` remain relative to the process working directory; absolute paths and `std/*` imports are unchanged. These import rules do not change the path semantics of `template()`, filesystem functions, or resource discovery.
+Bare file paths such as `"lib/helper.tnt"` remain relative to the process working directory; absolute paths and `std/*` imports are unchanged. These import rules do not change the paths of `template()` and filesystem functions: a relative one starts from the entry script's folder, also in `spawn`, `after`, `schedule`, `parallel` and `race`.
 
 **Compatibility (#296):** older runtimes used the caller's file for deferred imports in ordinary functions, and CWD inside concurrent tasks. Code relying on that behavior must use an intentional path before upgrading. A deliberate CWD lookup like `"./lib/helper.tnt"` can use `"lib/helper.tnt"`; caller-relative imports and `../` paths need an explicit migration rather than an automatic rewrite.
 

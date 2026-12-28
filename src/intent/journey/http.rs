@@ -120,7 +120,7 @@ fn request(
         // Each repeated field is independent (in particular, Set-Cookie
         // cannot be comma-joined). Count the authored check exactly once.
         let matches = |fields: &Values| {
-            super::super::run_assertions(std::slice::from_ref(check), status, body, fields)[0]
+            super::super::run_assertions(std::slice::from_ref(check), status, body, fields, None)[0]
                 .passed
         };
         let passed = match check {

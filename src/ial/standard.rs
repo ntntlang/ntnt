@@ -39,6 +39,16 @@ pub fn standard_vocabulary() -> Vocabulary {
         },
     );
 
+    // "status 3xx" → Check response.status in range 300-399
+    vocab.add_primitive(
+        "status 3xx",
+        Primitive::Check {
+            op: CheckOp::InRange,
+            path: "response.status".to_string(),
+            expected: Value::Range(300.0, 399.0),
+        },
+    );
+
     // "status 4xx" → Check response.status in range 400-499
     vocab.add_primitive(
         "status 4xx",

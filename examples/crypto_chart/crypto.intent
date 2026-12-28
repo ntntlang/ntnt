@@ -65,10 +65,9 @@ Feature: Error Handling
 
 ---
 
-Constraint: No API Key Required
-  id: constraint.no_api_key
-  description: "Use only public APIs that don't require authentication"
-  rationale: "Simplifies deployment and demo setup"
+Feature: No API Key Required
+  id: feature.no_api_key
+  description: "Use only public APIs that don't require authentication, to keep the demo easy to run"
 
   Scenario: Page loads without auth
     description: "The chart loads successfully with public API"

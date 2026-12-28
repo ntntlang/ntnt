@@ -2992,6 +2992,15 @@ fn concurrent_spawn(handler: &Value) -> Result<Value> {
 }
 
 fn concurrent_spawn_kind(handler: &Value, kind: TaskKind) -> Result<Value> {
+    concurrent_spawn_then(handler, kind, || {})
+}
+
+/// `finished` runs on the task's thread once its result can be collected.
+fn concurrent_spawn_then(
+    handler: &Value,
+    kind: TaskKind,
+    finished: impl FnOnce() + Send + 'static,
+) -> Result<Value> {
     RUNTIME.try_reap_expired_tasks();
     check_task_limit()?;
     let (captured, body) = validate_and_capture("spawn", handler)?;
@@ -3016,6 +3025,7 @@ fn concurrent_spawn_kind(handler: &Value, kind: TaskKind) -> Result<Value> {
                 run_in_fresh_interpreter(&captured, &body)
             }));
             finalize_task(task_id, result, &arcs.inner, &arcs.completed_notify);
+            finished();
         })
         .map_err(|e| IntentError::runtime_error(format!("Failed to spawn task thread: {e}")))?;
     start_guard.commit();
@@ -3083,6 +3093,38 @@ fn is_task_failure(val: &Value) -> bool {
 
 // --- parallel/race ---
 
+impl StructuredTasks<'_> {
+    /// Start one child for each function. The receiver gets the position of
+    /// each child as it finishes. The guard owns every child from the first
+    /// successful registration onward: all exit paths cancel and forget the
+    /// uncollected ones without joining them.
+    fn start(&mut self, fns: &crate::interpreter::Array) -> Result<crossbeam::Receiver<usize>> {
+        let (sender, finished) = crossbeam::unbounded();
+        for (index, f) in fns.iter().enumerate() {
+            let sender = sender.clone();
+            self.handles
+                .push(concurrent_spawn_then(f, TaskKind::Ephemeral, move || {
+                    let _ = sender.send(index);
+                })?);
+        }
+        Ok(finished)
+    }
+
+    /// The next child to finish, and its result.
+    fn next(&self, finished: &crossbeam::Receiver<usize>) -> Result<(usize, Value)> {
+        loop {
+            check_cancellation()?;
+            match finished.recv_timeout(Duration::from_millis(50)) {
+                Ok(index) => return Ok((index, concurrent_await_task(&self.handles[index])?)),
+                Err(crossbeam::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam::RecvTimeoutError::Disconnected) => {
+                    return Err(IntentError::runtime_error("A task ended without a result"))
+                }
+            }
+        }
+    }
+}
+
 fn concurrent_parallel(fns_val: &Value) -> Result<Value> {
     let fns = match fns_val {
         Value::Array(arr) => arr,
@@ -3097,35 +3139,22 @@ fn concurrent_parallel(fns_val: &Value) -> Result<Value> {
         return Ok(Value::array(vec![]));
     }
 
-    // The guard owns every child from the first successful registration onward.
-    // All exit paths cancel and forget uncollected children without joining them.
     let mut children = StructuredTasks {
         runtime: &RUNTIME,
         handles: Vec::with_capacity(fns.len()),
     };
-    let handles = &mut children.handles;
-    for f in fns {
-        handles.push(concurrent_spawn_kind(f, TaskKind::Ephemeral)?);
-    }
+    let finished = children.start(fns)?;
 
-    // Await all in order — cancel siblings on any error (Rust-level or ntnt-level)
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles.iter() {
-        match concurrent_await_task(handle) {
-            Ok(result) => {
-                if is_task_failure(&result) {
-                    // Extract the inner error for a clean return
-                    // Ok(Err(msg)) → return Err(msg), outer Err → return as-is
-                    let err_val = extract_inner_err(&result).unwrap_or(result);
-                    return Ok(err_val);
-                }
-                results.push(result);
-            }
-            Err(e) => {
-                // Rust-level error (e.g. parent cancellation) — cancel all children
-                return Err(e);
-            }
+    // Collect each as it finishes, so a failure ends the call at once wherever
+    // it is in the list.
+    let mut results = vec![Value::Unit; fns.len()];
+    for _ in fns {
+        let (index, result) = children.next(&finished)?;
+        if is_task_failure(&result) {
+            // Ok(Err(msg)) → return Err(msg), outer Err → return as-is
+            return Ok(extract_inner_err(&result).unwrap_or(result));
         }
+        results[index] = result;
     }
 
     Ok(Value::array(results))
@@ -3147,75 +3176,23 @@ fn concurrent_race(fns_val: &Value) -> Result<Value> {
         ));
     }
 
-    // The guard owns every child from the first successful registration onward.
-    // All exit paths cancel and forget uncollected children without joining them.
     let mut children = StructuredTasks {
         runtime: &RUNTIME,
         handles: Vec::with_capacity(fns.len()),
     };
-    let handles = &mut children.handles;
-    for f in fns {
-        handles.push(concurrent_spawn_kind(f, TaskKind::Ephemeral)?);
+    let finished = children.start(fns)?;
+
+    let mut last_error = None;
+    for _ in fns {
+        let (_, result) = children.next(&finished)?;
+        if !is_task_failure(&result) {
+            return Ok(result);
+        }
+        last_error = Some(extract_inner_err(&result).unwrap_or(result));
     }
 
-    let mut done = vec![false; handles.len()];
-    let mut last_error: Option<Value> = None;
-
-    loop {
-        check_cancellation()?;
-
-        for (i, handle) in handles.iter().enumerate() {
-            if done[i] {
-                continue;
-            }
-
-            // Internal polling needs only state, not a cloned result graph.
-            let id = get_handle_id(handle, "Task")?;
-            let arcs = RUNTIME
-                .get_task_arcs(id)?
-                .ok_or_else(|| IntentError::runtime_error("Unknown structured task"))?;
-            let state = arcs
-                .inner
-                .lock()
-                .map_err(|_| IntentError::runtime_error("Task inner mutex poisoned"))?
-                .state;
-
-            match state {
-                TaskState::Completed => {
-                    // Get the actual result
-                    let await_result = concurrent_await_task(handle);
-                    match &await_result {
-                        Ok(val) if is_task_failure(val) => {
-                            // Task completed but returned Err — not a winner, treat as failure
-                            done[i] = true;
-                            last_error =
-                                Some(extract_inner_err(val).unwrap_or_else(|| val.clone()));
-                        }
-                        _ => {
-                            // Real success (or Rust-level error) — cancel all and return
-                            return await_result;
-                        }
-                    }
-                }
-                TaskState::Failed | TaskState::Panicked => {
-                    done[i] = true;
-                    last_error = Some(concurrent_await_task(handle)?);
-                }
-                TaskState::Consumed | TaskState::Expired => {
-                    done[i] = true;
-                }
-                TaskState::Running => {}
-            }
-        }
-
-        if done.iter().all(|d| *d) {
-            return Ok(last_error.unwrap_or_else(|| {
-                Value::err(Value::String("All race participants failed".to_string()))
-            }));
-        }
-
-        concurrent_sleep_ms(5)?;
-    }
+    Ok(last_error
+        .unwrap_or_else(|| Value::err(Value::String("All race participants failed".to_string()))))
 }
 
 // --- sleep_ms (cancellation-aware) ---
@@ -3904,7 +3881,7 @@ pub fn init() -> HashMap<String, Value> {
     // @module std/concurrent
     // @signature parallel(fns: Array<Function>) -> Array | Err
     // Runs all functions concurrently and returns results in input order.
-    // If any task fails (crash or returned Err), cancels all remaining tasks and returns that Err.
+    // The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once.
     // @param fns Array of zero-parameter functions to run
     // @returns Array of Ok values on success, or a single Err value on first failure
     // @see_also race, spawn, await_task

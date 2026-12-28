@@ -77,7 +77,7 @@ pub(crate) fn template(interp: &mut Interpreter, args: &[Value]) -> Result<Value
             "template() second argument must be a map".to_string(),
         ));
     };
-    let base_path = interp.current_file.clone();
+    let base_path = interp.path_base(path);
     let parts = interp.get_cached_template_parts(path, base_path.as_deref())?;
     interp.render_template_parts_with_data(parts.as_slice(), data)
 }
@@ -88,7 +88,8 @@ pub(crate) fn compile(interp: &mut Interpreter, args: &[Value]) -> Result<Value>
             "compile() argument must be a string path".to_string(),
         ));
     };
-    let base_path = interp.current_file.as_deref();
+    let base_path = interp.path_base(path_str);
+    let base_path = base_path.as_deref();
     let content = crate::stdlib::template::load_template_file(path_str, base_path)?;
     let resolved_path = match base_path {
         Some(base) => std::path::Path::new(base)
@@ -351,16 +352,24 @@ fn path_call(
     path_args: &[usize],
     args: &[Value],
 ) -> Result<Value> {
-    // Legacy task operations deliberately use CWD (#296). Only the new
-    // file APIs inherit the spawning script when a task has no current file.
-    let script = match (name, args.len()) {
-        ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3) => interp.resource_script(),
-        _ => interp.current_file.as_deref(),
-    };
+    // These never used the working directory in a task, so they have no old
+    // behavior to keep.
+    let from_script = matches!(
+        (name, args.len()),
+        ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3)
+    );
     let mut resolved = args.to_vec();
     for &i in path_args {
         if let Some(Value::String(path)) = args.get(i) {
-            resolved[i] = Value::String(Interpreter::resolve_file_path(script, path.as_ref()));
+            let script = if from_script {
+                interp.resource_script().map(str::to_owned)
+            } else {
+                interp.path_base_for(path, name == "mkdir_all")
+            };
+            resolved[i] = Value::String(Interpreter::resolve_file_path(
+                script.as_deref(),
+                path.as_ref(),
+            ));
         }
     }
     plain(module, name)(&resolved)
