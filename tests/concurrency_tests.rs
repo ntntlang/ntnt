@@ -1400,6 +1400,32 @@ print("value: " + str(result["value"]))
     );
 }
 
+// --- select: a channel closed before the call doesn't shift the others ---
+
+#[test]
+fn test_select_names_the_channel_after_a_closed_one() {
+    let (stdout, stderr, code) = run_ntnt_code(
+        r#"
+import { channel, send, close, select } from "std/concurrent"
+
+let [tx_a, rx_a] = channel()
+let [tx_b, rx_b] = channel()
+let [tx_c, rx_c] = channel()
+close(rx_a)
+send(tx_c, "from_c")
+
+let result = select([rx_a, rx_b, rx_c], 5000)
+print("value: " + result["value"])
+print("is c: " + str(result["channel"] == rx_c))
+print("is a or b: " + str(result["channel"] == rx_a || result["channel"] == rx_b))
+"#,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    for line in ["value: from_c", "is c: true", "is a or b: false"] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+}
+
 // --- Multiple senders on the same channel concurrently ---
 
 #[test]

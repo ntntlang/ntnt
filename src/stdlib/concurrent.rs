@@ -3427,7 +3427,7 @@ fn concurrent_select(args: &[Value]) -> Result<Value> {
     }
 
     // Extract channel IDs and get receiver clones
-    let mut channel_ids = Vec::with_capacity(channels_arr.len());
+    let mut handles = Vec::with_capacity(channels_arr.len());
     let mut receivers = Vec::with_capacity(channels_arr.len());
 
     for (i, ch_val) in channels_arr.iter().enumerate() {
@@ -3449,7 +3449,7 @@ fn concurrent_select(args: &[Value]) -> Result<Value> {
         };
         match RUNTIME.get_receiver_clone(id) {
             Some(rx) => {
-                channel_ids.push(id);
+                handles.push(ch_val);
                 receivers.push(rx);
             }
             None => {
@@ -3537,7 +3537,7 @@ fn concurrent_select(args: &[Value]) -> Result<Value> {
                     Ok(serialized) => {
                         let mut result = HashMap::new();
                         result.insert("status".to_string(), Value::String("ok".to_string()));
-                        result.insert("channel".to_string(), channels_arr[orig_index].clone());
+                        result.insert("channel".to_string(), handles[orig_index].clone());
                         result.insert("value".to_string(), serialized.to_value());
                         return Ok(Value::Map(result));
                     }

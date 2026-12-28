@@ -1176,7 +1176,8 @@ struct Session {
     opening: bool,
     /// A place in line for a callback, when all are taken. First come, first
     /// served, so one visitor with many sockets can't shut out the others.
-    place: Option<PlaceInLine>,
+    /// The callback's deadline runs while it waits.
+    place: Option<(PlaceInLine, Instant)>,
     pending: Option<(oneshot::Receiver<CallbackOutcome>, Instant)>,
     /// True while the last started callback may still be executing.
     running: Arc<std::sync::atomic::AtomicBool>,
@@ -1196,11 +1197,21 @@ type PlaceInLine = std::pin::Pin<
     >,
 >;
 
+/// `Err`: the deadline passed first.
 async fn wait_place(
-    place: &mut Option<PlaceInLine>,
-) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+    place: &mut Option<(PlaceInLine, Instant)>,
+) -> std::result::Result<
+    (
+        std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>,
+        Instant,
+    ),
+    tokio::time::error::Elapsed,
+> {
     match place {
-        Some(place) => place.await,
+        Some((place, deadline)) => {
+            let admission = tokio::time::timeout_at(*deadline, place).await?;
+            Ok((admission, *deadline))
+        }
         None => std::future::pending().await,
     }
 }
@@ -1209,7 +1220,9 @@ impl Session {
     /// Admit one callback job without waiting. `false`: the pool is full.
     fn start(&mut self, handle: &WsHandle, event: CallbackEvent) -> bool {
         match ADMISSION.clone().try_acquire_owned() {
-            Ok(admission) => self.start_admitted(handle, event, admission),
+            Ok(admission) => {
+                self.start_admitted(handle, event, admission, Instant::now() + self.deadline)
+            }
             Err(_) => false,
         }
     }
@@ -1219,6 +1232,7 @@ impl Session {
         handle: &WsHandle,
         event: CallbackEvent,
         admission: tokio::sync::OwnedSemaphorePermit,
+        deadline: Instant,
     ) -> bool {
         let Some(tx) = callbacks() else {
             return false;
@@ -1240,7 +1254,7 @@ impl Session {
         if tx.try_send(job).is_err() {
             return false;
         }
-        self.pending = Some((rx, Instant::now() + self.deadline));
+        self.pending = Some((rx, deadline));
         true
     }
 
@@ -1250,10 +1264,11 @@ impl Session {
         if self.pending.is_some() || self.place.is_some() || !next {
             return Ok(());
         }
+        let deadline = Instant::now() + self.deadline;
         match ADMISSION.clone().try_acquire_owned() {
-            Ok(admission) => self.run_next(handle, admission),
+            Ok(admission) => self.run_next(handle, admission, deadline),
             Err(_) => {
-                self.place = Some(Box::pin(ADMISSION.clone().acquire_owned()));
+                self.place = Some((Box::pin(ADMISSION.clone().acquire_owned()), deadline));
                 Ok(())
             }
         }
@@ -1263,6 +1278,7 @@ impl Session {
         &mut self,
         handle: &WsHandle,
         admission: tokio::sync::OwnedSemaphorePermit,
+        deadline: Instant,
     ) -> std::result::Result<(), End> {
         let event = if std::mem::take(&mut self.opening) {
             CallbackEvent::Open
@@ -1271,7 +1287,7 @@ impl Session {
         } else {
             return Ok(());
         };
-        if self.start_admitted(handle, event, admission) {
+        if self.start_admitted(handle, event, admission, deadline) {
             Ok(())
         } else {
             Err(overloaded())
@@ -1426,8 +1442,18 @@ pub(crate) async fn run(
                     let session = session.as_mut().expect("a place implies a session");
                     session.place = None;
                     let started = match admission {
-                        Ok(admission) => session.run_next(&handle, admission),
-                        Err(_) => Err(overloaded()),
+                        Ok((Ok(admission), deadline)) => {
+                            session.run_next(&handle, admission, deadline)
+                        }
+                        Ok((Err(_), _)) => Err(overloaded()),
+                        Err(_) => {
+                            eprintln!(
+                                "[websocket {}] callback waited over {}ms for a free worker",
+                                session.endpoint,
+                                session.deadline.as_millis()
+                            );
+                            Err(End::Close(close_code::INTERNAL, "callback timed out".into()))
+                        }
                     };
                     if let Err(end) = started {
                         break 'run end;
@@ -1519,8 +1545,12 @@ pub(crate) async fn run(
         }
     };
 
-    // Stop accepting new messages and release unread broadcast events before
-    // the close handshake or any application on_close callback can wait.
+    // Stop accepting new messages, leave the line for a callback and release
+    // unread broadcast events before the close handshake or any application
+    // on_close callback can wait.
+    if let Some(session) = session.as_mut() {
+        session.place = None;
+    }
     drop(source);
     drop(handle);
     drop(tx);
@@ -1553,7 +1583,6 @@ pub(crate) async fn run(
     // It never runs alongside an earlier callback for the same connection: a
     // callback past its deadline may still be executing, so then it is skipped.
     if let Some(mut session) = session {
-        session.place = None;
         if session.has_close && !*shutdown.borrow() {
             if let Some((rx, deadline)) = session.pending.take() {
                 let _ = tokio::time::timeout_at(deadline, rx).await;
@@ -1740,6 +1769,56 @@ mod tests {
             }
             drop(owner);
             assert!(jobs.is_disconnected() && jobs.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_place_counts_toward_the_deadline_and_ends_with_the_connection() {
+        let _serial = crate::stdlib::realtime::tests::COUNTERS.lock().await;
+        let deadline = Duration::from_secs(1);
+        let all = u32::try_from(ADMISSION.available_permits()).unwrap();
+        for lifetime in [Duration::from_secs(300), deadline / 2] {
+            let taken = ADMISSION.clone().try_acquire_many_owned(all).unwrap();
+            let (input, incoming) = mpsc::unbounded_channel();
+            let (outgoing, mut output) = mpsc::unbounded_channel();
+            let (tx, jobs) = callback_channel();
+            let (permit, shutdown, max_event) =
+                crate::stdlib::realtime::admit_connection().unwrap();
+            let spec = WsSpec {
+                handler: Handler::Endpoint("busy".into()),
+                callback_deadline: deadline,
+                lifetime,
+                ..WsSpec::echo(OriginPolicy::default())
+            };
+            let mut owner = Box::pin(JOBS.scope(
+                tx,
+                run(
+                    FakeSocket { incoming, outgoing },
+                    spec,
+                    permit,
+                    OwnerGuard::new(),
+                    shutdown,
+                    effective_max_message(max_event),
+                ),
+            ));
+            input.send(Message::Text("work".into())).unwrap();
+            assert!(owner.as_mut().now_or_never().is_none());
+            assert!(output.is_empty(), "closed instead of waiting");
+
+            tokio::time::advance(deadline.min(lifetime)).await;
+            assert!(owner.as_mut().now_or_never().is_none());
+            let code = if lifetime < deadline { 1001 } else { 1011 };
+            let frame = output.try_recv().expect("missing close frame");
+            assert!(
+                matches!(frame, Message::Close(Some(ref f)) if f.code == code),
+                "{frame:?}"
+            );
+            // The peer hasn't answered the close, yet the place is free again.
+            drop(taken);
+            assert_eq!(ADMISSION.available_permits(), all as usize);
+            assert!(jobs.is_empty(), "an overdue callback was dispatched");
+            drop(input);
+            assert!(owner.as_mut().now_or_never().is_some());
         }
     }
 
