@@ -775,15 +775,6 @@ async fn saturated_callbacks_recover_from_worker_loss_without_starving() {
         s.stdout().contains("RESTART_WAIT")
     })
     .await;
-    // Admission stays bounded during the loss: one more callback is refused.
-    writers[admitted]
-        .send(Message::Text("over".into()))
-        .await
-        .unwrap();
-    match next_reply(&mut replies[admitted]).await {
-        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Again),
-        other => panic!("expected a 1013 close, got {other:?}"),
-    }
     // Both live workers run callbacks, which are not preempted: a request
     // waits in the queue until one finishes (or the worker restarts). Once
     // the request is queued, release one callback. The request reports the
@@ -806,6 +797,11 @@ async fn saturated_callbacks_recover_from_worker_loss_without_starving() {
         next_reply(&mut replies[finished]).await,
         Message::Text(format!("done:{}", running[0]))
     );
+    // One more message takes the place that opened, behind the others.
+    writers[admitted]
+        .send(Message::Text("over".into()))
+        .await
+        .unwrap();
     // Two live workers keep one callback slot: the worker that finished
     // stays free for HTTP, and no queued callback starts.
     assert_eq!(get_body(addr, "/health").await, "ok");
@@ -832,9 +828,14 @@ async fn saturated_callbacks_recover_from_worker_loss_without_starving() {
             assert_eq!(next_reply(reply).await, Message::Text(format!("done:m{i}")));
         }
     }
+    assert_eq!(
+        next_reply(&mut replies[admitted]).await,
+        Message::Text("done:over".into())
+    );
     let mut ran = begun(&server);
     ran.sort();
     let mut expected: Vec<String> = (0..admitted).map(|i| format!("m{i}")).collect();
+    expected.push("over".into());
     expected.sort();
     assert_eq!(ran, expected, "every admitted callback runs once");
     // New connections are admitted and served.

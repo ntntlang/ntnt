@@ -2490,7 +2490,7 @@ fn run_jobs_inspect_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> 
     }
     if status == "outcome_unknown" {
         if let Some(admissions @ Value::Array(_)) = job_data.get("child_admissions") {
-            print_job_field("Child Admissions", &jobs_pretty_value(admissions, 2));
+            print_job_block("Child Admissions", &jobs_pretty_value(admissions, 2));
         }
         if let Some(Value::Int(ms)) = job_data.get("recovered_at_ms") {
             print_job_field(
@@ -2539,7 +2539,11 @@ fn run_jobs_inspect_command(path: &PathBuf, job_id: &str) -> anyhow::Result<()> 
     }
     if let Some(Value::String(err)) = job_data.get("error") {
         if !err.is_empty() {
-            println!("  {} {}", format!("{:<20}", "Error:").dimmed(), err.red());
+            println!(
+                "  {} {}",
+                format!("{:<20}", "Error:").dimmed(),
+                printable(err).red()
+            );
         }
     }
     if let Some(payload) = job_data.get("payload") {
@@ -2931,10 +2935,29 @@ fn jobs_value_display(v: &ntnt::interpreter::Value) -> String {
     }
 }
 
+/// Text from a job, safe to print. A visitor may have written it, and a
+/// terminal would act on control characters.
+fn printable(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
+            if c.is_control() {
+                Box::new(c.escape_default())
+            } else {
+                Box::new(std::iter::once(c))
+            }
+        })
+        .collect()
+}
+
 /// Print a labeled key-value pair in the inspect output with consistent column width.
 fn print_job_field(label: &str, value: &str) {
+    print_job_block(label, &printable(value));
+}
+
+/// The same for text that may span lines, already escaped by `jobs_pretty_value`.
+fn print_job_block(label: &str, block: &str) {
     let label_col = format!("{:<20}", format!("{}:", label));
-    println!("  {} {}", label_col.dimmed(), value);
+    println!("  {} {}", label_col.dimmed(), block);
 }
 
 /// Recursively pretty-print a Value as JSON-like indented text.
@@ -2953,7 +2976,7 @@ fn jobs_pretty_value(v: &ntnt::interpreter::Value, indent: usize) -> String {
                     format!(
                         "{}\"{}\": {}",
                         inner_pad,
-                        k,
+                        printable(k),
                         jobs_pretty_value(val, indent + 2)
                     )
                 })
@@ -2977,7 +3000,7 @@ fn jobs_pretty_value(v: &ntnt::interpreter::Value, indent: usize) -> String {
                 .collect();
             format!("{}[\n{}\n{}]", pad, items.join(",\n"), pad)
         }
-        Value::String(s) => format!("\"{}\"", s),
+        Value::String(s) => format!("\"{}\"", printable(s)),
         Value::Int(n) => n.to_string(),
         Value::Float(f) => f.to_string(),
         Value::Bool(b) => b.to_string(),
@@ -9333,4 +9356,25 @@ fn rewrite_doc_links(content: &str, prefix: &str) -> String {
         result = result.replace(&bare, &prefixed);
     }
     result
+}
+
+#[cfg(test)]
+mod job_output_tests {
+    use super::*;
+    use ntnt::interpreter::Value;
+
+    #[test]
+    fn job_text_cannot_control_the_terminal() {
+        let payload = Value::Map(std::collections::HashMap::from([(
+            "a\u{1b}[2J".to_string(),
+            Value::String("b\u{7}\u{9b}1m\nplain é".to_string()),
+        )]));
+        let shown = jobs_pretty_value(&payload, 4);
+        assert!(
+            shown.chars().all(|c| c == '\n' || !c.is_control()),
+            "{shown:?}"
+        );
+        assert!(shown.contains("plain é"), "{shown}");
+        assert_eq!(printable("ordinary text"), "ordinary text");
+    }
 }

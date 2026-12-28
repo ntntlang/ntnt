@@ -155,6 +155,7 @@ pub(crate) fn configure(limits: Limits) -> Result<()> {
 struct Slot {
     rx: tokio::sync::Mutex<Option<broadcast::Receiver<Arc<EncodedEvent>>>>,
     last_progress_ms: AtomicU64,
+    connection: Option<tokio_util::sync::CancellationToken>,
 }
 
 fn monotonic_ms() -> u64 {
@@ -570,6 +571,9 @@ pub struct SseSpec {
     pub bus: Arc<Bus>,
     pub heartbeat: Duration,
     pub retry_ms: Option<u64>,
+    /// End the stream after this long, so the client has to come back through
+    /// middleware and sign-in.
+    pub lifetime: Option<Duration>,
 }
 
 /// `sse(bus, options?)`: build the response envelope. Opens nothing.
@@ -581,6 +585,7 @@ pub fn sse_response(args: &[Value]) -> Result<Value> {
     };
     let mut heartbeat_ms = DEFAULT_HEARTBEAT_MS as i64;
     let mut retry_ms: Option<i64> = None;
+    let mut lifetime_ms: Option<i64> = None;
     if let Some(opts) = args.get(1) {
         let Value::Map(map) = opts else {
             return Err(IntentError::type_error("sse() options must be a map"));
@@ -591,6 +596,14 @@ pub fn sse_response(args: &[Value]) -> Result<Value> {
                     heartbeat_ms = *n
                 }
                 ("retry_ms", Value::Int(n)) if (0..=86_400_000).contains(n) => retry_ms = Some(*n),
+                ("max_lifetime_ms", Value::Int(n)) if (1_000..=86_400_000).contains(n) => {
+                    lifetime_ms = Some(*n)
+                }
+                ("max_lifetime_ms", _) => {
+                    return Err(IntentError::type_error(
+                        "sse() max_lifetime_ms must be an Int from 1000 to 86400000",
+                    ))
+                }
                 ("heartbeat_ms", _) => {
                     return Err(IntentError::type_error(
                         "sse() heartbeat_ms must be an Int from 1000 to 300000",
@@ -614,6 +627,9 @@ pub fn sse_response(args: &[Value]) -> Result<Value> {
     stream.insert("heartbeat_ms".to_string(), Value::Int(heartbeat_ms));
     if let Some(retry) = retry_ms {
         stream.insert("retry_ms".to_string(), Value::Int(retry));
+    }
+    if let Some(lifetime) = lifetime_ms {
+        stream.insert("max_lifetime_ms".to_string(), Value::Int(lifetime));
     }
     let mut response = HashMap::new();
     response.insert("status".to_string(), Value::Int(200));
@@ -642,10 +658,17 @@ pub fn spec_from_response(map: &HashMap<String, Value>) -> Option<SseSpec> {
         Some(Value::Int(n)) if (0..=86_400_000).contains(n) => Some(*n as u64),
         _ => None,
     };
+    let lifetime = match stream.get("max_lifetime_ms") {
+        Some(Value::Int(n)) if (1_000..=86_400_000).contains(n) => {
+            Some(Duration::from_millis(*n as u64))
+        }
+        _ => None,
+    };
     Some(SseSpec {
         bus: Arc::clone(bus),
         heartbeat: Duration::from_millis(heartbeat_ms),
         retry_ms,
+        lifetime,
     })
 }
 
@@ -657,6 +680,8 @@ const STALL_AGE_MS: u64 = 2_000;
 /// progress first, until `enough()` reports the pending publish fits. A
 /// stalled client stops Hyper from polling its body, so the stream cannot
 /// evict itself; dropping its receiver releases the frames only it retained.
+/// Frames already handed to the connection stay charged until it closes, so
+/// close it too: a client that never reads could hold them for ever.
 /// Evicted streams end with an overflow event when next polled. Streams that
 /// are currently polled (receiver locked) or recently progressing are never
 /// touched. Returns the number evicted.
@@ -681,12 +706,21 @@ fn evict_stalled(mut enough: impl FnMut() -> bool) -> usize {
             break;
         }
         if let Ok(mut guard) = slot.rx.try_lock() {
+            // An idle but healthy stream is waiting for an event and holds the
+            // lock. This one isn't being read, so its connection may still
+            // hold frames even if nothing is queued here.
+            //
             // Sorting is outside the receiver lock. A stream can deliver a
             // frame during that gap and still have more events queued.
             if slot.last_progress_ms.load(Ordering::Acquire) == observed
-                && guard.as_ref().is_some_and(|rx| !rx.is_empty())
+                && guard
+                    .as_ref()
+                    .is_some_and(|rx| slot.connection.is_some() || !rx.is_empty())
             {
                 *guard = None;
+                if let Some(connection) = &slot.connection {
+                    connection.cancel();
+                }
                 evicted += 1;
             }
         }
@@ -728,6 +762,7 @@ struct StreamState {
     rx: Arc<Slot>,
     shutdown: watch::Receiver<bool>,
     heartbeat: tokio::time::Interval,
+    ends: Option<tokio::time::Instant>,
     preamble: Option<Bytes>,
     finished: bool,
     _permit: StreamPermit,
@@ -741,8 +776,10 @@ pub enum OpenError {
 }
 
 /// Subscribe and build the body stream. Must run inside the Tokio runtime.
+/// `connection` closes the client's connection when cancelled.
 pub fn open_stream(
     spec: &SseSpec,
+    connection: Option<tokio_util::sync::CancellationToken>,
 ) -> std::result::Result<
     impl futures_util::Stream<Item = std::result::Result<Bytes, Infallible>> + Send + 'static,
     OpenError,
@@ -765,6 +802,7 @@ pub fn open_stream(
     let slot = Arc::new(Slot {
         rx: tokio::sync::Mutex::new(Some(spec.bus.tx.subscribe())),
         last_progress_ms: AtomicU64::new(monotonic_ms()),
+        connection,
     });
     {
         let mut subscribers = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -778,6 +816,9 @@ pub fn open_stream(
         rx: slot,
         shutdown,
         heartbeat,
+        ends: spec
+            .lifetime
+            .map(|lifetime| tokio::time::Instant::now() + lifetime),
         preamble: Some(Bytes::from(preamble)),
         finished: false,
         _permit: permit,
@@ -806,9 +847,16 @@ async fn next_frame(
         s.finished = true;
         return Some((Ok(Bytes::from_static(OVERFLOW)), s));
     };
+    let ends = s.ends;
     tokio::select! {
         biased;
         _ = s.shutdown.changed() => None,
+        _ = async {
+            match ends {
+                Some(ends) => tokio::time::sleep_until(ends).await,
+                None => std::future::pending().await,
+            }
+        } => None,
         received = rx.recv() => match received {
             Ok(event) => {
                 // Delivered: the client is progressing even if it waited idle
@@ -1104,9 +1152,10 @@ pub(crate) mod tests {
             bus: bus.clone(),
             heartbeat: Duration::from_secs(60),
             retry_ms: Some(1500),
+            lifetime: None,
         };
         let (open_before, _) = stats();
-        let mut stream = Box::pin(open_stream(&spec).unwrap());
+        let mut stream = Box::pin(open_stream(&spec, None).unwrap());
         assert_eq!(stats().0, open_before + 1);
         assert_eq!(subscribers(&bus), 1);
         assert_eq!(
@@ -1140,8 +1189,9 @@ pub(crate) mod tests {
             bus: bus("test.ephemeral"),
             heartbeat: Duration::from_secs(60),
             retry_ms: None,
+            lifetime: None,
         };
-        let mut stream = Box::pin(open_stream(&spec).unwrap());
+        let mut stream = Box::pin(open_stream(&spec, None).unwrap());
         drop(spec);
         stream.next().await.unwrap().unwrap();
         let again = bus("test.ephemeral");
@@ -1160,6 +1210,58 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stream_ends_after_its_lifetime() {
+        use futures_util::{FutureExt, StreamExt};
+        with_clock(async {
+            let spec = SseSpec {
+                bus: bus("test.lifetime"),
+                heartbeat: Duration::from_secs(300),
+                retry_ms: None,
+                lifetime: Some(Duration::from_secs(60)),
+            };
+            let mut stream = Box::pin(open_stream(&spec, None).unwrap());
+            stream.next().await.unwrap().unwrap();
+            assert!(stream.next().now_or_never().is_none());
+            tokio::time::advance(Duration::from_secs(59)).await;
+            publish_value(&[Value::Broadcast(spec.bus.clone()), Value::Int(1)]).unwrap();
+            assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"data: 1\n\n");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(stream.next().now_or_never().unwrap().is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_stream_loses_its_connection_and_an_idle_one_does_not() {
+        use futures_util::{FutureExt, StreamExt};
+        with_clock(async {
+            let spec = SseSpec {
+                bus: bus("test.stalled"),
+                heartbeat: Duration::from_secs(300),
+                retry_ms: None,
+                lifetime: None,
+            };
+            let open = || {
+                let connection = tokio_util::sync::CancellationToken::new();
+                let stream = open_stream(&spec, Some(connection.clone())).unwrap();
+                (Box::pin(stream), connection)
+            };
+            let (mut stalled, stalled_connection) = open();
+            stalled.next().await.unwrap().unwrap();
+            let (mut idle, idle_connection) = open();
+            idle.next().await.unwrap().unwrap();
+            // Waiting for an event, as a connection that is read does.
+            let mut waiting = idle.next();
+            assert!((&mut waiting).now_or_never().is_none());
+            tokio::time::advance(Duration::from_millis(STALL_AGE_MS)).await;
+            assert_eq!(evict_stalled(|| false), 1);
+            assert!(stalled_connection.is_cancelled());
+            assert!(!idle_connection.is_cancelled());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn progress_after_selection_invalidates_stalled_candidate() {
         use futures_util::{FutureExt, StreamExt};
         with_clock(async {
@@ -1167,8 +1269,9 @@ pub(crate) mod tests {
                 bus: bus("test.resumed"),
                 heartbeat: Duration::from_secs(60),
                 retry_ms: None,
+                lifetime: None,
             };
-            let mut stream = Box::pin(open_stream(&spec).unwrap());
+            let mut stream = Box::pin(open_stream(&spec, None).unwrap());
             stream.next().await.unwrap().unwrap();
             for n in 0..2 {
                 publish_value(&[Value::Broadcast(spec.bus.clone()), Value::Int(n)]).unwrap();
@@ -1202,8 +1305,9 @@ pub(crate) mod tests {
                 bus: bus("test.stalled"),
                 heartbeat: Duration::from_secs(60),
                 retry_ms: None,
+                lifetime: None,
             };
-            let mut stalled = Box::pin(open_stream(&spec).unwrap());
+            let mut stalled = Box::pin(open_stream(&spec, None).unwrap());
             stalled.next().await.unwrap().unwrap();
             // Leave exactly one event's worth of capacity. The cross-bus
             // publish must recover these bytes, not fit in spare capacity.
@@ -1257,8 +1361,12 @@ pub(crate) mod tests {
                     bus: bus(name),
                     heartbeat: Duration::from_secs(60),
                     retry_ms: None,
+                    lifetime: None,
                 };
-                (spec.bus.clone(), Box::pin(open_stream(&spec).unwrap()))
+                (
+                    spec.bus.clone(),
+                    Box::pin(open_stream(&spec, None).unwrap()),
+                )
             };
             let (old_bus, mut oldest) = open("test.evict.oldest");
             oldest.next().await.unwrap().unwrap();
@@ -1292,8 +1400,9 @@ pub(crate) mod tests {
                 bus: bus("test.idle"),
                 heartbeat: Duration::from_secs(60),
                 retry_ms: None,
+                lifetime: None,
             };
-            let mut stream = Box::pin(open_stream(&spec).unwrap());
+            let mut stream = Box::pin(open_stream(&spec, None).unwrap());
             stream.next().await.unwrap().unwrap();
             // Poll into recv before advancing. Starting a task alone does not
             // prove that the read predates the stall threshold.
@@ -1341,8 +1450,9 @@ pub(crate) mod tests {
             bus: bus.clone(),
             heartbeat: Duration::from_secs(60),
             retry_ms: None,
+            lifetime: None,
         };
-        let mut stream = Box::pin(open_stream(&spec).unwrap());
+        let mut stream = Box::pin(open_stream(&spec, None).unwrap());
         stream.next().await.unwrap().unwrap();
         for n in 0..5 {
             publish_value(&[Value::Broadcast(bus.clone()), Value::Int(n)]).unwrap();

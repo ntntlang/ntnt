@@ -195,6 +195,54 @@ async fn endpoint_keeps_state_in_order_across_two_workers() {
     assert_eq!(next_data(&mut other).await, Message::Text("x:1".into()));
 }
 
+/// The callback places are shared. One visitor holding all of them makes others
+/// wait, and used to get them disconnected.
+#[tokio::test]
+async fn a_message_waits_when_all_callback_places_are_taken() {
+    let (server, addr) = start(&[("NTNT_WORKERS", "2")]);
+    let origin = origin(addr);
+    let mut sockets = Vec::new();
+    for n in 0..70 {
+        let mut socket = connect(addr, "/ws", Some(&origin)).await.unwrap();
+        // Later ones can't open until a place is free either.
+        if n < 60 {
+            assert_eq!(
+                next_data(&mut socket).await,
+                Message::Text("welcome".into())
+            );
+        }
+        sockets.push(socket);
+    }
+    for socket in &mut sockets {
+        socket.send(Message::Text("slow".into())).await.unwrap();
+        // The pong comes after the message was taken in.
+        socket.send(Message::Ping(vec![1])).await.unwrap();
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Pong(_) => break,
+                    Message::Close(close) => panic!("closed: {close:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    release(&server, "release-slow");
+    for socket in &mut sockets {
+        loop {
+            match next_data(socket).await {
+                Message::Text(text) if text == "welcome" => {}
+                reply => {
+                    assert_eq!(reply, Message::Text("slow:1".into()));
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn application_close_and_callback_error_close_the_socket() {
     let (_server, addr) = start(&[]);

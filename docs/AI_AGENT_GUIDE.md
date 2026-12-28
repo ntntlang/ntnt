@@ -2606,7 +2606,7 @@ Session claims, roles, profiles, and organization membership stay app-owned; loc
 
 ### Local Password Reset
 
-Use `issue_password_reset(...)` and `consume_password_reset(...)` for reset links instead of storing reset state in app metadata or generic auth challenges. Issuance stores only a hashed verifier plus selector in auth-owned reset-token storage for resettable local identities. The raw `selector.verifier` token is returned once so the app can email it or render a setup link; syntactically valid requests receive the same response shape whether or not a matching account exists. Missing, malformed, disabled, locked, and expired accounts/tokens use generic responses/errors to avoid account enumeration.
+Use `issue_password_reset(...)` and `consume_password_reset(...)` for reset links instead of storing reset state in app metadata or generic auth challenges. Issuance stores only a hashed verifier plus selector in auth-owned reset-token storage for resettable local identities. The raw `selector.verifier` token is returned once so the app can email it or render a setup link; syntactically valid requests receive the same response shape whether or not a matching account exists. A known account can still take measurably longer. If that matters, issue and send the reset from a background job, so the page answers first. Missing, malformed, disabled, locked, and expired accounts/tokens use generic responses/errors to avoid account enumeration.
 
 ```ntnt
 import { consume_password_reset, issue_password_reset } from "std/auth"
@@ -4617,7 +4617,7 @@ let r = check_limit("contact-email:" + email, "3/day")
 if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 ```
 
-`check_limit` returns `map { allowed, limit, remaining, retry_after, reset }`, is shared by all HTTP workers in the process, and hashes keys. An invalid `rate` (route export, option or `check_limit`) is an error.
+`check_limit` returns `map { allowed, limit, remaining, retry_after, reset }`, is shared by all HTTP workers in the process, and hashes keys. Each rate remembers up to `NTNT_RATE_LIMIT_MAX_KEYS` keys. When a visitor chooses the key, as with an email address, they can fill that with made-up ones, and new visitors are then refused. So check a limit on the client first, such as `check_limit("contact:" + req.client_ip, "20/hour")`. An invalid `rate` (route export, option or `check_limit`) is an error.
 
 ### Request Object Fields
 
@@ -5088,9 +5088,10 @@ Browser: `new EventSource("/events").addEventListener("metrics", e => render(JSO
 
 - `broadcast(name, options?)` returns the shared bus for `name` across all HTTP workers and in-process tasks (not across OS processes). The handle is the authority; never build a bus name from client input to grant access. Option `capacity` (default 64): how far a slow client may fall behind before it is disconnected.
 - `publish(bus, value, options?)` returns `Result<Unit, String>`. The value is JSON-encoded once and shared by all subscribers. `Ok` means queued for current subscribers, not delivered; zero subscribers is `Ok`. `Err` for Secret values, functions/handles, NaN, an oversized frame (64 KiB default), or an exhausted process budget. Options: `event`, `id`.
-- `sse(bus, options?)` returns a normal response map; add headers/cookies before returning. `content-type`, `cache-control`, `content-length` and `x-accel-buffering` are fixed by the runtime. Options: `heartbeat_ms` (default 15000), `retry_ms`.
+- `sse(bus, options?)` returns a normal response map; add headers/cookies before returning. `content-type`, `cache-control`, `content-length` and `x-accel-buffering` are fixed by the runtime. Options: `heartbeat_ms` (default 15000), `retry_ms`, `max_lifetime_ms` (1000-86400000, no limit by default).
+- **Access is checked once, when the stream opens.** Signing out or losing access doesn't end it. For private events set `max_lifetime_ms`, for example 300000: the stream ends, EventSource reconnects by itself, and middleware and sign-in run again. Events published while it reconnects are missed, so refetch state.
 - An open stream holds no worker or thread. Only events published after it opens are delivered: there is no replay, and `id`/`Last-Event-ID` are plain wire fields. Treat events as invalidations or deltas and refetch authoritative state on connect and reconnect.
-- A client that falls behind is disconnected, with a best-effort `event: ntnt.overflow`; EventSource reconnects automatically. Streams end on shutdown. Default: 1024 open streams per process (503 beyond).
+- A client that falls behind is disconnected, with a best-effort `event: ntnt.overflow`; EventSource reconnects automatically. If clients that stopped reading fill the payload budget, their connections are closed to make room. Streams end on shutdown. Default: 1024 open streams per process (503 beyond).
 - `Broadcast` can be captured by `spawn`/`schedule` tasks. It cannot be sent through channels, stored in KV/DB/jobs, or returned as JSON.
 
 Configure resource caps once at startup, retaining existing defaults for omitted keys:
@@ -5138,7 +5139,7 @@ process restarts), instead of serving new code next to old.
 A complete runnable app is in [`examples/websocket_demo/`](../examples/websocket_demo/server.tnt):
 a public echo socket with per-connection state, and a signed-in feed that forwards
 a broadcast bus, with a CSRF-protected publish form and a browser client that
-reconnects after lifetime (1001), reload (1012) and overload (1013) closes.
+reconnects after lifetime (1001), reload (1012) and falling behind (1013) closes.
 
 Two-way messages with `ws_endpoint()` and `websocket()`. Use `ntnt run` for upgrades;
 the buffered `ntnt test` client returns 501 for `websocket()`. Prefer SSE plus ordinary
@@ -5184,8 +5185,9 @@ get("/ws", fn(req) {
 - Options: `on_open(conn, state) -> state`, `on_close(state, info)` (best effort,
   after the socket is gone), `origins`, `allow_missing_origin`,
   `callback_timeout_ms` (default 30000).
-- `callback_timeout_ms` counts from when the message is queued, so under load a
-  callback can time out before it starts (it is then skipped). Past the limit the
+- `callback_timeout_ms` counts from when a callback is next on its connection,
+  including any wait for a free worker, so under load it can time out before it
+  starts (it is then skipped). Past the limit the
   connection closes with 1011; a callback already running is not interrupted and
   runs to completion. `on_close` never runs at the same time as another callback
   for that connection: it is skipped if an earlier callback is still running when
@@ -5196,7 +5198,8 @@ get("/ws", fn(req) {
   are always refused; requests without an Origin need `allow_missing_origin: true`.
 - Limits: messages up to `max_event_bytes` (64 KiB default, at most 256 KiB); at most
   4 unprocessed messages / 256 KiB per connection (more closes with 1008); 64 queued
-  callbacks per process (more closes with 1013). With several workers serving, at
+  callbacks per process. When those places are taken, a message waits its turn, first
+  come, first served. With several workers serving, at
   most all but one start callbacks at once, so one is normally free for HTTP. The
   limit follows the workers actually running: once a worker stops, no new callback
   starts until fewer run than the remaining workers allow. Callbacks already

@@ -1697,7 +1697,7 @@ pub fn init() -> HashMap<String, Value> {
     // The process stream limit is 1024 by default (503 beyond it); configure
     // max_connections in listen's `realtime` map. Disconnect releases the permit.
     // @param bus A Broadcast from std/concurrent broadcast()
-    // @param options Optional map with `heartbeat_ms` and `retry_ms`
+    // @param options Optional map with `heartbeat_ms`, `retry_ms` and `max_lifetime_ms`
     // @returns A streaming response
     // @see_also broadcast, publish
     // @since v0.6.0
