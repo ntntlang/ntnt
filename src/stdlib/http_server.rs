@@ -1697,7 +1697,9 @@ pub fn init() -> HashMap<String, Value> {
     // heartbeat keeps proxies from timing out. Slow clients that fall behind the
     // bus capacity are disconnected and should reconnect and refetch state.
     // Options: `heartbeat_ms` (1000-300000, default 15000), `retry_ms` (client
-    // reconnect delay hint). HEAD and non-2xx responses never open a stream.
+    // reconnect delay hint), `max_lifetime_ms` (1000-86400000, no limit by
+    // default: the stream then ends, and the browser reconnects through the
+    // normal HTTP pipeline). HEAD and non-2xx responses never open a stream.
     // The process stream limit is 1024 by default (503 beyond it); configure
     // max_connections in listen's `realtime` map. Disconnect releases the permit.
     // @param bus A Broadcast from std/concurrent broadcast()
