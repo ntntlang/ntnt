@@ -12,6 +12,9 @@ const GLOSSARY: &str = r#"## Glossary
 | a visitor posts to {path} | POST {path} |
 | calling {name} | call: value({name}), source: values.tnt |
 | the request succeeds | status 2xx |
+| safe page | status 2xx, looks nice |
+| empty panel | component.empty_panel |
+| nested page | safe page, content-type is html |
 
 ---
 "#;
@@ -256,10 +259,25 @@ fn a_constraint_on_the_status_replaces_only_the_usual_one() {
 fn a_constraint_that_cannot_apply_is_never_a_pass() {
     let native = SITE.replace("feature.api", "feature.pages")
         + "\nFeature: Library\n  id: feature.library\n\n  Scenario: More slugs\n    When calling \"slug\"\n    → is lowercase\n\n";
+    let component = SITE.to_string()
+        + "\nComponent: Empty Panel\n  id: component.empty_panel\n  description: \"Not described yet\"\n";
     for (site, constraint, reason) in [
         (SITE, rule("feature.typo", "→ status 2xx"), "feature.typo"),
         (SITE, rule("", "→ status 2xx"), "applies_to"),
         (SITE, rule("feature.home", "→ looks nice"), "looks nice"),
+        // One part of a term is unknown, however deep it is.
+        (SITE, rule("feature.home", "→ safe page"), "looks nice"),
+        (SITE, rule("feature.home", "→ nested page"), "looks nice"),
+        (
+            SITE,
+            rule("feature.home", "→ code passes lint"),
+            "on an HTTP response",
+        ),
+        (
+            component.as_str(),
+            rule("feature.home", "→ status 2xx\n  → empty panel"),
+            "checks nothing",
+        ),
         (
             native.as_str(),
             rule("feature.library", "→ status 2xx"),
@@ -301,4 +319,26 @@ fn a_constraint_that_cannot_apply_is_never_a_pass() {
     assert!(lint.errors.is_empty(), "{:#?}", lint.errors);
     assert!(lint.warnings.iter().any(|w| w.kind == "vacuous_constraint"));
     assert!(check(&prose).1);
+}
+
+#[test]
+fn the_reason_a_constraint_cannot_apply_is_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.tnt"), APP).unwrap();
+    std::fs::write(dir.path().join("values.tnt"), VALUES).unwrap();
+    let rule = rule("feature.typo", "→ status 2xx");
+    let file = format!("{GLOSSARY}{SITE}\n{rule}");
+    std::fs::write(dir.path().join("server.intent"), file).unwrap();
+    for verbosity in [&[][..], &["-v"], &["-vv"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .args(["intent", "check", "server.tnt", "--port", "0"])
+            .args(verbosity)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{text}");
+        let reason = "no feature has the id `feature.typo`";
+        assert_eq!(text.matches(reason).count(), 1, "{verbosity:?} {text}");
+    }
 }

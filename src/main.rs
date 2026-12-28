@@ -2950,6 +2950,19 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+/// Why a `Constraint:` can't be checked. It has no assertions to show instead.
+fn print_constraint_problem(feature: &intent::LiveFeatureResult) {
+    if feature.feature_name.starts_with("Constraint: ") {
+        for problem in feature
+            .scenarios
+            .iter()
+            .flat_map(|s| &s.unresolved_outcomes)
+        {
+            println!("      ✗ {}", printable(problem).red());
+        }
+    }
+}
+
 /// Print a labeled key-value pair in the inspect output with consistent column width.
 fn print_job_field(label: &str, value: &str) {
     print_job_block(label, &printable(value));
@@ -5035,6 +5048,7 @@ fn run_intent_check_command(
                     passed_count,
                     scenario_count
                 );
+                print_constraint_problem(feature);
             }
         }
         for component in &results.components {
@@ -5059,6 +5073,7 @@ fn run_intent_check_command(
                 "✗".red()
             };
             println!("{} Feature: {}", status_icon, feature.feature_name.bold());
+            print_constraint_problem(feature);
 
             for scenario in &feature.scenarios {
                 let icon = match scenario.status.as_str() {
