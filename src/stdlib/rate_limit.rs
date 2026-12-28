@@ -468,7 +468,8 @@ struct KeyLimits {
     base: Instant,
 }
 
-/// Rates are normally written in code. Past this many they share a store.
+/// Rates are normally written in code. Past this many they share a store, and
+/// so its room for keys, but each still has its own counts.
 const MAX_RATES: usize = 32;
 
 impl KeyLimits {
@@ -499,7 +500,13 @@ impl KeyLimits {
 
     fn check(&self, key: &str, rate: RateSpec, now: u64) -> Decision {
         let store = self.store(rate);
-        store.check(store.key((2u8, key)), OVERFLOW_WRITE, rate, rate.count, now)
+        store.check(
+            store.key((2u8, key, rate)),
+            OVERFLOW_WRITE,
+            rate,
+            rate.count,
+            now,
+        )
     }
 }
 
@@ -559,6 +566,24 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| owned.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    #[test]
+    fn rates_that_share_a_store_count_separately() {
+        let limits = KeyLimits::new(SHARDS * 8);
+        for count in 1..=MAX_RATES as u64 {
+            let rate = RateSpec {
+                count,
+                period_ns: S,
+            };
+            limits.check("other", rate, 1);
+        }
+        let daily = RateSpec::parse("1/day").unwrap();
+        let sign_in = RateSpec::parse("5/minute").unwrap();
+        assert!(limits.check("ann", daily, 1).allowed);
+        assert!(!limits.check("ann", daily, 1).allowed);
+        assert!(limits.check("ann", sign_in, 1).allowed);
+        assert_eq!(limits.stores.lock().unwrap().len(), MAX_RATES + 1);
     }
 
     #[test]
