@@ -588,7 +588,8 @@ impl Glossary {
             .filter(|first| ["GET", "POST", "PUT", "DELETE", "PATCH"].contains(first));
         let mut method = named.unwrap_or("GET").to_string();
 
-        for term in self.terms.values() {
+        // A word of the path can also be a term. It doesn't change the method.
+        for term in self.terms.values().filter(|_| named.is_none()) {
             let term_lower = term.term.to_lowercase();
             if when_lower.contains(&term_lower) {
                 // First check technical binding for action
