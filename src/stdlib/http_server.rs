@@ -1420,10 +1420,10 @@ pub fn request_path(path: &str) -> String {
 }
 
 /// What `earlier` does with every request for `later`, if none gets past it.
-/// Follows `match_route_typed`, which stops at the first segment that is not
-/// of its parameter's type.
+/// Follows `match_route_typed`, which compares all fixed text before it checks
+/// the type of a parameter.
 fn hides(earlier: &Route, later: &Route) -> Option<&'static str> {
-    let mut wider = false;
+    let (mut wider, mut refused) = (false, false);
     for segments in earlier.segments.iter().zip(&later.segments) {
         match segments {
             (RouteSegment::Static(a), RouteSegment::Static(b)) if a == b => {}
@@ -1434,13 +1434,14 @@ fn hides(earlier: &Route, later: &Route) -> Option<&'static str> {
                     Some("Float") => text.parse::<f64>().is_ok(),
                     _ => true,
                 };
-                if !accepted {
-                    return Some("refuses it with a 400");
-                }
+                refused |= !accepted;
                 wider = true;
             }
             (RouteSegment::Param { .. }, RouteSegment::Param { .. }) => {}
         }
+    }
+    if refused {
+        return Some("refuses it with a 400");
     }
     wider.then_some("answers it")
 }
@@ -1453,15 +1454,18 @@ pub fn match_route_typed(path: &str, route: &Route) -> MatchResult {
         return MatchResult::NoMatch;
     }
 
+    // Fixed text decides whether the address is this route's at all. Only then
+    // can a parameter of the wrong type refuse it.
+    let differs = |(path_seg, route_seg): (&&str, &RouteSegment)| matches!(route_seg, RouteSegment::Static(expected) if path_seg != expected);
+    if path_segments.iter().zip(&route.segments).any(differs) {
+        return MatchResult::NoMatch;
+    }
+
     let mut params = HashMap::new();
 
     for (path_seg, route_seg) in path_segments.iter().zip(route.segments.iter()) {
         match route_seg {
-            RouteSegment::Static(expected) => {
-                if path_seg != expected {
-                    return MatchResult::NoMatch;
-                }
-            }
+            RouteSegment::Static(_) => {}
             RouteSegment::Param { name, param_type } => {
                 // Validate type if specified
                 if let Some(type_name) = param_type {

@@ -22,7 +22,9 @@ get("/items/{name}", page)
 get("/orders/{id: Int}", page)
 get("/orders/new", page)
 get("/orders/7", page)
+// This one refuses only addresses that end in /a/b/c.
 get("/{year: Int}/a/b/c", page)
+get("/about/a/b/c", page)
 get("/about/x/y/z", page)
 get("/2026/x/y/z", page)
 listen(0, map { "readiness": "json" })
@@ -51,7 +53,7 @@ fn startup_names_each_hidden_route_once() {
             "[WARN] GET /teams/{id}/edit never runs: GET /teams/{id}/{tab} is registered first and answers it",
             "[WARN] GET /orders/new never runs: GET /orders/{id: Int} is registered first and refuses it with a 400",
             "[WARN] GET /orders/7 never runs: GET /orders/{id: Int} is registered first and answers it",
-            "[WARN] GET /about/x/y/z never runs: GET /{year: Int}/a/b/c is registered first and refuses it with a 400",
+            "[WARN] GET /about/a/b/c never runs: GET /{year: Int}/a/b/c is registered first and refuses it with a 400",
         ],
         "{err}"
     );
@@ -120,6 +122,22 @@ fn a_page_with_fixed_text_answers_before_a_parameter() {
     }
     let err = server.stderr();
     assert!(!err.contains("never runs"), "{err}");
+}
+
+#[test]
+fn a_typed_parameter_refuses_only_its_own_addresses() {
+    let (_dir, mut server) = serve(&["[any]/[page].tnt", "[year: Int]/edit.tnt"], "");
+    let addr = server.ready();
+    for (path, status, body) in [
+        ("foo/view", 200, "get [any]/[page].tnt"),
+        ("2026/view", 200, "get [any]/[page].tnt"),
+        ("2026/edit", 200, "get [year: Int]/edit.tnt"),
+        ("foo/edit", 400, ""),
+    ] {
+        let response = reqwest::blocking::get(format!("http://{addr}/{path}")).unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        assert!(response.text().unwrap().contains(body), "{path}");
+    }
 }
 
 #[test]

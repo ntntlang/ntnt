@@ -31,6 +31,7 @@ print("race #{unwrap(race([fn() { which() }]))}")
 print("old #{in_task(fn() { trim(unwrap(read_file("only-here.txt"))) })}")
 print("old #{in_task(fn() { exists("only-here.txt") })}")
 print("save #{in_task(fn() { save("new.txt") })} #{in_task(fn() { save("out/new.txt") })}")
+print("mkdir #{in_task(fn() { is_ok(mkdir_all("out/cache")) })}")
 "##;
 
 fn write(path: &Path, text: &str) {
@@ -70,13 +71,23 @@ fn a_task_reads_the_same_files_as_the_code_around_it() {
     app(dir.path());
     let elsewhere = dir.path().join("elsewhere");
     write(&elsewhere.join("data.txt"), "OTHER");
+    write(
+        &elsewhere.join("views/partials/part.html"),
+        " another folder's",
+    );
     // Only the working directory has these. Tasks could always use them.
     write(&elsewhere.join("only-here.txt"), "KEPT");
     std::fs::create_dir(elsewhere.join("out")).unwrap();
 
     let (lines, stderr) = run(&elsewhere, "../app/main.tnt");
     assert_eq!(lines[..5], SAME_AS_MAIN, "{stderr}");
-    assert_eq!(lines[5..], ["old KEPT", "old true", "save saved saved"]);
+    assert_eq!(
+        lines[5..],
+        ["old KEPT", "old true", "save saved saved", "mkdir true"]
+    );
+    // It makes missing folders, so another folder's `out` doesn't attract it.
+    assert!(dir.path().join("app/out/cache").is_dir());
+    assert!(!elsewhere.join("out/cache").exists());
     let text = |path: &str| std::fs::read_to_string(dir.path().join(path)).ok();
     assert_eq!(text("app/new.txt").as_deref(), Some("new"));
     assert_eq!(text("elsewhere/new.txt"), None);
@@ -89,6 +100,7 @@ fn a_task_reads_the_same_files_as_the_code_around_it() {
     };
     // Each is named once, however many tasks use it.
     assert_eq!(warned("data.txt"), 1, "{stderr}");
+    assert_eq!(warned("part"), 1, "{stderr}");
     assert_eq!(warned("only-here.txt"), 1, "{stderr}");
     assert_eq!(warned("out/new.txt"), 1, "{stderr}");
     assert_eq!(warned("new.txt"), 0, "{stderr}");
@@ -103,7 +115,10 @@ fn nothing_changes_when_run_from_the_app_folder() {
     for script in ["main.tnt", "./main.tnt"] {
         let (lines, stderr) = run(&dir.path().join("app"), script);
         assert_eq!(lines[..5], SAME_AS_MAIN, "{stderr}");
-        assert_eq!(lines[5..], ["old KEPT", "old true", "save saved saved"]);
+        assert_eq!(
+            lines[5..],
+            ["old KEPT", "old true", "save saved saved", "mkdir true"]
+        );
         assert!(!stderr.contains("in a task"), "{stderr}");
     }
 }
