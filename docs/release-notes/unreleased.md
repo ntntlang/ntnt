@@ -167,6 +167,35 @@ A handler that parsed 1 MB of ordinary JSON records used about 32 MB at its peak
 
 Calling a function no longer copies its definition. A loop making 300,000 calls to a small function took about a third less time.
 
+## Uploads
+
+**Shared memory.** The server reads a request body before your code can refuse it. A few dozen large uploads that never finished could use all of a small container's memory. Now all bodies in memory share a quarter of it, from 16MB to 512MB.
+
+- The first 64KB of each body doesn't count, so sign-ins and ordinary forms never wait.
+- When the space is full, new uploads wait for room. Your 10MB default body size is unchanged.
+- While others wait, an upload too slow to finish before the request timeout is dropped with a 408. One that is on track is not.
+- If no room opens up in time, or too many uploads are already waiting, the client gets a 503 with `Retry-After`.
+
+There is nothing to set. `NTNT_MAX_UPLOAD_MEMORY` changes the size.
+
+**Check before the upload.** A route can now refuse a request as soon as its headers arrive, before the upload is read or written to disk:
+
+```ntnt
+import { status } from "std/http/server"
+
+put("/files/{id}", save_file, map {
+    "body": "file",
+    "max_body": "1GB",
+    "before_body": fn(req) {
+        if !signed_in(req) { return status(401, "Sign in first") }
+    }
+})
+```
+
+Return a response, `false`, `Err` or `None` to refuse. Return anything else, or nothing, to accept. In a route file, write `export fn before_body(req)`. Existing routes behave as before.
+
+**Smaller buffers.** HTTP/1 request headers can now be up to 64KB in total, down from about 400KB. The text copy of a multipart form is made only when a worker starts on the request.
+
 ## Values in a request body
 
 A handler can parse up to 500,000 values from one request body. That is enough for about 8MB of ordinary JSON records, so most apps need no changes. Every JSON value and every URL-encoded form field counts, while a long string or an uploaded file is one value. Body size limits, including the 10MB default, are unchanged.

@@ -216,6 +216,8 @@ pub enum RouteSegment {
 pub struct RouteBody {
     pub file: bool,
     pub max_body: Option<usize>,
+    /// The route has a `before_body` function, kept with its handler.
+    pub before_body: bool,
 }
 
 /// A compiled route with its pattern parsed into segments
@@ -225,6 +227,7 @@ pub struct Route {
     pub pattern: String,
     pub segments: Vec<RouteSegment>,
     pub body: RouteBody,
+    pub(crate) before_body: Option<Value>,
 }
 
 /// Information about a route's source file for hot-reload
@@ -975,7 +978,7 @@ impl ServerState {
             handler,
             file_path,
             imported_files,
-            RouteBody::default(),
+            (RouteBody::default(), None),
         );
     }
 
@@ -986,7 +989,7 @@ impl ServerState {
         handler: Value,
         file_path: Option<String>,
         imported_files: HashMap<String, SystemTime>,
-        body: RouteBody,
+        (body, before_body): (RouteBody, Option<Value>),
     ) {
         let segments = parse_route_pattern(pattern);
         let segment_count = segments.len();
@@ -995,6 +998,7 @@ impl ServerState {
             pattern: pattern.to_string(),
             segments,
             body,
+            before_body,
         };
 
         // Get file mtime if path provided
@@ -4240,6 +4244,7 @@ mod tests {
     fn test_match_route_static_exact() {
         let route = Route {
             body: RouteBody::default(),
+            before_body: None,
             method: "GET".to_string(),
             pattern: "/users".to_string(),
             segments: parse_route_pattern("/users"),
@@ -4253,6 +4258,7 @@ mod tests {
     fn test_match_route_static_no_match() {
         let route = Route {
             body: RouteBody::default(),
+            before_body: None,
             method: "GET".to_string(),
             pattern: "/users".to_string(),
             segments: parse_route_pattern("/users"),
@@ -4265,6 +4271,7 @@ mod tests {
     fn test_match_route_with_param() {
         let route = Route {
             body: RouteBody::default(),
+            before_body: None,
             method: "GET".to_string(),
             pattern: "/users/{id}".to_string(),
             segments: parse_route_pattern("/users/{id}"),
@@ -4279,6 +4286,7 @@ mod tests {
     fn test_match_route_with_multiple_params() {
         let route = Route {
             body: RouteBody::default(),
+            before_body: None,
             method: "GET".to_string(),
             pattern: "/users/{user_id}/posts/{post_id}".to_string(),
             segments: parse_route_pattern("/users/{user_id}/posts/{post_id}"),
@@ -4294,6 +4302,7 @@ mod tests {
     fn test_match_route_wrong_segment_count() {
         let route = Route {
             body: RouteBody::default(),
+            before_body: None,
             method: "GET".to_string(),
             pattern: "/users/{id}".to_string(),
             segments: parse_route_pattern("/users/{id}"),
@@ -4311,6 +4320,7 @@ mod tests {
     fn test_match_route_root() {
         let route = Route {
             body: RouteBody::default(),
+            before_body: None,
             method: "GET".to_string(),
             pattern: "/".to_string(),
             segments: parse_route_pattern("/"),

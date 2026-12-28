@@ -28,6 +28,7 @@
 //! ```
 
 use super::http_connections::Connections;
+use super::upload_space::{CompleteBody, Refusal, UploadSpace};
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::http_bridge::{
@@ -46,6 +47,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 use tower_http::{
     compression::{
         predicate::{DefaultPredicate, NotForContentType, Predicate},
@@ -641,6 +643,8 @@ pub struct AppState {
     pub is_production: bool,
     /// Pre-computed CSP header (header_name, header_value) if configured
     pub csp_header: Option<(String, String)>,
+    /// The memory that all request bodies share.
+    pub(crate) uploads: Arc<UploadSpace>,
 }
 
 /// A request body over the route or server limit.
@@ -655,6 +659,7 @@ struct BodyTooLarge {
 #[derive(Debug)]
 enum BodyReadError {
     TooLarge(BodyTooLarge),
+    NoRoom(Refusal),
     Failed(IntentError),
     Storage(std::io::Error),
 }
@@ -674,12 +679,15 @@ enum BodyReadError {
 /// Memory follows the data received. A body that arrives in pieces is
 /// gathered into one buffer, so what is held depends on the body's size and
 /// not on how it was split. Nothing is allocated from the limit or from a
-/// declared length, and a refused body is not kept.
+/// declared length, and a refused body is not kept. All bodies together stay
+/// within `space`.
 async fn read_limited_body(
     body: Body,
     limit: usize,
     refuse_immediately: bool,
-) -> std::result::Result<axum::body::Bytes, BodyReadError> {
+    space: &Arc<UploadSpace>,
+    started: Instant,
+) -> std::result::Result<(axum::body::Bytes, CompleteBody), BodyReadError> {
     use axum::body::HttpBody as _;
     use futures_util::StreamExt as _;
 
@@ -710,8 +718,18 @@ async fn read_limited_body(
     let mut only: Option<axum::body::Bytes> = None;
     let mut rest: Vec<u8> = Vec::new();
     let mut read = 0u64;
+    let expected = if body.size_hint().exact().is_some() {
+        declared
+    } else {
+        limit as u64
+    };
+    let mut upload = space.begin(expected, started);
     let mut chunks = body.into_data_stream();
-    while let Some(chunk) = chunks.next().await {
+    while let Some(chunk) = upload
+        .or_dropped(chunks.next())
+        .await
+        .map_err(BodyReadError::NoRoom)?
+    {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             // Already refused: a client that gave up does not change the answer.
@@ -731,7 +749,13 @@ async fn read_limited_body(
             });
             only = None;
             rest = Vec::new();
+            upload.release();
         }
+        let kept = if refused.is_none() { read as usize } else { 0 };
+        upload
+            .receive(chunk.len(), kept)
+            .await
+            .map_err(BodyReadError::NoRoom)?;
         if refused.is_none() {
             match only.take() {
                 None if rest.is_empty() => only = Some(chunk),
@@ -748,7 +772,7 @@ async fn read_limited_body(
     }
     match refused {
         Some(too_large) => Err(BodyReadError::TooLarge(too_large)),
-        None => Ok(only.unwrap_or_else(|| rest.into())),
+        None => Ok((only.unwrap_or_else(|| rest.into()), upload.complete())),
     }
 }
 
@@ -836,14 +860,12 @@ async fn write_upload(
     })
 }
 
-/// Convert Axum request to BridgeRequest. The body is read up to the
-/// configured maximum body size.
-async fn axum_to_bridge_request(
-    req: Request<Body>,
+/// Convert everything but the body.
+fn bridge_request_without_body(
+    req: &Request<Body>,
     params: HashMap<String, String>,
     peer_addr: SocketAddr,
-    options: RouteBody,
-) -> std::result::Result<BridgeRequest, BodyReadError> {
+) -> BridgeRequest {
     let method = req.method().to_string();
     let uri = req.uri();
     let path = crate::stdlib::http_server::request_path(uri.path());
@@ -886,44 +908,7 @@ async fn axum_to_bridge_request(
             .collect()
     });
 
-    let limit = options
-        .max_body
-        .unwrap_or_else(|| super::http_server::get_security_config().max_body_size);
-    let (body_bytes, body_file) = if options.file {
-        let upload = spool_body_to_file(req.into_body(), limit).await?;
-        (axum::body::Bytes::new(), Some(Arc::new(upload)))
-    } else {
-        let refuse_immediately = options.max_body.is_some()
-            || (req.headers().contains_key(header::CONTENT_LENGTH)
-                && req
-                    .headers()
-                    .get(header::EXPECT)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue")));
-        (
-            read_limited_body(req.into_body(), limit, refuse_immediately).await?,
-            None,
-        )
-    };
-    let is_multipart = headers
-        .get("content-type")
-        .map(|content_type| {
-            content_type
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("multipart/form-data")
-        })
-        .unwrap_or(false);
-    let raw_body_bytes = if is_multipart {
-        body_bytes.to_vec()
-    } else {
-        Vec::new()
-    };
-    let body = String::from_utf8_lossy(&body_bytes).to_string();
-
-    Ok(BridgeRequest {
+    BridgeRequest {
         method,
         path,
         url,
@@ -931,15 +916,59 @@ async fn axum_to_bridge_request(
         query_params,
         params,
         headers,
-        body,
-        body_bytes: raw_body_bytes,
-        body_file,
+        body: String::new(),
+        body_bytes: Vec::new(),
+        body_file: None,
         id: uuid::Uuid::new_v4().to_string(),
         ip: client_ip.unwrap_or_else(|| peer_addr.ip().to_string()),
         peer_ip: peer_addr.ip().to_string(),
         client_ip: trusted_client_ip,
         protocol: "http".to_string(),
-    })
+    }
+}
+
+/// When a request arrived. Its timeout runs from here.
+#[derive(Clone, Copy)]
+struct RequestStart(Instant);
+
+/// Read the body into `request`, up to the route's limit or the server's.
+async fn read_body(
+    req: Request<Body>,
+    mut request: BridgeRequest,
+    options: RouteBody,
+    space: &Arc<UploadSpace>,
+) -> std::result::Result<(BridgeRequest, Option<CompleteBody>), BodyReadError> {
+    let started = req
+        .extensions()
+        .get::<RequestStart>()
+        .map_or_else(Instant::now, |start| start.0);
+    let limit = options
+        .max_body
+        .unwrap_or_else(|| super::http_server::get_security_config().max_body_size);
+    if options.file {
+        let upload = spool_body_to_file(req.into_body(), limit).await?;
+        request.body_file = Some(Arc::new(upload));
+        return Ok((request, None));
+    }
+    let refuse_immediately = options.max_body.is_some()
+        || (req.headers().contains_key(header::CONTENT_LENGTH)
+            && req
+                .headers()
+                .get(header::EXPECT)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue")));
+    let (body, held) =
+        read_limited_body(req.into_body(), limit, refuse_immediately, space, started).await?;
+    if super::http_bridge::is_multipart_request(&request.headers) {
+        request.body_bytes = body.into();
+    } else {
+        // Valid text is not copied. The rest is made into text by the worker.
+        match String::from_utf8(body.into()) {
+            Ok(text) => request.body = text,
+            Err(bytes) => request.body_bytes = bytes.into_bytes(),
+        }
+    }
+    Ok((request, Some(held)))
 }
 
 /// Convert BridgeResponse to Axum response
@@ -1584,7 +1613,7 @@ fn needs_body_refresh(
 ) -> bool {
     !empty
         || !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
-        || route.is_some_and(|r| r.body.file)
+        || route.is_some_and(|r| r.body.file || r.body.before_body)
 }
 
 /// Dispatch a dynamic route, a file behind middleware or a miss.
@@ -1606,7 +1635,7 @@ async fn dispatch_dynamic(
         Some(m) => (m.handler_name, m.params, Some(m.route_id), m.body),
         None => Default::default(),
     };
-    let prepared = (!state.is_production).then(|| PreparedRoute {
+    let mut prepared = (!state.is_production).then(|| PreparedRoute {
         id,
         body,
         refresh: req
@@ -1614,14 +1643,42 @@ async fn dispatch_dynamic(
             .get::<super::http_bridge::RouteRefresh>()
             .copied()
             .unwrap_or_default(),
+        approved_by: None,
     });
-    let request = axum_to_bridge_request(req, params, peer_addr, body);
-    let mut response = match request.await {
-        Ok(bridge_req) => match state
+    let accepts_json = accepts_json(req.headers());
+    let request = bridge_request_without_body(&req, params, peer_addr);
+    let refused = if body.before_body {
+        let check = state
             .interpreter
-            .call_prepared(bridge_req, prepared, guarded)
-            .await
-        {
+            .call_before_body(request.clone(), prepared.clone())
+            .await;
+        match check {
+            Ok(Ok(code)) => {
+                if let Some(prepared) = &mut prepared {
+                    prepared.approved_by = Some(code);
+                }
+                None
+            }
+            Ok(Err(refusal)) => Some(Ok(refusal)),
+            Err(error) => Some(Err(error)),
+        }
+    } else {
+        None
+    };
+    use axum::body::HttpBody as _;
+    let unread = refused.is_some() && !req.body().is_end_stream();
+    let answer = match refused {
+        Some(answer) => Ok(answer),
+        None => match read_body(req, request, body, &state.uploads).await {
+            Ok((request, held)) => Ok(state
+                .interpreter
+                .call_prepared(request, prepared, guarded, held)
+                .await),
+            Err(e) => Err(e),
+        },
+    };
+    let mut response = match answer {
+        Ok(answer) => match answer {
             Ok(response) => {
                 let download = response.file.is_some();
                 let mut reply =
@@ -1656,6 +1713,14 @@ async fn dispatch_dynamic(
                 )
             }
         },
+        Err(BodyReadError::NoRoom(refusal)) => no_room_response(
+            &refusal,
+            method.as_ref(),
+            path,
+            accepts_json,
+            state.is_production,
+            csp_ref,
+        ),
         Err(error) => body_error_response(
             error,
             body,
@@ -1665,6 +1730,14 @@ async fn dispatch_dynamic(
             csp_ref,
         ),
     };
+
+    if unread {
+        // What is left of the body would be read as the next request.
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
 
     // HEAD responses: preserve status + headers, strip body (RFC 9110 §9.3.2)
     if *method == axum::http::Method::HEAD {
@@ -1732,11 +1805,65 @@ fn body_error_response(
         BodyReadError::TooLarge(e) => {
             return body_too_large_response(&e, options, method, path, csp)
         }
+        BodyReadError::NoRoom(_) => unreachable!("answered by no_room_response"),
         BodyReadError::Failed(e) => (400, e.to_string()),
         BodyReadError::Storage(e) => (500, format!("Failed to store upload: {e}")),
     };
     eprintln!("[ERROR] {method} {path} | request parse | {message}");
     error_response(status, &message, method, path, "", production, csp)
+}
+
+fn accepts_json(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"))
+}
+
+/// The answer to an upload that found no room in memory. Trying again can
+/// work, so the visitor is told that instead of being shown a failure.
+fn no_room_response(
+    refusal: &Refusal,
+    method: &str,
+    path: &str,
+    accepts_json: bool,
+    production: bool,
+    csp: Option<(&str, &str)>,
+) -> Response<Body> {
+    let (status, code, message) = match refusal {
+        Refusal::Full => (
+            503,
+            "server_busy",
+            "The server is receiving too much at once. Try again in a moment.",
+        ),
+        Refusal::TooSlow => (
+            408,
+            "upload_too_slow",
+            "The upload was too slow to finish. Try again.",
+        ),
+    };
+    eprintln!("[WARN] {method} {path} | {message}");
+    let mut response = if accepts_json {
+        let body = serde_json::json!({ "error": code, "message": message }).to_string();
+        let mut response = Response::new(Body::from(body));
+        *response.status_mut() = StatusCode::from_u16(status).expect("a valid status");
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        apply_csp(&mut response, csp);
+        response
+    } else {
+        error_response(status, message, method, path, "", production, csp)
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    // The rest of the body is not read, so the connection can't be reused.
+    headers.insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    response
 }
 
 /// 413 for a body over the effective limit, as JSON. The refusal is logged
@@ -1831,12 +1958,7 @@ fn check_rate(
             method, path, client, decision.retry_after_secs
         );
     }
-    let accept_json = req
-        .headers()
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("application/json"));
-    let mut response = too_many_requests_response(&decision, accept_json, csp_ref);
+    let mut response = too_many_requests_response(&decision, accepts_json(req.headers()), csp_ref);
     if method == axum::http::Method::HEAD {
         *response.body_mut() = Body::empty();
     }
@@ -1859,6 +1981,7 @@ pub(crate) async fn dispatch_request(
 
     use axum::body::HttpBody as _;
     let mut req = req;
+    req.extensions_mut().insert(RequestStart(Instant::now()));
     let mut route_match = state
         .routes
         .find_route_with_rate(method.as_str(), &path)
@@ -2039,6 +2162,7 @@ fn error_response(
     let status_text = match status {
         400 => "Bad Request",
         404 => "Not Found",
+        408 => "Request Timeout",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -2401,6 +2525,7 @@ fn build_app(
         routes,
         is_production,
         csp_header,
+        uploads: UploadSpace::from_env(Duration::from_secs(config.request_timeout_secs)),
     };
 
     // Choose once. Without registration the request path needs no extra
@@ -2505,6 +2630,9 @@ pub async fn serve_on_listener(
 const H2_MAX_CONCURRENT_STREAMS: u32 = 128;
 /// HTTP/2 bytes hyper may buffer per stream before applying backpressure.
 const H2_MAX_SEND_BUF: usize = 64 * 1024;
+/// The most read ahead on one HTTP/1 connection, and so the longest request
+/// head. An upload waiting for room holds this much, times every connection.
+const H1_MAX_BUF: usize = 64 * 1024;
 /// How long an HTTP/1 connection may take to send its next request's headers,
 /// idle time included. Any connection gets the same for its first request. Proxies reuse idle connections for up to 10 minutes, and
 /// one closed just as it is reused fails that request.
@@ -2526,6 +2654,7 @@ async fn serve_connections(
         .max_send_buf_size(H2_MAX_SEND_BUF);
     builder
         .http1()
+        .max_buf_size(H1_MAX_BUF)
         .timer(TokioTimer::new())
         .header_read_timeout(H1_NEXT_REQUEST_LIMIT);
     let connections = Connections::new(config.max_connections);
@@ -2792,10 +2921,7 @@ mod tests {
             .unwrap();
         let peer_addr: SocketAddr = "198.51.100.7:43210".parse().unwrap();
 
-        let bridge =
-            axum_to_bridge_request(request, HashMap::new(), peer_addr, RouteBody::default())
-                .await
-                .unwrap();
+        let bridge = bridge_request_without_body(&request, HashMap::new(), peer_addr);
 
         assert_eq!(bridge.ip, "203.0.113.99");
         assert_eq!(bridge.peer_ip, "198.51.100.7");
@@ -3160,11 +3286,31 @@ mod tests {
             declared,
             taken: taken.clone(),
         });
-        let read = read_limited_body(body, 8, false).await;
+        let read = read_for_test(body, 8, false).await;
         (read, taken.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// What `read_limited_body` refused, or a panic if it did not refuse.
+    fn test_space() -> Arc<UploadSpace> {
+        UploadSpace::new(64 * 1024 * 1024, Duration::from_secs(30))
+    }
+
+    async fn read_for_test(
+        body: Body,
+        limit: usize,
+        refuse_immediately: bool,
+    ) -> std::result::Result<axum::body::Bytes, BodyReadError> {
+        read_limited_body(
+            body,
+            limit,
+            refuse_immediately,
+            &test_space(),
+            Instant::now(),
+        )
+        .await
+        .map(|(body, _)| body)
+    }
+
     fn refusal(read: std::result::Result<axum::body::Bytes, BodyReadError>) -> BodyTooLarge {
         match read {
             Err(BodyReadError::TooLarge(too_large)) => too_large,
@@ -3238,11 +3384,11 @@ mod tests {
         let (undeclared, _) = read_with_limit_8(None, vec![Ok("123"), Ok("45"), Ok("678")]).await;
         assert_eq!(&undeclared.unwrap()[..], b"12345678");
 
-        let largest = read_limited_body(Body::from("ok"), usize::MAX, false)
+        let largest = read_for_test(Body::from("ok"), usize::MAX, false)
             .await
             .unwrap();
         assert_eq!(&largest[..], b"ok");
-        let empty = read_limited_body(Body::empty(), 0, false).await.unwrap();
+        let empty = read_for_test(Body::empty(), 0, false).await.unwrap();
         assert!(empty.is_empty());
     }
 
@@ -3259,7 +3405,7 @@ mod tests {
             chunks.push(Ok(axum::body::Bytes::copy_from_slice(&[*byte])));
         }
         let body = Body::from_stream(futures_util::stream::iter(chunks));
-        let read = read_limited_body(body, 4096, false).await.unwrap();
+        let read = read_for_test(body, 4096, false).await.unwrap();
         assert_eq!(&read[..], &text[..]);
     }
 
@@ -3273,7 +3419,7 @@ mod tests {
             declared: Some(9),
             taken: taken.clone(),
         });
-        let refused = refusal(read_limited_body(body, 8, true).await);
+        let refused = refusal(read_for_test(body, 8, true).await);
         assert_eq!(
             refused,
             BodyTooLarge {
@@ -3289,7 +3435,7 @@ mod tests {
             declared: Some(8),
             taken: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
-        let read = read_limited_body(body, 8, true).await.unwrap();
+        let read = read_for_test(body, 8, true).await.unwrap();
         assert_eq!(&read[..], b"12345678");
     }
 

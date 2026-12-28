@@ -80,6 +80,8 @@ fn a_file_chosen_before_a_reload_is_not_served_after_it() {
                 protocol: "http".into(),
             },
             reply_tx,
+            held: None,
+            before_body: None,
             guarded: Some(GuardedFile::new(
                 Some(path.to_string_lossy().into_owned()),
                 chosen_by,

@@ -1397,6 +1397,8 @@ mod serve_wait_tests {
             },
             reply_tx,
             guarded: None,
+            held: None,
+            before_body: None,
         }
     }
 
@@ -5298,7 +5300,7 @@ impl Interpreter {
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
-        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
         // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also post, put, delete, patch, listen
@@ -5323,7 +5325,7 @@ impl Interpreter {
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users")
         // @param handler A function(req: Request) -> Response
-        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
         // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, put, delete, patch, listen
@@ -5358,7 +5360,7 @@ impl Interpreter {
         // Other values remain application exports. Set limits with `max_body` or `max_body_put`.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
-        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty).
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read).
         // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, post, delete, patch, listen
@@ -5384,7 +5386,7 @@ impl Interpreter {
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
-        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
         // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, post, put, patch, listen
@@ -5409,7 +5411,7 @@ impl Interpreter {
         // The handler function receives a Request and must return a Response.
         // @param pattern The URL pattern to match (e.g. "/users/{id}")
         // @param handler A function(req: Request) -> Response
-        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`) and `body` (`"file"` streams to a private file and leaves `req.body` empty). See `put` for file lifetime.
+        // @param options Optional `rate`, `max_body` (bytes or a KB, MB or GB size overriding `NTNT_MAX_BODY_SIZE`), `body` (`"file"` streams to a private file and leaves `req.body` empty) and `before_body` (a function that can refuse the request before its body is read). See `put` for file lifetime.
         // @error TypeError ~ "Invalid route options" fix: "Use the string file for body and a byte count or size such as 64MB for max_body"
         // @tags #server
         // @see_also get, post, put, delete, listen
@@ -6506,7 +6508,7 @@ impl Interpreter {
                 handler.clone(),
                 Some(file.clone()),
                 imports.clone(),
-                options.body,
+                (options.body, options.before_body.clone()),
             );
             let import_count = imports.len();
             if import_count > 0 {
@@ -6704,7 +6706,7 @@ impl Interpreter {
                             handler.clone(),
                             file_path.to_string_lossy().to_string(),
                             route_imports.clone(),
-                            options[method],
+                            options[method].clone(),
                         ));
                     }
                 }
@@ -6727,11 +6729,7 @@ impl Interpreter {
         &mut self,
         file_path: &str,
         method: &str,
-    ) -> Result<(
-        Value,
-        HashMap<String, std::time::SystemTime>,
-        crate::stdlib::http_server::RouteBody,
-    )> {
+    ) -> Result<(Value, HashMap<String, std::time::SystemTime>, RouteOptions)> {
         let path = std::path::Path::new(file_path);
 
         // Read and parse the file
@@ -6782,7 +6780,7 @@ impl Interpreter {
         self.current_file = previous_file;
         self.imported_files = previous_imports;
 
-        let reloaded = options?[method_name.as_str()];
+        let reloaded = options?[method_name.as_str()].clone();
         let upper = method.to_uppercase();
         for (route, _, source) in &self.server_state.routes {
             if route.method != upper || source.file_path.as_deref() != Some(file_path) {
@@ -6808,7 +6806,7 @@ impl Interpreter {
             ))
         })?;
 
-        Ok((handler, route_imports, reloaded.body))
+        Ok((handler, route_imports, reloaded))
     }
 
     /// Convert a file path to a URL pattern
@@ -11469,12 +11467,21 @@ impl Interpreter {
                     crate::stdlib::http_bridge::BridgeResponse::from_value(
                         &Self::incomplete_reload_response(),
                     )
+                } else if let Some(approve) = request.before_body {
+                    match self.run_before_body(request.request, prepared) {
+                        Ok(code) => {
+                            let _ = approve.send(code);
+                            crate::stdlib::http_bridge::BridgeResponse::error(200, "")
+                        }
+                        Err(refusal) => *refusal,
+                    }
                 } else {
                     self.process_request(request.request, prepared, request.guarded)
                 };
                 if let Some(flag) = serving {
                     flag.store(false, std::sync::atomic::Ordering::Release);
                 }
+                drop(request.held);
                 let _ = request.reply_tx.send(response);
             }
         }
@@ -11512,10 +11519,12 @@ impl Interpreter {
                         .ok()
                         .or(source.mtime);
                     match self.reload_route_handler(&file, &method) {
-                        Ok((handler, imports, body)) => {
+                        Ok((handler, imports, options)) => {
                             self.server_state
                                 .update_route_handler_at(index, handler, imports, read_mtime);
-                            self.server_state.routes[index].0.body = body;
+                            let route = &mut self.server_state.routes[index].0;
+                            route.body = options.body;
+                            route.before_body = options.before_body;
                             reloaded = true;
                             println!("[hot-reload] Reloaded: {file}");
                         }
@@ -11559,6 +11568,82 @@ impl Interpreter {
             ws.set_generation(self.code_generation);
         }
         response
+    }
+
+    /// Ask a route's `before_body` function about a request whose body has not
+    /// been read. `Ok` is the version of the code that let it through.
+    fn run_before_body(
+        &mut self,
+        request: crate::stdlib::http_bridge::BridgeRequest,
+        prepared: Option<PreparedRoute>,
+    ) -> std::result::Result<u64, Box<crate::stdlib::http_bridge::BridgeResponse>> {
+        use crate::stdlib::http_bridge::BridgeResponse;
+        use crate::stdlib::http_server::{
+            create_error_response, create_error_response_with_context, RouteMatchResult,
+        };
+
+        let (method, path) = (request.method.clone(), request.path.clone());
+        let origin = request.headers.get("origin").cloned();
+        let RouteMatchResult::Matched {
+            handler,
+            params,
+            route_index,
+        } = self.server_state.find_route_typed(&method, &path)
+        else {
+            // A refused parameter, or a route a reload took away.
+            return Err(Box::new(self.process_request(request, prepared, None)));
+        };
+        let route = &self.server_state.routes[route_index].0;
+        if prepared.is_some_and(|prepared| prepared.is_stale(route)) {
+            return Err(Box::new(BridgeResponse::route_changed()));
+        }
+        let Some(check) = route.before_body.clone() else {
+            return Ok(self.code_generation);
+        };
+        let mut request = request;
+        request.params.extend(params);
+        let _body = crate::stdlib::body_values::BodyScope::enter(0);
+        let _unit = UnitOfWork::enter(format!("{method} {path}"));
+        let _auth_dispatch = crate::stdlib::auth::RouteDispatch::enter(&handler);
+        let refusal = match self.call_function(check, vec![request.into_value()]) {
+            Ok(Value::Map(response)) if response.contains_key("status") => Value::Map(response),
+            Ok(Value::Unit) => return Ok(self.code_generation),
+            // `false`, an `Err`, `None` and other values that count as no in
+            // a condition are a check that said no.
+            Ok(answer) if answer.is_truthy() => return Ok(self.code_generation),
+            Ok(_) => create_error_response(403, "Forbidden"),
+            Err(e) => {
+                eprintln!("[ERROR] {method} {path} | before_body | {e}");
+                create_error_response_with_context(
+                    500,
+                    &e.to_string(),
+                    &format!("{method} {path}"),
+                    "before_body",
+                )
+            }
+        };
+        let mut response = self.finish_response(refusal, origin.as_deref());
+        // It can answer, not open a connection of its own.
+        response.ws = None;
+        response.sse = None;
+        Err(Box::new(response))
+    }
+
+    /// Add the app's CORS and CSP headers and hand the response back.
+    fn finish_response(
+        &self,
+        mut response: Value,
+        origin: Option<&str>,
+    ) -> crate::stdlib::http_bridge::BridgeResponse {
+        if let Value::Map(headers) = &mut response {
+            if let Some(cors) = self.server_state.get_cors_config() {
+                cors.apply_to_response(headers, origin);
+            }
+            if let Some(csp) = self.server_state.get_csp_config() {
+                csp.apply_to_response(headers);
+            }
+        }
+        crate::stdlib::http_bridge::BridgeResponse::from_value(&response)
     }
 
     /// Process a single HTTP request: find route, run middleware, call handler, apply CORS
@@ -11635,19 +11720,15 @@ impl Interpreter {
                 let route = &self.server_state.routes[route_index].0;
                 // An empty read may discover a new text route at dispatch.
                 // A changed file mode still requires a new conversion.
+                // So does `before_body`, which must have approved this request.
                 let empty_read = prepared.refresh
                     == crate::stdlib::http_bridge::RouteRefresh::AtDispatch
                     && !prepared.body.file
-                    && !route.body.file;
-                if !empty_read
-                    && (prepared.body != route.body
-                        || prepared.id.as_deref().and_then(|id| id.split_once(' '))
-                            != Some((&route.method, &route.pattern)))
-                {
-                    return BridgeResponse::error(
-                        503,
-                        "Route changed during upload. Retry the request.",
-                    );
+                    && !route.body.file
+                    && !prepared.body.before_body
+                    && !route.body.before_body;
+                if !empty_read && prepared.is_stale(route) {
+                    return BridgeResponse::route_changed();
                 }
             }
 
@@ -11660,7 +11741,7 @@ impl Interpreter {
             // The NTNT map holds only the path. Keep its owner through middleware,
             // the handler and on_error, even if the HTTP caller times out.
             let _body_file = full_request.body_file.clone();
-            let _body = crate::stdlib::body_values::BodyScope::enter(full_request.body.len());
+            let _body = crate::stdlib::body_values::BodyScope::enter(full_request.body_len());
             let _unit = UnitOfWork::enter(format!("{method} {path}"));
             let req_value = full_request.into_value();
 
@@ -11755,39 +11836,14 @@ impl Interpreter {
             }
         } else if self.server_state.not_found_handler.is_some() {
             let _body_file = request.body_file.clone();
-            let _body = crate::stdlib::body_values::BodyScope::enter(request.body.len());
+            let _body = crate::stdlib::body_values::BodyScope::enter(request.body_len());
             let _unit = UnitOfWork::enter(format!("{method} {path}"));
             self.not_found_response(&method, &path, request.into_value())
         } else {
             self.not_found_response(&method, &path, Value::Unit)
         };
 
-        // Apply CORS headers if enabled
-        let final_response = if let Some(cors_config) = self.server_state.get_cors_config() {
-            if let Value::Map(mut resp_map) = final_response {
-                cors_config.apply_to_response(&mut resp_map, request_origin.as_deref());
-                Value::Map(resp_map)
-            } else {
-                final_response
-            }
-        } else {
-            final_response
-        };
-
-        // Apply CSP headers if enabled
-        let final_response = if let Some(csp_config) = self.server_state.get_csp_config() {
-            if let Value::Map(mut resp_map) = final_response {
-                csp_config.apply_to_response(&mut resp_map);
-                Value::Map(resp_map)
-            } else {
-                final_response
-            }
-        } else {
-            final_response
-        };
-
-        // Convert to BridgeResponse and send back
-        BridgeResponse::from_value(&final_response)
+        self.finish_response(final_response, request_origin.as_deref())
     }
 
     /// Supervision is shared by both startup paths. Only the initial realtime
@@ -13011,12 +13067,13 @@ type DiscoveredRoute = (
 );
 
 const ROUTE_METHODS: [&str; 7] = ["get", "post", "put", "delete", "patch", "head", "options"];
-const ROUTE_OPTIONS: [&str; 3] = ["rate", "body", "max_body"];
+const ROUTE_OPTIONS: [&str; 4] = ["rate", "body", "max_body", "before_body"];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct RouteOptions {
     rate: Option<crate::stdlib::rate_limit::RouteRate>,
     body: crate::stdlib::http_server::RouteBody,
+    before_body: Option<Value>,
 }
 
 impl RouteOptions {
@@ -13049,9 +13106,18 @@ impl RouteOptions {
                     "{context}: route option `max_body` must be a non-negative byte count or a size like \"64MB\" (KB, MB or GB)"
                 )))?);
             }
+            ("before_body", check @ Value::Function { .. }) => {
+                self.body.before_body = true;
+                self.before_body = Some(check.clone());
+            }
+            ("before_body", _) => {
+                return Err(IntentError::type_error(format!(
+                    "{context}: route option `before_body` must be a function that takes the request"
+                )))
+            }
             (other, _) => {
                 return Err(IntentError::type_error(format!(
-                    "{context}: unknown route option `{other}` (supported: rate, body, max_body)"
+                    "{context}: unknown route option `{other}` (supported: rate, body, max_body, before_body)"
                 )))
             }
         }
@@ -13076,7 +13142,7 @@ fn exported_route_option_names(
         };
         match key {
             "body" => matches!(values.get(name), Some(Value::String(mode)) if mode == "file"),
-            "max_body" => true,
+            "max_body" | "before_body" => true,
             _ => false,
         }
     };
@@ -13095,18 +13161,20 @@ fn exported_route_option_names(
                 }
             }
             if let Some(inner) = statement {
-                if let Statement::Let { name, pattern, .. } = unwrap(inner) {
-                    let mut bound = Vec::new();
-                    match pattern {
-                        Some(p) => pattern_binding_names(p, &mut bound),
-                        None => bound.push(name.clone()),
+                let mut bound = Vec::new();
+                match unwrap(inner) {
+                    Statement::Let {
+                        pattern: Some(p), ..
+                    } => pattern_binding_names(p, &mut bound),
+                    Statement::Let { name, .. } => bound.push(name.clone()),
+                    // Only `before_body` is a function. A handler's helper may
+                    // be called `rate` without setting a limit.
+                    Statement::Function { name, .. } if name.starts_with("before_body") => {
+                        bound.push(name.clone())
                     }
-                    for n in bound {
-                        if is_option(&n) {
-                            names.insert(n);
-                        }
-                    }
+                    _ => {}
                 }
+                names.extend(bound.into_iter().filter(|name| is_option(name)));
             }
         }
     }
@@ -13156,7 +13224,10 @@ fn route_option_exports(
             defaults.set(key, values.get(key).unwrap_or(&Value::Unit), file)?;
         }
     }
-    let mut options: HashMap<_, _> = ROUTE_METHODS.into_iter().map(|m| (m, defaults)).collect();
+    let mut options: HashMap<_, _> = ROUTE_METHODS
+        .into_iter()
+        .map(|m| (m, defaults.clone()))
+        .collect();
     for name in names {
         let (key, method) = name
             .rsplit_once('_')
@@ -17805,6 +17876,8 @@ if true { outer(); new_server() }
             },
             reply_tx,
             guarded: None,
+            held: None,
+            before_body: None,
         };
         tx.send(WorkerRequest::Handle(Box::new(request), None))
             .unwrap();
@@ -18148,6 +18221,8 @@ listen(0)
                 },
                 reply_tx,
                 guarded: None,
+                held: None,
+                before_body: None,
             };
             tx.send(WorkerRequest::Handle(Box::new(request), None))
                 .unwrap();

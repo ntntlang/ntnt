@@ -82,7 +82,7 @@ pub struct BridgeRequest {
     pub protocol: String,
 }
 
-fn is_multipart_request(headers: &HashMap<String, String>) -> bool {
+pub(crate) fn is_multipart_request(headers: &HashMap<String, String>) -> bool {
     headers
         .get("content-type")
         .map(|content_type| {
@@ -97,6 +97,18 @@ fn is_multipart_request(headers: &HashMap<String, String>) -> bool {
 }
 
 impl BridgeRequest {
+    /// Length of `req.body`, including one whose text is not made yet.
+    pub(crate) fn body_len(&self) -> usize {
+        if !self.body.is_empty() {
+            return self.body.len();
+        }
+        // Each invalid sequence becomes a three-byte replacement character.
+        self.body_bytes
+            .utf8_chunks()
+            .map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
+            .sum()
+    }
+
     /// Convert to NTNT Value for handler invocation
     pub fn to_value(&self) -> Value {
         self.clone().into_value()
@@ -104,12 +116,21 @@ impl BridgeRequest {
 
     pub fn into_value(self) -> Value {
         let mut map: HashMap<String, Value> = HashMap::new();
+        let multipart = is_multipart_request(&self.headers);
+        // A form with files, or a body that isn't valid UTF-8, arrives as
+        // bytes only. Its text can be three times as long, so make it here,
+        // when a worker is ready to use it.
+        let body = if self.body.is_empty() && !self.body_bytes.is_empty() {
+            String::from_utf8_lossy(&self.body_bytes).into_owned()
+        } else {
+            self.body
+        };
 
         map.insert("method".to_string(), Value::String(self.method));
         map.insert("path".to_string(), Value::String(self.path));
         map.insert("url".to_string(), Value::String(self.url));
         map.insert("query".to_string(), Value::String(self.query));
-        map.insert("body".to_string(), Value::String(self.body));
+        map.insert("body".to_string(), Value::String(body));
         if let Some(file) = self.body_file {
             map.insert(
                 "body_file".into(),
@@ -123,7 +144,7 @@ impl BridgeRequest {
                 ])),
             );
         }
-        let exposed_body_bytes = if is_multipart_request(&self.headers) {
+        let exposed_body_bytes = if multipart {
             Value::byte_array(self.body_bytes)
         } else {
             Value::array(Vec::new())
@@ -186,6 +207,10 @@ pub struct BridgeResponse {
 }
 
 impl BridgeResponse {
+    pub(crate) fn route_changed() -> Self {
+        Self::error(503, "Route changed during upload. Retry the request.")
+    }
+
     /// Create from NTNT Value (handler response)
     pub fn from_value(value: &Value) -> Self {
         match value {
@@ -282,6 +307,12 @@ pub struct HandlerRequest {
     /// Set instead of a route when the path is in a static folder that runs
     /// middleware.
     pub(crate) guarded: Option<super::http_server::GuardedFile>,
+    /// The body's share of the memory for request bodies.
+    pub(crate) held: Option<super::upload_space::CompleteBody>,
+    /// Set to run the route's `before_body` function instead of its handler.
+    /// It gets the version of the code that let the request through. Without
+    /// one, the response is a refusal.
+    pub(crate) before_body: Option<oneshot::Sender<u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -294,10 +325,24 @@ pub(crate) enum RouteRefresh {
 
 /// The route whose policy was used to read a development request. Another
 /// request may have reloaded the server while this one's body was streaming.
+#[derive(Clone)]
 pub(crate) struct PreparedRoute {
     pub refresh: RouteRefresh,
     pub id: Option<Arc<str>>,
     pub body: super::http_server::RouteBody,
+    /// The version of the code whose `before_body` let this request through.
+    pub approved_by: Option<u64>,
+}
+
+impl PreparedRoute {
+    /// Whether a reload has put a different route or body policy in its place.
+    pub(crate) fn is_stale(&self, route: &super::http_server::Route) -> bool {
+        self.approved_by
+            .is_some_and(|code| code != super::websocket::code_generation())
+            || self.body != route.body
+            || self.id.as_deref().and_then(|id| id.split_once(' '))
+                != Some((&route.method, &route.pattern))
+    }
 }
 
 pub(crate) enum WorkerRequest {
@@ -413,7 +458,7 @@ impl InterpreterHandle {
 
     /// Send a request to the interpreter and wait for response
     pub async fn call(&self, request: BridgeRequest) -> Result<BridgeResponse> {
-        self.call_prepared(request, None, None).await
+        self.call_prepared(request, None, None, None).await
     }
 
     pub(crate) async fn call_prepared(
@@ -421,6 +466,31 @@ impl InterpreterHandle {
         request: BridgeRequest,
         route: Option<PreparedRoute>,
         guarded: Option<super::http_server::GuardedFile>,
+        held: Option<super::upload_space::CompleteBody>,
+    ) -> Result<BridgeResponse> {
+        self.send(request, route, guarded, held, None).await
+    }
+
+    /// Ask the route's `before_body` function about a request without its body.
+    /// `Ok` is the version of the code that let it through, `Err` the refusal.
+    pub(crate) async fn call_before_body(
+        &self,
+        request: BridgeRequest,
+        route: Option<PreparedRoute>,
+    ) -> Result<std::result::Result<u64, BridgeResponse>> {
+        let (approve, mut approved) = oneshot::channel();
+        let answer = self.send(request, route, None, None, Some(approve)).await?;
+        // Sent before the answer, if at all.
+        Ok(approved.try_recv().map_err(|_| answer))
+    }
+
+    async fn send(
+        &self,
+        request: BridgeRequest,
+        route: Option<PreparedRoute>,
+        guarded: Option<super::http_server::GuardedFile>,
+        held: Option<super::upload_space::CompleteBody>,
+        before_body: Option<oneshot::Sender<u64>>,
     ) -> Result<BridgeResponse> {
         let (reply_tx, reply_rx) = oneshot::channel();
         #[cfg(test)]
@@ -430,6 +500,8 @@ impl InterpreterHandle {
             request,
             reply_tx,
             guarded,
+            held,
+            before_body,
         };
 
         match &self.tx {

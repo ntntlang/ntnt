@@ -4641,6 +4641,8 @@ if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 
 A handler can parse up to 500,000 values from one request body, enough for about 8MB of ordinary JSON records. Every JSON value and every form field counts; a long string or an uploaded file is one value. Over the limit, `parse_json` returns `Err`, so an `otherwise` that returns 400 handles it. `parse_form` and `parse_query` raise an error. Set `NTNT_MAX_BODY_VALUES` to allow more. Parsing a file or an API response longer than the request body has no limit.
 
+All request bodies in memory share a quarter of the container's or machine's memory, from 16MB to 512MB. The first 64KB of each body doesn't count, so ordinary forms never wait. When the space is full, new uploads wait for room, and one too slow to finish before the request timeout is dropped with a 408. If no room opens up, or too many uploads are waiting, the client gets a 503 with `Retry-After`. Set `NTNT_MAX_UPLOAD_MEMORY` to change the size. Routes with `body: "file"` write to disk and don't use this space.
+
 ```ntnt
 import { get_env } from "std/env"
 import { rename } from "std/fs"
@@ -4650,19 +4652,33 @@ post("/notes", fn(req: Request) { return text(req.body) }, map { "max_body": 409
 
 put("/original", fn(req: Request) {
     let part = req.body_file
-    // Check authorization and choose a trusted destination before keeping the file.
+    // Choose a trusted destination before keeping the file.
     if is_err(rename(part["path"], "private/" + req.id)) {
         return status(500, "Could not store upload")
     }
     return json(map { "size": part["size"], "sha256": part["sha256"] })
-}, map { "body": "file", "max_body": get_env("UPLOAD_PART_LIMIT") ?? "64MB" })
+}, map {
+    "body": "file",
+    "max_body": get_env("UPLOAD_PART_LIMIT") ?? "64MB",
+    "before_body": fn(req: Request) {
+        if !signed_in(req) { return status(401, "Sign in first") }
+    }
+})
 ```
+
+`before_body` runs as soon as the headers arrive, so use it to check sign-in on any route that takes large uploads. Without it, the whole upload arrives before middleware or the handler can refuse it. The function gets the request with its headers, params and query, and an empty body:
+
+- Return a response to refuse. The rest of the upload is not read, and the connection closes.
+- Return `false`, `Err` or `None` to refuse with a 403, or anything else that counts as no in a condition, such as an empty string. If the function fails, the client gets a 500.
+- Return anything else, or nothing at all, to accept. The upload then arrives, and middleware and the handler run as usual. A changed request map is ignored.
+
+It runs on every request to the route, with or without a body, and before middleware. In a route file, write `export fn before_body(req)`, or `before_body_put` for one method.
 
 Send the original bytes as the request body. The server writes them to a private file (0600 on Unix) and computes SHA-256 as they arrive. A multipart request stores the whole envelope. Both `req.body` and `req.body_bytes` stay empty. Set `NTNT_UPLOAD_DIR` to an existing writable directory on the same filesystem as the destination for `rename()`. It defaults to the system temp directory. Keep both directories outside public static mounts.
 
-The built-in rate limiter runs first. Middleware and the handler run after the file is complete. Returning without moving it discards the upload. Aborted uploads and storage failures skip middleware and the handler and remove partial files. An oversized body gets 413. With `Content-Length` and `Expect: 100-continue`, the client can get that refusal before sending any data. Allow enough time in `NTNT_TIMEOUT` for the upload.
+The built-in rate limiter runs first, then `before_body`. Middleware and the handler run after the file is complete. Returning without moving it discards the upload. Aborted uploads and storage failures skip middleware and the handler and remove partial files. An oversized body gets 413. With `Content-Length` and `Expect: 100-continue`, the client can get that refusal before sending any data. Allow enough time in `NTNT_TIMEOUT` for the upload.
 
-In a route file, export `body` or `max_body` for every method, or use a suffix like `body_put` and `max_body_put` for one method. Method settings take precedence independently. Only `"file"` enables file storage. Other values of `body` and `body_put` remain application data. Check suffix spelling because unknown methods such as `max_body_pots` are ordinary exports too. A recognized `max_body` setting must be valid. Inline option maps reject invalid `body` and `max_body` values.
+In a route file, export `body`, `max_body` or `before_body` for every method, or use a suffix like `body_put` and `max_body_put` for one method. Method settings take precedence independently. Only `"file"` enables file storage. Other values of `body` and `body_put` remain application data. Check suffix spelling because unknown methods such as `max_body_pots` are ordinary exports too. A recognized `max_body` setting must be valid. Inline option maps reject invalid `body` and `max_body` values.
 
 In development, worker 0 normally checks for route changes before reading an upload and runs its middleware and handler. While it runs application code, other workers can serve concurrent requests using the published policy, including a POST back to the same listener. A stale worker refuses the upload with 503. If the route or its body policy changes during the upload, you may get a 503 and need to retry. Restart production listeners after changes.
 

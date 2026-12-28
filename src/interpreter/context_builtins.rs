@@ -173,7 +173,7 @@ fn register_route(interp: &mut Interpreter, method: &str, args: &[Value]) -> Res
                 args[1].clone(),
                 interp.current_file.clone(),
                 interp.imported_files.clone(),
-                options.body,
+                (options.body, options.before_body),
             );
             Ok(Value::Unit)
         }
