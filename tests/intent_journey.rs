@@ -267,6 +267,27 @@ listen(0)"#;
 }
 
 #[test]
+fn a_step_can_check_its_response_time() {
+    let app = "import { text } from \"std/http/server\"\nget(\"/\", fn(req) { text(\"ready\") })\nlisten(0)";
+    // An hour can't be missed, and no response takes no time at all.
+    for (limit, pass) in [("3600s", true), ("0ms", false)] {
+        let plan = format!("{ONE}      → response time < {limit}\n");
+        let data = report(fixture(app, &plan, &["--json"]), pass);
+        assert_eq!(data["passed_assertions"], 1 + i32::from(pass), "{data}");
+    }
+}
+
+#[test]
+fn a_constraint_on_a_journey_says_where_the_check_belongs() {
+    let app = "import { text } from \"std/http/server\"\nget(\"/\", fn(req) { text(\"ready\") })\nlisten(0)";
+    let feature = ONE.replacen("Fixture\n", "Fixture\n  id: feature.fixture\n", 1);
+    let plan =
+        format!("{feature}\nConstraint: Rule\n  applies_to: [feature.fixture]\n  → status 200\n");
+    let data = report(fixture(app, &plan, &["--json"]), false);
+    assert!(data.to_string().contains("has only journeys"), "{data}");
+}
+
+#[test]
 fn repeated_cookie_fields_are_checked_individually() {
     let app = r#"
 import { text, with_cookie } from "std/http/server"

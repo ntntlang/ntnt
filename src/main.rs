@@ -4854,9 +4854,11 @@ fn run_intent_check_command(
             .features
             .retain(|feature| !feature.scenarios.is_empty());
         let selected = &intent_file.features;
-        intent_file
-            .constraints
-            .retain(|constraint| selected.iter().any(|feature| constraint.covers(feature)));
+        // A rule that can't be checked covers nothing, but still fails.
+        intent_file.constraints.retain(|constraint| {
+            constraint.problem.is_some()
+                || selected.iter().any(|feature| constraint.covers(feature))
+        });
         // Keep component definitions available for outcome resolution.
         for component in &mut intent_file.components {
             component.scenarios.retain(|scenario| scenario.name == name);

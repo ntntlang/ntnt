@@ -46,6 +46,10 @@ fn value(name) {
 
 /// Run `ntnt intent check --json` and return each scenario by name.
 fn check(features: &str) -> (Value, bool) {
+    check_with(features, &[])
+}
+
+fn check_with(features: &str, args: &[&str]) -> (Value, bool) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("server.tnt"), APP).unwrap();
     std::fs::write(dir.path().join("values.tnt"), VALUES).unwrap();
@@ -56,6 +60,7 @@ fn check(features: &str) -> (Value, bool) {
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
         .args(["intent", "check", "server.tnt", "--port", "0", "--json"])
+        .args(args)
         .current_dir(dir.path())
         .output()
         .unwrap();
@@ -276,10 +281,17 @@ fn a_constraint_that_cannot_apply_is_never_a_pass() {
         let lint = lint_intent_file(&intent);
         assert_eq!(lint.errors.len(), 1, "{:#?}", lint.errors);
         assert!(lint.errors[0].detail.contains(reason), "{:?}", lint.errors);
-        let (report, success) = check(&file);
-        assert!(!success, "{report:#}");
-        assert!(report.to_string().contains(reason), "{report:#}");
+        // Also when only one case runs, one the rule may not list.
+        for args in [&[][..], &["--case", "Slugs"]] {
+            let (report, success) = check_with(&file, args);
+            assert!(!success, "{args:?} {report:#}");
+            assert!(report.to_string().contains(reason), "{report:#}");
+        }
     }
+    // A sound rule about another feature doesn't affect the case.
+    let file = format!("{SITE}\n{}", rule("feature.home", "→ status 404"));
+    let (report, success) = check_with(&file, &["--case", "Slugs"]);
+    assert!(success, "{report:#}");
 
     // A rule that only documents something is allowed, with a warning.
     let prose = format!("{SITE}\n{}", rule("feature.home", ""));
