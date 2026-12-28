@@ -126,12 +126,14 @@ fn a_page_with_fixed_text_answers_before_a_parameter() {
 
 #[test]
 fn a_typed_parameter_refuses_only_its_own_addresses() {
-    let (_dir, mut server) = serve(&["[any]/[page].tnt", "[year: Int]/edit.tnt"], "");
+    // In code, because Windows allows no colon in a file name.
+    let typed = "get(\"/{year: Int}/edit\", fn(req) { return text(\"typed\") })";
+    let (_dir, mut server) = serve(&["[any]/[page].tnt"], typed);
     let addr = server.ready();
     for (path, status, body) in [
         ("foo/view", 200, "get [any]/[page].tnt"),
         ("2026/view", 200, "get [any]/[page].tnt"),
-        ("2026/edit", 200, "get [year: Int]/edit.tnt"),
+        ("2026/edit", 200, "typed"),
         ("foo/edit", 400, ""),
     ] {
         let response = reqwest::blocking::get(format!("http://{addr}/{path}")).unwrap();
