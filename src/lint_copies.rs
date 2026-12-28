@@ -29,7 +29,12 @@ fn children(node: &Value) -> Box<dyn Iterator<Item = &Value> + '_> {
 fn functions(node: &Value, found: &mut Vec<(String, u64)>) {
     if node.get("Function").is_some() || node.get("Lambda").is_some() {
         // A template file sees every variable of the function that renders it.
-        if !any(node, &|n| is_name(n, "template") || is_name(n, "compile")) {
+        let renders = |n: &Value| {
+            ["template", "compile", "render"]
+                .iter()
+                .any(|name| is_name(n, name) || n["MethodCall"]["method"] == *name)
+        };
+        if !any(node, &renders) {
             copies(node, node, 0, found);
         }
         return;
@@ -149,6 +154,8 @@ mod tests {
             "let mut p = players[0]\np[\"x\"] = 1\nlet s = \"#{p}\"",
             "let mut p = players[0]\np[\"x\"] = 1\nspawn(fn() { print(p) })",
             "let mut p = players[0]\np[\"x\"] = 1\ntemplate(\"v.html\", map {})",
+            "let mut p = players[0]\np[\"x\"] = 1\nrender(i, map {})",
+            "let mut p = players[0]\np[\"x\"] = 1\n\"v.html\".template(map {})",
             // Not a copy of something else, and not a change.
             "let mut p = map {}\np[\"x\"] = 1",
             "let mut p = players[0]\np = players[1]",

@@ -12224,7 +12224,9 @@ impl Interpreter {
         /// Safe to evaluate twice: no calls, assignments or warnings.
         fn plain(expr: &Expression) -> bool {
             match expr {
-                Expression::Integer(_) | Expression::String(_) | Expression::Identifier(_) => true,
+                Expression::Integer(_) | Expression::Identifier(_) => true,
+                // Text such as "${name}" can warn.
+                Expression::String(text) => !text.contains("${"),
                 Expression::Binary {
                     left,
                     operator: BinaryOp::Add | BinaryOp::Sub,

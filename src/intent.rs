@@ -579,8 +579,14 @@ impl Glossary {
             }
         }
 
-        // Fallback: identify action verb and path separately
-        let mut method = "GET".to_string();
+        // Fallback: identify action verb and path separately. A clause can name
+        // the method itself, as in `When POST /tasks`.
+        let named = when_clause
+            .split_once(' ')
+            .filter(|(_, rest)| rest.trim_start().starts_with('/'))
+            .map(|(first, _)| first)
+            .filter(|first| ["GET", "POST", "PUT", "DELETE", "PATCH"].contains(first));
+        let mut method = named.unwrap_or("GET").to_string();
 
         for term in self.terms.values() {
             let term_lower = term.term.to_lowercase();
@@ -7080,13 +7086,25 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
     let names = handler_names(&cases);
     let mut seen_routes = HashSet::new();
 
-    // Generate stubs for each feature
+    // The handler names every feature that uses its route.
+    let mut implements: HashMap<String, Vec<String>> = HashMap::new();
     for (feature, cases) in intent.features.iter().zip(&cases) {
-        let feature_id = feature
+        let id = feature
             .id
             .clone()
             .unwrap_or_else(|| feature.name.to_lowercase().replace(' ', "_"));
+        for test in cases {
+            let ids = implements
+                .entry(format!("{} {}", test.method, test.path))
+                .or_default();
+            if !ids.contains(&id) {
+                ids.push(id.clone());
+            }
+        }
+    }
 
+    // Generate stubs for each feature
+    for (feature, cases) in intent.features.iter().zip(&cases) {
         // Add feature comment block
         output.push_str(
             "// =============================================================================\n",
@@ -7106,9 +7124,11 @@ pub fn generate_scaffolding(intent: &IntentFile) -> String {
                 continue;
             }
             let fn_name = &names[&route_key];
+            for id in &implements[&route_key] {
+                output.push_str(&format!("// @implements: {id}\n"));
+            }
             seen_routes.insert(route_key);
 
-            output.push_str(&format!("// @implements: {}\n", feature_id));
             output.push_str(&format!("fn {}(req) {{\n", fn_name));
             output.push_str("    // TODO: Implement this handler\n");
 

@@ -246,6 +246,10 @@ Feature: Saving
   Scenario: Home again
     When a user visits /
     → status 200
+
+  Scenario: Named method
+    When POST /search
+    → status 200
 "#;
     fs::write(&intent, features).unwrap();
     let paths = [intent.to_str().unwrap(), app.to_str().unwrap()];
@@ -264,13 +268,28 @@ Feature: Saving
             "get(\"/Status\", status_page_2)",
             "get(\"/search\", search_page)",
             "post(\"/api/v1.0/two-words\", api_v1_0_two_words_post)",
+            "post(\"/search\", search_post)",
         ],
         "{source}"
     );
-    for name in ["index_page", "status_page", "status_page_2"] {
+    for name in [
+        "index_page",
+        "status_page",
+        "status_page_2",
+        "search_page",
+        "api_v1_0_two_words_post",
+        "search_post",
+    ] {
         let handler = format!("fn {name}(req)");
         assert_eq!(source.matches(&handler).count(), 1, "{source}");
     }
+    // Both features use the home page, and its one handler names both.
+    assert!(
+        source.contains(
+            "// @implements: feature.site\n// @implements: feature.saving\nfn index_page(req)"
+        ),
+        "{source}"
+    );
     assert!(
         source.contains("Body should contain: \"Welcome\""),
         "{source}"
