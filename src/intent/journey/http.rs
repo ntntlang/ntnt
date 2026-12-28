@@ -1,11 +1,6 @@
 use super::{Capture, Failure, Field, Method, Outcome, Plan, Report, Step, StepResult};
 use reqwest::{blocking::Client, redirect::Policy, Url};
-use std::{
-    collections::HashMap,
-    io::Read,
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, io::Read, net::SocketAddr, time::Duration};
 
 const BODY_LIMIT: usize = 1024 * 1024;
 const VALUE_LIMIT: usize = 4096;
@@ -95,7 +90,6 @@ fn request(
             client.post(url).form(&fields)
         }
     };
-    let started = Instant::now();
     let response = request.send().map_err(|e| {
         if e.is_timeout() {
             Failure::RequestTimeout
@@ -120,21 +114,14 @@ fn request(
     if bytes.len() > BODY_LIMIT {
         return Err(Failure::ResponseLimit);
     }
-    let elapsed = started.elapsed();
     let body = std::str::from_utf8(&bytes).map_err(|_| Failure::InvalidResponse)?;
     for check in &step.checks {
         use super::Assertion;
         // Each repeated field is independent (in particular, Set-Cookie
         // cannot be comma-joined). Count the authored check exactly once.
         let matches = |fields: &Values| {
-            super::super::run_assertions(
-                std::slice::from_ref(check),
-                status,
-                body,
-                fields,
-                Some(elapsed),
-            )[0]
-            .passed
+            super::super::run_assertions(std::slice::from_ref(check), status, body, fields, None)[0]
+                .passed
         };
         let passed = match check {
             Assertion::HeaderExists(name)
