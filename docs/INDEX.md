@@ -39,6 +39,7 @@ Source files:
 | Document | Description |
 |----------|-------------|
 | [Roadmap](../ROADMAP.md) | Implementation phases and progress |
+| [v0.6.12 Release Notes](release-notes/v0.6.12.md) | Steadier servers under load, safer sign-in and faster pages |
 | [v0.6.11 Release Notes](release-notes/v0.6.11.md) | Fresh job stores, outcome reconciliation and optional Redis and Valkey wait limits |
 | [v0.6.10 Release Notes](release-notes/v0.6.10.md) | Lower memory use for file routes and earlier cleanup on development reloads |
 | [v0.6.9 Release Notes](release-notes/v0.6.9.md) | Job scheduling and recovery, PostgreSQL connection deadlines and OAuth redirects |

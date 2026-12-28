@@ -1697,7 +1697,9 @@ pub fn init() -> HashMap<String, Value> {
     // heartbeat keeps proxies from timing out. Slow clients that fall behind the
     // bus capacity are disconnected and should reconnect and refetch state.
     // Options: `heartbeat_ms` (1000-300000, default 15000), `retry_ms` (client
-    // reconnect delay hint). HEAD and non-2xx responses never open a stream.
+    // reconnect delay hint), `max_lifetime_ms` (1000-86400000, no limit by
+    // default: the stream then ends, and the browser reconnects through the
+    // normal HTTP pipeline). HEAD and non-2xx responses never open a stream.
     // The process stream limit is 1024 by default (503 beyond it); configure
     // max_connections in listen's `realtime` map. Disconnect releases the permit.
     // @param bus A Broadcast from std/concurrent broadcast()
@@ -1733,9 +1735,10 @@ pub fn init() -> HashMap<String, Value> {
     // if an earlier callback is still running or after a development reload),
     // `origins` (exact allowed
     // Origins), `allow_missing_origin` (for non-browser clients),
-    // `callback_timeout_ms` (100-300000, default 30000, counted from when the
-    // message is queued: past it the connection closes with 1011; a callback
-    // already running is not interrupted), `max_lifetime_ms` (1000-86400000,
+    // `callback_timeout_ms` (100-300000, default 30000, counted from when a
+    // callback is next on its connection, including any wait for a free worker:
+    // past it the connection closes with 1011; a callback already running is
+    // not interrupted), `max_lifetime_ms` (1000-86400000,
     // default 300000: the connection then closes with 1001 and the client
     // reconnects through the normal HTTP pipeline; never unlimited). In
     // development, a successful hot reload (main file, route file, middleware
@@ -2148,7 +2151,8 @@ pub fn init() -> HashMap<String, Value> {
     //
     // For limits the server cannot see, such as per email address, account or
     // form + client IP. Uses the same GCRA store design as the built-in limiter
-    // (process memory, bounded by NTNT_RATE_LIMIT_MAX_KEYS, resets on restart,
+    // (process memory, up to NTNT_RATE_LIMIT_MAX_KEYS keys for each rate, with
+    // one shared store past 32 different rates; resets on restart,
     // not shared across hosts) but works whether or not NTNT_RATE_LIMIT is on:
     // calling it is the opt-in. Keys are hashed; the raw key is not retained.
     // Shared across all HTTP worker interpreters in the process.

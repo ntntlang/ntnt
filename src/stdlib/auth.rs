@@ -4213,7 +4213,8 @@ pub fn init() -> HashMap<String, Value> {
     // parsing, generic request outcomes with optional best-effort padding, token issue/consume
     // ordering, delivery cleanup, storage-backed rate limiting, trusted-origin
     // link construction, and request-aware session creation. The default client
-    // budget uses immutable `req.peer_ip`; a forwarded header is used only when
+    // budget uses `req.client_ip`, which is the connecting address unless
+    // `NTNT_TRUSTED_PROXIES` names the proxy; another header is used only when
     // explicitly named as trusted by an app whose ingress strips spoofed copies.
     // Apps keep
     // authorization policy in the `authorize(identity)` closure. The coordinator

@@ -4635,7 +4635,7 @@ let r = check_limit("contact-email:" + email, "3/day")
 if !r["allowed"] { return too_many_requests(r) }   // 429 + Retry-After
 ```
 
-`check_limit` returns `map { allowed, limit, remaining, retry_after, reset }`, is shared by all HTTP workers in the process, and hashes keys. Each rate remembers up to `NTNT_RATE_LIMIT_MAX_KEYS` keys. When a visitor chooses the key, as with an email address, they can fill that with made-up ones, and new visitors are then refused. So check a limit on the client first, such as `check_limit("contact:" + req.client_ip, "20/hour")`. An invalid `rate` (route export, option or `check_limit`) is an error.
+`check_limit` returns `map { allowed, limit, remaining, retry_after, reset }`, is shared by all HTTP workers in the process, and hashes keys. Each rate remembers up to `NTNT_RATE_LIMIT_MAX_KEYS` keys. Past 32 different rates, the rest share that room, but still count separately. When a visitor chooses the key, as with an email address, they can fill that with made-up ones, and new visitors are then refused. So check a limit on the client first, such as `check_limit("contact:" + req.client_ip, "20/hour")`. An invalid `rate` (route export, option or `check_limit`) is an error.
 
 ### Request Object Fields
 

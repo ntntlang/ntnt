@@ -17,6 +17,7 @@ const GLOSSARY: &str = r#"## Glossary
 | nested page | safe page, content-type is html |
 | loose page | status 2xx, page as json |
 | page as json | looks nice |
+| created | GET /missing |
 
 ---
 "#;

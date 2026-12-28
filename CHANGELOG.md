@@ -2,33 +2,38 @@
 
 ## Unreleased
 
-- **Removed: Intent Studio.** `ntnt intent studio` [is gone](docs/release-notes/unreleased.md#intent-studio-is-removed). Intent files and every other `ntnt intent` command work as before.
-- **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
+No changes recorded since 0.6.12.
 
-- **Exact pages:** `routes/blog/about.tnt` now [answers before `routes/blog/[slug].tnt`](docs/release-notes/unreleased.md#exact-pages-and-hidden-routes). The server also names any route that can never answer when it starts.
-- **Your own 404 page:** `on_not_found(handler)` answers [addresses that match no route and no file](docs/release-notes/unreleased.md#your-own-404-page). Without it, the built-in page is unchanged.
-- **Middleware for static folders:** `serve_static("/members", "./members", map { "middleware": true })` runs middleware [before every file in the folder](docs/release-notes/unreleased.md#middleware-for-static-folders), so a sign-in check covers it. Other folders stay public, as before.
-- **Restarted workers:** In production, a crashed worker no longer restarts [with code that changed on disk](docs/release-notes/unreleased.md#restarted-workers) while the others run the old code.
-- **Results in conditions:** `Err(...)` and `Ok(false)` now [count as no](docs/release-notes/unreleased.md#results-in-conditions) in `if`, `while`, `!`, `&&` and `||`, and `ntnt lint` reports a `Result` used that way.
-- **Sign-in:** OAuth sign-ins [finish only in the browser that started them](docs/release-notes/unreleased.md#sign-in), a TOTP code works once, ending all sessions reaches more of them, and the guide's examples ask for the second factor after a password reset.
-- **CSRF tokens:** `csrf_generate` and `csrf_validate` in `std/crypto` can [tie a token to a session and expire it](docs/release-notes/unreleased.md#csrf-tokens-for-a-session).
-- **Crashes from odd input:** `repeat`, `pad_left`, `pad_right`, `center`, `format`, `format_in`, `format_timestamp`, `random_range` and `with_extension` [return an error for impossible values](docs/release-notes/unreleased.md#crashes-from-odd-input) instead of ending the server. A crash in the main worker now ends one request, not the process.
-- **Whole numbers:** A result too large for an Int is now [an error](docs/release-notes/unreleased.md#whole-numbers-that-dont-fit) instead of a wrong number, and lists sent to PostgreSQL keep every number.
-- **Hidden files:** `serve_static` no longer [serves hidden files](docs/release-notes/unreleased.md#hidden-files) such as `.env`. The `.well-known` folder is still served.
-- **Internal addresses:** `fetch()` and `std/net` [treat more addresses as private](docs/release-notes/unreleased.md#internal-addresses), including the 100.64-127.x range that Tailscale uses.
-- **Busy servers and workers:** A request whose visitor has left [no longer runs](docs/release-notes/unreleased.md#busy-servers-and-workers), a job over its `rate` or `concurrency` no longer holds up other jobs, and very deep recursion fails one request or job instead of the process.
-- **Live updates and stored data:** A client that stops reading no longer stops everyone's events, busy WebSocket servers make messages wait instead of disconnecting, and `list()` in `std/kv` [reads its prefix as plain text](docs/release-notes/unreleased.md#live-updates-and-stored-data).
-- **Intent checks:** `Constraint:` rules are now checked, `status 2xx` accepts any 2xx code, and every built-in term in the reference [works](docs/release-notes/unreleased.md#intent-checks).
-- **Tasks:** `parallel()` returns the first failure at once, and relative file paths mean [the same in a task](docs/release-notes/unreleased.md#tasks) as in the code around it.
-- **Speed:** Templates and reads from lists and maps [no longer copy data they don't use](docs/release-notes/unreleased.md#speed), so apps with a lot of data in `lib/` respond several times faster.
-- **Tools:** `ntnt lint` reports a change to a copy that is never used, and `ntnt intent init` writes handlers for scenarios. [Details](docs/release-notes/unreleased.md#lint-and-intent-init).
-- **Connection limit:** A server with too many open connections now [closes the most silent ones](docs/release-notes/unreleased.md#connection-limit) instead of running out of files. No settings to change.
-- **Unfinished transactions:** A request, task, job or WebSocket callback that ends with a database transaction still open now [rolls it back](docs/release-notes/unreleased.md#unfinished-transactions). Closing a PostgreSQL handle rolls back too.
-- **Uploads:** All request bodies now [share a limited part of memory](docs/release-notes/unreleased.md#uploads), so unfinished uploads can't use all of it. A route's new `before_body` function can refuse an upload before it arrives.
-- **Request values:** A handler can now parse up to [500,000 values from one request body](docs/release-notes/unreleased.md#values-in-a-request-body). Set `NTNT_MAX_BODY_VALUES` to allow more. The 10MB default body size is unchanged.
-- **Failed sign-ins:** With `return_to_requested_url`, a cancelled or failed OAuth sign-in [keeps the page the visitor asked for](docs/release-notes/unreleased.md#failed-sign-ins).
-- **Numbers and routes:** `clamp()` accepts Int and Float together, `std/math` exports the math builtins, and [warnings say more](docs/release-notes/unreleased.md#numbers-and-routes).
-- **Lower memory use:** [Parsing JSON](docs/release-notes/unreleased.md#lower-memory-use) takes less than half the memory for typical records. Unwrapping a result with `otherwise`, `unwrap`, `??` or `?` no longer copies it, and each value is about half the size. Function calls are faster too.
+## 0.6.12
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.12.md).
+
+- **Removed: Intent Studio.** `ntnt intent studio` [is gone](docs/release-notes/v0.6.12.md#intent-studio-is-removed). Intent files and every other `ntnt intent` command work as before.
+- **Route defaults:** `req.path` now has repeated slashes collapsed, so middleware and handlers read the same path the router matches (`//api///items` arrives as `/api/items`). A trailing slash is kept, and `req.url` still holds the request target as sent.
+- **Exact pages:** `routes/blog/about.tnt` now [answers before `routes/blog/[slug].tnt`](docs/release-notes/v0.6.12.md#exact-pages-and-hidden-routes). The server also names any route that can never answer when it starts.
+- **Your own 404 page:** `on_not_found(handler)` answers [addresses that match no route and no file](docs/release-notes/v0.6.12.md#your-own-404-page). Without it, the built-in page is unchanged.
+- **Middleware for static folders:** `serve_static("/members", "./members", map { "middleware": true })` runs middleware [before every file in the folder](docs/release-notes/v0.6.12.md#middleware-for-static-folders), so a sign-in check covers it. Other folders stay public, as before.
+- **Restarted workers:** In production, a crashed worker no longer restarts [with code that changed on disk](docs/release-notes/v0.6.12.md#restarted-workers) while the others run the old code.
+- **Results in conditions:** `Err(...)` and `Ok(false)` now [count as no](docs/release-notes/v0.6.12.md#results-in-conditions) in `if`, `while`, `!`, `&&` and `||`, and `ntnt lint` reports a `Result` used that way.
+- **Sign-in:** OAuth sign-ins [finish only in the browser that started them](docs/release-notes/v0.6.12.md#sign-in), a TOTP code works once, ending all sessions reaches more of them, and the guide's examples ask for the second factor after a password reset.
+- **CSRF tokens:** `csrf_generate` and `csrf_validate` in `std/crypto` can [tie a token to a session and expire it](docs/release-notes/v0.6.12.md#csrf-tokens-for-a-session).
+- **Crashes from odd input:** `repeat`, `pad_left`, `pad_right`, `center`, `format`, `format_in`, `format_timestamp`, `random_range` and `with_extension` [return an error for impossible values](docs/release-notes/v0.6.12.md#crashes-from-odd-input) instead of ending the server. A crash in the main worker now ends one request, not the process.
+- **Whole numbers:** A result too large for an Int is now [an error](docs/release-notes/v0.6.12.md#whole-numbers-that-dont-fit) instead of a wrong number, and lists sent to PostgreSQL keep every number.
+- **Hidden files:** `serve_static` no longer [serves hidden files](docs/release-notes/v0.6.12.md#hidden-files) such as `.env`. The `.well-known` folder is still served.
+- **Internal addresses:** `fetch()` and `std/net` [treat more addresses as private](docs/release-notes/v0.6.12.md#internal-addresses), including the 100.64-127.x range that Tailscale uses.
+- **Busy servers and workers:** A request whose visitor has left [no longer runs](docs/release-notes/v0.6.12.md#busy-servers-and-workers), a job over its `rate` or `concurrency` no longer holds up other jobs, and very deep recursion fails one request or job instead of the process.
+- **Live updates and stored data:** A client that stops reading loses its connection when event memory runs out, instead of stopping everyone's events, busy WebSocket servers make messages wait instead of disconnecting, and `list()` in `std/kv` [reads its prefix as plain text](docs/release-notes/v0.6.12.md#live-updates-and-stored-data).
+- **Intent checks:** `Constraint:` rules are now checked, `status 2xx` accepts any 2xx code, and every built-in term in the reference [works](docs/release-notes/v0.6.12.md#intent-checks).
+- **Tasks:** `parallel()` returns the first failure at once, and relative file paths mean [the same in a task](docs/release-notes/v0.6.12.md#tasks) as in the code around it.
+- **Speed:** Templates and reads from lists and maps [no longer copy data they don't use](docs/release-notes/v0.6.12.md#speed), so apps with a lot of data in `lib/` respond several times faster.
+- **Tools:** `ntnt lint` reports a change to a copy that is never used, and `ntnt intent init` writes handlers for scenarios. [Details](docs/release-notes/v0.6.12.md#lint-and-intent-init).
+- **Connection limit:** A server with too many open connections now [closes the most silent ones](docs/release-notes/v0.6.12.md#connection-limit) instead of running out of files. No settings to change.
+- **Unfinished transactions:** A request, task, job or WebSocket callback that ends with a database transaction still open now [rolls it back](docs/release-notes/v0.6.12.md#unfinished-transactions). Closing a PostgreSQL handle rolls back too.
+- **Uploads:** All request bodies now [share a limited part of memory](docs/release-notes/v0.6.12.md#uploads), so unfinished uploads can't use all of it. A route's new `before_body` function can refuse an upload before it arrives.
+- **Request values:** A handler can now parse up to [500,000 values from one request body](docs/release-notes/v0.6.12.md#values-in-a-request-body). Set `NTNT_MAX_BODY_VALUES` to allow more. The 10MB default body size is unchanged.
+- **Failed sign-ins:** With `return_to_requested_url`, a cancelled or failed OAuth sign-in [keeps the page the visitor asked for](docs/release-notes/v0.6.12.md#failed-sign-ins).
+- **Numbers and routes:** `clamp()` accepts Int and Float together, `std/math` exports the math builtins, and [warnings say more](docs/release-notes/v0.6.12.md#numbers-and-routes).
+- **Lower memory use:** [Parsing JSON](docs/release-notes/v0.6.12.md#lower-memory-use) takes less than half the memory for typical records. Unwrapping a result with `otherwise`, `unwrap`, `??` or `?` no longer copies it, and each value is about half the size. Function calls are faster too.
 
 ## 0.6.11
 
