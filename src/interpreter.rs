@@ -7793,23 +7793,23 @@ impl Interpreter {
         }
     }
 
-    /// Say so when a page is about to show the word "none" or an error. The
-    /// error stays out of the log, because the page may not be public.
-    fn warn_if_shown_as_a_word(&self, expr: &Expression, value: &Value) {
+    /// The text a template shows for a value. A missing one shows nothing, as a
+    /// variable that doesn't exist does. An error shows its text, and is logged
+    /// without it, because the page may not be public.
+    fn template_text(&self, expr: &Expression, value: &Value) -> String {
         use crate::stdlib::plain_data::{held, is_nothing};
-        let problem = match held(value) {
-            Err(_) => "shows an error as text",
-            Ok(value) if is_nothing(value) => "shows a missing value as a word",
-            Ok(_) => return,
-        };
-        let shown = shown_name(expr);
-        let file = self.source_file();
-        crate::config::warn_at(&format!("{file} {shown}"), self.current_line, || {
-            format!(
-                "A template {problem}: {{{{{shown}}}}} ({file}, line {}). Use {{{{#if}}}}, or a default as in {{{{{shown} | default(\"\")}}}}",
-                self.current_line
-            )
-        });
+        match held(value) {
+            Ok(value) if is_nothing(value) => return String::new(),
+            Ok(_) => {}
+            Err(_) => {
+                let (shown, file) = (shown_name(expr), self.source_file());
+                let line = self.current_line;
+                crate::config::warn_at(&format!("{file} {shown}"), line, || {
+                    format!("A template shows an error as text: {{{{{shown}}}}} ({file}, line {line}). Handle the error before rendering the page")
+                });
+            }
+        }
+        value.to_string()
     }
 
     /// Read a condition or a logical operand, applying the type mode to
@@ -9906,8 +9906,7 @@ impl Interpreter {
                                 )?;
                                 continue 'parts;
                             }
-                            self.warn_if_shown_as_a_word(expr, &v);
-                            let s = v.to_string();
+                            let s = self.template_text(expr, &v);
                             result.push_str(&html_escape_string(&s));
                         }
                         // Undefined template variables render as empty string
@@ -9929,8 +9928,7 @@ impl Interpreter {
                                 )?;
                                 continue 'parts;
                             }
-                            self.warn_if_shown_as_a_word(expr, &v);
-                            result.push_str(&v.to_string());
+                            result.push_str(&self.template_text(expr, &v));
                         }
                         // Undefined template variables render as empty string
                         Err(IntentError::UndefinedVariable { .. }) => {}
@@ -9995,8 +9993,7 @@ impl Interpreter {
                         )?;
                         continue 'parts;
                     }
-                    self.warn_if_shown_as_a_word(expr, &value);
-                    let s = value.to_string();
+                    let s = self.template_text(expr, &value);
                     if skip_escape {
                         result.push_str(&s);
                     } else {
@@ -10060,7 +10057,7 @@ impl Interpreter {
                         )?;
                         continue 'parts;
                     }
-                    result.push_str(&value.to_string());
+                    result.push_str(&self.template_text(expr, &value));
                 }
                 TemplatePart::ForLoop {
                     var,
@@ -10256,6 +10253,14 @@ impl Interpreter {
         let mut args = Vec::new();
         for arg_expr in &filter.args {
             args.push(self.eval_expression(arg_expr)?);
+        }
+
+        // A missing value stays missing, so `{{x | upper}}` shows nothing and
+        // `{{x | upper | default("-")}}` still finds it.
+        if crate::stdlib::plain_data::is_nothing(value)
+            && !matches!(filter.name.as_str(), "default" | "json")
+        {
+            return Ok(value.clone());
         }
 
         match filter.name.as_str() {

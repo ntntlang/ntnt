@@ -74,14 +74,14 @@ listen(0, map { "readiness": "json" })
 }
 
 #[test]
-fn a_page_that_shows_a_missing_value_or_an_error_is_logged() {
+fn a_page_shows_nothing_for_a_missing_value_and_logs_an_error() {
     let mut app = Fixture::start(
         r##"
 import { html } from "std/http/server"
 import { build_query } from "std/url"
 get("/", fn(req) {
-    let user = map { "name": Some("Ada"), "nick": None, "plan": Err("private detail") }
-    return html("""<p>{{user.name}} {{user.nick}} {{user["plan"]}} {{{user.nick}}} {{user.nick | default("-")}} {{missing}}</p>""")
+    let user = map { "name": Some("Ada"), "nick": None, "none": None, "plan": Err("private detail") }
+    return html("""<p>{{user.name}} {{user.nick}} {{user["plan"]}} {{{user.nick}}} {{user.nick | default("-")}} {{missing}}|{{user.none | uppercase}}|{{{user.nick | trim}}}|{{Some(None)}}|{{user.nick | upper | default("-")}}|{{user.nick | json}}</p>""")
 })
 get("/link", fn(req) { return html(build_query(map { "page": None })) })
 listen(0, map { "readiness": "json" })
@@ -90,9 +90,8 @@ listen(0, map { "readiness": "json" })
         &[("NTNT_WORKERS", "1")],
     );
     let answer = get(&mut app, "/");
-    // What the page shows has not changed.
     assert!(
-        answer.contains("<p>Ada none error: private detail none - </p>"),
+        answer.contains("<p>Ada  error: private detail  - ||||-|null</p>"),
         "{answer}"
     );
     get(&mut app, "/");
@@ -103,15 +102,11 @@ listen(0, map { "readiness": "json" })
         .filter(|line| line.starts_with("[WARN]"))
         .collect();
     // Each once, however often the page is asked for.
-    assert_eq!(warnings.len(), 3, "{log}");
+    assert_eq!(warnings.len(), 2, "{log}");
     assert!(
-        warnings[0].contains("A template shows a missing value as a word: {{user.nick}}"),
+        warnings[0].contains(r#"A template shows an error as text: {{user["plan"]}}"#),
         "{log}"
     );
-    assert!(
-        warnings[1].contains(r#"A template shows an error as text: {{user["plan"]}}"#),
-        "{log}"
-    );
-    assert!(warnings[2].contains("build_query()"), "{log}");
+    assert!(warnings[1].contains("build_query()"), "{log}");
     assert!(!log.contains("private detail"), "{log}");
 }

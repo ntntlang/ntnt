@@ -2109,7 +2109,7 @@ let page = """
 - `{{expr}}` — HTML-escaped output
 - `{{{expr}}}` — Raw/unescaped output (use for HTML content like layout slots)
 
-**Optional variables:** Undefined variables render as empty string (not an error). A variable that is `None` shows the word `none`, and an `Err` shows its text; both log a warning. Use `{{#if x}}` or `{{x | default("")}}`. Undefined vars in `{{#if}}` are falsy.
+**Optional variables:** Undefined variables render as empty string (not an error). `None` renders as empty string too. An `Err` renders as its text and logs a warning, so handle errors before rendering the page. Undefined vars in `{{#if}}` are falsy.
 
 **Comparisons in conditions:** `{{#if x == "val"}}`, `{{#if count > 0}}` — full expression support.
 

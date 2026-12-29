@@ -28,11 +28,13 @@ Most apps need no changes. Check these if they apply:
 - **Comparisons that can never match:** `ntnt lint` reports `get_env("MODE") == "worker"`, which is always false because `get_env` returns `Some("worker")`. It covers every standard function that returns an `Option` or a `Result`, in `==`, `!=`, `match` and `includes`, also through a variable. Two of our own examples had this mistake ([#689](https://github.com/ntntlang/ntnt/issues/689)).
 - **`Some(false)` counts as no** in every condition, as `Ok(false)` already did. `Some(...)` around any other value still counts as yes ([#694](https://github.com/ntntlang/ntnt/issues/694)).
 - **Response headers:** Numbers, Bools, `Some(x)` and `Ok(x)` are now sent. A header such as `"retry-after": 5` used to be left out without a word. `None` leaves the header out. An `Err`, a map or a handle does too, and is logged ([#695](https://github.com/ntntlang/ntnt/issues/695)).
-- **Words on a page:** The server logs a warning when a template shows a `None` as "none" or an `Err` as its text, and when `build_query` writes one into a link. Each place logs at most once a minute, without the error itself. What the page shows has not changed.
+- **`None` in a template shows nothing**, as a variable that doesn't exist already did. It used to show the word "none". This covers `{{x}}`, `{{{x}}}` and filters. Text built with `"#{x}"` or `str(x)` still says `none`.
+- **An `Err` on a page or in a link:** The server logs a warning when a template shows an `Err` as its text, and when `build_query` writes a `None` or an `Err` into a link. Each place logs at most once a minute, without the error itself.
 
 ### Upgrading
 
 - **An app that uses `if x` to ask whether an optional yes/no was answered** now gets no for `Some(false)`. Use `x != None`.
+- **A page that relied on the word "none"** for a missing value now shows nothing. Use `{{x | default("none")}}`.
 - **A header that was silently left out** because its value was a number or a Bool is now sent. Check any that you set that way.
 
 ## `gather`: run tasks together and get plain values
