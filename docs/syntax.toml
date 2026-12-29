@@ -292,7 +292,7 @@ example = '{{> card map { "title": item.name, "desc": item.summary } }}'
 description = "Values that evaluate to true/false in conditionals"
 
 [truthy_falsy.truthy]
-values = ["true", "Some(x)", "non-empty string", "non-empty array", "non-empty map", "ALL numbers (including 0)"]
+values = ["true", "Some(x), unless x is false, an Err, or a Some or Ok holding one", "non-empty string", "non-empty array", "non-empty map", "ALL numbers (including 0)"]
 note = "0 is truthy to avoid subtle bugs like `if count { }` failing when count is legitimately 0"
 
 [truthy_falsy.falsy]

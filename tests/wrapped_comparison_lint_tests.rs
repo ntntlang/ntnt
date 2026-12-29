@@ -11,9 +11,13 @@ use bounded_output::BoundedOutput;
 fn reported(code: &str) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.tnt"), code).unwrap();
+    reported_in(dir.path())
+}
+
+fn reported_in(dir: &std::path::Path) -> Vec<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_ntnt"))
         .args(["lint", "--quiet", "app.tnt"])
-        .current_dir(dir.path())
+        .current_dir(dir)
         .bounded_output();
     let text = String::from_utf8(out.stdout).unwrap();
     let json = &text[text.find('{').unwrap_or(0)..=text.rfind('}').unwrap_or(0)];
@@ -132,6 +136,7 @@ fn what_a_name_means_decides_whether_it_is_reported() {
         // A file lint can't read may have a variable with that name.
         ("let mode = get_env(\"MODE\")\nimport * from \"lib/values\"\nprint(mode == \"worker\")", 0),
         ("import * from \"lib/values\"\nlet mode = Some(1)\nimport { get_env } from \"std/env\"\nlet name = get_env(\"MODE\")\nprint(name == \"worker\")", 1),
+        ("import \"std/env\" as env\nlet show = fn() { return env.get_env(\"MODE\") == \"worker\" }\nimport \"lib/own\" as env\nprint(show())", 0),
         // Text that looks like an assignment changes nothing.
         ("let mode = get_env(\"MODE\")\nprint(\"mode=worker\")\nprint(mode == \"worker\")", 1),
         // Everything a standard module has replaces what had its name, and
@@ -243,4 +248,19 @@ fn a_comparison_on_several_lines_is_reported_where_it_starts() {
         assert_eq!(found.len(), 2, "{code}: {found:?}");
         assert!(!found[0].starts_with("4:") && found[1].starts_with("4:"), "{code}: {found:?}");
     }
+}
+
+/// A file lint can read replaces what it declares, and nothing else.
+#[test]
+fn a_wildcard_import_replaces_variables_with_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    write("values.tnt", "let mode = \"worker\"\n");
+    write(
+        "app.tnt",
+        "let mode = get_env(\"MODE\")\nlet other = get_env(\"MODE\")\nimport * from \"./values\"\nprint(mode == \"worker\")\nprint(other == \"worker\")\n",
+    );
+    let found = reported_in(dir.path());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("5:"), "{found:?}");
 }

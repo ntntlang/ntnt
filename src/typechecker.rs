@@ -90,6 +90,8 @@ struct FileExports {
     enums: HashMap<String, Vec<EnumVariantSig>>,
     type_aliases: HashMap<String, Type>,
     struct_type_params: HashMap<String, Vec<String>>,
+    /// Every name the file declares.
+    names: HashSet<String>,
 }
 
 const PROCESS_HANDLE_TYPE_NAME: &str = "std/process::Process";
@@ -4557,7 +4559,9 @@ impl TypeContext {
         }
 
         // Cache Pass 1 exports immediately to break circular imports
+        let names: HashSet<_> = wrapped::declared_names(&ast).into_keys().collect();
         let pass1_exports = FileExports {
+            names: names.clone(),
             functions: temp_ctx.functions.clone(),
             structs: temp_ctx.structs.clone(),
             enums: temp_ctx.enums.clone(),
@@ -4576,6 +4580,7 @@ impl TypeContext {
 
         // Extract all exports (now with inferred return types)
         let exports = FileExports {
+            names,
             functions: temp_ctx.functions,
             structs: temp_ctx.structs,
             enums: temp_ctx.enums,
@@ -4634,8 +4639,11 @@ impl TypeContext {
             match self.resolve_import_path(source) {
                 Some(file_path) if file_path.exists() => {
                     let exports = self.extract_file_exports(&file_path);
-                    for (name, sig) in exports.functions {
+                    // Its variables replace what had their name, too.
+                    for name in exports.names {
                         self.mark_wrapped(&name, Some(Wrapped::Plain));
+                    }
+                    for (name, sig) in exports.functions {
                         self.builtin_sigs.insert(name, sig);
                     }
                     for (name, fields) in exports.structs {

@@ -60,7 +60,9 @@ fn handle(fields: &HashMap<String, Value>) -> Option<&'static str> {
         ("_template_id", "a compiled template"),
     ]
     .into_iter()
-    .find_map(|(field, what)| matches!(fields.get(field), Some(Value::Int(_))).then_some(what))
+    .find_map(|(field, what)| {
+        matches!(fields.get(field).map(held), Some(Ok(Value::Int(_)))).then_some(what)
+    })
 }
 
 /// The same value with only data in it, for something that stores JSON. `what`
@@ -314,6 +316,10 @@ mod tests {
             (Value::ok(store.clone()), "it is an open store"),
             (Value::Struct { name, fields }, "it is an open store"),
             (Value::err(store.clone()), "it is an Err (a Map)"),
+            (
+                map(&[("_cache_id", Value::some(Value::Int(1)))]),
+                "it is a cache",
+            ),
         ] {
             let got = plain_data(&map(&[("s", value)]), "KV").unwrap_err();
             let got = got.to_string();

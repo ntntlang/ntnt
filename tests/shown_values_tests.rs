@@ -9,8 +9,9 @@ mod fixture;
 use fixture::{Fixture, HANG_GUARD};
 
 fn get(app: &mut Fixture, path: &str) -> String {
-    let mut stream = TcpStream::connect(app.ready()).unwrap();
+    let mut stream = TcpStream::connect_timeout(&app.ready(), HANG_GUARD).unwrap();
     stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"

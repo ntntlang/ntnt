@@ -169,6 +169,9 @@ fn count_names(node: &Json, names: &mut HashMap<String, usize>) {
                     }
                     "Let" => each_text(&node["pattern"], &mut |name| declare(name, 1)),
                     "Import" => {
+                        if let Some(module) = node["alias"].as_str() {
+                            declare(module, 1);
+                        }
                         for item in node["items"].as_array().into_iter().flatten() {
                             let name = item["alias"].as_str().or(item["name"].as_str());
                             declare(name.unwrap_or_default(), 1);
