@@ -128,6 +128,10 @@ fn what_a_name_means_decides_whether_it_is_reported() {
         ("import { get_env as env } from \"std/env\"\nlet show = fn() { return env(\"MODE\") == \"worker\" }\nlet env = fn(name) { return \"worker\" }\nprint(show())", 0),
         ("fn f() {\n    fn int(s) { return 5 }\n    return int(\"5\") == 5\n}\nprint(f())", 0),
         ("import \"std/env\" as env\nenv.get_env = fn(name) { return \"worker\" }\nprint(env.get_env(\"MODE\") == \"worker\")", 0),
+        ("let mode = get_env(\"MODE\")\njob Check on default {\n    perform() { print(mode == \"worker\") }\n}\nlet mode = \"worker\"", 0),
+        // A file lint can't read may have a variable with that name.
+        ("let mode = get_env(\"MODE\")\nimport * from \"lib/values\"\nprint(mode == \"worker\")", 0),
+        ("import * from \"lib/values\"\nlet mode = Some(1)\nimport { get_env } from \"std/env\"\nlet name = get_env(\"MODE\")\nprint(name == \"worker\")", 1),
         // Text that looks like an assignment changes nothing.
         ("let mode = get_env(\"MODE\")\nprint(\"mode=worker\")\nprint(mode == \"worker\")", 1),
         // Everything a standard module has replaces what had its name, and

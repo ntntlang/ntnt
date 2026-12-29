@@ -2533,7 +2533,8 @@ impl TypeContext {
                     self.infer_expression(opt_expr);
                 }
 
-                // Type-check perform body (like a function body)
+                // Type-check perform body (like a function body, it runs later)
+                self.function_depth += 1;
                 self.push_scope();
                 for param in perform_params {
                     let typ = param
@@ -2560,6 +2561,7 @@ impl TypeContext {
                     self.check_statements(&failure_body.statements);
                     self.pop_scope();
                 }
+                self.function_depth -= 1;
             }
             Statement::Located { stmt, .. } => self.check_statement(stmt),
         }

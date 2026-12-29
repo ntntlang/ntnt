@@ -289,13 +289,11 @@ impl TypeContext {
         }
     }
 
-    /// Everything was imported from a file we can't see. It may replace what was
-    /// imported before it, but not the variables.
+    /// Everything was imported from a file we can't see. It may replace any name
+    /// from before it, variables included.
     pub(super) fn forget_imports(&mut self) {
         self.has_unseen_names = true;
-        for scope in &mut self.wrapped {
-            scope.retain(|_, known| matches!(known, Wrapped::Value(..)));
-        }
+        self.wrapped.iter_mut().for_each(HashMap::clear);
     }
 
     /// Whether `value.name()` certainly calls the function `name`. On a module it
