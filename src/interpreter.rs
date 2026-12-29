@@ -1862,6 +1862,8 @@ pub struct Interpreter {
     current_line: usize,
     /// Last known source column being executed (for runtime error reporting)
     current_col: usize,
+    /// The template file being rendered, for warnings about it.
+    template_file: Option<std::path::PathBuf>,
     /// Files and call sites of the runtime error that is unwinding. Written
     /// on error paths only, and separate from `current_file` (#412).
     error_trace: error_trace::ErrorTrace,
@@ -2183,6 +2185,7 @@ impl Interpreter {
             external_template_cache: HashMap::new(),
             current_line: 0,
             current_col: 0,
+            template_file: None,
             error_trace: error_trace::ErrorTrace::default(),
             call_depth: 0,
             suppress_index_warn: std::cell::Cell::new(false),
@@ -3451,6 +3454,7 @@ impl Interpreter {
         self.clear_contract_state();
         self.error_trace.clear();
         self.suppress_index_warn.set(false);
+        self.template_file = None;
         eprintln!("[ERROR] {what} | crashed (panic); the server keeps running");
     }
 
@@ -7794,22 +7798,43 @@ impl Interpreter {
     }
 
     /// The text a template shows for a value. A missing one shows nothing, as a
-    /// variable that doesn't exist does. An error shows its text, and is logged
-    /// without it, because the page may not be public.
+    /// variable that doesn't exist does. An error shows its text, and is logged.
     fn template_text(&self, expr: &Expression, value: &Value) -> String {
         use crate::stdlib::plain_data::{held, is_nothing};
         match held(value) {
             Ok(value) if is_nothing(value) => return String::new(),
             Ok(_) => {}
-            Err(_) => {
-                let (shown, file) = (shown_name(expr), self.source_file());
-                let line = self.current_line;
-                crate::config::warn_at(&format!("{file} {shown}"), line, || {
-                    format!("A template shows an error as text: {{{{{shown}}}}} ({file}, line {line}). Handle the error before rendering the page")
-                });
-            }
+            Err(_) => self.warn_error_shown(expr),
         }
         value.to_string()
+    }
+
+    /// Log that a template shows an error, without its text, because the page
+    /// may not be public.
+    fn warn_error_shown(&self, expr: &Expression) {
+        let (shown, caller) = (shown_name(expr), self.source_file());
+        let line = self.current_line;
+        let place = match &self.template_file {
+            Some(template) => format!("{}, used in {caller}", template.display()),
+            None => caller,
+        };
+        crate::config::warn_at(&format!("{place} {shown}"), line, || {
+            format!("A template shows an error as text: {{{{{shown}}}}} ({place}, line {line}). Handle the error before rendering the page")
+        });
+    }
+
+    /// Render with `file` as the template being rendered, `None` for one
+    /// written in the code.
+    fn in_template<T>(
+        &mut self,
+        file: Option<&std::path::Path>,
+        render: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let file = file.map(std::path::Path::to_path_buf);
+        let outer = std::mem::replace(&mut self.template_file, file);
+        let result = render(self);
+        self.template_file = outer;
+        result
     }
 
     /// Read a condition or a logical operand, applying the type mode to
@@ -9360,7 +9385,9 @@ impl Interpreter {
                 Ok(Value::String(result))
             }
 
-            Expression::TemplateString(parts) => self.eval_template_parts(parts),
+            Expression::TemplateString(parts) => {
+                self.in_template(None, |this| this.eval_template_parts(parts))
+            }
         }
     }
 
@@ -9609,15 +9636,6 @@ impl Interpreter {
         Ok(parts)
     }
 
-    fn get_cached_template_parts(
-        &mut self,
-        path: &str,
-        base_path: Option<&str>,
-    ) -> Result<Rc<Vec<TemplatePart>>> {
-        let resolved_path = self.resolve_template_path(path, base_path);
-        self.get_cached_template_parts_for_path(resolved_path)
-    }
-
     /// Like `path_base`: the script's own partial first, then the one a task
     /// used to find, with a warning wherever that makes a difference.
     fn task_partial_path(
@@ -9712,7 +9730,9 @@ impl Interpreter {
         source_file: &std::path::Path,
     ) -> Result<Value> {
         let parts = Rc::new(Self::parse_template_content(content, source_file)?);
-        self.render_template_parts_with_data(parts.as_slice(), data)
+        self.in_template(Some(source_file), |this| {
+            this.render_template_parts_with_data(parts.as_slice(), data)
+        })
     }
 
     fn render_template_parts_with_data(
@@ -9973,7 +9993,7 @@ impl Interpreter {
                         if filter.name == "safe" || filter.name == "raw" {
                             skip_escape = true;
                         }
-                        match self.apply_template_filter(&value, filter) {
+                        match self.apply_template_filter(expr, &value, filter) {
                             Ok(v) => value = v,
                             Err(e) => {
                                 Self::handle_template_error(e, "filter", &mut result)?;
@@ -10037,7 +10057,7 @@ impl Interpreter {
                         continue 'parts;
                     }
                     for filter in filters {
-                        match self.apply_template_filter(&value, filter) {
+                        match self.apply_template_filter(expr, &value, filter) {
                             Ok(v) => value = v,
                             Err(e) => {
                                 Self::handle_template_error(e, "raw filter", &mut result)?;
@@ -10220,16 +10240,20 @@ impl Interpreter {
                     };
 
                     // Render the partial template with data
-                    let partial_parts = self.get_cached_template_parts_for_path(partial_path)?;
+                    let partial_parts =
+                        self.get_cached_template_parts_for_path(partial_path.clone())?;
                     let rendered = match data_map {
-                        Some(data) => {
-                            self.render_template_parts_with_data(partial_parts.as_slice(), &data)?
-                        }
+                        Some(data) => self.in_template(Some(partial_path.as_ref()), |this| {
+                            this.render_template_parts_with_data(partial_parts.as_slice(), &data)
+                        })?,
                         None => {
                             let mut scope = Environment::with_parent(Rc::clone(&self.environment));
                             scope.isolated = true;
-                            self.with_template_environment(Environment::shared(scope), |interp| {
-                                interp.eval_template_parts(partial_parts.as_slice())
+                            self.in_template(Some(partial_path.as_ref()), |this| {
+                                this.with_template_environment(
+                                    Environment::shared(scope),
+                                    |interp| interp.eval_template_parts(partial_parts.as_slice()),
+                                )
                             })?
                         }
                     };
@@ -10246,6 +10270,7 @@ impl Interpreter {
     /// Apply a template filter to a value
     fn apply_template_filter(
         &mut self,
+        expr: &Expression,
         value: &Value,
         filter: &crate::ast::TemplateFilter,
     ) -> Result<Value> {
@@ -10256,12 +10281,23 @@ impl Interpreter {
         }
 
         // A missing value stays missing, so `{{x | upper}}` shows nothing and
-        // `{{x | upper | default("-")}}` still finds it.
-        if crate::stdlib::plain_data::is_nothing(value)
-            && !matches!(filter.name.as_str(), "default" | "json")
-        {
-            return Ok(value.clone());
-        }
+        // `{{x | upper | default("-")}}` still finds it. A filter that makes
+        // text of an error is where that error is shown.
+        let missing = Value::none();
+        let value = match (crate::stdlib::plain_data::held(value), filter.name.as_str()) {
+            (_, "json") => value,
+            (Ok(inner), name) if crate::stdlib::plain_data::is_nothing(inner) => {
+                if name != "default" {
+                    return Ok(missing);
+                }
+                &missing
+            }
+            (Err(_), name) if !matches!(name, "default" | "raw" | "safe") => {
+                self.warn_error_shown(expr);
+                value
+            }
+            _ => value,
+        };
 
         match filter.name.as_str() {
             // String filters
@@ -15694,7 +15730,11 @@ c")
             args: vec![crate::ast::Expression::Integer(3)],
         };
         let result = interp
-            .apply_template_filter(&Value::String("😀😁😂😃".to_string()), &filter)
+            .apply_template_filter(
+                &Expression::Unit,
+                &Value::String("😀😁😂😃".to_string()),
+                &filter,
+            )
             .unwrap();
         match result {
             Value::String(s) => assert_eq!(s, "😀😁😂..."),

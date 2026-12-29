@@ -120,11 +120,16 @@ pub struct TypeContext {
     source_lines: Vec<String>,
     /// Forward-scanning cursor for line lookup (0-indexed into source_lines)
     search_after: usize,
+    /// Line of the statement being checked, 0 when unknown.
+    statement_line: usize,
     /// When true, warn about untyped function parameters and missing return types
     strict_lint: bool,
     /// True when an import could not be resolved — unknown-method warnings
     /// are suppressed because unseen imports make the check unreliable
     has_unresolved_import: bool,
+    /// Everything was imported from a file we can't see, so any name the app
+    /// didn't import itself may be something else.
+    has_unseen_names: bool,
     /// Whole-module aliases by lexical scope, parallel to `scopes`. Calls on
     /// these values dispatch to exported fields rather than through UFCS.
     module_aliases: Vec<HashSet<String>>,
@@ -784,8 +789,10 @@ impl TypeContext {
             diagnostics: Vec::new(),
             source_lines: source.lines().map(|l| l.to_string()).collect(),
             search_after: 0,
+            statement_line: 0,
             strict_lint: false,
             has_unresolved_import: false,
+            has_unseen_names: false,
             module_aliases: vec![HashSet::new()],
             wrapped: vec![HashMap::new()],
             imported_route_names: HashMap::new(),
@@ -1296,6 +1303,21 @@ impl TypeContext {
             }
         }
         0
+    }
+
+    /// The line in the statement being checked with `first` and `then` after
+    /// it, or where the statement starts.
+    fn line_in_statement(&self, first: &str, then: &str) -> usize {
+        let start = self.statement_line;
+        self.source_lines
+            .iter()
+            .enumerate()
+            .skip(start.saturating_sub(1))
+            .find(|(_, line)| {
+                line.split_once(first)
+                    .is_some_and(|(_, rest)| rest.contains(then))
+            })
+            .map_or(start, |(index, _)| index + 1)
     }
 
     /// Find the line of a CALL to `fn_name`, skipping its definition line
@@ -2501,7 +2523,11 @@ impl TypeContext {
                     self.pop_scope();
                 }
             }
-            Statement::Located { stmt, .. } => self.check_statement(stmt),
+            Statement::Located { stmt, line, .. } => {
+                let outer = std::mem::replace(&mut self.statement_line, *line);
+                self.check_statement(stmt);
+                self.statement_line = outer;
+            }
         }
     }
 
@@ -2815,11 +2841,11 @@ impl TypeContext {
                 // A wrapped value never equals a plain one, whatever its type
                 // says after `if x != None`.
                 let never = matches!(operator, BinaryOp::Eq | BinaryOp::Ne)
-                    .then(|| self.wrapped_against_plain((left, &left_type), (right, &right_type)))
+                    .then(|| self.wrapped_against_plain(left, right))
                     .flatten();
                 if let Some(found) = never {
                     let op = binary_op_str(operator);
-                    let line = self.find_line_near(&format!("{} {op}", expr_search_hint(left)));
+                    let line = self.line_in_statement(&expr_search_hint(left), op);
                     let always = if matches!(operator, BinaryOp::Eq) {
                         "false"
                     } else {
@@ -3436,6 +3462,7 @@ impl TypeContext {
                 let _target_type = self.infer_expression(target);
                 let value_type = self.infer_expression(value);
                 if let Expression::Identifier(name) = target.as_ref() {
+                    self.forget_wrapped(name);
                     self.rebind(name, value_type);
                 }
                 Type::Unit
@@ -3841,15 +3868,8 @@ impl TypeContext {
         };
 
         // includes(["a"], get_env("X")) compares each item with ==.
-        if let (Some("includes"), [Type::Array(item), _], [_, sought]) =
-            (fn_name_for_bidir.as_deref(), &arg_types[..], arguments)
-        {
-            let list = Expression::Array(vec![]);
-            let plain = (&list, item.as_ref());
-            if let Some(found) = self.wrapped_against_plain((sought, &Type::Any), plain) {
-                let line = self.find_line_near("includes(");
-                self.warn_unequal("includes() is always false here", line, found);
-            }
+        if let (Some("includes"), [list, sought]) = (fn_name_for_bidir.as_deref(), arguments) {
+            self.check_includes(list, sought);
         }
 
         if let Some(name) = &fn_name {
@@ -4552,6 +4572,7 @@ impl TypeContext {
         // If it's a module alias import, bind the module name
         if let Some(alias_name) = alias {
             self.bind(alias_name, Type::Any);
+            self.mark_wrapped(alias_name, wrapped::module(source));
             if let Some(aliases) = self.module_aliases.last_mut() {
                 aliases.insert(alias_name.to_string());
             }
@@ -4562,10 +4583,8 @@ impl TypeContext {
             let module_sigs = get_module_signatures(source);
             if !module_sigs.is_empty() {
                 for (name, sig) in module_sigs {
+                    self.mark_wrapped(&name, Some(wrapped::imported(source, &name, &name)));
                     self.builtin_sigs.insert(name, sig);
-                }
-                for (name, known) in wrapped::documented_in(source) {
-                    self.mark_wrapped(name, Some(known));
                 }
                 return;
             }
@@ -4574,6 +4593,7 @@ impl TypeContext {
                 Some(file_path) if file_path.exists() => {
                     let exports = self.extract_file_exports(&file_path);
                     for (name, sig) in exports.functions {
+                        self.mark_wrapped(&name, Some(Wrapped::Plain { standard: false }));
                         self.builtin_sigs.insert(name, sig);
                     }
                     for (name, fields) in exports.structs {
@@ -4590,7 +4610,10 @@ impl TypeContext {
                 }
                 // Wildcard import of something we can't see — any method
                 // name might exist in it
-                _ => self.has_unresolved_import = true,
+                _ => {
+                    self.has_unresolved_import = true;
+                    self.has_unseen_names = true;
+                }
             }
             return;
         }
@@ -4605,7 +4628,8 @@ impl TypeContext {
                 } else {
                     self.bind(local_name, Type::Any);
                 }
-                self.mark_wrapped(local_name, wrapped::documented(source, &item.name));
+                let known = wrapped::imported(source, &item.name, local_name);
+                self.mark_wrapped(local_name, Some(known));
             }
             return;
         }
@@ -4616,6 +4640,7 @@ impl TypeContext {
             for item in items {
                 let local_name = item.alias.as_ref().unwrap_or(&item.name);
                 if let Some(sig) = exports.functions.get(&item.name) {
+                    self.mark_wrapped(local_name, Some(Wrapped::Plain { standard: false }));
                     self.builtin_sigs.insert(local_name.clone(), sig.clone());
                 } else if let Some(fields) = exports.structs.get(&item.name) {
                     self.structs.insert(local_name.clone(), fields.clone());

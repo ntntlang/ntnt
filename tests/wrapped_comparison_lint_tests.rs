@@ -106,6 +106,45 @@ fn a_comparison_that_can_match_is_not() {
     }
 }
 
+/// Without the imports above, so each case has its own.
+#[test]
+fn what_a_name_means_decides_whether_it_is_reported() {
+    for (code, count) in [
+        // `get_env` needs no import, and a module can have another name.
+        (r#"print(get_env("MODE") == "worker")"#, 1),
+        ("import \"std/env\" as env\nprint(env.get_env(\"MODE\") == \"worker\")", 1),
+        ("import * from \"std/fs\"\nprint(read_file(\"a\") == \"x\")", 1),
+        // Files of the app that lint doesn't read don't hide what it imported.
+        ("import { get_env } from \"std/env\"\nimport { a } from \"lib/a\"\nimport \"middleware/log\"\nprint(get_env(\"MODE\") == \"worker\")", 1),
+        ("import { a } from \"lib/a\"\nprint(get_env(\"MODE\") == \"worker\")", 1),
+        ("import * from \"lib/own_get_env\"\nprint(get_env(\"MODE\") == \"worker\")", 0),
+        // Both sides are wrapped, whatever their type looks like.
+        ("import { first } from \"std/collections\"\nprint([1].first() == [1].first())", 0),
+        ("import { first, includes } from \"std/collections\"\nprint(includes([first([1])], first([1])))", 0),
+        // The name is something else by now.
+        ("let mode = get_env(\"MODE\")\nmode = \"worker\"\nprint(mode == \"worker\")", 0),
+        ("let mode = get_env(\"MODE\")\nif true { mode = \"worker\" }\nprint(mode == \"worker\")", 0),
+        ("import { get_env as trim } from \"std/env\"\nimport * from \"std/string\"\nprint(trim(\" a \") == \"a\")", 0),
+        ("import { trim as int } from \"std/string\"\nprint(int(\"5\") == \"5\")", 0),
+        ("import { get_env } from \"std/env\"\nfn get_env(name) { return \"worker\" }\nprint(get_env(\"MODE\") == \"worker\")", 0),
+        ("fn includes(items, value) { return true }\nprint(includes([\"worker\"], get_env(\"MODE\")))", 0),
+    ] {
+        let found = reported(&format!("{code}\n"));
+        assert_eq!(found.len(), count, "{code}: {found:?}");
+    }
+}
+
+#[test]
+fn each_comparison_is_reported_on_its_own_line() {
+    let code = "let a = 1\nprint(get_env(\"MODE\") == \"worker\")\nlet b = 2\nfn f() {\n    let c = 3\n    return get_env(\"MODE\") == \"worker\"\n}\n";
+    let found = reported(code);
+    let lines: Vec<_> = found
+        .iter()
+        .map(|message| message.split(':').next().unwrap())
+        .collect();
+    assert_eq!(lines, ["2", "6"], "{found:?}");
+}
+
 /// What lint says about these is also what happens.
 #[test]
 fn the_reported_comparisons_never_match() {

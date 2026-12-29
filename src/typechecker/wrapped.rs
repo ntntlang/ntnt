@@ -6,8 +6,7 @@
 //! it returns with plain text can never be true.
 
 use super::TypeContext;
-use crate::ast::{Expression, MatchArm, Pattern};
-use crate::types::Type;
+use crate::ast::{Expression, MatchArm, Pattern, UnaryOp};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -24,6 +23,11 @@ pub(super) enum Wrapped {
     Value(Wrapper),
     /// A standard function that returns one.
     Function(Returns),
+    /// Every function of a standard module, through `import "..." as name`.
+    Module(&'static str),
+    /// A function that doesn't wrap, and hides any other with its name.
+    /// `standard` when that is the standard function of the same name.
+    Plain { standard: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +36,14 @@ pub(super) struct Returns {
     /// `first(list, default)` returns the plain value once it has a default:
     /// it wraps only when called with fewer arguments than this.
     below: Option<usize>,
+}
+
+impl Returns {
+    fn wraps(self, arguments: usize) -> Option<Wrapper> {
+        self.below
+            .is_none_or(|below| arguments < below)
+            .then_some(self.wrapper)
+    }
 }
 
 /// Standard functions that wrap what they return, by module and name. Global
@@ -81,12 +93,19 @@ pub(super) fn documented(module: &str, name: &str) -> Option<Wrapped> {
         .map(|returns| Wrapped::Function(*returns))
 }
 
-/// Every wrapping function of a module, for `import * from`.
-pub(super) fn documented_in(module: &str) -> impl Iterator<Item = (&'static str, Wrapped)> + '_ {
+/// What `import { name as local } from module` binds.
+pub(super) fn imported(module: &str, name: &str, local: &str) -> Wrapped {
+    documented(module, name).unwrap_or(Wrapped::Plain {
+        standard: name == local,
+    })
+}
+
+/// A standard module with functions that wrap.
+pub(super) fn module(source: &str) -> Option<Wrapped> {
     DOCUMENTED
-        .iter()
-        .filter(move |((of, _), _)| of == module)
-        .map(|((_, name), returns)| (name.as_str(), Wrapped::Function(*returns)))
+        .keys()
+        .find(|(module, _)| !module.is_empty() && module == source)
+        .map(|(module, _)| Wrapped::Module(module))
 }
 
 impl TypeContext {
@@ -99,24 +118,59 @@ impl TypeContext {
                 return None;
             }
         }
+        if self.has_unseen_names {
+            return None;
+        }
+        // The functions of these modules that need no import and wrap.
+        documented("", name).or_else(|| match name {
+            "get_env" | "load_env" => documented("std/env", name),
+            "parse_json" => documented("std/json", name),
+            "get_key" => documented("std/collections", name),
+            _ => None,
+        })
+    }
+
+    /// What calling `name` with this many arguments wraps its answer in.
+    fn wrapper_of_call(&self, name: &str, arguments: usize) -> Option<Wrapper> {
+        // The app's own function replaces one it imported.
         if self.functions.contains_key(name) {
             return None;
         }
-        documented("", name)
+        match self.wrapped_name(name)? {
+            Wrapped::Function(f) => f.wraps(arguments),
+            _ => None,
+        }
+    }
+
+    /// Whether `includes` is the standard function here.
+    pub(super) fn has_standard_includes(&self) -> bool {
+        !self.functions.contains_key("includes")
+            && match self.wrapped_name("includes") {
+                Some(Wrapped::Plain { standard }) => standard,
+                Some(_) => false,
+                None => !self.has_unseen_names && self.lookup("includes").is_none(),
+            }
+    }
+
+    /// `name` got another value, so nothing is known about it any more.
+    pub(super) fn forget_wrapped(&mut self, name: &str) {
+        for scope in &mut self.wrapped {
+            if matches!(scope.get(name), Some(Wrapped::Value(_))) {
+                scope.remove(name);
+            }
+        }
     }
 
     /// How `expr` is wrapped, and what to call it in a message.
     pub(super) fn wrapper_of(&self, expr: &Expression) -> Option<(Wrapper, String)> {
-        let call = |name: &String, arguments: usize| match self.wrapped_name(name)? {
-            Wrapped::Function(f) if f.below.is_none_or(|below| arguments < below) => {
-                Some((f.wrapper, format!("{name}()")))
-            }
-            _ => None,
+        let call = |name: &String, arguments: usize| {
+            let wrapper = self.wrapper_of_call(name, arguments)?;
+            Some((wrapper, format!("{name}()")))
         };
         match expr {
             Expression::Identifier(name) => match self.wrapped_name(name)? {
                 Wrapped::Value(wrapper) => Some((wrapper, name.clone())),
-                Wrapped::Function(_) => None,
+                _ => None,
             },
             Expression::Call {
                 function,
@@ -129,32 +183,62 @@ impl TypeContext {
                 object,
                 method,
                 arguments,
-            } if !matches!(object.as_ref(), Expression::Identifier(name) if self.is_module_alias(name)) => {
-                call(method, arguments.len() + 1)
-            }
+            } => match object.as_ref() {
+                Expression::Identifier(alias) if self.is_module_alias(alias) => {
+                    let Some(Wrapped::Module(module)) = self.wrapped_name(alias) else {
+                        return None;
+                    };
+                    let Some(Wrapped::Function(f)) = documented(module, method) else {
+                        return None;
+                    };
+                    let wrapper = f.wraps(arguments.len())?;
+                    Some((wrapper, format!("{alias}.{method}()")))
+                }
+                _ => call(method, arguments.len() + 1),
+            },
             _ => None,
         }
     }
 
-    /// The wrapped side of a comparison whose other side is plain.
+    /// The wrapped side of a comparison whose other side is written out. The
+    /// type of anything else doesn't say whether it is wrapped: `first([1])`
+    /// counts as an Int.
     pub(super) fn wrapped_against_plain(
         &self,
-        left: (&Expression, &Type),
-        right: (&Expression, &Type),
-    ) -> Option<(Wrapper, String, Type)> {
+        left: &Expression,
+        right: &Expression,
+    ) -> Option<(Wrapper, String, &'static str)> {
         [(left, right), (right, left)]
             .into_iter()
-            .find_map(|((expr, _), (_, other))| {
+            .find_map(|(expr, other)| {
                 let (wrapper, name) = self.wrapper_of(expr)?;
-                is_plain(other).then(|| (wrapper, name, other.clone()))
+                Some((wrapper, name, written_out(other)?))
             })
+    }
+
+    /// `includes(["a", "b"], get_env("MODE"))`
+    pub(super) fn check_includes(&mut self, list: &Expression, sought: &Expression) {
+        let Expression::Array(items) = list else {
+            return;
+        };
+        let Some(plain) = items.first().and_then(written_out) else {
+            return;
+        };
+        if !self.has_standard_includes() || !items.iter().all(|item| written_out(item).is_some()) {
+            return;
+        }
+        if let Some((wrapper, name)) = self.wrapper_of(sought) {
+            let line = self.line_in_statement("includes", "(");
+            let found = (wrapper, name, plain);
+            self.warn_unequal("includes() is always false here", line, found);
+        }
     }
 
     pub(super) fn warn_unequal(
         &mut self,
         what: &str,
         line: usize,
-        (wrapper, name, plain): (Wrapper, String, Type),
+        (wrapper, name, plain): (Wrapper, String, &'static str),
     ) {
         let kind = match wrapper {
             Wrapper::Option => "an Option",
@@ -165,10 +249,8 @@ impl TypeContext {
         } else {
             "is"
         };
-        let message = format!(
-            "{what}: `{name}` {returns} {kind}, which never equals a plain {}",
-            plain.name()
-        );
+        let message =
+            format!("{what}: `{name}` {returns} {kind}, which never equals a plain {plain}");
         // The last expression of a block can be checked more than once.
         let known = |d: &super::TypeDiagnostic| d.line == line && d.message == message;
         if self.diagnostics.iter().any(known) {
@@ -180,7 +262,7 @@ impl TypeContext {
             Some(match wrapper {
                 Wrapper::Option => format!(
                     "Compare the value inside it, e.g. `({name} ?? {}) == ...`",
-                    empty(&plain)
+                    empty(plain)
                 ),
                 Wrapper::Result => {
                     "Take the value out first, e.g. `let value = ... otherwise { return ... }`"
@@ -196,33 +278,43 @@ impl TypeContext {
             return;
         };
         let literal = arms.iter().find_map(|arm| match &arm.pattern {
-            Pattern::Literal(value) => Some(value.clone()),
+            Pattern::Literal(value) => written_out(value),
             _ => None,
         });
-        if let Some(literal) = literal {
-            let plain = self.infer_expression(&literal);
-            if is_plain(&plain) {
-                let line = self.find_line_near("match ");
-                self.warn_unequal("This arm never matches", line, (wrapper, name, plain));
-            }
+        if let Some(plain) = literal {
+            let line = self.line_in_statement("match", "{");
+            self.warn_unequal("This arm never matches", line, (wrapper, name, plain));
         }
     }
 }
 
-fn is_plain(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::String | Type::Int | Type::Float | Type::Bool | Type::Array(_) | Type::Map { .. }
-    )
+/// The type of a value written out in the code, which is never wrapped.
+fn written_out(expr: &Expression) -> Option<&'static str> {
+    Some(match expr {
+        Expression::String(_) | Expression::InterpolatedString(_) => "String",
+        Expression::Integer(_) => "Int",
+        Expression::Float(_) => "Float",
+        Expression::Bool(_) => "Bool",
+        Expression::Array(_) => "Array",
+        Expression::MapLiteral(_) => "Map",
+        Expression::Unary {
+            operator: UnaryOp::Neg,
+            operand,
+        } => match written_out(operand)? {
+            number @ ("Int" | "Float") => number,
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
-fn empty(ty: &Type) -> &'static str {
-    match ty {
-        Type::Int => "0",
-        Type::Float => "0.0",
-        Type::Bool => "false",
-        Type::Array(_) => "[]",
-        Type::Map { .. } => "map {}",
+fn empty(plain: &str) -> &'static str {
+    match plain {
+        "Int" => "0",
+        "Float" => "0.0",
+        "Bool" => "false",
+        "Array" => "[]",
+        "Map" => "map {}",
         _ => "\"\"",
     }
 }

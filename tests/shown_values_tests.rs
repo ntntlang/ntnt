@@ -33,7 +33,7 @@ get("/", fn(req) {
         "x-app-none": None, "x-app-err": Err("private detail"), "x-app-map": map { "a": 1 }
     }, "body")
 })
-listen(0, map { "readiness": "json" })
+listen(0, map { "host": "127.0.0.1", "readiness": "json" })
 "#,
         &["run"],
         &[("NTNT_WORKERS", "1")],
@@ -81,17 +81,17 @@ import { html } from "std/http/server"
 import { build_query } from "std/url"
 get("/", fn(req) {
     let user = map { "name": Some("Ada"), "nick": None, "none": None, "plan": Err("private detail") }
-    return html("""<p>{{user.name}} {{user.nick}} {{user["plan"]}} {{{user.nick}}} {{user.nick | default("-")}} {{missing}}|{{user.none | uppercase}}|{{{user.nick | trim}}}|{{Some(None)}}|{{user.nick | upper | default("-")}}|{{user.nick | json}}</p>""")
+    return html("""<p>{{user.name}} {{user.nick}} {{user["plan"]}} {{{user.nick}}} {{user.nick | default("-")}} {{missing}}|{{user.none | uppercase}}|{{{user.nick | trim}}}|{{Some(None)}}{{Some(None) | upper}}{{Ok(None) | upper | default("+")}}{{Some(None) | default("+")}}|{{user.nick | upper | default("-")}}|{{user.nick | json}}</p>""")
 })
 get("/link", fn(req) { return html(build_query(map { "page": None })) })
-listen(0, map { "readiness": "json" })
+listen(0, map { "host": "127.0.0.1", "readiness": "json" })
 "##,
         &["run"],
         &[("NTNT_WORKERS", "1")],
     );
     let answer = get(&mut app, "/");
     assert!(
-        answer.contains("<p>Ada  error: private detail  - ||||-|null</p>"),
+        answer.contains("<p>Ada  error: private detail  - |||++|-|null</p>"),
         "{answer}"
     );
     get(&mut app, "/");
@@ -109,4 +109,39 @@ listen(0, map { "readiness": "json" })
     );
     assert!(warnings[1].contains("build_query()"), "{log}");
     assert!(!log.contains("private detail"), "{log}");
+}
+
+/// The log names the template, and a filter doesn't hide the error.
+#[test]
+fn an_error_in_a_template_file_is_logged_with_that_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["one.html", "two.html"] {
+        std::fs::write(dir.path().join(name), "<p>{{plan | upper}}</p>").unwrap();
+    }
+    let folder = serde_json::to_string(&dir.path().to_string_lossy()).unwrap();
+    let mut app = Fixture::start(
+        &format!(
+            r#"
+import {{ html }} from "std/http/server"
+get("/{{name}}", fn(req) {{
+    return html(template({folder} + "/" + req.params["name"] + ".html", map {{ "plan": Err("private detail") }}))
+}})
+listen(0, map {{ "host": "127.0.0.1", "readiness": "json" }})
+"#
+        ),
+        &["run"],
+        &[("NTNT_WORKERS", "1")],
+    );
+    for name in ["one", "two", "one"] {
+        let answer = get(&mut app, &format!("/{name}"));
+        assert!(answer.contains("<p>ERROR: PRIVATE DETAIL</p>"), "{answer}");
+    }
+    let log = app.stderr();
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("A template shows an error as text: {{plan}}"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{log}");
+    assert!(warnings[0].contains("one.html"), "{log}");
+    assert!(warnings[1].contains("two.html"), "{log}");
 }

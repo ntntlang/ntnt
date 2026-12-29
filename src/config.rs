@@ -253,11 +253,10 @@ pub fn type_warn_dedup(key: &str, message: &str) -> bool {
 /// How often one place logs the same kind of warning.
 const PLACE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-thread_local! {
-    /// When each place last logged a warning, by name and line.
-    static WARNED_PLACES: RefCell<HashMap<(String, usize), Instant>> =
-        RefCell::new(HashMap::new());
-}
+/// When each place last logged a warning, by name and line. Shared, so that
+/// several workers don't each log it.
+static WARNED_PLACES: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, usize), Instant>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Log a warning about one place, at most once a minute, so a loop or a busy
 /// route can't fill the log.
@@ -281,17 +280,15 @@ pub(crate) fn warn_failed_condition(file: &str, line: usize, error: &str) {
 }
 
 fn place_is_due(file: &str, line: usize, now: Instant) -> bool {
-    WARNED_PLACES.with(|logged| {
-        let mut logged = logged.borrow_mut();
-        let key = (file.to_string(), line);
-        let due = logged
-            .get(&key)
-            .is_none_or(|last| now.duration_since(*last) >= PLACE_INTERVAL);
-        if due {
-            logged.insert(key, now);
-        }
-        due
-    })
+    let mut logged = WARNED_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (file.to_string(), line);
+    let due = logged
+        .get(&key)
+        .is_none_or(|last| now.duration_since(*last) >= PLACE_INTERVAL);
+    if due {
+        logged.insert(key, now);
+    }
+    due
 }
 
 /// Clear the warning dedup set. Call at the start of each request
@@ -309,12 +306,15 @@ mod failed_condition_tests {
         let start = Instant::now();
         let due = |line, seconds| {
             let now = start + std::time::Duration::from_secs(seconds);
-            place_is_due("app.tnt", line, now)
+            place_is_due("once-a-minute.tnt", line, now)
         };
         assert!(due(1, 0));
         assert!(!due(1, 59));
         assert!(due(2, 59));
         assert!(due(1, 60));
-        assert!(!due(1, 61));
+        // Another worker doesn't log it again.
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(!due(1, 61)));
+        });
     }
 }
