@@ -953,7 +953,7 @@ print(refused(await_task(after(1, guarded))))
 }
 
 #[test]
-fn gather_explains_a_wrong_call() {
+fn a_wrong_call_is_explained_by_the_function_that_was_called() {
     for (call, message) in [
         ("gather(5)", "gather() requires a list, got Int"),
         (
@@ -980,9 +980,15 @@ fn gather_explains_a_wrong_call() {
             "gather([1], fn(a) { a }, 2)",
             "gather() options must be a map, got Int",
         ),
-        ("gather([1, 2])", "requires a function"),
+        ("gather([1, 2])", "gather() requires a function"),
+        ("parallel([1, 2])", "parallel() requires a function"),
+        (
+            "race([fn(a) { a }])",
+            "race() handler must be a zero-parameter function",
+        ),
     ] {
-        let code = format!("import {{ gather }} from \"std/concurrent\"\nprint({call})");
+        let code =
+            format!("import {{ gather, parallel, race }} from \"std/concurrent\"\nprint({call})");
         let (stdout, stderr, status) = run_ntnt_code(&code);
         assert_ne!(status, 0, "{call}: {stdout}");
         assert!(stderr.contains(message), "{call}: {stderr}");
