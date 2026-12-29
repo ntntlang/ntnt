@@ -13,6 +13,7 @@ pub mod collections;
 pub mod concurrent;
 pub mod crypto;
 pub mod csv;
+mod data;
 pub mod email;
 pub mod env;
 pub mod fs;

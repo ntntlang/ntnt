@@ -6685,7 +6685,7 @@ Use this for INSERT, UPDATE, DELETE, and other statements that do not return row
 
 - `conn` — A Connection handle obtained from connect()
 - `sql` — The SQL statement string with optional $N parameter placeholders
-- `params` — An Array of bind parameter values, or Unit for no parameters
+- `params` — Array of scalars or one-dimensional lists. Some and Ok bind the enclosed value. None and unit bind NULL. Pass unit or [] for no parameters.
 
 **Returns:** Result::Ok containing the Int count of affected rows, or Result::Err with a description
 
@@ -6719,7 +6719,7 @@ Runs a parameterized SELECT (or any row-returning statement) against the databas
 
 - `conn` — A Connection handle obtained from connect()
 - `sql` — The SQL query string with optional $N parameter placeholders
-- `params` — An Array of bind parameter values, or Unit for no parameters
+- `params` — Array of scalars or one-dimensional lists. Some and Ok bind the enclosed value. None and unit bind NULL. Pass unit or [] for no parameters.
 
 **Returns:** Result::Ok containing an Array of row Maps, or Result::Err with a description
 
@@ -6757,7 +6757,7 @@ Behaves like query() but uses PostgreSQL's query_opt internally to return either
 
 - `conn` — A Connection handle obtained from connect()
 - `sql` — The SQL query string with optional $N parameter placeholders
-- `params` — An Array of bind parameter values, or Unit for no parameters
+- `params` — Array of scalars or one-dimensional lists. Some and Ok bind the enclosed value. None and unit bind NULL. Pass unit or [] for no parameters.
 
 **Returns:** Result::Ok containing a row Map or None if no match, or Result::Err with a description
 
@@ -6997,7 +6997,7 @@ Runs a parameterized INSERT, UPDATE, DELETE, or DDL statement against the databa
 
 - `conn` — A connection handle obtained from connect()
 - `sql` — SQL statement string with optional `?` placeholders
-- `params` — Array of parameter values to bind, or unit for no parameters
+- `params` — Array of strings, integers, finite floats, booleans or nulls, or unit for no parameters. Some and Ok bind the enclosed value; None and unit bind NULL. Err and non-scalar values return an error before execution.
 
 **Returns:** Result containing the number of affected rows (Int) on success, or an error string on failure
 
@@ -7034,7 +7034,7 @@ Runs a parameterized SQL query against the database and returns all result rows 
 
 - `conn` — A connection handle obtained from connect()
 - `sql` — SQL query string with optional `?` placeholders
-- `params` — Array of parameter values to bind, or unit for no parameters
+- `params` — Array of strings, integers, finite floats, booleans or nulls, or unit for no parameters. Some and Ok bind the enclosed value; None and unit bind NULL. Err and non-scalar values return an error before execution.
 
 **Returns:** Result containing an Array of row Maps on success, or an error string on failure
 
@@ -7075,7 +7075,7 @@ Runs a parameterized SQL query expecting at most one result row. Returns the row
 
 - `conn` — A connection handle obtained from connect()
 - `sql` — SQL query string with optional `?` placeholders
-- `params` — Array of parameter values to bind, or unit for no parameters
+- `params` — Array of strings, integers, finite floats, booleans or nulls, or unit for no parameters. Some and Ok bind the enclosed value; None and unit bind NULL. Err and non-scalar values return an error before execution.
 
 **Returns:** Result containing a row Map if found, None if no match, or an error string on failure
 

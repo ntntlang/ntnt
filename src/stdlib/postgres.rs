@@ -12,10 +12,9 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use crate::stdlib::plain_data::{held, is_nothing, query_params};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use deadpool_postgres::{ClientWrapper, Runtime};
-use rust_decimal::Decimal;
+use numeric::Numeric;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,10 +23,8 @@ use tokio_postgres::types::ToSql;
 
 pub(crate) mod blocking;
 mod connect;
-mod params;
 mod pool_registry;
 use connect::{Client, Pool};
-use params::CannotSend;
 pub(crate) mod runtime_tls;
 use pool_registry::{PoolRegistry, SharedPool};
 
@@ -210,19 +207,13 @@ struct HandleEntry {
 static HANDLE_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, HandleEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Enum to hold different SQL parameter types
-/// This allows us to properly serialize each type to PostgreSQL
-#[derive(Debug)]
-enum SqlParam {
-    Int(i64),
-    Float(f64),
-    String(String),
-    Bool(bool),
-    Null,
-    List(Vec<SqlParam>),
-}
+mod bind;
+mod numeric;
+use bind::value_to_sql_param;
+#[cfg(test)]
+use bind::SqlParam;
 
-/// Only this safe, input-free diagnostic is exposed through driver error chains.
+/// The temporal diagnostic never includes the bound value.
 #[derive(Debug)]
 struct TemporalCoercionError(&'static str);
 
@@ -245,143 +236,6 @@ fn temporal_microseconds<T: chrono::Timelike>(value: T) -> Option<T> {
     value.with_nanosecond(nanos / 1_000 * 1_000)
 }
 
-impl ToSql for SqlParam {
-    fn to_sql(
-        &self,
-        ty: &tokio_postgres::types::Type,
-        out: &mut tokio_postgres::types::private::BytesMut,
-    ) -> std::result::Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
-    {
-        use tokio_postgres::types::{Kind, Type};
-        if let Kind::Domain(base) = ty.kind() {
-            return self.to_sql(base, out);
-        }
-        match self {
-            SqlParam::Int(v) => params::send_int(*v, ty, out),
-            SqlParam::Float(v) => params::send_float(*v, ty, out),
-            // Auto-coerce strings to target column type (#32)
-            SqlParam::String(v) => match *ty {
-                Type::INT2 => {
-                    let parsed: i16 = v
-                        .parse()
-                        .map_err(|_| format!("Cannot coerce string \"{}\" to SMALLINT", v))?;
-                    parsed.to_sql(ty, out)
-                }
-                Type::INT4 => {
-                    let parsed: i32 = v
-                        .parse()
-                        .map_err(|_| format!("Cannot coerce string \"{}\" to INTEGER", v))?;
-                    parsed.to_sql(ty, out)
-                }
-                Type::INT8 => {
-                    let parsed: i64 = v
-                        .parse()
-                        .map_err(|_| format!("Cannot coerce string \"{}\" to BIGINT", v))?;
-                    parsed.to_sql(ty, out)
-                }
-                Type::FLOAT4 | Type::FLOAT8 => {
-                    let parsed: f64 = v
-                        .parse()
-                        .map_err(|_| format!("Cannot coerce string \"{}\" to FLOAT", v))?;
-                    params::send_float(parsed, ty, out)
-                }
-                Type::NUMERIC => params::send_numeric_text(v, ty, out),
-                Type::BOOL => {
-                    let parsed = match v.to_lowercase().as_str() {
-                        "true" | "t" | "1" | "yes" => true,
-                        "false" | "f" | "0" | "no" => false,
-                        _ => {
-                            return Err(format!("Cannot coerce string \"{}\" to BOOLEAN", v).into())
-                        }
-                    };
-                    parsed.to_sql(ty, out)
-                }
-                Type::JSONB | Type::JSON => {
-                    let type_name = if *ty == Type::JSONB { "JSONB" } else { "JSON" };
-                    let json_val: serde_json::Value = serde_json::from_str(v)
-                        .map_err(|e| format!("Cannot coerce string to {}: {}", type_name, e))?;
-                    json_val.to_sql(ty, out)
-                }
-                Type::UUID => {
-                    let uuid_val: uuid::Uuid = v
-                        .parse()
-                        .map_err(|e| format!("Cannot coerce string \"{}\" to UUID: {}", v, e))?;
-                    uuid_val.to_sql(ty, out)
-                }
-                Type::DATE => {
-                    let parsed = NaiveDate::parse_from_str(v, "%Y-%m-%d")
-                        .map_err(|_| TemporalCoercionError("DATE; expected YYYY-MM-DD"))?;
-                    parsed.to_sql(ty, out)
-                }
-                Type::TIME => {
-                    let parsed = NaiveTime::parse_from_str(v, "%H:%M:%S%.f")
-                        .ok()
-                        .and_then(temporal_microseconds)
-                        .ok_or(TemporalCoercionError(
-                            "TIME; expected HH:MM:SS[.fraction] without a timezone or leap second",
-                        ))?;
-                    parsed.to_sql(ty, out)
-                }
-                Type::TIMESTAMP => {
-                    let parsed = NaiveDateTime::parse_from_str(v, "%Y-%m-%dT%H:%M:%S%.f")
-                        .or_else(|_| NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M:%S%.f"))
-                        .ok()
-                        .and_then(temporal_microseconds)
-                        .ok_or(TemporalCoercionError("TIMESTAMP; expected YYYY-MM-DD[T or space]HH:MM:SS[.fraction] without a timezone or leap second"))?;
-                    parsed.to_sql(ty, out)
-                }
-                Type::TIMESTAMPTZ => {
-                    let parsed = DateTime::parse_from_rfc3339(v)
-                        .ok()
-                        .and_then(temporal_microseconds)
-                        .ok_or(TemporalCoercionError("TIMESTAMPTZ; expected RFC 3339 with Z or a numeric offset, without a leap second"))?;
-                    parsed.to_sql(ty, out)
-                }
-                _ => v.to_sql(ty, out),
-            },
-            SqlParam::Bool(v) => params::send_bool(*v, ty, out),
-            SqlParam::Null => Ok(tokio_postgres::types::IsNull::Yes),
-            SqlParam::List(items) => match ty.kind() {
-                Kind::Array(_) => items.to_sql(ty, out),
-                _ => Err(params::cannot_send("a list", ty)),
-            },
-        }
-    }
-
-    fn accepts(_ty: &tokio_postgres::types::Type) -> bool {
-        // Accept all types — we handle coercion in to_sql
-        true
-    }
-
-    tokio_postgres::types::to_sql_checked!();
-}
-
-/// Convert an Intent Value to a SQL parameter
-fn value_to_sql_param(value: &Value) -> Result<SqlParam> {
-    if value.contains_secret() {
-        return Err(IntentError::type_error(
-            "PostgreSQL parameters cannot contain Secret values".to_string(),
-        ));
-    }
-
-    let value = held(value)
-        .map_err(|_| IntentError::type_error("A PostgreSQL parameter can't be an Err"))?;
-    Ok(match value {
-        Value::Int(i) => SqlParam::Int(*i),
-        Value::Float(f) => SqlParam::Float(*f),
-        Value::String(s) => SqlParam::String(s.clone()),
-        Value::Bool(b) => SqlParam::Bool(*b),
-        nothing if is_nothing(nothing) => SqlParam::Null,
-        Value::Array(items) => SqlParam::List(
-            items
-                .iter()
-                .map(value_to_sql_param)
-                .collect::<Result<_>>()?,
-        ),
-        _ => SqlParam::String(format!("{}", value)), // Fallback to string representation
-    })
-}
-
 /// Convert a tokio-postgres row to an Intent Map
 fn row_to_value(row: &tokio_postgres::Row) -> Value {
     let mut map = HashMap::new();
@@ -398,6 +252,25 @@ fn row_to_value(row: &tokio_postgres::Row) -> Value {
 /// Construct an Option::None value (represents SQL NULL)
 fn sql_none() -> Value {
     Value::none()
+}
+
+/// NULL in a list belongs to that element, not to the whole column.
+fn read_list<T: tokio_postgres::types::FromSqlOwned>(
+    row: &tokio_postgres::Row,
+    idx: usize,
+    convert: impl Fn(T) -> Value,
+) -> Value {
+    match row.try_get::<_, Option<Vec<Option<T>>>>(idx) {
+        Ok(Some(items)) => Value::Array(
+            items
+                .into_iter()
+                .map(|v| v.map_or_else(sql_none, &convert))
+                .collect(),
+        ),
+        Ok(None) => sql_none(),
+        // As for scalar columns, leave unsupported shapes (e.g. multidimensional arrays) to #709.
+        Err(_) => Value::Unit,
+    }
 }
 
 /// Convert a PostgreSQL value to an Intent Value based on type
@@ -445,21 +318,11 @@ fn postgres_value_to_intent(
             Err(_) => Value::Unit,
         },
 
-        // NUMERIC/DECIMAL - proper handling via rust_decimal
-        Type::NUMERIC => {
-            match row.try_get::<_, Option<Decimal>>(idx) {
-                Ok(Some(v)) => {
-                    // Convert Decimal to f64 for NTNT
-                    use rust_decimal::prelude::ToPrimitive;
-                    match v.to_f64() {
-                        Some(f) => Value::Float(f),
-                        None => Value::String(v.to_string()),
-                    }
-                }
-                Ok(None) => sql_none(),
-                Err(_) => Value::Unit,
-            }
-        }
+        Type::NUMERIC => match row.try_get::<_, Option<Numeric>>(idx) {
+            Ok(Some(n)) => n.0,
+            Ok(None) => sql_none(),
+            Err(_) => Value::Unit,
+        },
 
         // Strings
         Type::VARCHAR | Type::TEXT | Type::BPCHAR | Type::NAME => {
@@ -512,13 +375,17 @@ fn postgres_value_to_intent(
             Err(_) => Value::Unit,
         },
 
-        // Lists. An item can be NULL without losing the others.
-        Type::INT2_ARRAY => list(row, idx, |n: i16| Value::Int(n.into())),
-        Type::INT4_ARRAY => list(row, idx, |n: i32| Value::Int(n.into())),
-        Type::INT8_ARRAY => list(row, idx, Value::Int),
-        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => list(row, idx, Value::String),
-        Type::FLOAT8_ARRAY => list(row, idx, Value::Float),
-        Type::BOOL_ARRAY => list(row, idx, Value::Bool),
+        Type::INT2_ARRAY => read_list(row, idx, |n: i16| Value::Int(n.into())),
+        Type::INT4_ARRAY => read_list(row, idx, |n: i32| Value::Int(n.into())),
+        Type::INT8_ARRAY => read_list(row, idx, Value::Int),
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY => {
+            read_list(row, idx, Value::String)
+        }
+        Type::FLOAT4_ARRAY => read_list(row, idx, |n: f32| Value::Float(n.into())),
+        Type::FLOAT8_ARRAY => read_list(row, idx, Value::Float),
+        Type::NUMERIC_ARRAY => read_list(row, idx, |n: Numeric| n.0),
+        Type::BOOL_ARRAY => read_list(row, idx, Value::Bool),
+        Type::UUID_ARRAY => read_list(row, idx, |id: uuid::Uuid| Value::String(id.to_string())),
 
         // Fallback for unknown types
         _ => {
@@ -537,23 +404,6 @@ fn postgres_value_to_intent(
             }
             Value::Unit
         }
-    }
-}
-
-fn list<'a, T: tokio_postgres::types::FromSql<'a>>(
-    row: &'a tokio_postgres::Row,
-    idx: usize,
-    item: impl Fn(T) -> Value,
-) -> Value {
-    match row.try_get::<_, Option<Vec<Option<T>>>>(idx) {
-        Ok(Some(items)) => Value::array(
-            items
-                .into_iter()
-                .map(|n| n.map_or_else(sql_none, &item))
-                .collect(),
-        ),
-        Ok(None) => sql_none(),
-        Err(_) => Value::Unit,
     }
 }
 
@@ -847,10 +697,10 @@ fn format_pg_error(prefix: &str, e: &tokio_postgres::Error) -> String {
     // input-free diagnostics, not arbitrary sources or parameter values.
     let mut source = std::error::Error::source(e);
     while let Some(cause) = source {
-        if let Some(error) = cause.downcast_ref::<TemporalCoercionError>() {
-            return format!("{}: {}: {}", prefix, e, error);
+        if let Some(error) = cause.downcast_ref::<bind::Mismatch>() {
+            return format!("{prefix}: {e}: {error}");
         }
-        if let Some(error) = cause.downcast_ref::<CannotSend>() {
+        if let Some(error) = cause.downcast_ref::<TemporalCoercionError>() {
             return format!("{}: {}: {}", prefix, e, error);
         }
         source = cause.source();
@@ -1025,14 +875,10 @@ fn pg_query<'a>(
     sql: &str,
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    let sql_params = match super::data::bind_parameters(params, value_to_sql_param) {
+        Ok(bound) => bound,
+        Err(message) => return Ok(Value::err(Value::String(message))),
     };
-    let sql_params: Vec<SqlParam> = params
-        .into_iter()
-        .map(value_to_sql_param)
-        .collect::<Result<_>>()?;
     let param_refs: Vec<&(dyn ToSql + Sync)> = sql_params
         .iter()
         .map(|p| p as &(dyn ToSql + Sync))
@@ -1086,14 +932,10 @@ fn pg_query_one<'a>(
     sql: &str,
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    let sql_params = match super::data::bind_parameters(params, value_to_sql_param) {
+        Ok(bound) => bound,
+        Err(message) => return Ok(Value::err(Value::String(message))),
     };
-    let sql_params: Vec<SqlParam> = params
-        .into_iter()
-        .map(value_to_sql_param)
-        .collect::<Result<_>>()?;
     let param_refs: Vec<&(dyn ToSql + Sync)> = sql_params
         .iter()
         .map(|p| p as &(dyn ToSql + Sync))
@@ -1141,14 +983,10 @@ fn pg_execute<'a>(
     sql: &str,
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    let sql_params = match super::data::bind_parameters(params, value_to_sql_param) {
+        Ok(bound) => bound,
+        Err(message) => return Ok(Value::err(Value::String(message))),
     };
-    let sql_params: Vec<SqlParam> = params
-        .into_iter()
-        .map(value_to_sql_param)
-        .collect::<Result<_>>()?;
     let param_refs: Vec<&(dyn ToSql + Sync)> = sql_params
         .iter()
         .map(|p| p as &(dyn ToSql + Sync))
@@ -1442,7 +1280,7 @@ pub fn init() -> HashMap<String, Value> {
     // Ok(x) as x. A value that doesn't fit, or an Err, returns Err.
     // @param conn A Connection handle obtained from connect()
     // @param sql The SQL query string with optional $N parameter placeholders
-    // @param params An Array of bind parameter values, or Unit for no parameters
+    // @param params Array of scalars or one-dimensional lists. Some and Ok bind the enclosed value. None and unit bind NULL. Pass unit or [] for no parameters.
     // @returns Result::Ok containing an Array of row Maps, or Result::Err with a description
     // @see_also query_one, execute, connect
     // @since v0.2.0
@@ -1478,7 +1316,7 @@ pub fn init() -> HashMap<String, Value> {
     // Uses the same temporal String parameter coercion as query().
     // @param conn A Connection handle obtained from connect()
     // @param sql The SQL query string with optional $N parameter placeholders
-    // @param params An Array of bind parameter values, or Unit for no parameters
+    // @param params Array of scalars or one-dimensional lists. Some and Ok bind the enclosed value. None and unit bind NULL. Pass unit or [] for no parameters.
     // @returns Result::Ok containing a row Map or None if no match, or Result::Err with a description
     // @see_also query, execute, connect
     // @since v0.2.0
@@ -1516,7 +1354,7 @@ pub fn init() -> HashMap<String, Value> {
     // Uses the same temporal String parameter coercion as query().
     // @param conn A Connection handle obtained from connect()
     // @param sql The SQL statement string with optional $N parameter placeholders
-    // @param params An Array of bind parameter values, or Unit for no parameters
+    // @param params Array of scalars or one-dimensional lists. Some and Ok bind the enclosed value. None and unit bind NULL. Pass unit or [] for no parameters.
     // @returns Result::Ok containing the Int count of affected rows, or Result::Err with a description
     // @see_also query, query_one, connect, begin
     // @since v0.2.0
@@ -1652,6 +1490,8 @@ pub fn init() -> HashMap<String, Value> {
     module
 }
 
+#[cfg(test)]
+mod parameter_tests;
 #[cfg(test)]
 mod temporal_tests;
 
@@ -1876,21 +1716,17 @@ mod tests {
             assert_eq!(got, written, "{ty}");
         }
         for (ty, value, reason) in [
-            (
-                "bigint",
-                Value::Float(2.5),
-                "a Float that isn't a whole number can't be sent as INT8",
-            ),
+            ("bigint", Value::Float(2.5), "cannot bind Float to int8"),
             (
                 "timestamp",
                 Value::Int(5_000_000_000),
-                "an Int can't be sent as TIMESTAMP",
+                "cannot bind Int to timestamp",
             ),
-            ("integer", Value::Bool(true), "a Bool can't be sent as INT4"),
+            ("integer", Value::Bool(true), "cannot bind Bool to int4"),
             (
                 "integer",
                 Value::err(Value::String("down".into())),
-                "Parameter 1 is an Err (down)",
+                "Parameter 1 is an Err; handle it before the query",
             ),
         ] {
             let got = ask(&format!("SELECT $1::{ty} AS v"), value);
@@ -2265,17 +2101,17 @@ mod tests {
             (
                 vec![Value::Int(big)],
                 Type::INT4_ARRAY,
-                "an Int this large can't be sent as INT4",
+                "cannot bind Int to int4",
             ),
             (
                 vec![Value::Int(40000)],
                 Type::INT2_ARRAY,
-                "an Int this large can't be sent as INT2",
+                "cannot bind Int to int2",
             ),
             (
                 vec![Value::Int(1), Value::Float(2.5)],
                 Type::INT4_ARRAY,
-                "a Float that isn't a whole number can't be sent as INT4",
+                "cannot bind Float to int4",
             ),
         ] {
             let got = encode(items, &ty).unwrap_err();

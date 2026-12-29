@@ -203,9 +203,9 @@ match query(db, "SELECT ? AS a, ? AS b", [1, [2, Err("no")]]) { Ok(_) => print("
 "##,
         &[
             "integer real integer text null",
-            "Parameter 2 is an Err (lookup failed). Handle the error before the query",
-            "Parameter 1 is an Err (no). Handle the error before the query",
-            "Parameter 2 holds an Err (no). Handle the error before the query",
+            "Parameter 2 is an Err; handle it before the query",
+            "Parameter 1 is an Err; handle it before the query",
+            "Parameter 2 cannot bind Array to SQLite",
         ],
     );
 }

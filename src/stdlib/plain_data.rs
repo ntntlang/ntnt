@@ -122,35 +122,6 @@ fn convert(value: &Value) -> std::result::Result<Cow<'_, Value>, Refused> {
     }
 }
 
-/// The data in each parameter of a query, or why one can't be sent.
-pub(crate) fn query_params<'a>(
-    params: impl IntoIterator<Item = &'a Value>,
-) -> std::result::Result<Vec<&'a Value>, String> {
-    params
-        .into_iter()
-        .enumerate()
-        .map(|(i, value)| {
-            let data = held(value).map_err(|e| ("is", e));
-            match data.and_then(|data| no_err_in_list(data).map_err(|e| ("holds", e))) {
-                Ok(data) => Ok(data),
-                Err((how, e)) => Err(format!(
-                    "Parameter {} {how} an Err ({e}). Handle the error before the query",
-                    i + 1
-                )),
-            }
-        })
-        .collect()
-}
-
-fn no_err_in_list(value: &Value) -> std::result::Result<&Value, &Value> {
-    if let Value::Array(items) = value {
-        for item in items.dense_values().unwrap_or_default() {
-            no_err_in_list(held(item)?)?;
-        }
-    }
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
