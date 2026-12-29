@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.12.
+- **Values that arrive as they were sent:** Job payloads, `std/kv`, SQLite, PostgreSQL, CSV and JSON now [use what `Some` and `Ok` hold](docs/release-notes/unreleased.md#values-that-arrive-as-they-were-sent). Some of these used to lose the value or write internal text. All but JSON refuse an `Err`; JSON keeps its text and logs a warning (#601, #692, #693).
+- **PostgreSQL numbers and Bools:** Parameters are sent as the type the query asks for. `2.5` for a `BIGINT` is an error instead of a wrong number, and `NUMERIC` works without a cast (#701).
+- **`std/kv`:** `set(store, key, None)` deletes the key, as documented.
 
 ## 0.6.12
 

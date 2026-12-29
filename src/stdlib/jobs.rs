@@ -42,7 +42,9 @@ use crate::stdlib::concurrent::{
     TaskStartGuard, CURRENT_CANCEL_TOKEN, RUNTIME,
 };
 use crate::stdlib::kv;
+use crate::stdlib::plain_data::plain_data;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -891,7 +893,7 @@ fn build_batch_meta(
 
 /// Add to the same committed summary used by seal, cancellation and worker settlement.
 fn enqueue_to_sealed_batch(batch_id: &str, job_name: &str, payload: Value) -> Result<String> {
-    reject_secret_job_payload(&payload)?;
+    let payload = job_payload(payload)?;
 
     // Reject a captured addition before opening or initializing a store.
     if bootstrap::test_queue()
@@ -1127,8 +1129,17 @@ fn reject_secret_job_payload(payload: &Value) -> Result<()> {
     crate::stdlib::json::reject_runtime_authority(payload)
 }
 
-// KV encodes unsupported values as null. Hashing that fallback could
-// identify two different submissions as the same job.
+/// The payload a worker will receive.
+fn job_payload(payload: Value) -> Result<Value> {
+    reject_secret_job_payload(&payload)?;
+    if let Cow::Owned(plain) = plain_data(&payload, "A job")? {
+        return Ok(plain);
+    }
+    Ok(payload)
+}
+
+// JSON has no NaN or infinity, so KV writes null. Hashing that could identify
+// two different submissions as the same job.
 fn valid_unique_payload(value: &Value) -> bool {
     match value {
         Value::Unit | Value::Bool(_) | Value::String(_) | Value::Int(_) => true,
@@ -1238,7 +1249,7 @@ fn job_options(
     let dedup_key = if unique_secs.is_some() {
         if batch_id.is_none() && !valid_unique_payload(payload) {
             return Err(IntentError::type_error(
-                "unique job payload must contain only JSON data; unwrap options and results first",
+                "unique job payload must contain only JSON data; NaN and infinity are not",
             ));
         }
         let pjson = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(payload))
@@ -1352,6 +1363,7 @@ fn enqueue_internal_with_def(
     pending_ts: &str,
     scheduled_at: Option<&str>,
 ) -> Result<EnqueueResult> {
+    let payload = job_payload(payload)?;
     let (priority, dedup_key, unique_secs) = job_options(job_def, job_name, &payload, None)?;
     let job_id = Uuid::new_v4().to_string();
 
@@ -4319,7 +4331,8 @@ pub fn init() -> HashMap<String, Value> {
     // Two-arg form on persistent queues: commit the job, ready entry and
     // optional uniqueness reservation together. A duplicate returns the original
     // ID without extending its window, even after completed history expires.
-    // Use positive integer seconds for unique and JSON data for its payload.
+    // Use positive integer seconds for unique. The payload holds JSON data:
+    // Some(x) and Ok(x) arrive as x, and an Err, a function or a handle is refused.
     // On unconfirmed admission inspect the job and its effects before retrying.
     // A persistent parent failing after an unconfirmed publication preserves
     // the candidate ID for job_reconciliation instead of automatically retrying.
@@ -4397,7 +4410,7 @@ pub fn init() -> HashMap<String, Value> {
                                 ))
                             }
                         };
-                        reject_secret_job_payload(&payload)?;
+                        let payload = job_payload(payload)?;
                         // Validate before JSON conversion can turn two different
                         // buffered inputs into the same null-valued payload.
                         if !valid_unique_payload(&payload) {
@@ -5151,17 +5164,18 @@ pub fn init() -> HashMap<String, Value> {
                     }
                 };
 
-                let expected_args: Option<&HashMap<String, Value>> = if args.len() >= 2 {
-                    match &args[1] {
-                        Value::Map(m) => Some(m),
-                        _ => {
-                            return Err(IntentError::type_error(
-                                "assert_enqueued() second argument must be a map".to_string(),
-                            ))
-                        }
+                let expected = match args.get(1) {
+                    Some(args) => Some(plain_data(args, "assert_enqueued()")?),
+                    None => None,
+                };
+                let expected_args = match expected.as_deref() {
+                    None => None,
+                    Some(Value::Map(m)) => Some(m),
+                    Some(_) => {
+                        return Err(IntentError::type_error(
+                            "assert_enqueued() second argument must be a map".to_string(),
+                        ))
                     }
-                } else {
-                    None
                 };
 
                 let captures = bootstrap::test_queue();
@@ -5651,22 +5665,29 @@ pub fn init() -> HashMap<String, Value> {
                     )));
                 }
 
-                // Validate all items are maps before any writes (intentional double iteration:
-                // first pass validates types, second pass writes to KV — ensures no partial
-                // writes on type errors)
-                for (i, item) in items.iter().enumerate() {
-                    if !matches!(item, Value::Map(_)) {
-                        return Err(IntentError::type_error(format!(
-                            "enqueue_batch() args[{}] must be a map, got {}",
-                            i,
-                            item.type_name()
-                        )));
-                    }
-                    reject_secret_job_payload(item).map_err(|e| IntentError::type_error(format!("enqueue_batch: item {i}: {e}")))?;
-                    if job_def.options.contains_key("unique") && !valid_unique_payload(item) {
-                        return Err(IntentError::type_error(format!("enqueue_batch: item {i} has a non-JSON unique job payload")));
-                    }
-                }
+                // Check every item before the first write, so a bad one leaves nothing queued.
+                let items = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        if !matches!(item, Value::Map(_)) {
+                            return Err(IntentError::type_error(format!(
+                                "enqueue_batch() args[{}] must be a map, got {}",
+                                i,
+                                item.type_name()
+                            )));
+                        }
+                        let item = job_payload(item).map_err(|e| {
+                            IntentError::type_error(format!("enqueue_batch: item {i}: {e}"))
+                        })?;
+                        if job_def.options.contains_key("unique") && !valid_unique_payload(&item) {
+                            return Err(IntentError::type_error(format!(
+                                "enqueue_batch: item {i} has a non-JSON unique job payload"
+                            )));
+                        }
+                        Ok(item)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
 
                 // Use base timestamp + per-item offset to preserve FIFO ordering within
                 // the batch — wall-clock resolution is too coarse for tight loops.

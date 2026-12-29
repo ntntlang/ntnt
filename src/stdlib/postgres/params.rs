@@ -1,0 +1,239 @@
+//! Numbers and Bools, sent as the type the query asks for.
+//!
+//! PostgreSQL reads a parameter's bytes as that type and can't tell when they
+//! are something else: eight bytes of Float are also a valid BIGINT.
+
+use super::SqlParam;
+use rust_decimal::Decimal;
+use std::error::Error;
+use std::str::FromStr;
+use tokio_postgres::types::{private::BytesMut, IsNull, ToSql, Type};
+
+type Sent = Result<IsNull, Box<dyn Error + Sync + Send>>;
+
+/// Why a value can't be sent. It names types and never the value, so it can be
+/// shown where the driver hides its own cause.
+#[derive(Debug)]
+pub(super) struct CannotSend(pub(super) String);
+
+impl std::fmt::Display for CannotSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for CannotSend {}
+
+pub(super) fn cannot_send(what: &str, ty: &Type) -> Box<dyn Error + Sync + Send> {
+    let ty = ty.name().to_uppercase();
+    Box::new(CannotSend(format!("{what} can't be sent as {ty}")))
+}
+
+/// Text and JSON take a number or a Bool as it is written.
+fn takes_text(ty: &Type) -> bool {
+    matches!(
+        *ty,
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::JSON | Type::JSONB
+    )
+}
+
+fn send_text(value: impl ToString, ty: &Type, out: &mut BytesMut) -> Sent {
+    SqlParam::String(value.to_string()).to_sql(ty, out)
+}
+
+pub(super) fn send_int(n: i64, ty: &Type, out: &mut BytesMut) -> Sent {
+    let too_big = |_| cannot_send("an Int this large", ty);
+    match *ty {
+        Type::INT2 => i16::try_from(n).map_err(too_big)?.to_sql(ty, out),
+        Type::INT4 => i32::try_from(n).map_err(too_big)?.to_sql(ty, out),
+        Type::INT8 => n.to_sql(ty, out),
+        Type::FLOAT4 => (n as f32).to_sql(ty, out),
+        Type::FLOAT8 => (n as f64).to_sql(ty, out),
+        Type::NUMERIC => Decimal::from(n).to_sql(ty, out),
+        _ if takes_text(ty) => send_text(n, ty, out),
+        _ => Err(cannot_send("an Int", ty)),
+    }
+}
+
+pub(super) fn send_float(n: f64, ty: &Type, out: &mut BytesMut) -> Sent {
+    match *ty {
+        Type::INT2 | Type::INT4 | Type::INT8 => {
+            if n.fract() != 0.0 {
+                return Err(cannot_send("a Float that isn't a whole number", ty));
+            }
+            // 2^63 is the first whole Float past the largest Int.
+            if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&n) {
+                return Err(cannot_send("a Float this large", ty));
+            }
+            send_int(n as i64, ty, out)
+        }
+        Type::FLOAT4 => {
+            let narrow = n as f32;
+            if narrow.is_infinite() && n.is_finite() {
+                return Err(cannot_send("a Float this large", ty));
+            }
+            narrow.to_sql(ty, out)
+        }
+        Type::FLOAT8 => n.to_sql(ty, out),
+        Type::NUMERIC => Decimal::from_str(&n.to_string())
+            .map_err(|_| cannot_send("this Float", ty))?
+            .to_sql(ty, out),
+        _ if takes_text(ty) => send_text(n, ty, out),
+        _ => Err(cannot_send("a Float", ty)),
+    }
+}
+
+pub(super) fn send_bool(value: bool, ty: &Type, out: &mut BytesMut) -> Sent {
+    match *ty {
+        Type::BOOL => value.to_sql(ty, out),
+        _ if takes_text(ty) => send_text(value, ty, out),
+        _ => Err(cannot_send("a Bool", ty)),
+    }
+}
+
+/// A number written as text, with every digit kept.
+pub(super) fn send_numeric_text(text: &str, ty: &Type, out: &mut BytesMut) -> Sent {
+    Decimal::from_str_exact(text)
+        .map_err(|_| cannot_send("this text", ty))?
+        .to_sql(ty, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::value_to_sql_param;
+    use super::*;
+    use crate::interpreter::Value;
+    use tokio_postgres::types::FromSql;
+
+    fn sent(value: Value, ty: &Type) -> Result<BytesMut, String> {
+        let mut out = BytesMut::new();
+        value_to_sql_param(&value)
+            .map_err(|e| e.to_string())?
+            .to_sql(ty, &mut out)
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    fn arrives<T>(value: Value, ty: Type, expected: T)
+    where
+        T: for<'a> FromSql<'a> + PartialEq + std::fmt::Debug,
+    {
+        let bytes = sent(value, &ty).unwrap();
+        assert_eq!(T::from_sql(&ty, &bytes).unwrap(), expected, "{ty}");
+    }
+
+    #[test]
+    fn a_number_arrives_as_itself_in_every_numeric_type() {
+        for value in [
+            Value::Int(5),
+            Value::Float(5.0),
+            Value::some(Value::Int(5)),
+            Value::ok(Value::Int(5)),
+            Value::String("5".into()),
+        ] {
+            arrives(value.clone(), Type::INT2, 5i16);
+            arrives(value.clone(), Type::INT4, 5i32);
+            arrives(value.clone(), Type::INT8, 5i64);
+            arrives(value.clone(), Type::FLOAT4, 5f32);
+            arrives(value.clone(), Type::FLOAT8, 5f64);
+            arrives(value.clone(), Type::NUMERIC, Decimal::from(5));
+            arrives(value.clone(), Type::TEXT, "5".to_string());
+            arrives(value, Type::JSONB, serde_json::json!(5));
+        }
+        arrives(Value::Float(2.5), Type::NUMERIC, Decimal::new(25, 1));
+        arrives(Value::Float(2.5), Type::TEXT, "2.5".to_string());
+        arrives(Value::Int(5_000_000_000), Type::FLOAT8, 5e9);
+    }
+
+    #[test]
+    fn a_bool_arrives_as_itself() {
+        arrives(Value::Bool(true), Type::BOOL, true);
+        arrives(Value::Bool(true), Type::TEXT, "true".to_string());
+        arrives(Value::Bool(false), Type::JSON, serde_json::json!(false));
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_is_refused_without_showing_it() {
+        let fraction = "a Float that isn't a whole number can't be sent as INT8";
+        let text = Value::String("five".into());
+        let list = Value::array(vec![Value::Int(1)]);
+        for (value, ty, message) in [
+            (
+                Value::Int(40_000),
+                Type::INT2,
+                "an Int this large can't be sent as INT2",
+            ),
+            (
+                Value::Int(1 << 40),
+                Type::INT4,
+                "an Int this large can't be sent as INT4",
+            ),
+            (Value::Float(2.5), Type::INT8, fraction),
+            (Value::Float(f64::NAN), Type::INT8, fraction),
+            (
+                Value::Float(9.3e18),
+                Type::INT8,
+                "a Float this large can't be sent as INT8",
+            ),
+            (
+                Value::Float(1e300),
+                Type::FLOAT4,
+                "a Float this large can't be sent as FLOAT4",
+            ),
+            (
+                Value::Float(1e300),
+                Type::NUMERIC,
+                "this Float can't be sent as NUMERIC",
+            ),
+            (
+                Value::Int(5),
+                Type::TIMESTAMP,
+                "an Int can't be sent as TIMESTAMP",
+            ),
+            (Value::Int(5), Type::BOOL, "an Int can't be sent as BOOL"),
+            (
+                Value::Float(5.0),
+                Type::TIMESTAMPTZ,
+                "a Float can't be sent as TIMESTAMPTZ",
+            ),
+            (
+                Value::Bool(true),
+                Type::INT4,
+                "a Bool can't be sent as INT4",
+            ),
+            (text, Type::NUMERIC, "this text can't be sent as NUMERIC"),
+            (list, Type::TEXT, "a list can't be sent as TEXT"),
+        ] {
+            assert_eq!(sent(value, &ty).unwrap_err(), message);
+        }
+    }
+
+    #[test]
+    fn each_item_of_a_list_is_sent_as_the_type_of_the_list() {
+        let items = || {
+            Value::array(vec![
+                Value::some(Value::Int(1)),
+                Value::none(),
+                Value::Int(3),
+            ])
+        };
+        arrives(items(), Type::INT4_ARRAY, vec![Some(1i32), None, Some(3)]);
+        arrives(items(), Type::INT8_ARRAY, vec![Some(1i64), None, Some(3)]);
+        let text = |s: &str| Some(s.to_string());
+        arrives(items(), Type::TEXT_ARRAY, vec![text("1"), None, text("3")]);
+        arrives(
+            Value::array(vec![Value::Int(1), Value::Float(2.5)]),
+            Type::FLOAT8_ARRAY,
+            vec![1.0, 2.5],
+        );
+        arrives(Value::array(vec![]), Type::INT4_ARRAY, Vec::<i32>::new());
+        let failed = Value::array(vec![
+            Value::Int(1),
+            Value::err(Value::String("down".into())),
+        ]);
+        assert_eq!(
+            sent(failed, &Type::INT4_ARRAY).unwrap_err(),
+            "a list item is an Err. Handle the error before the query"
+        );
+    }
+}

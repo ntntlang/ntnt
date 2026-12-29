@@ -20,6 +20,7 @@ mod transport;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::parse_json_text;
+use crate::stdlib::plain_data::{held, is_none, plain_data};
 pub(super) use crate::stdlib::redis_setup::KvTimeouts;
 use redis::Commands;
 use rusqlite::{params, Connection};
@@ -203,6 +204,8 @@ fn serialize_value(value: &Value) -> Result<(String, String)> {
         ));
     }
 
+    let value = plain_data(value, "KV")?;
+    let value = value.as_ref();
     Ok(match value {
         Value::String(s) => (s.clone(), "string".to_string()),
         Value::Int(i) => (i.to_string(), "int".to_string()),
@@ -216,7 +219,7 @@ fn serialize_value(value: &Value) -> Result<(String, String)> {
             let json = serde_json::to_string(&value_to_json(value)).unwrap_or_default();
             (json, "map".to_string())
         }
-        _ => (format!("{:?}", value), "unknown".to_string()),
+        _ => return Err(no_value()),
     })
 }
 
@@ -265,6 +268,8 @@ fn serialize_value_envelope(value: &Value) -> Result<String> {
         ));
     }
 
+    let value = plain_data(value, "KV")?;
+    let value = value.as_ref();
     Ok(match value {
         // Text that looks like an envelope would come back as what it describes.
         Value::String(s) if decode_envelope(s).is_some() => {
@@ -283,8 +288,12 @@ fn serialize_value_envelope(value: &Value) -> Result<String> {
             let json_val = value_to_json(value);
             serde_json::json!({"__ntnt_t": type_name, "v": json_val}).to_string()
         }
-        _ => format!("{:?}", value),
+        _ => return Err(no_value()),
     })
+}
+
+fn no_value() -> IntentError {
+    IntentError::type_error("KV can't store this value: there is nothing in it")
 }
 
 /// Deserialize a Redis value using envelope format, with backward compatibility.
@@ -2080,7 +2089,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // Set a key-value pair in the KV store.
     //
     // Values are automatically serialized. Maps and arrays are stored as JSON.
-    // Setting a value to None deletes the key.
+    // `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes
+    // the key. An `Err`, a function or a handle is refused.
     // @param kv The KV store handle from open()
     // @param key The key to set
     // @param value The value to store (string, int, float, bool, map, or array)
@@ -2126,6 +2136,11 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                     None
                 };
 
+                if matches!(held(value), Ok(value) if is_none(value)) {
+                    kv_del(&args[0], &key)?;
+                    return Ok(Value::ok(Value::Unit));
+                }
+
                 let backend = get_backend_type(&args[0])?;
                 match backend {
                     KVBackend::SQLite => {
@@ -2154,7 +2169,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     //
     // Returns Ok(true) if the key was set (it did not exist before), or Ok(false)
     // if the key already existed. For SQLite, expired keys are treated as non-existent.
-    // For Redis, uses SET NX which is atomic.
+    // For Redis, uses SET NX which is atomic. Values are stored as `set` stores
+    // them, and None is refused because there is nothing to store.
     // @param handle The KV store handle from open()
     // @param key The key to set
     // @param value The value to store
@@ -4067,6 +4083,32 @@ mod tests {
             matches!(unwrap_err(r), Value::String(message) if message.contains("out of range")),
             "i64::MIN decr_by should not panic or wrap"
         );
+    }
+
+    #[test]
+    fn both_stores_write_what_some_and_ok_hold() {
+        let map = Value::Map(HashMap::from([("n".to_string(), Value::ok(Value::Int(1)))]));
+        for (value, sqlite, redis) in [
+            (
+                Value::some(Value::Int(5)),
+                ("5", "int"),
+                r#"{"__ntnt_t":"int","v":5}"#,
+            ),
+            (Value::ok(Value::String("x".into())), ("x", "string"), "x"),
+            (
+                map,
+                (r#"{"n":1}"#, "map"),
+                r#"{"__ntnt_t":"map","v":{"n":1}}"#,
+            ),
+        ] {
+            let (raw, kind) = serialize_value(&value).unwrap();
+            assert_eq!((raw.as_str(), kind.as_str()), sqlite);
+            assert_eq!(serialize_value_envelope(&value).unwrap(), redis);
+        }
+        for value in [Value::err(Value::Int(1)), Value::none(), Value::Unit] {
+            assert!(serialize_value(&value).is_err());
+            assert!(serialize_value_envelope(&value).is_err());
+        }
     }
 
     #[test]

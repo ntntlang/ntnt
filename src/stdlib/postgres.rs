@@ -12,6 +12,7 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::{held, is_none, query_params};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use deadpool_postgres::{ClientWrapper, Runtime};
 use rust_decimal::Decimal;
@@ -23,8 +24,10 @@ use tokio_postgres::types::ToSql;
 
 pub(crate) mod blocking;
 mod connect;
+mod params;
 mod pool_registry;
 use connect::{Client, Pool};
+use params::CannotSend;
 pub(crate) mod runtime_tls;
 use pool_registry::{PoolRegistry, SharedPool};
 
@@ -211,17 +214,15 @@ static HANDLE_REGISTRY: std::sync::LazyLock<Mutex<HashMap<u64, HandleEntry>>> =
 /// This allows us to properly serialize each type to PostgreSQL
 #[derive(Debug)]
 enum SqlParam {
-    Int(i32),
-    BigInt(i64),
+    Int(i64),
     Float(f64),
     String(String),
     Bool(bool),
     Null,
-    IntArray(Vec<i64>),
+    List(Vec<SqlParam>),
     /// A value PostgreSQL can't take. Binding it fails like any value that
     /// doesn't fit its column, so the caller gets an `Err`.
     Unsendable(String),
-    StringArray(Vec<String>),
 }
 
 /// Only this safe, input-free diagnostic is exposed through driver error chains.
@@ -247,15 +248,6 @@ fn temporal_microseconds<T: chrono::Timelike>(value: T) -> Option<T> {
     value.with_nanosecond(nanos / 1_000 * 1_000)
 }
 
-/// A list for a column narrower than Int. A number that doesn't fit is an
-/// error, never another number.
-fn int_list<T: TryFrom<i64>>(values: &[i64], column: &str) -> std::result::Result<Vec<T>, String> {
-    values
-        .iter()
-        .map(|&n| T::try_from(n).map_err(|_| format!("{n} is out of range for {column}[]")))
-        .collect()
-}
-
 impl ToSql for SqlParam {
     fn to_sql(
         &self,
@@ -263,11 +255,13 @@ impl ToSql for SqlParam {
         out: &mut tokio_postgres::types::private::BytesMut,
     ) -> std::result::Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
     {
-        use tokio_postgres::types::Type;
+        use tokio_postgres::types::{Kind, Type};
+        if let Kind::Domain(base) = ty.kind() {
+            return self.to_sql(base, out);
+        }
         match self {
-            SqlParam::Int(v) => v.to_sql(ty, out),
-            SqlParam::BigInt(v) => v.to_sql(ty, out),
-            SqlParam::Float(v) => v.to_sql(ty, out),
+            SqlParam::Int(v) => params::send_int(*v, ty, out),
+            SqlParam::Float(v) => params::send_float(*v, ty, out),
             // Auto-coerce strings to target column type (#32)
             SqlParam::String(v) => match *ty {
                 Type::INT2 => {
@@ -292,8 +286,9 @@ impl ToSql for SqlParam {
                     let parsed: f64 = v
                         .parse()
                         .map_err(|_| format!("Cannot coerce string \"{}\" to FLOAT", v))?;
-                    parsed.to_sql(ty, out)
+                    params::send_float(parsed, ty, out)
                 }
+                Type::NUMERIC => params::send_numeric_text(v, ty, out),
                 Type::BOOL => {
                     let parsed = match v.to_lowercase().as_str() {
                         "true" | "t" | "1" | "yes" => true,
@@ -347,15 +342,13 @@ impl ToSql for SqlParam {
                 }
                 _ => v.to_sql(ty, out),
             },
-            SqlParam::Bool(v) => v.to_sql(ty, out),
+            SqlParam::Bool(v) => params::send_bool(*v, ty, out),
             SqlParam::Null => Ok(tokio_postgres::types::IsNull::Yes),
-            SqlParam::IntArray(v) => match *ty {
-                Type::INT8_ARRAY => v.to_sql(ty, out),
-                Type::INT2_ARRAY => int_list::<i16>(v, "SMALLINT")?.to_sql(ty, out),
-                _ => int_list::<i32>(v, "INTEGER")?.to_sql(ty, out),
+            SqlParam::List(items) => match ty.kind() {
+                Kind::Array(_) => items.to_sql(ty, out),
+                _ => Err(params::cannot_send("a list", ty)),
             },
-            SqlParam::StringArray(v) => v.to_sql(ty, out),
-            SqlParam::Unsendable(problem) => Err(problem.as_str().into()),
+            SqlParam::Unsendable(problem) => Err(Box::new(CannotSend(problem.clone()))),
         }
     }
 
@@ -375,54 +368,24 @@ fn value_to_sql_param(value: &Value) -> Result<SqlParam> {
         ));
     }
 
+    let Ok(value) = held(value) else {
+        return Ok(SqlParam::Unsendable(
+            "a list item is an Err. Handle the error before the query".to_string(),
+        ));
+    };
     Ok(match value {
-        Value::Int(i) => {
-            // Use i32 for smaller values, i64 for larger
-            if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 {
-                SqlParam::Int(*i as i32)
-            } else {
-                SqlParam::BigInt(*i)
-            }
-        }
+        Value::Int(i) => SqlParam::Int(*i),
         Value::Float(f) => SqlParam::Float(*f),
         Value::String(s) => SqlParam::String(s.clone()),
         Value::Bool(b) => SqlParam::Bool(*b),
         Value::Unit => SqlParam::Null,
-        Value::EnumValue {
-            enum_name, variant, ..
-        } if enum_name == "Option" && variant == "None" => SqlParam::Null,
-        Value::Array(arr) => {
-            // Determine array type from first element
-            if arr.is_empty() {
-                SqlParam::StringArray(vec![])
-            } else {
-                match &arr[0] {
-                    Value::Int(_) => {
-                        let mut ints = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            let Value::Int(i) = item else {
-                                return Ok(SqlParam::Unsendable(format!(
-                                    "A PostgreSQL list that starts with an Int must hold only Ints, got {}",
-                                    item.type_name()
-                                )));
-                            };
-                            ints.push(*i);
-                        }
-                        SqlParam::IntArray(ints)
-                    }
-                    _ => {
-                        let strings: Vec<String> = arr
-                            .iter()
-                            .map(|v| match v {
-                                Value::String(s) => s.clone(),
-                                _ => format!("{}", v),
-                            })
-                            .collect();
-                        SqlParam::StringArray(strings)
-                    }
-                }
-            }
-        }
+        none if is_none(none) => SqlParam::Null,
+        Value::Array(items) => SqlParam::List(
+            items
+                .iter()
+                .map(value_to_sql_param)
+                .collect::<Result<_>>()?,
+        ),
         _ => SqlParam::String(format!("{}", value)), // Fallback to string representation
     })
 }
@@ -904,10 +867,13 @@ fn has_active_txn(conn: &Value) -> bool {
 /// Format a tokio-postgres error with full detail from the database (#33)
 fn format_pg_error(prefix: &str, e: &tokio_postgres::Error) -> String {
     // The driver Display omits the bind encoder's cause. Expose only our typed,
-    // input-free temporal diagnostic, not arbitrary sources or parameter values.
+    // input-free diagnostics, not arbitrary sources or parameter values.
     let mut source = std::error::Error::source(e);
     while let Some(cause) = source {
         if let Some(error) = cause.downcast_ref::<TemporalCoercionError>() {
+            return format!("{}: {}: {}", prefix, e, error);
+        }
+        if let Some(error) = cause.downcast_ref::<CannotSend>() {
             return format!("{}: {}: {}", prefix, e, error);
         }
         source = cause.source();
@@ -1082,6 +1048,10 @@ fn pg_query<'a>(
     sql: &str,
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
+    let params = match query_params(params) {
+        Ok(params) => params,
+        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    };
     let sql_params: Vec<SqlParam> = params
         .into_iter()
         .map(value_to_sql_param)
@@ -1139,6 +1109,10 @@ fn pg_query_one<'a>(
     sql: &str,
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
+    let params = match query_params(params) {
+        Ok(params) => params,
+        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    };
     let sql_params: Vec<SqlParam> = params
         .into_iter()
         .map(value_to_sql_param)
@@ -1190,6 +1164,10 @@ fn pg_execute<'a>(
     sql: &str,
     params: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Value> {
+    let params = match query_params(params) {
+        Ok(params) => params,
+        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    };
     let sql_params: Vec<SqlParam> = params
         .into_iter()
         .map(value_to_sql_param)
@@ -1483,6 +1461,8 @@ pub fn init() -> HashMap<String, Value> {
     // TIMESTAMP (date + T/space + time, no timezone), and TIMESTAMPTZ (RFC 3339
     // with Z or a numeric offset). Fractions truncate to microseconds. Invalid
     // temporal strings, including leap seconds, return Err without echoing input.
+    // Numbers and Bools are sent as the type the query asks for, and Some(x) and
+    // Ok(x) as x. A value that doesn't fit, or an Err, returns Err.
     // @param conn A Connection handle obtained from connect()
     // @param sql The SQL query string with optional $N parameter placeholders
     // @param params An Array of bind parameter values, or Unit for no parameters
@@ -1882,6 +1862,90 @@ mod tests {
 
     #[test]
     #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn each_column_type_gets_the_value_that_was_sent() {
+        let conn = pooled_handle(1);
+        let ask = |sql: &str, value: Value| {
+            let answer = pg_query_one(&conn, sql, &[value]).unwrap().to_string();
+            answer.replace("{ v: ", "").replace(" }", "")
+        };
+        for (value, written) in [
+            (Value::Int(5), "5"),
+            (Value::Float(5.0), "5"),
+            (Value::some(Value::Int(5)), "5"),
+            (Value::ok(Value::String("5".into())), "5"),
+        ] {
+            for ty in [
+                "smallint",
+                "integer",
+                "bigint",
+                "real",
+                "double precision",
+                "numeric",
+                "text",
+                "varchar(9)",
+                "jsonb",
+            ] {
+                let got = ask(&format!("SELECT ($1::{ty})::text AS v"), value.clone());
+                assert_eq!(got, written, "{value} as {ty}");
+            }
+        }
+        for (ty, value, written) in [
+            ("double precision", Value::Int(5_000_000_000), "5000000000"),
+            ("numeric", Value::Float(2.5), "2.5"),
+            ("text", Value::Bool(true), "true"),
+            ("integer", Value::none(), "none"),
+        ] {
+            let got = ask(&format!("SELECT ($1::{ty})::text AS v"), value);
+            assert_eq!(got, written, "{ty}");
+        }
+        for (ty, value, reason) in [
+            (
+                "bigint",
+                Value::Float(2.5),
+                "a Float that isn't a whole number can't be sent as INT8",
+            ),
+            (
+                "timestamp",
+                Value::Int(5_000_000_000),
+                "an Int can't be sent as TIMESTAMP",
+            ),
+            ("integer", Value::Bool(true), "a Bool can't be sent as INT4"),
+            (
+                "integer",
+                Value::err(Value::String("down".into())),
+                "Parameter 1 is an Err (down)",
+            ),
+        ] {
+            let got = ask(&format!("SELECT $1::{ty} AS v"), value);
+            assert!(got.contains(reason), "{ty}: {got}");
+        }
+        pg_close(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn a_column_with_a_domain_takes_what_its_base_type_takes() {
+        let conn = pooled_handle(1);
+        pg_begin(&conn).unwrap();
+        for sql in [
+            "CREATE DOMAIN ntnt_test_count AS bigint CHECK (VALUE > 0)",
+            "CREATE TABLE ntnt_test_counts (n ntnt_test_count)",
+        ] {
+            pg_execute(&conn, sql, std::iter::empty::<&Value>()).unwrap();
+        }
+        for value in [Value::Int(5), Value::some(Value::Int(6))] {
+            let sent = pg_execute(&conn, "INSERT INTO ntnt_test_counts VALUES ($1)", &[value]);
+            assert_eq!(sent.unwrap().to_string(), "1");
+        }
+        let sql = "SELECT sum(n)::text AS v FROM ntnt_test_counts WHERE n > $1";
+        let total = pg_query_one(&conn, sql, &[Value::Int(1)]).unwrap();
+        assert_eq!(total.to_string(), "{ v: 11 }");
+        pg_rollback(&conn).unwrap();
+        pg_close(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
     fn int_lists_come_back_as_they_were_sent() {
         let conn = pooled_handle(1);
         let big = i64::from(i32::MAX) + 1;
@@ -2193,17 +2257,17 @@ mod tests {
             (
                 vec![Value::Int(big)],
                 Type::INT4_ARRAY,
-                "2147483648 is out of range for INTEGER[]",
+                "an Int this large can't be sent as INT4",
             ),
             (
                 vec![Value::Int(40000)],
                 Type::INT2_ARRAY,
-                "40000 is out of range for SMALLINT[]",
+                "an Int this large can't be sent as INT2",
             ),
             (
                 vec![Value::Int(1), Value::Float(2.5)],
                 Type::INT4_ARRAY,
-                "must hold only Ints, got Float",
+                "a Float that isn't a whole number can't be sent as INT4",
             ),
         ] {
             let got = encode(items, &ty).unwrap_err();

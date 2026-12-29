@@ -2,6 +2,7 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::{held, is_none};
 use std::collections::HashMap;
 
 /// Initialize the std/csv module
@@ -133,7 +134,8 @@ pub fn init() -> HashMap<String, Value> {
     // Converts an array of rows to a CSV string.
     //
     // Values are converted to strings. Fields containing commas, quotes,
-    // or newlines are automatically quoted with escaped double-quotes.
+    // or newlines are automatically quoted with escaped double-quotes. Some(x)
+    // and Ok(x) are written as x, None leaves the field empty, and an Err is refused.
     // @param rows Array of arrays, each inner array is a row
     // @returns CSV-formatted string
     // @see_also stringify_with_headers, parse_csv
@@ -190,8 +192,12 @@ pub fn init() -> HashMap<String, Value> {
 
                     let line = row
                         .iter()
-                        .map(|v| escape_csv_field(&value_to_string(v), delimiter))
-                        .collect::<Vec<_>>()
+                        .enumerate()
+                        .map(|(column, value)| {
+                            let text = cell(value, i + 1, &(column + 1).to_string())?;
+                            Ok(escape_csv_field(&text, delimiter))
+                        })
+                        .collect::<crate::error::Result<Vec<_>>>()?
                         .join(&delimiter.to_string());
 
                     result.push_str(&line);
@@ -208,7 +214,8 @@ pub fn init() -> HashMap<String, Value> {
     // Converts an array of maps to a CSV string with a header row.
     //
     // The headers array defines both the column order and the header row.
-    // Each map row is serialized by looking up the header keys.
+    // Each map row is serialized by looking up the header keys. Values are
+    // written as `stringify` writes them.
     // @param rows Array of maps, one per data row
     // @param headers Array of column names (also used as map keys)
     // @returns CSV string with header row followed by data rows
@@ -277,7 +284,7 @@ pub fn init() -> HashMap<String, Value> {
                 result.push_str(&header_line);
 
                 // Write data rows
-                for row_value in rows.iter() {
+                for (i, row_value) in rows.iter().enumerate() {
                     result.push('\n');
 
                     let row = match row_value {
@@ -292,10 +299,13 @@ pub fn init() -> HashMap<String, Value> {
                     let line = headers
                         .iter()
                         .map(|h| {
-                            let value = row.get(h).cloned().unwrap_or(Value::String(String::new()));
-                            escape_csv_field(&value_to_string(&value), delimiter)
+                            let text = match row.get(h) {
+                                Some(value) => cell(value, i + 1, h)?,
+                                None => String::new(),
+                            };
+                            Ok(escape_csv_field(&text, delimiter))
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<crate::error::Result<Vec<_>>>()?
                         .join(&delimiter.to_string());
 
                     result.push_str(&line);
@@ -387,14 +397,14 @@ fn escape_csv_field(field: &str, delimiter: char) -> String {
     }
 }
 
-/// Convert Value to string for CSV output
-fn value_to_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Int(i) => i.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Unit => String::new(),
-        _ => format!("{:?}", v),
+/// The text of one cell. `None` leaves it empty.
+fn cell(value: &Value, row: usize, column: &str) -> crate::error::Result<String> {
+    match held(value) {
+        Ok(Value::Unit) => Ok(String::new()),
+        Ok(none) if is_none(none) => Ok(String::new()),
+        Ok(value) => Ok(value.to_string()),
+        Err(e) => Err(IntentError::type_error(format!(
+            "CSV row {row}, column {column} is an Err ({e}). Handle the error first"
+        ))),
     }
 }

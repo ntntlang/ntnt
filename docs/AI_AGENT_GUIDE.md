@@ -1736,6 +1736,7 @@ The type checker tracks types through common operations:
 - **`transform()` infers callback return** — `transform(Array<T>, fn(T)->R)` → `Array<R>` when callback is a typed named function
 - **`html()`, `json()`, `text()`, `redirect()`** — all return `Response`
 - **`parse_json()`** — returns `Result<Map<String, Any>, String>` (unwrap gives a map). JSON `null` becomes `None`.
+- **`json()` and `stringify()`** — write `Some(x)` and `Ok(x)` as `x`, and `None` as `null`. An `Err` is written as its text, with a warning.
 - **`fetch()`** — returns `Result<Response, String>` (unwrap gives `Response`)
 - **`parse_datetime()`** — returns `Result<Int, String>`
 - **`parse_csv()`** — returns `Array<Array<String>>`
@@ -2013,9 +2014,16 @@ close(db)  // Invalidates this handle; leaves the unused pool cached until evict
 let form = parse_form(req)
 let age = int(form["age"]) otherwise { return status(400, "age must be an integer") }
 let price = float(form["price"]) ?? 0.0
+execute(db, "INSERT INTO users (age, price) VALUES ($1, $2)", [age, price])
+```
 
-// WRONG - String to integer column causes "db error"
-execute(db, "INSERT INTO users (age) VALUES ($1)", [form["age"]])
+PostgreSQL parameters are sent as the type the query asks for, so an `Int` fits a `SMALLINT`, `BIGINT`, `REAL`, `NUMERIC` or `TEXT` column without a cast. A value that doesn't fit returns an `Err` that names both types: `2.5` for a `BIGINT`, a number for a `TIMESTAMP`, a `Bool` for an `INTEGER`. Lists follow the same rule for each item, and `None` in a list is NULL.
+
+SQLite and PostgreSQL both send `Some(x)` and `Ok(x)` as `x`. An `Err` in the parameters makes the query return an `Err`:
+```ntnt
+let owner = find_owner(id)                          // Err("lookup failed")
+query(db, "SELECT * FROM pets WHERE owner = $1", [owner])
+// Err: Parameter 1 is an Err (lookup failed). Handle the error before the query
 ```
 
 **JSONB and UUID bind parameters** (v0.4.4+): Strings are automatically coerced to the correct binary format when the target column is JSONB, JSON, or UUID. No manual casting needed:
@@ -3010,6 +3018,12 @@ fn ensure_cache(url) {
 }
 ```
 
+### What KV Stores
+
+`set` and `set_nx` store text, numbers, Bools, maps and lists. `Some(x)` and
+`Ok(x)` are stored as `x`, at any depth. `set(store, key, None)` deletes the key.
+An `Err`, a function or a handle is refused, and the error names the key.
+
 ### KV Typed Helpers
 
 Typed helpers use defaults for missing or unparseable values. A transport timeout raises an error instead of returning the default:
@@ -3533,8 +3547,11 @@ A bare reservation is not proof of admission. Never strip or edit the tag.
 Job options cannot shadow queue fields such as `id`, `status`, `payload`,
 `pending_key`, `batch_id`, `child_admissions`, or names beginning with `_`. Use positive
 integer seconds for `unique` or omit it. For ordinary unique jobs, pass JSON
-data (finite numbers, strings, booleans, null, maps and arrays). Unwrap `Some`
-and `Result` explicitly; otherwise different values could hash as the same null.
+data (finite numbers, strings, booleans, null, maps and arrays).
+
+In every job payload, `Some(x)` and `Ok(x)` arrive as `x`. An `Err`, a function
+or a handle anywhere in it is refused, and the error names the key:
+`A job can't store "order.total": it is an Err (...)`.
 
 ### Running Workers
 
@@ -4238,6 +4255,9 @@ let maps = parse_with_headers("name,age\nAlice,30\nBob,25")
 let csv_str = stringify([["a", "b"], [1, 2]])
 let csv_str = stringify_with_headers(maps, ["name", "age"])
 ```
+
+`Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. An
+`Err` is refused, and the error names its row and column.
 
 ---
 
