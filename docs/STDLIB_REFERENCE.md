@@ -4826,7 +4826,8 @@ import { channel, send, recv } from "std/concurrent"
 | [`cancel_task`](#cancel_task) | Requests cooperative cancellation of a task. Sets the cancellation flag; the task thread will exit at the next yield point (recv, recv_timeout, sleep_ms, or fetch). Does NOT force immediate termination. Returns true if the task existed, false otherwise. |
 | [`channel`](#channel) | Creates a new unbounded channel and returns a [sender, receiver] pair. |
 | [`close`](#close) | Closes a channel receiver by removing it from the registry. Once removed, future send(tx, ...) returns false (crossbeam Disconnected). recv(rx) immediately returns Unit since the id is no longer found. Returns true if existed, false otherwise. |
-| [`parallel`](#parallel) | Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once. |
+| [`gather`](#gather) | Runs tasks at the same time and returns their values in the order given. |
+| [`parallel`](#parallel) | Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once. Each result is wrapped in Ok, so a function that returns Ok(x) gives Ok(Ok(x)). Use gather() for plain values. |
 | [`publish`](#publish) | Publish a JSON-compatible value to every current subscriber of a bus. |
 | [`race`](#race) | Runs all functions concurrently and returns the first successful result. Failed or panicked tasks are skipped; all remaining tasks are cancelled on success. If all tasks fail, returns the last Err result. |
 | [`recv`](#recv) | Receives a value from a channel. Blocks until a value is available. Returns Unit if all senders have been dropped (Disconnected) or the receiver was closed. This is a cancellation yield point: a cancelled task will exit here. Single-consumer: the receiver lock is held for the blocking duration. |
@@ -5033,13 +5034,50 @@ close(rx)  // => true
 
 ---
 
+#### `gather`
+
+```ntnt
+gather(fns: Array<Function>, options?: Map) -> Array | Err
+gather(items: Array, handler: Function, options?: Map) -> Array | Err
+```
+
+Runs tasks at the same time and returns their values in the order given.
+
+Pass a list of functions to run each one, or a list of items and a function to run it once for each item. A function that returns Ok(x) gives x. The first failure (a crash or a returned Err) is returned at once: running tasks are cancelled and waiting ones never start. Functions all run together unless "limit" is set. Items run 8 at a time unless "limit" says otherwise. Every task counts toward NTNT_MAX_TASKS.
+
+**Parameters:**
+
+- `fns` — Array of zero-parameter functions to run
+- `items` — Array of values to pass to handler, one per task
+- `handler` — Function that takes one item
+- `options` — Optional map with "limit", how many tasks may run at once
+
+**Returns:** Array of plain values, or a single Err value on first failure
+
+**Examples:**
+
+```ntnt
+let [user, orders] = gather([fn() { get_user(id) }, fn() { get_orders(id) }])  // Different tasks at once
+gather(urls, fn(url) { fetch(url) }, map { "limit": 5 })  // One task per item, 5 at a time
+```
+
+**Errors:**
+
+- **TypeError**: gather() needs a function that takes one item — *Fix: Write gather(items, fn(item) { ... })*
+
+**See also:** `parallel`, `race`, `spawn`, `await_task`
+
+*Since v0.6.13*
+
+---
+
 #### `parallel`
 
 ```ntnt
 parallel(fns: Array<Function>) -> Array | Err
 ```
 
-Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once.
+Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once. Each result is wrapped in Ok, so a function that returns Ok(x) gives Ok(Ok(x)). Use gather() for plain values.
 
 **Parameters:**
 
@@ -5053,7 +5091,7 @@ Runs all functions concurrently and returns results in input order. The first fa
 let [a, b] = parallel([fn() { 1 }, fn() { 2 }])
 ```
 
-**See also:** `race`, `spawn`, `await_task`
+**See also:** `gather`, `race`, `spawn`, `await_task`
 
 *Since v0.4.6*
 

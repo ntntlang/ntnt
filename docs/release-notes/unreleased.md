@@ -34,3 +34,23 @@ Most apps need no changes. Check these if they apply:
 
 - **An app that uses `if x` to ask whether an optional yes/no was answered** now gets no for `Some(false)`. Use `x != None`.
 - **A header that was silently left out** because its value was a number or a Bool is now sent. Check any that you set that way.
+
+## `gather`: run tasks together and get plain values
+
+```ntnt
+import { gather } from "std/concurrent"
+
+// Different tasks, all at once
+let [user, orders] = gather([fn() { get_user(id) }, fn() { get_orders(id) }]) otherwise { return error_page(err) }
+
+// One task for each item, 5 at a time
+let pages = gather(urls, fn(url) { fetch(url) }, map { "limit": 5 }) otherwise { return error_page(err) }
+```
+
+Results come back in the order given. A task that returns `Ok(x)` gives `x`. The first failure is returned at once: running tasks are cancelled and waiting ones never start. With a list of items, 8 run at a time unless you set a limit ([#602](https://github.com/ntntlang/ntnt/issues/602)).
+
+`parallel()` still wraps every result in `Ok`, which its documentation now says.
+
+### `return` in a task
+
+`return` now works in a function given to `spawn`, `parallel`, `race` or `after`. It used to fail with "Task returned a non-serializable value (Return)", so a task had to end with a bare value. A named function's `requires` and `ensures` are checked in a task too; they were skipped.
