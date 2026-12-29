@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Lint for comparisons that can never match:** `get_env("MODE") == "worker"` and the like [are reported](docs/release-notes/unreleased.md#mistakes-that-are-now-reported), in `==`, `!=`, `match` and `includes` (#689).
+- **`Some(false)` counts as no** in every condition (#694).
+- **Response headers:** Numbers, Bools, `Some` and `Ok` values are sent instead of silently left out. Templates and `build_query` log a warning when they show `None` or an `Err` as text (#695).
 - **Values that arrive as they were sent:** Job payloads, `std/kv`, SQLite, PostgreSQL, CSV and JSON now [use what `Some` and `Ok` hold](docs/release-notes/unreleased.md#values-that-arrive-as-they-were-sent). Some of these used to lose the value or write internal text. All but JSON refuse an `Err`; JSON keeps its text and logs a warning (#601, #692, #693).
 - **PostgreSQL numbers and Bools:** Parameters are sent as the type the query asks for. `2.5` for a `BIGINT` is an error instead of a wrong number, and `NUMERIC` works without a cast (#701).
 - **`std/kv`:** `set(store, key, None)` deletes the key, as documented.

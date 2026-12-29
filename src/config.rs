@@ -250,36 +250,43 @@ pub fn type_warn_dedup(key: &str, message: &str) -> bool {
     })
 }
 
-/// How often one condition logs the errors it counts as no.
-const FAILED_CONDITION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often one place logs the same kind of warning.
+const PLACE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 thread_local! {
-    /// When each condition last logged an error, by file and line.
-    static FAILED_CONDITIONS: RefCell<HashMap<(String, usize), Instant>> =
+    /// When each place last logged a warning, by name and line.
+    static WARNED_PLACES: RefCell<HashMap<(String, usize), Instant>> =
         RefCell::new(HashMap::new());
 }
 
-/// Log an error that a condition counted as no. A condition logs at most once
-/// a minute, so a loop or a busy route can't fill the log.
+/// Log a warning about one place, at most once a minute, so a loop or a busy
+/// route can't fill the log.
+pub(crate) fn warn_at(place: &str, line: usize, message: impl FnOnce() -> String) {
+    if place_is_due(place, line, Instant::now()) {
+        eprintln!("[WARN] {}", message());
+    }
+}
+
+/// Log an error that a condition counted as no.
 pub(crate) fn warn_failed_condition(file: &str, line: usize, error: &str) {
-    if failed_condition_is_due(file, line, Instant::now()) {
+    warn_at(file, line, || {
         // The text can come from a request, so it must stay on one line.
         let error: String = error
             .chars()
             .take(300)
             .flat_map(char::escape_debug)
             .collect();
-        eprintln!("[WARN] An error was used as a condition and counted as no: {error} ({file}, line {line})");
-    }
+        format!("An error was used as a condition and counted as no: {error} ({file}, line {line})")
+    });
 }
 
-fn failed_condition_is_due(file: &str, line: usize, now: Instant) -> bool {
-    FAILED_CONDITIONS.with(|logged| {
+fn place_is_due(file: &str, line: usize, now: Instant) -> bool {
+    WARNED_PLACES.with(|logged| {
         let mut logged = logged.borrow_mut();
         let key = (file.to_string(), line);
         let due = logged
             .get(&key)
-            .is_none_or(|last| now.duration_since(*last) >= FAILED_CONDITION_INTERVAL);
+            .is_none_or(|last| now.duration_since(*last) >= PLACE_INTERVAL);
         if due {
             logged.insert(key, now);
         }
@@ -302,7 +309,7 @@ mod failed_condition_tests {
         let start = Instant::now();
         let due = |line, seconds| {
             let now = start + std::time::Duration::from_secs(seconds);
-            failed_condition_is_due("app.tnt", line, now)
+            place_is_due("app.tnt", line, now)
         };
         assert!(due(1, 0));
         assert!(!due(1, 59));

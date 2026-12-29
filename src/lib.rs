@@ -35,3 +35,7 @@ pub mod typechecker;
 pub mod types;
 
 pub use error::{IntentError, Result};
+
+/// The standard library's documentation, made by build.rs from `// @ntnt`
+/// comments.
+pub const DOC_DATA: &str = include_str!(concat!(env!("OUT_DIR"), "/doc_data.json"));

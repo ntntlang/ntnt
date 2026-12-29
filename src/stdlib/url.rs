@@ -2,6 +2,7 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::{held, is_nothing};
 use std::collections::HashMap;
 
 /// URL encode a string (preserves some URL-safe characters)
@@ -366,6 +367,12 @@ pub fn init() -> HashMap<String, Value> {
                         let pairs: Vec<String> = params
                             .iter()
                             .map(|(k, v)| {
+                                if held(v).is_ok_and(is_nothing) || held(v).is_err() {
+                                    crate::config::warn_at("build_query", 0, || {
+                                        let key: String = k.chars().take(80).collect();
+                                        format!("build_query() wrote a missing value or an error as text for {key:?}")
+                                    });
+                                }
                                 let key = url_encode_component(k);
                                 let value = url_encode_component(&v.to_string());
                                 format!("{}={}", key, value)

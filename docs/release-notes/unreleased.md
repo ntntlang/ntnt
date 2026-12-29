@@ -22,3 +22,15 @@ Most apps need no changes. Check these if they apply:
 - **An app that stores or sends an `Err`** in a job, `std/kv`, a database or a CSV file now gets an error where it used to save or lose it. So does one that stores NaN in a job, map or list.
 - **A job, KV value or CSV file that relied on the internal text** (`EnumValue { ... }`) gets the value instead. Text already stored reads back unchanged.
 - **PostgreSQL parameters that only worked by accident:** a number for a `TIMESTAMP`, `DATE` or `BOOLEAN` is refused. Convert it in the query, for example with `to_timestamp($1)`.
+
+## Mistakes that are now reported
+
+- **Comparisons that can never match:** `ntnt lint` reports `get_env("MODE") == "worker"`, which is always false because `get_env` returns `Some("worker")`. It covers every standard function that returns an `Option` or a `Result`, in `==`, `!=`, `match` and `includes`, also through a variable. Two of our own examples had this mistake ([#689](https://github.com/ntntlang/ntnt/issues/689)).
+- **`Some(false)` counts as no** in every condition, as `Ok(false)` already did. `Some(...)` around any other value still counts as yes ([#694](https://github.com/ntntlang/ntnt/issues/694)).
+- **Response headers:** Numbers, Bools, `Some(x)` and `Ok(x)` are now sent. A header such as `"retry-after": 5` used to be left out without a word. `None` leaves the header out. An `Err`, a map or a handle does too, and is logged ([#695](https://github.com/ntntlang/ntnt/issues/695)).
+- **Words on a page:** The server logs a warning when a template shows a `None` as "none" or an `Err` as its text, and when `build_query` writes one into a link. Each place logs at most once a minute, without the error itself. What the page shows has not changed.
+
+### Upgrading
+
+- **An app that uses `if x` to ask whether an optional yes/no was answered** now gets no for `Some(false)`. Use `x != None`.
+- **A header that was silently left out** because its value was a number or a Bool is now sent. Check any that you set that way.

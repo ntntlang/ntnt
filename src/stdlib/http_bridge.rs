@@ -33,6 +33,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::{held, is_nothing};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -187,6 +188,25 @@ impl BridgeRequest {
     }
 }
 
+/// The text of a header, or `None` to leave it out. `Some` and `Ok` give what
+/// they hold. A missing value sends no header, and neither does one that isn't
+/// text, a number or a Bool, which is logged.
+fn header_text(name: &str, value: &Value) -> Option<String> {
+    let problem = match held(value) {
+        Ok(Value::String(text)) => return Some(text.clone()),
+        Ok(value @ (Value::Int(_) | Value::Float(_) | Value::Bool(_))) => {
+            return Some(value.to_string())
+        }
+        Ok(nothing) if is_nothing(nothing) => return None,
+        Ok(other) => format!("a {} can't be sent in a header", other.type_name()),
+        Err(_) => "its value is an Err".to_string(),
+    };
+    crate::config::warn_at(&format!("header {name}"), 0, || {
+        format!("The response header {name:?} was left out: {problem}")
+    });
+    None
+}
+
 /// A serializable HTTP response that can be sent back from the interpreter
 #[derive(Debug, Clone)]
 pub struct BridgeResponse {
@@ -229,19 +249,14 @@ impl BridgeResponse {
                 let mut headers = Vec::new();
                 if let Some(Value::Map(h)) = map.get("headers") {
                     for (k, v) in h {
-                        match v {
-                            Value::String(val) => {
-                                headers.push((k.clone(), val.clone()));
-                            }
-                            Value::Array(arr) => {
-                                // Array values emit multiple headers with same key
-                                for item in arr {
-                                    if let Value::String(val) = item {
-                                        headers.push((k.clone(), val.clone()));
-                                    }
-                                }
-                            }
-                            _ => {}
+                        match held(v) {
+                            // Array values emit multiple headers with same key
+                            Ok(Value::Array(items)) => headers.extend(
+                                items
+                                    .iter()
+                                    .filter_map(|item| Some((k.clone(), header_text(k, item)?))),
+                            ),
+                            _ => headers.extend(header_text(k, v).map(|text| (k.clone(), text))),
                         }
                     }
                 }

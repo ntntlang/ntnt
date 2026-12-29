@@ -324,7 +324,8 @@ impl Value {
     /// Determine if a value is truthy for conditionals
     ///
     /// Falsy values: false, Unit, None, empty strings, empty arrays, empty maps,
-    /// Err, and Ok(false): a check that failed or said no must not read as yes
+    /// Err, and false inside Some or Ok: a check that failed or said no must
+    /// not read as yes
     /// Truthy values: everything else (including 0 and 0.0 to avoid subtle bugs)
     pub fn is_truthy(&self) -> bool {
         match self {
@@ -343,10 +344,9 @@ impl Value {
                 variant,
                 values,
             } => match (enum_name.as_str(), variant.as_str(), values.first()) {
-                // None is falsy, Some(x) is truthy
                 ("Option", "None", _) | ("Result", "Err", _) => false,
-                ("Result", "Ok", Some(inner @ (Value::Bool(_) | Value::EnumValue { .. })))
-                    if inner.is_bool_or_result() =>
+                ("Option", "Some", Some(inner)) | ("Result", "Ok", Some(inner))
+                    if inner.is_answer() =>
                 {
                     inner.is_truthy()
                 }
@@ -372,17 +372,21 @@ impl Value {
         match (enum_name.as_str(), variant.as_str(), values.first()) {
             ("Result", "Err", Some(Value::String(error))) => Some(error),
             ("Result", "Err", other) => Some(other.map_or("Err", Value::type_name)),
-            ("Result", "Ok", Some(inner)) => inner.condition_error(),
+            ("Option", "Some", Some(inner)) | ("Result", "Ok", Some(inner)) => {
+                inner.condition_error()
+            }
             _ => None,
         }
     }
 
-    /// The answers `Ok(...)` passes on to a condition. `Ok` around anything
-    /// else means the call succeeded.
-    fn is_bool_or_result(&self) -> bool {
+    /// The answers `Some(...)` and `Ok(...)` pass on to a condition. Around
+    /// anything else, they mean that there is a value.
+    fn is_answer(&self) -> bool {
         match self {
             Value::Bool(_) => true,
-            Value::EnumValue { enum_name, .. } => enum_name == "Result",
+            Value::EnumValue {
+                enum_name, variant, ..
+            } => enum_name == "Result" || (enum_name == "Option" && variant == "Some"),
             _ => false,
         }
     }
@@ -7776,14 +7780,36 @@ impl Interpreter {
     /// because the condition is the last place that sees it.
     pub(crate) fn reads_as_yes(&self, value: &Value) -> bool {
         if let Some(error) = value.condition_error() {
-            let origin = Environment::source_origin(&self.environment);
-            let file = match &origin {
-                Some(origin) => origin.to_string_lossy(),
-                None => self.current_file.as_deref().unwrap_or_default().into(),
-            };
-            crate::config::warn_failed_condition(&file, self.current_line, error);
+            crate::config::warn_failed_condition(&self.source_file(), self.current_line, error);
         }
         value.is_truthy()
+    }
+
+    /// The file that holds the code being run.
+    fn source_file(&self) -> String {
+        match Environment::source_origin(&self.environment) {
+            Some(origin) => origin.to_string_lossy().into_owned(),
+            None => self.current_file.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Say so when a page is about to show the word "none" or an error. The
+    /// error stays out of the log, because the page may not be public.
+    fn warn_if_shown_as_a_word(&self, expr: &Expression, value: &Value) {
+        use crate::stdlib::plain_data::{held, is_nothing};
+        let problem = match held(value) {
+            Err(_) => "shows an error as text",
+            Ok(value) if is_nothing(value) => "shows a missing value as a word",
+            Ok(_) => return,
+        };
+        let shown = shown_name(expr);
+        let file = self.source_file();
+        crate::config::warn_at(&format!("{file} {shown}"), self.current_line, || {
+            format!(
+                "A template {problem}: {{{{{shown}}}}} ({file}, line {}). Use {{{{#if}}}}, or a default as in {{{{{shown} | default(\"\")}}}}",
+                self.current_line
+            )
+        });
     }
 
     /// Read a condition or a logical operand, applying the type mode to
@@ -9880,6 +9906,7 @@ impl Interpreter {
                                 )?;
                                 continue 'parts;
                             }
+                            self.warn_if_shown_as_a_word(expr, &v);
                             let s = v.to_string();
                             result.push_str(&html_escape_string(&s));
                         }
@@ -9902,6 +9929,7 @@ impl Interpreter {
                                 )?;
                                 continue 'parts;
                             }
+                            self.warn_if_shown_as_a_word(expr, &v);
                             result.push_str(&v.to_string());
                         }
                         // Undefined template variables render as empty string
@@ -9967,6 +9995,7 @@ impl Interpreter {
                         )?;
                         continue 'parts;
                     }
+                    self.warn_if_shown_as_a_word(expr, &value);
                     let s = value.to_string();
                     if skip_escape {
                         result.push_str(&s);
@@ -13286,6 +13315,21 @@ impl Interpreter {
     /// Start the HTTP server (delegates to existing mechanism)
     fn start_http_server(&mut self, port: u16) -> Result<Value> {
         self.run_async_http_server(port, crate::stdlib::http_server::ListenOptions::default())
+    }
+}
+
+/// A template expression as written, as far as a log line needs it.
+fn shown_name(expr: &Expression) -> String {
+    match expr {
+        Expression::Identifier(name) => name.clone(),
+        Expression::FieldAccess { object, field } => format!("{}.{field}", shown_name(object)),
+        Expression::Index { object, index } => match index.as_ref() {
+            Expression::String(key) => format!("{}[\"{key}\"]", shown_name(object)),
+            Expression::Integer(n) => format!("{}[{n}]", shown_name(object)),
+            _ => format!("{}[...]", shown_name(object)),
+        },
+        Expression::Call { function, .. } => format!("{}(...)", shown_name(function)),
+        _ => "...".to_string(),
     }
 }
 
