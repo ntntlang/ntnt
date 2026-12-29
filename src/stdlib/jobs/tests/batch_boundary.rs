@@ -238,7 +238,7 @@ fn capture_reseals_without_publishing_or_duplicating_jobs() {
         let m = init();
         activate_testing_mode(&m);
         let b = buffered(&[1, 1]);
-        let nested = (0..126).fold(Value::Int(1), |n, _| Value::array(vec![n]));
+        let nested = (0..125).fold(Value::Int(1), |n, _| Value::array(vec![n]));
         let map = Value::Map(HashMap::from([("deep".into(), nested)]));
         get_fn(&m, "enqueue")(&[b.clone(), Value::String("Member".into()), map]).unwrap();
         let seal = get_fn(&m, "seal");

@@ -39,7 +39,7 @@ use crate::error::{IntentError, Result};
 use crate::interpreter::{FunctionContract, RuntimeCapability, Value};
 use crate::stdlib::concurrent::{
     check_task_limit, finalize_task, is_current_task_cancelled, sleep_cancellable, CancelToken,
-    TaskStartGuard, CURRENT_CANCEL_TOKEN, RUNTIME,
+    TaskKind, TaskPlace, CURRENT_CANCEL_TOKEN, RUNTIME,
 };
 use crate::stdlib::kv;
 use crate::stdlib::plain_data::plain_data;
@@ -3171,9 +3171,7 @@ fn spawn_worker_task(
 
     let cancelled = Arc::new(CancelToken::new());
     let cancel_clone = Arc::clone(&cancelled);
-    let task_id = RUNTIME.register_task(Arc::clone(&cancelled))?;
-    RUNTIME.active_tasks.fetch_add(1, AtomicOrdering::Release);
-    let start_guard = TaskStartGuard::new(&RUNTIME, task_id);
+    let (task_id, start_guard) = TaskPlace::take()?.register(&cancelled, TaskKind::Worker)?;
     // Safe: task_id was just returned by register_task(), so it must be in the registry
     let arcs = RUNTIME
         .get_task_arcs(task_id)?

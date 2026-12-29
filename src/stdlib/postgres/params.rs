@@ -72,6 +72,9 @@ pub(super) fn send_float(n: f64, ty: &Type, out: &mut BytesMut) -> Sent {
             if narrow.is_infinite() && n.is_finite() {
                 return Err(cannot_send("a Float this large", ty));
             }
+            if narrow == 0.0 && n != 0.0 {
+                return Err(cannot_send("a Float this small", ty));
+            }
             narrow.to_sql(ty, out)
         }
         Type::FLOAT8 => n.to_sql(ty, out),
@@ -91,6 +94,22 @@ pub(super) fn send_bool(value: bool, ty: &Type, out: &mut BytesMut) -> Sent {
         _ if takes_text(ty) => send_text(value, ty, out),
         _ => Err(cannot_send("a Bool", ty)),
     }
+}
+
+/// A Float written as text. Reading `1e500` gives infinity and `1e-500` zero,
+/// which is not what it says.
+pub(super) fn send_float_text(text: &str, ty: &Type, out: &mut BytesMut) -> Sent {
+    let n: f64 = text
+        .parse()
+        .map_err(|_| format!("Cannot coerce string \"{text}\" to FLOAT"))?;
+    let digits = text.split(['e', 'E']).next().unwrap_or(text);
+    if n.is_infinite() && digits.contains(|c: char| c.is_ascii_digit()) {
+        return Err(cannot_send("a number this large", ty));
+    }
+    if n == 0.0 && digits.contains(|c: char| ('1'..='9').contains(&c)) {
+        return Err(cannot_send("a number this small", ty));
+    }
+    send_float(n, ty, out)
 }
 
 /// A number written as text, with every digit kept.
@@ -122,6 +141,29 @@ mod tests {
     {
         let bytes = sent(value, &ty).unwrap();
         assert_eq!(T::from_sql(&ty, &bytes).unwrap(), expected, "{ty}");
+    }
+
+    #[test]
+    fn a_number_out_of_range_is_refused_not_rounded_to_zero_or_infinity() {
+        let text = |t: &str| Value::String(t.into());
+        for (value, ty) in [
+            (Value::Float(1e-50), Type::FLOAT4),
+            (Value::Float(1e50), Type::FLOAT4),
+            (text("1e-50"), Type::FLOAT4),
+            (text("1e500"), Type::FLOAT8),
+            (text("-1e500"), Type::FLOAT4),
+            (text("0.1e-500"), Type::FLOAT8),
+        ] {
+            let got = sent(value.clone(), &ty).unwrap_err();
+            assert!(
+                got.contains("this large") || got.contains("this small"),
+                "{value}: {got}"
+            );
+        }
+        arrives(Value::Float(0.0), Type::FLOAT4, 0f32);
+        arrives(text("0e10"), Type::FLOAT8, 0f64);
+        arrives(text("Infinity"), Type::FLOAT8, f64::INFINITY);
+        arrives(text("-inf"), Type::FLOAT4, f32::NEG_INFINITY);
     }
 
     #[test]

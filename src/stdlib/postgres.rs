@@ -279,12 +279,7 @@ impl ToSql for SqlParam {
                         .map_err(|_| format!("Cannot coerce string \"{}\" to BIGINT", v))?;
                     parsed.to_sql(ty, out)
                 }
-                Type::FLOAT4 | Type::FLOAT8 => {
-                    let parsed: f64 = v
-                        .parse()
-                        .map_err(|_| format!("Cannot coerce string \"{}\" to FLOAT", v))?;
-                    params::send_float(parsed, ty, out)
-                }
+                Type::FLOAT4 | Type::FLOAT8 => params::send_float_text(v, ty, out),
                 Type::NUMERIC => params::send_numeric_text(v, ty, out),
                 Type::BOOL => {
                     let parsed = match v.to_lowercase().as_str() {
@@ -446,20 +441,11 @@ fn postgres_value_to_intent(
         },
 
         // NUMERIC/DECIMAL - proper handling via rust_decimal
-        Type::NUMERIC => {
-            match row.try_get::<_, Option<Decimal>>(idx) {
-                Ok(Some(v)) => {
-                    // Convert Decimal to f64 for NTNT
-                    use rust_decimal::prelude::ToPrimitive;
-                    match v.to_f64() {
-                        Some(f) => Value::Float(f),
-                        None => Value::String(v.to_string()),
-                    }
-                }
-                Ok(None) => sql_none(),
-                Err(_) => Value::Unit,
-            }
-        }
+        Type::NUMERIC => match row.try_get::<_, Option<Decimal>>(idx) {
+            Ok(Some(v)) => numeric(v),
+            Ok(None) => sql_none(),
+            Err(_) => Value::Unit,
+        },
 
         // Strings
         Type::VARCHAR | Type::TEXT | Type::BPCHAR | Type::NAME => {
@@ -517,7 +503,10 @@ fn postgres_value_to_intent(
         Type::INT4_ARRAY => list(row, idx, |n: i32| Value::Int(n.into())),
         Type::INT8_ARRAY => list(row, idx, Value::Int),
         Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => list(row, idx, Value::String),
+        Type::FLOAT4_ARRAY => list(row, idx, |n: f32| Value::Float(n.into())),
         Type::FLOAT8_ARRAY => list(row, idx, Value::Float),
+        Type::NUMERIC_ARRAY => list(row, idx, numeric),
+        Type::UUID_ARRAY => list(row, idx, |id: uuid::Uuid| Value::String(id.to_string())),
         Type::BOOL_ARRAY => list(row, idx, Value::Bool),
 
         // Fallback for unknown types
@@ -538,6 +527,13 @@ fn postgres_value_to_intent(
             Value::Unit
         }
     }
+}
+
+/// A NUMERIC as a Float, or as text when no Float is close.
+fn numeric(n: Decimal) -> Value {
+    use rust_decimal::prelude::ToPrimitive;
+    n.to_f64()
+        .map_or_else(|| Value::String(n.to_string()), Value::Float)
 }
 
 fn list<'a, T: tokio_postgres::types::FromSql<'a>>(
@@ -1914,6 +1910,16 @@ mod tests {
             ("varchar", items(text("a"), text("b")), "[a, none, b]"),
             (
                 "double precision",
+                items(Value::Float(1.5), Value::Int(2)),
+                "[1.5, none, 2]",
+            ),
+            (
+                "real",
+                items(Value::Float(1.5), Value::Int(2)),
+                "[1.5, none, 2]",
+            ),
+            (
+                "numeric",
                 items(Value::Float(1.5), Value::Int(2)),
                 "[1.5, none, 2]",
             ),
