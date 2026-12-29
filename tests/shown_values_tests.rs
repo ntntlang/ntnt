@@ -111,6 +111,28 @@ listen(0, map { "host": "127.0.0.1", "readiness": "json" })
     assert!(!log.contains("private detail"), "{log}");
 }
 
+/// A missing value doesn't hide a mistake in the filter.
+#[test]
+fn a_wrong_filter_is_an_error_for_a_missing_value_too() {
+    for (filter, works) in [
+        ("uppper", false),
+        ("truncate", false),
+        ("truncate(3)", true),
+        ("join", true),
+        ("length", true),
+    ] {
+        let mut app = Fixture::start(
+            &format!("let x = None\nprint(\"\"\"[{{{{x | {filter}}}}}]\"\"\")\n"),
+            &["run"],
+            &[],
+        );
+        assert_eq!(app.wait().success(), works, "{filter}: {}", app.stderr());
+        if works {
+            assert_eq!(app.stdout(), "[]\n", "{filter}");
+        }
+    }
+}
+
 /// The log names the template, and a filter doesn't hide the error.
 #[test]
 fn an_error_in_a_template_file_is_logged_with_that_file() {

@@ -7,7 +7,8 @@
 
 use super::TypeContext;
 use crate::ast::{Expression, MatchArm, Pattern, UnaryOp};
-use std::collections::HashMap;
+use crate::types::Type;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,15 +20,16 @@ pub(super) enum Wrapper {
 /// What a name in scope is known to be.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Wrapped {
-    /// A variable holding a wrapped value.
-    Value(Wrapper),
+    /// A variable holding a wrapped value, and how many functions deep it is.
+    Value(Wrapper, usize),
     /// A standard function that returns one.
     Function(Returns),
     /// Every function of a standard module, through `import "..." as name`.
     Module(&'static str),
+    /// The standard `includes`.
+    Includes,
     /// A function that doesn't wrap, and hides any other with its name.
-    /// `standard` when that is the standard function of the same name.
-    Plain { standard: bool },
+    Plain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,11 +95,12 @@ pub(super) fn documented(module: &str, name: &str) -> Option<Wrapped> {
         .map(|returns| Wrapped::Function(*returns))
 }
 
-/// What `import { name as local } from module` binds.
-pub(super) fn imported(module: &str, name: &str, local: &str) -> Wrapped {
-    documented(module, name).unwrap_or(Wrapped::Plain {
-        standard: name == local,
-    })
+/// What `import { name } from module` binds, under any name.
+pub(super) fn imported(module: &str, name: &str) -> Wrapped {
+    match (module, name) {
+        ("std/collections", "includes") => Wrapped::Includes,
+        _ => documented(module, name).unwrap_or(Wrapped::Plain),
+    }
 }
 
 /// A standard module with functions that wrap.
@@ -108,8 +111,54 @@ pub(super) fn module(source: &str) -> Option<Wrapped> {
         .map(|(module, _)| Wrapped::Module(module))
 }
 
+/// Every wrapping function of a module, for `import * from`.
+pub(super) fn documented_in(module: &str) -> impl Iterator<Item = (&'static str, Wrapped)> + '_ {
+    DOCUMENTED
+        .iter()
+        .filter(move |((of, _), _)| of == module)
+        .map(|((_, name), returns)| (name.as_str(), Wrapped::Function(*returns)))
+}
+
+/// Names that get another value somewhere, by `name = ...` without `let`, and
+/// names that `let` declares more than once. A function or a loop can run such
+/// a line before one above it, so the place doesn't matter. Text and comments
+/// may add names, which only means fewer warnings.
+pub(super) fn changing_names(source: &str) -> (HashSet<String>, HashSet<String>) {
+    let (mut assigned, mut redeclared) = (HashSet::new(), HashSet::new());
+    let mut declared = HashSet::new();
+    for line in source.lines() {
+        for (at, _) in line.match_indices('=') {
+            let before = &line[..at];
+            if line[at + 1..].starts_with(['=', '>']) || before.ends_with(['=', '!', '<', '>']) {
+                continue;
+            }
+            let before = before
+                .trim_end_matches(['+', '-', '*', '/', '%'])
+                .trim_end();
+            let start = before
+                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+                .map_or(0, |at| {
+                    at + before[at..].chars().next().map_or(1, char::len_utf8)
+                });
+            let name = &before[start..];
+            let word = before[..start].split_whitespace().next_back();
+            if name.is_empty() {
+                continue;
+            } else if !matches!(word, Some("let" | "mut")) {
+                assigned.insert(name.to_string());
+            } else if !declared.insert(name.to_string()) {
+                redeclared.insert(name.to_string());
+            }
+        }
+    }
+    (assigned, redeclared)
+}
+
 impl TypeContext {
     fn wrapped_name(&self, name: &str) -> Option<Wrapped> {
+        if self.assigned.contains(name) {
+            return None;
+        }
         for (scope, wrapped) in self.scopes.iter().zip(&self.wrapped).rev() {
             if let Some(known) = wrapped.get(name) {
                 return Some(*known);
@@ -142,22 +191,66 @@ impl TypeContext {
         }
     }
 
-    /// Whether `includes` is the standard function here.
-    pub(super) fn has_standard_includes(&self) -> bool {
-        !self.functions.contains_key("includes")
-            && match self.wrapped_name("includes") {
-                Some(Wrapped::Plain { standard }) => standard,
-                Some(_) => false,
-                None => !self.has_unseen_names && self.lookup("includes").is_none(),
+    /// Whether `name` is the standard `includes` here.
+    fn is_standard_includes(&self, name: &str) -> bool {
+        !self.functions.contains_key(name)
+            && !self.assigned.contains(name)
+            && match self.wrapped_name(name) {
+                Some(known) => matches!(known, Wrapped::Includes),
+                None => name == "includes" && !self.has_unseen_names && self.lookup(name).is_none(),
             }
     }
 
-    /// `name` got another value, so nothing is known about it any more.
-    pub(super) fn forget_wrapped(&mut self, name: &str) {
+    /// The list and the value of a call to the standard `includes`, in any form.
+    fn includes_call<'a>(&self, call: &'a Expression) -> Option<(&'a Expression, &'a Expression)> {
+        match call {
+            Expression::Call {
+                function,
+                arguments,
+            } => match (function.as_ref(), &arguments[..]) {
+                (Expression::Identifier(name), [list, sought])
+                    if self.is_standard_includes(name) =>
+                {
+                    Some((list, sought))
+                }
+                _ => None,
+            },
+            Expression::MethodCall {
+                object,
+                method,
+                arguments,
+            } => match (object.as_ref(), &arguments[..]) {
+                (Expression::Identifier(alias), [list, sought]) if self.is_module_alias(alias) => {
+                    let of = self.wrapped_name(alias);
+                    let standard = method == "includes"
+                        && matches!(of, Some(Wrapped::Module("std/collections")));
+                    standard.then_some((list, sought))
+                }
+                (list, [sought]) if self.is_standard_includes(method) => Some((list, sought)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Everything was imported from a file we can't see. It may replace what was
+    /// imported before it, but not the variables.
+    pub(super) fn forget_imports(&mut self) {
+        self.has_unseen_names = true;
         for scope in &mut self.wrapped {
-            if matches!(scope.get(name), Some(Wrapped::Value(_))) {
-                scope.remove(name);
-            }
+            scope.retain(|_, known| matches!(known, Wrapped::Value(..)));
+        }
+    }
+
+    /// Whether `value.name()` calls the function `name`. On a map or a module it
+    /// calls what the field `name` holds.
+    fn takes_functions_as_methods(&self, value: &Expression) -> bool {
+        match value {
+            Expression::Identifier(name) => matches!(
+                self.lookup(name),
+                Some(Type::Array(_) | Type::String | Type::Int | Type::Float | Type::Bool)
+            ),
+            _ => written_out(value).is_some_and(|plain| plain != "Map"),
         }
     }
 
@@ -169,7 +262,13 @@ impl TypeContext {
         };
         match expr {
             Expression::Identifier(name) => match self.wrapped_name(name)? {
-                Wrapped::Value(wrapper) => Some((wrapper, name.clone())),
+                // A function sees the variable as it is when the function runs.
+                Wrapped::Value(_, depth)
+                    if self.function_depth > depth && self.redeclared.contains(name) =>
+                {
+                    None
+                }
+                Wrapped::Value(wrapper, _) => Some((wrapper, name.clone())),
                 _ => None,
             },
             Expression::Call {
@@ -194,7 +293,10 @@ impl TypeContext {
                     let wrapper = f.wraps(arguments.len())?;
                     Some((wrapper, format!("{alias}.{method}()")))
                 }
-                _ => call(method, arguments.len() + 1),
+                value if self.takes_functions_as_methods(value) => {
+                    call(method, arguments.len() + 1)
+                }
+                _ => None,
             },
             _ => None,
         }
@@ -216,19 +318,19 @@ impl TypeContext {
             })
     }
 
-    /// `includes(["a", "b"], get_env("MODE"))`
-    pub(super) fn check_includes(&mut self, list: &Expression, sought: &Expression) {
-        let Expression::Array(items) = list else {
+    /// `includes(["a", "b"], get_env("MODE"))` compares each item with `==`.
+    pub(super) fn check_includes(&mut self, call: &Expression) {
+        let Some((Expression::Array(items), sought)) = self.includes_call(call) else {
             return;
         };
         let Some(plain) = items.first().and_then(written_out) else {
             return;
         };
-        if !self.has_standard_includes() || !items.iter().all(|item| written_out(item).is_some()) {
+        if !items.iter().all(|item| written_out(item).is_some()) {
             return;
         }
         if let Some((wrapper, name)) = self.wrapper_of(sought) {
-            let line = self.line_in_statement("includes", "(");
+            let line = self.line_in_statement(&super::expr_search_hint(call), "(");
             let found = (wrapper, name, plain);
             self.warn_unequal("includes() is always false here", line, found);
         }
@@ -349,6 +451,18 @@ mod tests {
         ] {
             assert_eq!(returns(signature), expected, "{signature}");
         }
+    }
+
+    #[test]
+    fn finds_the_names_that_get_another_value() {
+        let source = "let a = 1\nlet mut b = 2\nb = 3\nif c == 4 { d += 1 }\nfn(x) => x\ne != 5\nf<=6\ngé = 7\nmap { \"h\": 1 }\n    i=8";
+        let (assigned, _) = changing_names(source);
+        let mut names: Vec<_> = assigned.into_iter().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["b", "d", "gé", "i"]);
+        let (assigned, redeclared) = changing_names("let a = 1\nlet a = a + 1\nlet mut c = 1");
+        assert!(assigned.is_empty());
+        assert_eq!(redeclared, HashSet::from(["a".to_string()]));
     }
 
     #[test]

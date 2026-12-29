@@ -122,6 +122,12 @@ pub struct TypeContext {
     search_after: usize,
     /// Line of the statement being checked, 0 when unknown.
     statement_line: usize,
+    /// The last line before the next statement.
+    statement_end: usize,
+    /// Names that get another value somewhere in the file.
+    assigned: HashSet<String>,
+    /// Names that `let` declares more than once in the file.
+    redeclared: HashSet<String>,
     /// When true, warn about untyped function parameters and missing return types
     strict_lint: bool,
     /// True when an import could not be resolved — unknown-method warnings
@@ -301,8 +307,10 @@ fn check_program_with_options(
     }
 
     // Pass 2: type-check all statements
-    for stmt in &ast.statements {
-        ctx.check_statement(stmt);
+    for (index, stmt) in ast.statements.iter().enumerate() {
+        ctx.at_statement(stmt, ast.statements.get(index + 1), |ctx, stmt| {
+            ctx.check_statement(stmt);
+        });
     }
 
     // Emit diagnostics for any circular imports detected during resolution.
@@ -723,7 +731,7 @@ fn condition_type_hint(cond_type: &Type) -> String {
         Type::Float => "Use an explicit comparison, e.g. != 0.0".to_string(),
         Type::String => "Use len(s) > 0 or s != \"\"".to_string(),
         Type::Optional(inner) if matches!(**inner, Type::Bool | Type::Any) => {
-            "Some(false) counts as no here. Use != None to ask whether there is a value, or == Some(true) to ask whether it is true".to_string()
+            "Some(false) counts as no here. Use `x != None` to ask whether there is a value, or `(x ?? false) == true` to ask whether it is true".to_string()
         }
         Type::Optional(_) => "Use != None or match on Some/None".to_string(),
         Type::Array(_) => "Use len(arr) > 0 for non-empty check".to_string(),
@@ -776,6 +784,7 @@ fn comparison_type_hint(left_type: &Type, right_type: &Type, left_expr: &Express
 
 impl TypeContext {
     fn new(source: &str) -> Self {
+        let (assigned, redeclared) = wrapped::changing_names(source);
         TypeContext {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
@@ -790,6 +799,9 @@ impl TypeContext {
             source_lines: source.lines().map(|l| l.to_string()).collect(),
             search_after: 0,
             statement_line: 0,
+            statement_end: usize::MAX,
+            assigned,
+            redeclared,
             strict_lint: false,
             has_unresolved_import: false,
             has_unseen_names: false,
@@ -1306,18 +1318,41 @@ impl TypeContext {
     }
 
     /// The line in the statement being checked with `first` and `then` after
-    /// it, or where the statement starts.
+    /// it, else the one with `first`, else where the statement starts.
     fn line_in_statement(&self, first: &str, then: &str) -> usize {
         let start = self.statement_line;
-        self.source_lines
-            .iter()
-            .enumerate()
-            .skip(start.saturating_sub(1))
-            .find(|(_, line)| {
-                line.split_once(first)
-                    .is_some_and(|(_, rest)| rest.contains(then))
-            })
+        let lines = || {
+            self.source_lines
+                .iter()
+                .enumerate()
+                .take(self.statement_end)
+                .skip(start.saturating_sub(1))
+        };
+        let both = lines().find(|(_, line)| {
+            line.split_once(first)
+                .is_some_and(|(_, rest)| rest.contains(then))
+        });
+        both.or_else(|| lines().find(|(_, line)| !first.is_empty() && line.contains(first)))
             .map_or(start, |(index, _)| index + 1)
+    }
+
+    /// Run `check` on `statement`, which ends before `next` starts.
+    fn at_statement<T>(
+        &mut self,
+        statement: &Statement,
+        next: Option<&Statement>,
+        check: impl FnOnce(&mut Self, &Statement) -> T,
+    ) -> T {
+        let outer = (self.statement_line, self.statement_end);
+        if let Statement::Located { line, .. } = statement {
+            self.statement_line = *line;
+        }
+        if let Some(Statement::Located { line, .. }) = next {
+            self.statement_end = line.saturating_sub(1).max(self.statement_line);
+        }
+        let result = check(self, statement);
+        (self.statement_line, self.statement_end) = outer;
+        result
     }
 
     /// Find the line of a CALL to `fn_name`, skipping its definition line
@@ -2081,7 +2116,7 @@ impl TypeContext {
                     self.bind(name, inferred);
                 }
                 if let (Some((wrapper, _)), None) = (wraps, pattern) {
-                    self.mark_wrapped(name, Some(Wrapped::Value(wrapper)));
+                    self.mark_wrapped(name, Some(Wrapped::Value(wrapper, self.function_depth)));
                 }
             }
 
@@ -2523,11 +2558,7 @@ impl TypeContext {
                     self.pop_scope();
                 }
             }
-            Statement::Located { stmt, line, .. } => {
-                let outer = std::mem::replace(&mut self.statement_line, *line);
-                self.check_statement(stmt);
-                self.statement_line = outer;
-            }
+            Statement::Located { stmt, .. } => self.check_statement(stmt),
         }
     }
 
@@ -2754,9 +2785,11 @@ impl TypeContext {
     /// Check a block and return the type of the last expression
     fn check_block(&mut self, block: &Block) -> Type {
         let mut last_type = Type::Unit;
-        for stmt in &block.statements {
-            self.check_statement(stmt);
-            last_type = self.infer_statement_terminal_type(stmt);
+        for (index, stmt) in block.statements.iter().enumerate() {
+            last_type = self.at_statement(stmt, block.statements.get(index + 1), |this, stmt| {
+                this.check_statement(stmt);
+                this.infer_statement_terminal_type(stmt)
+            });
         }
         last_type
     }
@@ -2764,6 +2797,9 @@ impl TypeContext {
     // ── Expression type inference ─────────────────────────────────────
 
     fn infer_expression(&mut self, expr: &Expression) -> Type {
+        if let Expression::Call { .. } | Expression::MethodCall { .. } = expr {
+            self.check_includes(expr);
+        }
         match expr {
             Expression::Integer(_) => Type::Int,
             Expression::Float(_) => Type::Float,
@@ -3462,7 +3498,6 @@ impl TypeContext {
                 let _target_type = self.infer_expression(target);
                 let value_type = self.infer_expression(value);
                 if let Expression::Identifier(name) = target.as_ref() {
-                    self.forget_wrapped(name);
                     self.rebind(name, value_type);
                 }
                 Type::Unit
@@ -3866,11 +3901,6 @@ impl TypeContext {
             Expression::Identifier(name) => Some(name.clone()),
             _ => None,
         };
-
-        // includes(["a"], get_env("X")) compares each item with ==.
-        if let (Some("includes"), [list, sought]) = (fn_name_for_bidir.as_deref(), arguments) {
-            self.check_includes(list, sought);
-        }
 
         if let Some(name) = &fn_name {
             // Static contract check: literal arguments vs requires clauses
@@ -4583,8 +4613,12 @@ impl TypeContext {
             let module_sigs = get_module_signatures(source);
             if !module_sigs.is_empty() {
                 for (name, sig) in module_sigs {
-                    self.mark_wrapped(&name, Some(wrapped::imported(source, &name, &name)));
+                    self.mark_wrapped(&name, Some(wrapped::imported(source, &name)));
                     self.builtin_sigs.insert(name, sig);
+                }
+                // The signatures above don't name every function.
+                for (name, known) in wrapped::documented_in(source) {
+                    self.mark_wrapped(name, Some(known));
                 }
                 return;
             }
@@ -4593,7 +4627,7 @@ impl TypeContext {
                 Some(file_path) if file_path.exists() => {
                     let exports = self.extract_file_exports(&file_path);
                     for (name, sig) in exports.functions {
-                        self.mark_wrapped(&name, Some(Wrapped::Plain { standard: false }));
+                        self.mark_wrapped(&name, Some(Wrapped::Plain));
                         self.builtin_sigs.insert(name, sig);
                     }
                     for (name, fields) in exports.structs {
@@ -4612,7 +4646,7 @@ impl TypeContext {
                 // name might exist in it
                 _ => {
                     self.has_unresolved_import = true;
-                    self.has_unseen_names = true;
+                    self.forget_imports();
                 }
             }
             return;
@@ -4628,7 +4662,7 @@ impl TypeContext {
                 } else {
                     self.bind(local_name, Type::Any);
                 }
-                let known = wrapped::imported(source, &item.name, local_name);
+                let known = wrapped::imported(source, &item.name);
                 self.mark_wrapped(local_name, Some(known));
             }
             return;
@@ -4640,7 +4674,7 @@ impl TypeContext {
             for item in items {
                 let local_name = item.alias.as_ref().unwrap_or(&item.name);
                 if let Some(sig) = exports.functions.get(&item.name) {
-                    self.mark_wrapped(local_name, Some(Wrapped::Plain { standard: false }));
+                    self.mark_wrapped(local_name, Some(Wrapped::Plain));
                     self.builtin_sigs.insert(local_name.clone(), sig.clone());
                 } else if let Some(fields) = exports.structs.get(&item.name) {
                     self.structs.insert(local_name.clone(), fields.clone());

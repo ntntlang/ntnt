@@ -10274,30 +10274,43 @@ impl Interpreter {
         value: &Value,
         filter: &crate::ast::TemplateFilter,
     ) -> Result<Value> {
+        // A missing value stays missing, so `{{x | upper}}` shows nothing and
+        // `{{x | upper | default("-")}}` still finds it. The filter still runs,
+        // on something empty, because its name and arguments can be wrong.
+        let missing = Value::none();
+        let mut value = value;
+        match (crate::stdlib::plain_data::held(value), filter.name.as_str()) {
+            (_, "json") => {}
+            (Ok(inner), name) if crate::stdlib::plain_data::is_nothing(inner) => {
+                if name != "default" {
+                    let empty = match name {
+                        "join" => Value::Array(Vec::new().into()),
+                        _ => Value::String(String::new()),
+                    };
+                    self.apply_template_filter(expr, &empty, filter)?;
+                    return Ok(missing);
+                }
+                value = &missing;
+            }
+            // These make text of an error, which is where the page shows it.
+            (
+                Err(_),
+                "uppercase" | "upper" | "lowercase" | "lower" | "capitalize" | "trim" | "truncate"
+                | "replace" | "escape" | "number" | "url_encode",
+            ) => {
+                let text = Value::String(value.to_string());
+                let shown = self.apply_template_filter(expr, &text, filter)?;
+                self.warn_error_shown(expr);
+                return Ok(shown);
+            }
+            _ => {}
+        }
+
         // Evaluate filter arguments
         let mut args = Vec::new();
         for arg_expr in &filter.args {
             args.push(self.eval_expression(arg_expr)?);
         }
-
-        // A missing value stays missing, so `{{x | upper}}` shows nothing and
-        // `{{x | upper | default("-")}}` still finds it. A filter that makes
-        // text of an error is where that error is shown.
-        let missing = Value::none();
-        let value = match (crate::stdlib::plain_data::held(value), filter.name.as_str()) {
-            (_, "json") => value,
-            (Ok(inner), name) if crate::stdlib::plain_data::is_nothing(inner) => {
-                if name != "default" {
-                    return Ok(missing);
-                }
-                &missing
-            }
-            (Err(_), name) if !matches!(name, "default" | "raw" | "safe") => {
-                self.warn_error_shown(expr);
-                value
-            }
-            _ => value,
-        };
 
         match filter.name.as_str() {
             // String filters

@@ -118,6 +118,21 @@ fn what_a_name_means_decides_whether_it_is_reported() {
         ("import { get_env } from \"std/env\"\nimport { a } from \"lib/a\"\nimport \"middleware/log\"\nprint(get_env(\"MODE\") == \"worker\")", 1),
         ("import { a } from \"lib/a\"\nprint(get_env(\"MODE\") == \"worker\")", 1),
         ("import * from \"lib/own_get_env\"\nprint(get_env(\"MODE\") == \"worker\")", 0),
+        ("import * from \"std/fs\"\nprint(file_size(\"a\") == 0)", 1),
+        ("import { get_env } from \"std/env\"\nimport * from \"lib/own_get_env\"\nprint(get_env(\"MODE\") == \"worker\")", 0),
+        // Another line of the file runs first, or a map holds the function.
+        ("let mode = get_env(\"MODE\")\nlet check = fn() { return mode == \"worker\" }\nmode = \"worker\"\nprint(check())", 0),
+        ("fn check(m) { return m.get_env(\"MODE\") == \"worker\" }\nprint(check(map { \"get_env\": fn(name) { \"worker\" } }))", 0),
+        ("let mode = get_env(\"MODE\")\nlet f = fn() { return mode == \"worker\" }\nlet mode = mode ?? \"worker\"\nprint(f())", 0),
+        ("import { get_env as lookup } from \"std/env\"\nlookup = fn(k) { return \"worker\" }\nprint(lookup(\"MODE\") == \"worker\")", 0),
+        ("import { includes } from \"std/collections\"\nincludes = fn(a, b) { return true }\nprint(includes([\"worker\"], get_env(\"MODE\")))", 0),
+        // Every way to call includes.
+        ("import { includes } from \"std/collections\"\nprint([\"worker\"].includes(get_env(\"MODE\")))", 1),
+        ("import { includes as has } from \"std/collections\"\nprint(has([\"worker\"], get_env(\"MODE\")))", 1),
+        ("import \"std/collections\" as col\nprint(col.includes([\"worker\"], get_env(\"MODE\")))", 1),
+        // SQLite's commit gives a plain true; PostgreSQL's gives Ok(true).
+        ("import { connect, commit } from \"std/db/sqlite\"\nprint(commit(unwrap(connect(\":memory:\"))) == true)", 0),
+        ("import { connect, commit } from \"std/db/postgres\"\nprint(commit(unwrap(connect(\"\"))) == true)", 1),
         // Both sides are wrapped, whatever their type looks like.
         ("import { first } from \"std/collections\"\nprint([1].first() == [1].first())", 0),
         ("import { first, includes } from \"std/collections\"\nprint(includes([first([1])], first([1])))", 0),
@@ -136,7 +151,7 @@ fn what_a_name_means_decides_whether_it_is_reported() {
 
 #[test]
 fn each_comparison_is_reported_on_its_own_line() {
-    let code = "let a = 1\nprint(get_env(\"MODE\") == \"worker\")\nlet b = 2\nfn f() {\n    let c = 3\n    return get_env(\"MODE\") == \"worker\"\n}\n";
+    let code = "let a = 1\nprint(get_env(\"MODE\") == \"worker\")\nlet b = 2\nfn f() {\n    print(get_env(\"MODE\") == Some(\"worker\"))\n    return get_env(\"MODE\") == \"worker\"\n}\n";
     let found = reported(code);
     let lines: Vec<_> = found
         .iter()
@@ -175,4 +190,17 @@ print(int("5") == 5)
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// A comparison on several lines is not taken for the one in the next statement.
+#[test]
+fn a_comparison_on_several_lines_is_reported_where_it_starts() {
+    for code in [
+        "let ok = get_env(\n    \"MODE\"\n) == \"worker\"\nprint(get_env(\"MODE\") == \"worker\")\n",
+        "print(\nget_env(\"MODE\")\n== \"worker\")\nprint(get_env(\"MODE\") == \"worker\")\n",
+    ] {
+        let found = reported(code);
+        assert_eq!(found.len(), 2, "{code}: {found:?}");
+        assert!(!found[0].starts_with("4:") && found[1].starts_with("4:"), "{code}: {found:?}");
+    }
 }

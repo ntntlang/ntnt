@@ -368,8 +368,8 @@ pub fn init() -> HashMap<String, Value> {
                             .iter()
                             .map(|(k, v)| {
                                 if held(v).is_ok_and(is_nothing) || held(v).is_err() {
-                                    crate::config::warn_at("build_query", 0, || {
-                                        let key: String = k.chars().take(80).collect();
+                                    let key: String = k.chars().take(80).collect();
+                                    crate::config::warn_at(&format!("build_query {key}"), 0, || {
                                         format!("build_query() wrote a missing value or an error as text for {key:?}")
                                     });
                                 }

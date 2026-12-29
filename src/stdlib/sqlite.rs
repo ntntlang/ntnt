@@ -699,7 +699,7 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt commit
     // @module std/db/sqlite
-    // @signature commit(conn: Connection) -> Result<Bool, String>
+    // @signature commit(conn: Connection) -> Bool | Err<String>
     // Commit the current transaction.
     //
     // Commits all changes made since the last begin() call, making them
@@ -727,7 +727,7 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt rollback
     // @module std/db/sqlite
-    // @signature rollback(conn: Connection) -> Result<Bool, String>
+    // @signature rollback(conn: Connection) -> Bool | Err<String>
     // Roll back the current transaction.
     //
     // Discards all changes made since the last begin() call, reverting

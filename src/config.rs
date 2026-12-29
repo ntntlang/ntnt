@@ -252,6 +252,10 @@ pub fn type_warn_dedup(key: &str, message: &str) -> bool {
 
 /// How often one place logs the same kind of warning.
 const PLACE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How many places are remembered. A name can come from a request, such as a
+/// header built from one, so the list must not grow with them. When this many
+/// logged within a minute, new ones stay quiet.
+const MAX_PLACES: usize = 1000;
 
 /// When each place last logged a warning, by name and line. Shared, so that
 /// several workers don't each log it.
@@ -281,14 +285,30 @@ pub(crate) fn warn_failed_condition(file: &str, line: usize, error: &str) {
 
 fn place_is_due(file: &str, line: usize, now: Instant) -> bool {
     let mut logged = WARNED_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    remember(&mut logged, file, line, now)
+}
+
+fn remember(
+    logged: &mut HashMap<(String, usize), Instant>,
+    file: &str,
+    line: usize,
+    now: Instant,
+) -> bool {
     let key = (file.to_string(), line);
     let due = logged
         .get(&key)
         .is_none_or(|last| now.duration_since(*last) >= PLACE_INTERVAL);
-    if due {
-        logged.insert(key, now);
+    if !due {
+        return false;
     }
-    due
+    if logged.len() >= MAX_PLACES && !logged.contains_key(&key) {
+        logged.retain(|_, last| now.duration_since(*last) < PLACE_INTERVAL);
+        if logged.len() >= MAX_PLACES {
+            return false;
+        }
+    }
+    logged.insert(key, now);
+    true
 }
 
 /// Clear the warning dedup set. Call at the start of each request
@@ -316,5 +336,20 @@ mod failed_condition_tests {
         std::thread::scope(|scope| {
             scope.spawn(|| assert!(!due(1, 61)));
         });
+    }
+
+    #[test]
+    fn names_from_requests_do_not_pile_up() {
+        let mut logged = HashMap::new();
+        let start = Instant::now();
+        for i in 0..MAX_PLACES {
+            assert!(remember(&mut logged, &format!("header x-{i}"), 0, start));
+        }
+        assert!(!remember(&mut logged, "one too many", 0, start));
+        assert_eq!(logged.len(), MAX_PLACES);
+        // A minute later the old ones make room.
+        let later = start + PLACE_INTERVAL;
+        assert!(remember(&mut logged, "one too many", 0, later));
+        assert_eq!(logged.len(), 1);
     }
 }
