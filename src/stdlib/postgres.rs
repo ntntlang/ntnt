@@ -15,7 +15,6 @@ use crate::interpreter::Value;
 use crate::stdlib::plain_data::{held, is_nothing, query_params};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use deadpool_postgres::{ClientWrapper, Runtime};
-use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -440,9 +439,8 @@ fn postgres_value_to_intent(
             Err(_) => Value::Unit,
         },
 
-        // NUMERIC/DECIMAL - proper handling via rust_decimal
-        Type::NUMERIC => match row.try_get::<_, Option<Decimal>>(idx) {
-            Ok(Some(v)) => numeric(v),
+        Type::NUMERIC => match row.try_get::<_, Option<params::Numeric>>(idx) {
+            Ok(Some(v)) => v.into_value(),
             Ok(None) => sql_none(),
             Err(_) => Value::Unit,
         },
@@ -505,7 +503,7 @@ fn postgres_value_to_intent(
         Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => list(row, idx, Value::String),
         Type::FLOAT4_ARRAY => list(row, idx, |n: f32| Value::Float(n.into())),
         Type::FLOAT8_ARRAY => list(row, idx, Value::Float),
-        Type::NUMERIC_ARRAY => list(row, idx, numeric),
+        Type::NUMERIC_ARRAY => list(row, idx, params::Numeric::into_value),
         Type::UUID_ARRAY => list(row, idx, |id: uuid::Uuid| Value::String(id.to_string())),
         Type::BOOL_ARRAY => list(row, idx, Value::Bool),
 
@@ -527,13 +525,6 @@ fn postgres_value_to_intent(
             Value::Unit
         }
     }
-}
-
-/// A NUMERIC as a Float, or as text when no Float is close.
-fn numeric(n: Decimal) -> Value {
-    use rust_decimal::prelude::ToPrimitive;
-    n.to_f64()
-        .map_or_else(|| Value::String(n.to_string()), Value::Float)
 }
 
 fn list<'a, T: tokio_postgres::types::FromSql<'a>>(
@@ -1891,6 +1882,37 @@ mod tests {
         ] {
             let got = ask(&format!("SELECT $1::{ty} AS v"), value);
             assert!(got.contains(reason), "{ty}: {got}");
+        }
+        pg_close(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn a_numeric_of_any_size_comes_back() {
+        let conn = pooled_handle(1);
+        for (sql, expected) in [
+            ("1e32::numeric", vec![1e32]),
+            ("-1234567.891::numeric", vec![-1234567.891]),
+            (
+                "ARRAY[1, 1e32, 1e100, 1e-50, 0]::numeric[]",
+                vec![1.0, 1e32, 1e100, 1e-50, 0.0],
+            ),
+        ] {
+            let row = pg_query_one(&conn, &format!("SELECT {sql} AS v"), &[]).unwrap();
+            let Ok(Value::Map(row)) = held(&row) else {
+                panic!("{sql}: {row}")
+            };
+            let items = match &row["v"] {
+                Value::Array(items) => items.dense_values().unwrap().to_vec(),
+                one => vec![one.clone()],
+            };
+            assert_eq!(items.len(), expected.len(), "{sql}");
+            for (item, expected) in items.iter().zip(expected) {
+                assert!(
+                    matches!(item, Value::Float(n) if *n == expected),
+                    "{sql}: {item}"
+                );
+            }
         }
         pg_close(&conn).unwrap();
     }

@@ -3003,18 +3003,23 @@ fn task_limit_reached(limit: u64) -> IntentError {
 /// A place among the running tasks. Checking the limit and counting the task
 /// are one step, so two callers can't both take the last place. The place is
 /// given back unless the task's own guard takes it over.
-pub(crate) struct TaskPlace(());
+pub(crate) struct TaskPlace<'a>(&'a ConcurrencyRuntime);
 
-impl TaskPlace {
+impl TaskPlace<'static> {
     pub(crate) fn take() -> Result<Self> {
-        let limit = max_tasks();
-        RUNTIME
+        Self::take_in(&RUNTIME, max_tasks())
+    }
+}
+
+impl<'a> TaskPlace<'a> {
+    fn take_in(runtime: &'a ConcurrencyRuntime, limit: u64) -> Result<Self> {
+        runtime
             .active_tasks
             .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |active| {
                 (active < limit).then_some(active + 1)
             })
             .map_err(|_| task_limit_reached(limit))?;
-        Ok(Self(()))
+        Ok(Self(runtime))
     }
 
     /// Register the task and leave its place to the guard.
@@ -3022,16 +3027,17 @@ impl TaskPlace {
         self,
         cancelled: &Arc<CancelToken>,
         kind: TaskKind,
-    ) -> Result<(u64, TaskStartGuard<'static>)> {
-        let id = RUNTIME.register_task_kind(Arc::clone(cancelled), kind)?;
+    ) -> Result<(u64, TaskStartGuard<'a>)> {
+        let runtime = self.0;
+        let id = runtime.register_task_kind(Arc::clone(cancelled), kind)?;
         std::mem::forget(self);
-        Ok((id, TaskStartGuard::new(&RUNTIME, id)))
+        Ok((id, TaskStartGuard::new(runtime, id)))
     }
 }
 
-impl Drop for TaskPlace {
+impl Drop for TaskPlace<'_> {
     fn drop(&mut self) {
-        RUNTIME.active_tasks.fetch_sub(1, AtomicOrdering::Release);
+        self.0.active_tasks.fetch_sub(1, AtomicOrdering::Release);
     }
 }
 
@@ -3276,7 +3282,8 @@ fn concurrent_gather(args: &[Value]) -> Result<Value> {
     let mut collected = 0;
     while collected < items.len() {
         // Look at every task that has finished before another one starts: a
-        // failure among them means that none may.
+        // failure among them means that none may. One that fails while the
+        // next is being started cancels that one with the rest.
         let next = match children.finished(&finished)? {
             Some(done) => Some(done),
             None if children.handles.len() - collected < limit => match (waiting.next(), &sender) {

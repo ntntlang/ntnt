@@ -23,12 +23,12 @@ impl Snapshot {
     pub fn prepare(handle: &Value, value: &Value) -> Result<Self> {
         if get_backend_type(handle)? == KVBackend::Redis {
             Ok(Self {
-                raw: serialize_value_envelope("Job state", value)?,
+                raw: serialize_value_envelope(super::JOB_STATE, value)?,
                 kind: None,
                 redis: true,
             })
         } else {
-            let (raw, kind) = serialize_value("Job state", value)?;
+            let (raw, kind) = serialize_value(super::JOB_STATE, value)?;
             Ok(Self {
                 raw,
                 kind: Some(kind),

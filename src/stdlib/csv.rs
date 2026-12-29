@@ -2,7 +2,7 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use crate::stdlib::plain_data::{held, is_nothing, plain_data};
+use crate::stdlib::plain_data::{held, is_nothing, plain_data, STORED_DEPTH};
 use std::collections::HashMap;
 
 /// Initialize the std/csv module
@@ -397,7 +397,10 @@ fn cell(value: &Value, row: usize, column: &str) -> crate::error::Result<String>
     match held(value) {
         Ok(nothing) if is_nothing(nothing) => Ok(String::new()),
         Ok(Value::Float(n)) => Ok(n.to_string()),
-        _ => Ok(plain_data(value, &format!("CSV row {row}, column {column}"))?.to_string()),
+        _ => {
+            let what = format!("CSV row {row}, column {column}");
+            Ok(plain_data(value, &what, Some(STORED_DEPTH))?.to_string())
+        }
     }
 }
 

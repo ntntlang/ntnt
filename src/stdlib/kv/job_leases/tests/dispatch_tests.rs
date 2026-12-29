@@ -474,15 +474,13 @@ fn redis_dispatch_is_rebuilt_and_a_bad_type_blocks_admission_before_commit() {
 #[test]
 fn invalid_wrapped_primary_cannot_create_invisible_ready_work() {
     let h = open_kv("sqlite::memory:").unwrap();
-    let payload = Value::Map(HashMap::from([("deep".into(), Value::Int(1))]));
-    let mut primary = Snapshot::prepare(
+    let nested = (0..126).fold(Value::Int(1), |v, _| Value::array(vec![v]));
+    let payload = Value::Map(HashMap::from([("deep".into(), nested)]));
+    let primary = Snapshot::prepare(
         &h,
         &Value::Map(HashMap::from([("payload".into(), payload)])),
     )
     .unwrap();
-    // Too deep to read back. `prepare` refuses to write this.
-    let nested = format!("{}1{}", "[".repeat(126), "]".repeat(126));
-    primary.raw = primary.raw.replace('1', &nested);
     let key = "jobs:pending:50:00000000000000000001:deep";
     assert!(admit(&h, "deep", key, &primary, Some(("jobs:unique:deep", 100))).is_err());
     assert!(kv_list(&h, Some("jobs:")).unwrap().is_empty());

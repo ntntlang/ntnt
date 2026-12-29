@@ -42,7 +42,7 @@ use crate::stdlib::concurrent::{
     TaskKind, TaskPlace, CURRENT_CANCEL_TOKEN, RUNTIME,
 };
 use crate::stdlib::kv;
-use crate::stdlib::plain_data::plain_data;
+use crate::stdlib::plain_data::{plain_data, JOB_DEPTH};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -1132,7 +1132,7 @@ fn reject_secret_job_payload(payload: &Value) -> Result<()> {
 /// The payload a worker will receive.
 fn job_payload(payload: Value) -> Result<Value> {
     reject_secret_job_payload(&payload)?;
-    let changed = match plain_data(&payload, "A job")? {
+    let changed = match plain_data(&payload, "A job", Some(JOB_DEPTH))? {
         Cow::Borrowed(plain) if std::ptr::eq(plain, &payload) => None,
         plain => Some(plain.into_owned()),
     };
@@ -5137,7 +5137,7 @@ pub fn init() -> HashMap<String, Value> {
                 };
 
                 let expected = match args.get(1) {
-                    Some(args) => Some(plain_data(args, "assert_enqueued()")?),
+                    Some(args) => Some(plain_data(args, "assert_enqueued()", Some(JOB_DEPTH))?),
                     None => None,
                 };
                 let expected_args = match expected.as_deref() {

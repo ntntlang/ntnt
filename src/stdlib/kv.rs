@@ -20,7 +20,7 @@ mod transport;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::parse_json_text;
-use crate::stdlib::plain_data::{held, is_nothing, plain_data};
+use crate::stdlib::plain_data::{held, is_nothing, plain_data, STORED_DEPTH};
 pub(super) use crate::stdlib::redis_setup::KvTimeouts;
 use redis::Commands;
 use rusqlite::{params, Connection};
@@ -196,6 +196,13 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// What NTNT calls its own job records in [`serialize_value`].
+const JOB_STATE: &str = "Job state";
+
+fn allowed_depth(what: &str) -> Option<usize> {
+    (what != JOB_STATE).then_some(STORED_DEPTH)
+}
+
 /// Serialize a Value to string for storage. `what` names it in an error.
 fn serialize_value(what: &str, value: &Value) -> Result<(String, String)> {
     if value.contains_secret() {
@@ -208,7 +215,7 @@ fn serialize_value(what: &str, value: &Value) -> Result<(String, String)> {
     if let Ok(Value::Float(n)) = held(value) {
         return Ok((n.to_string(), "float".to_string()));
     }
-    let value = plain_data(value, what)?;
+    let value = plain_data(value, what, allowed_depth(what))?;
     let value = value.as_ref();
     Ok(match value {
         Value::String(s) => (s.clone(), "string".to_string()),
@@ -271,7 +278,7 @@ fn serialize_value_envelope(what: &str, value: &Value) -> Result<String> {
         ));
     }
 
-    let value = plain_data(value, what)?;
+    let value = plain_data(value, what, allowed_depth(what))?;
     let value = value.as_ref();
     Ok(match value {
         // Text that looks like an envelope would come back as what it describes.

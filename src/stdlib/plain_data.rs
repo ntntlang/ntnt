@@ -18,10 +18,9 @@ pub(crate) fn held(mut value: &Value) -> std::result::Result<&Value, &Value> {
         values,
     } = value
     {
-        if values.len() > 1 {
+        let [inner] = &values[..] else {
             break;
-        }
-        let inner = values.first().unwrap_or(&Value::Unit);
+        };
         match (enum_name.as_str(), variant.as_str()) {
             ("Option", "Some") | ("Result", "Ok") => value = inner,
             ("Result", "Err") => return Err(inner),
@@ -44,9 +43,11 @@ pub(crate) fn is_nothing(value: &Value) -> bool {
     }
 }
 
-/// How many lists and maps may be inside each other in a stored value. The
+/// How many lists and maps may be inside each other in what an app stores. The
 /// readers stop at 128, and a store adds one of its own.
-const MAX_DEPTH: usize = 126;
+pub(crate) const STORED_DEPTH: usize = 126;
+/// The same for a job, whose record adds another.
+pub(crate) const JOB_DEPTH: usize = 125;
 
 /// The fields that make a map the handle of something open in this process, and
 /// what to call it. A stored copy could close it or show its address.
@@ -59,13 +60,19 @@ fn handle(fields: &HashMap<String, Value>) -> Option<&'static str> {
         ("_template_id", "a compiled template"),
     ]
     .into_iter()
-    .find_map(|(field, what)| fields.contains_key(field).then_some(what))
+    .find_map(|(field, what)| matches!(fields.get(field), Some(Value::Int(_))).then_some(what))
 }
 
 /// The same value with only data in it, for something that stores JSON. `what`
-/// names what was asked to store it.
-pub(crate) fn plain_data<'a>(value: &'a Value, what: &str) -> Result<Cow<'a, Value>> {
-    convert(value, 0).map_err(|refused| {
+/// names what was asked to store it, and `depth` is how deep it may go. `None`
+/// is for NTNT's own records: what an app put in them was checked when it came,
+/// and refusing to write one again would hold up the jobs behind it.
+pub(crate) fn plain_data<'a>(
+    value: &'a Value,
+    what: &str,
+    depth: Option<usize>,
+) -> Result<Cow<'a, Value>> {
+    convert(value, depth).map_err(|refused| {
         let place = if refused.path.is_empty() {
             "this value".to_string()
         } else {
@@ -99,27 +106,39 @@ impl Refused {
     }
 }
 
-fn convert(value: &Value, depth: usize) -> std::result::Result<Cow<'_, Value>, Refused> {
+/// What an `Err` says. Anything but text could be a handle or a whole record.
+fn message(error: &Value) -> String {
+    match held(error) {
+        Ok(Value::String(text)) => text.chars().take(300).collect(),
+        Ok(other) | Err(other) => format!("a {}", other.type_name()),
+    }
+}
+
+fn convert(value: &Value, depth: Option<usize>) -> std::result::Result<Cow<'_, Value>, Refused> {
     let refuse = |reason: String| Refused {
         path: String::new(),
         reason,
     };
     let data = held(value).map_err(|e| {
         refuse(format!(
-            "it is an Err ({e}). Handle the error first, for example with `otherwise`"
+            "it is an Err ({}). Handle the error first, for example with `otherwise`",
+            message(e)
         ))
     })?;
     let nests = matches!(data, Value::Array(_) | Value::Map(_) | Value::Struct { .. });
-    if nests && depth >= MAX_DEPTH {
-        return Err(refuse(format!(
-            "lists and maps can be at most {MAX_DEPTH} deep"
-        )));
+    if nests && depth == Some(0) {
+        return Err(refuse("its lists and maps go too deep".to_string()));
     }
+    let deeper = depth.map(|depth| depth.saturating_sub(1));
     match data {
-        Value::Map(fields) if handle(fields).is_some() => Err(refuse(format!(
-            "it is {}, which only works in this process",
-            handle(fields).unwrap_or_default()
-        ))),
+        Value::Map(fields) | Value::Struct { fields, .. }
+            if depth.is_some() && handle(fields).is_some() =>
+        {
+            Err(refuse(format!(
+                "it is {}, which only works in this process",
+                handle(fields).unwrap_or_default()
+            )))
+        }
         Value::Float(n) if !n.is_finite() => Err(refuse(format!("JSON has no {n}"))),
         Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) => {
             Ok(Cow::Borrowed(data))
@@ -128,7 +147,7 @@ fn convert(value: &Value, depth: usize) -> std::result::Result<Cow<'_, Value>, R
             let items = items.dense_values().unwrap_or_default();
             let mut changed = Vec::new();
             for (i, item) in items.iter().enumerate() {
-                let plain = convert(item, depth + 1).map_err(|r| r.under(&format!("[{i}]")))?;
+                let plain = convert(item, deeper).map_err(|r| r.under(&format!("[{i}]")))?;
                 if !std::ptr::eq(plain.as_ref(), item) {
                     changed.push((i, plain.into_owned()));
                 }
@@ -145,7 +164,7 @@ fn convert(value: &Value, depth: usize) -> std::result::Result<Cow<'_, Value>, R
         Value::Map(fields) | Value::Struct { fields, .. } => {
             let mut changed = Vec::new();
             for (key, item) in fields {
-                let plain = convert(item, depth + 1).map_err(|r| r.under(key))?;
+                let plain = convert(item, deeper).map_err(|r| r.under(key))?;
                 if !std::ptr::eq(plain.as_ref(), item) {
                     changed.push((key, plain.into_owned()));
                 }
@@ -176,8 +195,9 @@ pub(crate) fn query_params<'a>(
             match data.and_then(|data| no_err_inside(data).map_err(|e| ("holds", e))) {
                 Ok(data) => Ok(data),
                 Err((how, e)) => Err(format!(
-                    "Parameter {} {how} an Err ({e}). Handle the error before the query",
-                    i + 1
+                    "Parameter {} {how} an Err ({}). Handle the error before the query",
+                    i + 1,
+                    message(e)
                 )),
             }
         })
@@ -196,6 +216,11 @@ fn no_err_inside(value: &Value) -> std::result::Result<&Value, &Value> {
                 no_err_inside(held(item)?)?;
             }
         }
+        Value::EnumValue { values, .. } => {
+            for item in values {
+                no_err_inside(held(item)?)?;
+            }
+        }
         _ => {}
     }
     Ok(value)
@@ -204,6 +229,10 @@ fn no_err_inside(value: &Value) -> std::result::Result<&Value, &Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain_data<'a>(value: &'a Value, what: &str) -> Result<Cow<'a, Value>> {
+        super::plain_data(value, what, Some(STORED_DEPTH))
+    }
 
     fn map(fields: &[(&str, Value)]) -> Value {
         Value::Map(
@@ -264,7 +293,9 @@ mod tests {
         assert!(!is_nothing(&none));
         let pair = own("Result", "Ok", vec![Value::Int(11), Value::Int(12)]);
         assert!(matches!(held(&pair), Ok(Value::EnumValue { .. })));
-        for value in [none, pair] {
+        let bare = own("Option", "Some", vec![]);
+        assert!(matches!(held(&bare), Ok(Value::EnumValue { .. })));
+        for value in [none, pair, bare] {
             assert!(plain_data(&value, "KV").is_err());
         }
     }
@@ -275,22 +306,45 @@ mod tests {
             ("_kv_store_id", Value::Int(1)),
             ("url", Value::String("redis://:secret@host".into())),
         ]);
-        let got = plain_data(&map(&[("s", Value::ok(store))]), "KV").unwrap_err();
-        let got = got.to_string();
-        assert!(
-            got.contains("can't store \"s\": it is an open store"),
-            "{got}"
-        );
-        assert!(!got.contains("secret"), "{got}");
+        let Value::Map(fields) = store.clone() else {
+            unreachable!()
+        };
+        let name = "Own".to_string();
+        for (value, reason) in [
+            (Value::ok(store.clone()), "it is an open store"),
+            (Value::Struct { name, fields }, "it is an open store"),
+            (Value::err(store.clone()), "it is an Err (a Map)"),
+        ] {
+            let got = plain_data(&map(&[("s", value)]), "KV").unwrap_err();
+            let got = got.to_string();
+            assert!(
+                got.contains(&format!("can't store \"s\": {reason}")),
+                "{got}"
+            );
+            assert!(!got.contains("secret"), "{got}");
+        }
+        let got = query_params([&Value::err(store)]).unwrap_err();
+        assert!(got.contains("is an Err (a Map)"), "{got}");
+        // An app's own field with such a name is data.
+        let own = map(&[("_cache_id", Value::String("a".into()))]);
+        assert!(plain_data(&own, "KV").is_ok());
+    }
+
+    /// A job from an older version must not stop the queue.
+    #[test]
+    fn a_record_of_ours_is_written_again_whatever_is_in_it() {
+        let handle = map(&[("_cache_id", Value::Int(1))]);
+        let deep = (0..127).fold(handle, |v, _| Value::array(vec![v]));
+        assert!(super::plain_data(&deep, "Job state", None).is_ok());
     }
 
     #[test]
     fn what_is_too_deep_to_read_back_is_refused() {
         let nested = |depth| (0..depth).fold(Value::Int(1), |v, _| Value::array(vec![v]));
-        assert!(plain_data(&nested(MAX_DEPTH), "KV").is_ok());
-        let got = plain_data(&nested(MAX_DEPTH + 1), "KV").unwrap_err();
+        assert!(plain_data(&nested(STORED_DEPTH), "KV").is_ok());
+        let got = plain_data(&nested(STORED_DEPTH + 1), "KV").unwrap_err();
         let got = got.to_string();
-        assert!(got.contains("at most 126 deep"), "{got}");
+        assert!(got.contains("go too deep"), "{got}");
         assert!(got.len() < 200, "{got}");
     }
 
@@ -301,6 +355,14 @@ mod tests {
             map(&[("name", down.clone())]),
             Value::ok(map(&[("name", down.clone())])),
             Value::array(vec![map(&[("a", Value::array(vec![down.clone()]))])]),
+            map(&[(
+                "own",
+                Value::EnumValue {
+                    enum_name: "Boxed".into(),
+                    variant: "Data".into(),
+                    values: vec![down.clone()],
+                },
+            )]),
         ] {
             let got = query_params([&value]).unwrap_err();
             assert!(got.contains("Parameter 1 holds an Err (down)"), "{got}");

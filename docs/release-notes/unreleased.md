@@ -13,7 +13,8 @@ Changes since [0.6.12](v0.6.12.md).
 - **JSON:** `Ok(x)` is written as `x`, not as display text. An `Err` keeps its text and now logs a warning ([#601](https://github.com/ntntlang/ntnt/issues/601)).
 - **CSV:** `Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. They used to write NTNT's internal text. An `Err`, a function or a handle is refused, and the error gives the row and column. A row with one empty field is written as `""`, and `parse_csv` keeps it, so it is no longer lost.
 - **Numbers out of range:** `1e-50` for a `REAL` and the text `"1e500"` for any Float type are refused. They were stored as zero and infinity.
-- **Lists and maps more than 126 deep** are refused by jobs and KV, which could not read them back.
+- **Large `NUMERIC` values** are read as the nearest Float. `1e32` could crash the program, and `1e50`, `NaN` and infinity came back as `()`.
+- **Lists and maps more than about 125 deep** are refused by jobs and KV, which could not read them back.
 - **NaN and infinity** in a job payload, or inside a stored map or list, are refused. JSON has neither, so they became nothing.
 - **`set(store, key, None)`** deletes the key, as its documentation has always said. It used to store internal text.
 
