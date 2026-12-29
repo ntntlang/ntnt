@@ -1,5 +1,24 @@
 # Unreleased
 
-No changes are recorded since 0.6.12.
+Changes since [0.6.12](v0.6.12.md).
 
-See the [0.6.12 release notes](v0.6.12.md).
+## Values that arrive as they were sent
+
+`Some(x)`, `Ok(x)` and plain numbers could be lost or changed on the way out of an app, with no error. These bugs are not new: the ones we could run on older releases go back to 0.4 or earlier.
+
+- **Jobs and KV:** `Some(x)`, `Ok(x)` and `Err(e)` inside a job payload or a stored map became nothing, so a job sent `Some("ada@example.com")` received `()`. Now `Some(x)` and `Ok(x)` arrive as `x`. An `Err`, a function or a handle is refused, and the error names the key ([#692](https://github.com/ntntlang/ntnt/issues/692)).
+- **PostgreSQL numbers and Bools:** They are sent as the type the query asks for. Before, `2.5` for a `BIGINT` was stored as 4612811918334230528, `5` for a `REAL` as almost zero, and `5` for a `BIGINT` failed. `NUMERIC` parameters now work without a cast ([#701](https://github.com/ntntlang/ntnt/issues/701)).
+- **Database parameters:** SQLite and PostgreSQL send `Some(5)` and `Ok(5)` as the number 5, not as text. An `Err` in the parameters makes the query return an `Err` instead of saving the message as data ([#693](https://github.com/ntntlang/ntnt/issues/693)).
+- **PostgreSQL lists:** Each item is sent as the type of the list, so `[1, 2.5]` fits a `DOUBLE PRECISION[]`. `None` in a list is NULL, not the text `none`. Reading a list that holds a NULL gives `None` for that item. Before, the whole list came back as `()`.
+- **JSON:** `Ok(x)` is written as `x`, not as display text. An `Err` keeps its text and now logs a warning ([#601](https://github.com/ntntlang/ntnt/issues/601)).
+- **CSV:** `Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. They used to write NTNT's internal text. An `Err`, a function or a handle is refused, and the error gives the row and column. A row with one empty field is written as `""`, and `parse_csv` keeps it, so it is no longer lost.
+- **NaN and infinity** in a job payload, or inside a stored map or list, are refused. JSON has neither, so they became nothing.
+- **`set(store, key, None)`** deletes the key, as its documentation has always said. It used to store internal text.
+
+### Upgrading
+
+Most apps need no changes. Check these if they apply:
+
+- **An app that stores or sends an `Err`** in a job, `std/kv`, a database or a CSV file now gets an error where it used to save or lose it. So does one that stores NaN in a job, map or list.
+- **A job, KV value or CSV file that relied on the internal text** (`EnumValue { ... }`) gets the value instead. Text already stored reads back unchanged.
+- **PostgreSQL parameters that only worked by accident:** a number for a `TIMESTAMP`, `DATE` or `BOOLEAN` is refused. Convert it in the query, for example with `to_timestamp($1)`.
