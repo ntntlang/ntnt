@@ -546,10 +546,7 @@ impl InterpreterHandle {
         match &self.tx {
             Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),
             Channel::Workers {
-                shared,
-                primary,
-                pool,
-                ..
+                shared, primary, ..
             } => {
                 // Keep the routing decision made before body intake even
                 // if worker 0 became busy while the upload streamed.
@@ -561,14 +558,9 @@ impl InterpreterHandle {
                 } else {
                     shared
                 };
-                let sent = tx
-                    .send_async(WorkerRequest::Handle(Box::new(handler_request), route))
+                tx.send_async(WorkerRequest::Handle(Box::new(handler_request), route))
                     .await
-                    .map_err(|_| ());
-                if let Some(pool) = pool {
-                    pool.changed();
-                }
-                sent
+                    .map_err(|_| ())
             }
         }
         .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;

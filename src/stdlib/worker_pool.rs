@@ -121,9 +121,12 @@ impl WorkerPool {
             && self.queued.load(Ordering::Acquire) > 0
     }
 
-    /// Count a request that is about to be queued.
+    /// Count a request that is about to be queued. The pool hears of it first:
+    /// requests whose visitors left can fill the queue, and only a worker
+    /// empties it.
     pub(crate) fn enqueue(&self) -> Arc<Queued> {
         self.queued.fetch_add(1, Ordering::AcqRel);
+        self.changed();
         Arc::new(Queued {
             queue: self.queued.clone(),
             counted: AtomicBool::new(true),

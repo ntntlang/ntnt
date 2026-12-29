@@ -27,8 +27,9 @@ listen(0, map { "host": "127.0.0.1", "readiness": "json" })
 "#;
 
 fn send(addr: SocketAddr, path: &str) -> TcpStream {
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = TcpStream::connect_timeout(&addr, HANG_GUARD).unwrap();
     stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"

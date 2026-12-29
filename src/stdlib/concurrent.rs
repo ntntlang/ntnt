@@ -1364,7 +1364,7 @@ impl ConcurrencyRuntime {
     /// `await_task(handle)` — blocks until task completes, then marks as Consumed.
     /// Returns `Result`: `Ok(value)` or `Err(message)`.
     fn await_task(&self, task_id: u64) -> Result<Value> {
-        let _waiting = crate::stdlib::worker_pool::Waiting::start();
+        let waiting = crate::stdlib::worker_pool::Waiting::start();
         self.reap_tasks_at(Instant::now());
         let arcs = match self.get_task_arcs(task_id)? {
             Some(arcs) => arcs,
@@ -1433,6 +1433,9 @@ impl ConcurrencyRuntime {
                 })?;
             // notify lock dropped at end of scope before next iteration checks inner
         }
+
+        // Building the result is work.
+        drop(waiting);
 
         // All task transitions use registry -> inner lock order.
         let mut tasks = self
@@ -3204,11 +3207,14 @@ impl StructuredTasks<'_> {
 
     /// The next child to finish, and its result.
     fn next(&self, finished: &crossbeam::Receiver<usize>) -> Result<(usize, Value)> {
-        let _waiting = crate::stdlib::worker_pool::Waiting::start();
+        let waiting = crate::stdlib::worker_pool::Waiting::start();
         loop {
             check_cancellation()?;
             match finished.recv_timeout(Duration::from_millis(50)) {
-                Ok(index) => return Ok((index, concurrent_await_task(&self.handles[index])?)),
+                Ok(index) => {
+                    drop(waiting);
+                    return Ok((index, concurrent_await_task(&self.handles[index])?));
+                }
                 Err(crossbeam::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam::RecvTimeoutError::Disconnected) => {
                     return Err(IntentError::runtime_error("A task ended without a result"))

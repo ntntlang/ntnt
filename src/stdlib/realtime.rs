@@ -18,7 +18,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
-use crate::stdlib::plain_data::{held, is_nothing};
+use crate::stdlib::plain_data::{handle, held, is_nothing};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -542,6 +542,9 @@ fn write_object(
     depth: usize,
     max_bytes: usize,
 ) -> std::result::Result<(), String> {
+    if let Some(what) = handle(map) {
+        return Err(format!("cannot publish {what}"));
+    }
     // Each entry needs at least 5 bytes (`"":0,`): reject before sorting keys.
     if map.len() > max_bytes.saturating_sub(out.len()).saturating_add(1) / 5 {
         return Err(format!("event exceeds {max_bytes} bytes"));
@@ -1098,6 +1101,16 @@ pub(crate) mod tests {
             .unwrap_err()
             .contains("Secret"));
         assert!(encode_frame(&Value::TaskHandle(1), None, None).is_err());
+        let held = map(&[("a", Value::ok(Value::some(Value::Int(1))))]);
+        let frame = encode_frame(&held, None, None).unwrap();
+        assert_eq!(frame, b"data: {\"a\":1}\n\n");
+        let store = Value::ok(map(&[("_kv_store_id", Value::Int(1))]));
+        assert!(encode_frame(&store, None, None)
+            .unwrap_err()
+            .contains("an open store"));
+        let down = Value::err(Value::String("private".into()));
+        let refused = encode_frame(&map(&[("a", down)]), None, None).unwrap_err();
+        assert!(refused.contains("an Err") && !refused.contains("private"));
         let big = Value::String("x".repeat(MAX_EVENT_BYTES));
         assert!(encode_frame(&big, None, None)
             .unwrap_err()

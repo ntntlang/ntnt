@@ -86,12 +86,18 @@ fn literal(expr: &Expression) -> Option<Value> {
                 let Expression::String(key) = k else {
                     return None;
                 };
-                // Required provider fields are strings. Give an unknown field
-                // a valid string so it cannot hide a missing or invalid sibling.
-                fields.insert(
-                    key.clone(),
-                    literal(v).unwrap_or_else(|| Value::String("dynamic".into())),
-                );
+                // A required provider field is a string. Give one that is
+                // computed a valid string, so that it doesn't count as missing.
+                // Any other computed field is only known when the app runs.
+                const REQUIRED: [&str; 4] = ["name", "client_id", "authorize_url", "token_url"];
+                let computed = || {
+                    REQUIRED
+                        .contains(&key.as_str())
+                        .then(|| Value::String("dynamic".into()))
+                };
+                if let Some(value) = literal(v).or_else(computed) {
+                    fields.insert(key.clone(), value);
+                }
             }
             Some(Value::Map(fields))
         }

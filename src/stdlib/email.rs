@@ -87,9 +87,11 @@ fn parse_config(map: &HashMap<String, Value>) -> Result<EmailConfig> {
                 p
             )))
         }
-        Some(Ok(Value::String(s))) => s.parse::<u16>().map_err(|_| {
-            IntentError::type_error(format!("configure_email(): invalid port \"{}\"", s))
-        })?,
+        Some(Ok(Value::String(s))) => {
+            s.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
+                IntentError::type_error(format!("configure_email(): invalid port \"{}\"", s))
+            })?
+        }
         None => 587,
         Some(Ok(nothing)) if is_nothing(nothing) => 587,
         Some(Err(_)) => {
@@ -573,6 +575,8 @@ mod tests {
         };
         let answer = sent("reply_to", Value::some(s("reply@example.com"))).unwrap();
         assert!(answer.contains("Reply-To: reply@example.com"), "{answer}");
+        let answer = sent("from", Value::some(s("other@example.com"))).unwrap();
+        assert!(answer.contains("From: other@example.com"), "{answer}");
         assert!(sent("html", Value::ok(s("<b>x</b>")))
             .unwrap()
             .contains("<b>x</b>"));

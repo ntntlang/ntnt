@@ -9547,7 +9547,7 @@ websocket(live, map { "source": feed })  // => Response  // Forward a broadcast 
 
 - **TypeError**: websocket() source must be a Broadcast from broadcast() — *Fix: Pass the value returned by broadcast()*
 - **TypeError**: websocket() requires an endpoint from ws_endpoint() as its first argument — *Fix: Pass the value returned by ws_endpoint()*
-- **TypeError**: WebSocket state must be JSON data — *Fix: Store only Maps, Arrays, Strings, numbers, Bools or None*
+- **TypeError**: WebSocket state can't store ...: ... is not data — *Fix: Store only Maps, Arrays, Strings, numbers, Bools or None*
 - **TypeError**: WebSocket state is N bytes; the limit is 16384 — *Fix: Keep state small; store IDs and look records up in callbacks*
 
 **See also:** `ws_endpoint`, `ws_send`, `ws_close`

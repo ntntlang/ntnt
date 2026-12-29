@@ -2761,9 +2761,13 @@ impl Interpreter {
     }
 
     fn sa_listen(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        interp.reach_listener()?;
-        // listen() only runs in Normal mode (no server in Worker/HotReload/Job/UnitTest)
-        if interp.execution_mode != ExecutionMode::Normal {
+        // listen() only runs in Normal mode (no server in Worker/HotReload/Job/UnitTest).
+        // A setup that runs again looks at the arguments too: they can register
+        // routes, and a listener with invalid ones is not the one that serves.
+        if interp.execution_mode != ExecutionMode::Normal
+            && interp.block_replay != BlockReplay::Pending
+        {
+            interp.reach_listener()?;
             return Ok(Value::Unit);
         }
         let port = interp.eval_expression(&args[0])?;
@@ -2774,6 +2778,7 @@ impl Interpreter {
             .map_err(|_| IntentError::type_error("listen port must be in 0..65535"))?;
         let value = args.get(1).map(|v| interp.eval_expression(v)).transpose()?;
         let options = crate::stdlib::http_server::ListenOptions::parse(value.as_ref())?;
+        interp.reach_listener()?;
         interp.run_async_http_server(port, options)
     }
 
@@ -18409,7 +18414,7 @@ if true { outer(); new_server() }
         let path = dir.path().join("worker.tnt");
         std::fs::write(
             &path,
-            "let first = try { listen(1) }\nget(\"/health\", fn(req) { text(\"ready\") })\nlisten(0)\nnew_server()\n",
+            "let invalid = try { listen(-1) }\nlet taken = try { listen(1) }\nfn port() {\n    get(\"/health\", fn(req) { text(\"ready\") })\n    return 0\n}\nlisten(port())\nnew_server()\n",
         )
         .unwrap();
         let (tx, rx) = flume::unbounded();

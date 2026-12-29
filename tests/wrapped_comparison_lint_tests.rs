@@ -137,6 +137,8 @@ fn what_a_name_means_decides_whether_it_is_reported() {
         ("let mode = get_env(\"MODE\")\nimport * from \"lib/values\"\nprint(mode == \"worker\")", 0),
         ("import * from \"lib/values\"\nlet mode = Some(1)\nimport { get_env } from \"std/env\"\nlet name = get_env(\"MODE\")\nprint(name == \"worker\")", 1),
         ("import \"std/env\" as env\nlet show = fn() { return env.get_env(\"MODE\") == \"worker\" }\nimport \"lib/own\" as env\nprint(show())", 0),
+        ("let mode = get_env(\"MODE\")\nlet show = fn() { return mode == \"worker\" }\nimport * from \"lib/values\"\nprint(show())", 0),
+        ("import * from \"lib/values\"\nimport { get_env } from \"std/env\"\nlet mode = get_env(\"MODE\")\nlet show = fn() { return mode == \"worker\" }\nprint(show())", 1),
         // Text that looks like an assignment changes nothing.
         ("let mode = get_env(\"MODE\")\nprint(\"mode=worker\")\nprint(mode == \"worker\")", 1),
         // Everything a standard module has replaces what had its name, and

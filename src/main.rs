@@ -3903,28 +3903,48 @@ struct ReturnToLint {
     on: Option<(String, usize)>,
     /// Something mentions one of the ways to take the page along.
     used: bool,
+    /// The app calls `enable_auth`, so the option isn't just a map's key.
+    enables: bool,
     /// The app has other files. Alone, this one doesn't tell.
     imports_files: bool,
 }
 
 impl ReturnToLint {
     fn read(&mut self, file: &str, tokens: &[ntnt::lexer::Token]) {
-        use ntnt::lexer::TokenKind::{Bool, Colon, From, Import, String as Text};
+        use ntnt::lexer::TokenKind::{
+            Bool, Colon, Comma, From, Import, LeftBracket, Newline, RightBrace, RightBracket,
+            String as Text,
+        };
+        // Naming a function in an import doesn't use it.
+        let mut importing = false;
         for (i, token) in tokens.iter().enumerate() {
             let next = |n: usize| tokens.get(i + n).map(|token| &token.kind);
             match &token.kind {
                 Text(text) if text == "return_to_requested_url" => {
-                    if next(1) == Some(&Colon) && next(2) == Some(&Bool(true)) {
+                    let ends = matches!(next(3), Some(Comma | RightBrace | Newline));
+                    if ends && next(1) == Some(&Colon) && next(2) == Some(&Bool(true)) {
                         self.on.get_or_insert((file.to_string(), token.line));
                     }
                     continue;
                 }
                 From | Import => {
+                    importing = token.kind == Import;
                     if let Some(Text(source)) = next(1) {
+                        importing = false;
                         self.imports_files |= !source.starts_with("std/");
                     }
                 }
                 _ => {}
+            }
+            if importing {
+                continue;
+            }
+            self.enables |= token.lexeme == "enable_auth";
+            // `routes("routes")` loads files without an import.
+            self.imports_files |= token.lexeme == "routes";
+            let empty_list = [Some(&Colon), Some(&LeftBracket), Some(&RightBracket)];
+            if [next(1), next(2), next(3)] == empty_list {
+                continue;
             }
             // `return_to` covers `safe_return_to` and a link written by hand.
             self.used |= [
@@ -3940,7 +3960,7 @@ impl ReturnToLint {
 
     fn finding(self, whole_app: bool) -> Option<(String, serde_json::Value)> {
         let (file, line) = self.on?;
-        (!self.used && (whole_app || !self.imports_files)).then(|| {
+        (self.enables && !self.used && (whole_app || !self.imports_files)).then(|| {
             let issue = serde_json::json!({
                 "severity": "warning",
                 "rule": "auth_config",

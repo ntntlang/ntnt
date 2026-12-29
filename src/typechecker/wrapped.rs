@@ -137,11 +137,12 @@ pub(super) fn declared_names(program: &Program) -> HashMap<String, usize> {
 /// A name that is something else at some point.
 const CHANGES: usize = usize::MAX;
 
+fn declare(names: &mut HashMap<String, usize>, name: &str, times: usize) {
+    let count = names.entry(name.to_string()).or_insert(0);
+    *count = count.saturating_add(times);
+}
+
 fn count_names(node: &Json, names: &mut HashMap<String, usize>) {
-    let mut declare = |name: &str, times: usize| {
-        let count = names.entry(name.to_string()).or_insert(0);
-        *count = count.saturating_add(times);
-    };
     match node {
         Json::Array(items) => items.iter().for_each(|item| count_names(item, names)),
         Json::Object(fields) => {
@@ -154,31 +155,37 @@ fn count_names(node: &Json, names: &mut HashMap<String, usize>) {
                             .as_str()
                             .or(target["FieldAccess"]["object"]["Identifier"].as_str());
                         if let Some(name) = name {
-                            declare(name, CHANGES);
+                            declare(names, name, CHANGES);
                         }
                     }
                     "Function" => {
                         if let Some(name) = node["name"].as_str() {
-                            declare(name, CHANGES);
+                            declare(names, name, CHANGES);
                         }
                     }
                     "Let" if node["pattern"].is_null() => {
                         if let Some(name) = node["name"].as_str() {
-                            declare(name, 1);
+                            declare(names, name, 1);
                         }
                     }
-                    "Let" => each_text(&node["pattern"], &mut |name| declare(name, 1)),
+                    "Let" => each_text(&node["pattern"], &mut |name| declare(names, name, 1)),
                     "Import" => {
                         if let Some(module) = node["alias"].as_str() {
-                            declare(module, 1);
+                            declare(names, module, 1);
                         }
                         for item in node["items"].as_array().into_iter().flatten() {
                             let name = item["alias"].as_str().or(item["name"].as_str());
-                            declare(name.unwrap_or_default(), 1);
+                            declare(names, name.unwrap_or_default(), 1);
                         }
                         if node["wildcard"] == true {
-                            for (name, _) in exported_by(node["source"].as_str().unwrap_or("")) {
-                                declare(name, 1);
+                            let source = node["source"].as_str().unwrap_or("");
+                            for (name, _) in exported_by(source) {
+                                declare(names, name, 1);
+                            }
+                            // A file of the app can have any name, and replaces
+                            // what was declared above it.
+                            if !source.starts_with("std/") {
+                                names.values_mut().for_each(|n| *n = n.saturating_add(1));
                             }
                         }
                     }

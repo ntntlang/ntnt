@@ -51,7 +51,7 @@ pub(crate) const JOB_DEPTH: usize = 125;
 
 /// The fields that make a map the handle of something open in this process, and
 /// what to call it. A stored copy could close it or show its address.
-fn handle(fields: &HashMap<String, Value>) -> Option<&'static str> {
+pub(crate) fn handle(fields: &HashMap<String, Value>) -> Option<&'static str> {
     [
         ("_kv_store_id", "an open store"),
         ("_pg_connection_id", "a database connection"),

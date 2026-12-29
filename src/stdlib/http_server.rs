@@ -1803,7 +1803,7 @@ pub fn init() -> HashMap<String, Value> {
     // @example websocket(live, map { "source": feed }) => Response ~ "Forward a broadcast to the socket"
     // @error TypeError ~ "websocket() source must be a Broadcast from broadcast()" fix: "Pass the value returned by broadcast()"
     // @error TypeError ~ "websocket() requires an endpoint from ws_endpoint() as its first argument" fix: "Pass the value returned by ws_endpoint()"
-    // @error TypeError ~ "WebSocket state must be JSON data" fix: "Store only Maps, Arrays, Strings, numbers, Bools or None"
+    // @error TypeError ~ "WebSocket state can't store ...: ... is not data" fix: "Store only Maps, Arrays, Strings, numbers, Bools or None"
     // @error TypeError ~ "WebSocket state is N bytes; the limit is 16384" fix: "Keep state small; store IDs and look records up in callbacks"
     module.insert(
         "websocket".to_string(),

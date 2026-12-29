@@ -36,7 +36,7 @@ Most apps need no changes. Check these if they apply:
 - **An `Err` on a page or in a link:** The server logs a warning when a template shows an `Err` as its text, and when `build_query` writes a `None` or an `Err` into a link. Each place logs at most once a minute, without the error itself.
 - **Email settings that were ignored:** `configure_email` and `send_email` use what `Some` and `Ok` hold, and refuse a value of the wrong type. Before, `"username": get_env("SMTP_USER")` meant no sign-in at the mail server, a wrapped `"reply_to"` was dropped, and `"transport": Some("log")` really sent the mail.
 - **Sign-in provider settings that were ignored:** the same for `oauth()` and providers written as a map. A wrapped `"use_pkce": Some(true)` used to leave PKCE off.
-- **Live messages:** `publish` and WebSocket state accept `Ok(x)` as `x`. An `Err` is still refused.
+- **Live messages:** `publish` and WebSocket state accept `Ok(x)` as `x`. An `Err` is still refused, and so now is an open store or database connection, whose details would have gone to every visitor.
 - **`{{#for}}` in a template** loops over the list inside `Some` or `Ok`, and takes `None` as an empty list. It used to put an error into the page.
 - **A return page that gets lost:** `ntnt lint` warns when `return_to_requested_url` is on but nothing in the app takes the visitor's page along to the sign-in, so that everyone lands on `after_login` ([#660](https://github.com/ntntlang/ntnt/issues/660)).
 

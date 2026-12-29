@@ -1,6 +1,9 @@
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
 #[path = "support/system_fixture.rs"]
 mod fixture;
 
+use bounded_output::BoundedOutput;
 use serde_json::Value;
 
 fn lint(source: &str, success: bool) -> Vec<Value> {
@@ -258,6 +261,27 @@ fn configure(provider) {
 }
 
 #[test]
+fn a_computed_provider_setting_is_left_to_the_running_app() {
+    let provider = |more: &str| {
+        format!(
+            "import {{ enable_auth }} from \"std/auth\"\nfn configure(flag, id) {{\n    enable_auth([map {{ \"name\": \"own\", \"client_id\": id, \"authorize_url\": \"https://a.example/a\", \"token_url\": \"https://a.example/t\", {more} }}])\n}}"
+        )
+    };
+    for computed in [
+        r#""use_pkce": flag"#,
+        r#""use_pkce": Some(flag)"#,
+        r#""scopes": [flag, "email"]"#,
+        r#""extra_params": map { "prompt": flag }"#,
+    ] {
+        let issues = lint(&provider(computed), true);
+        assert!(issues.is_empty(), "{computed}: {issues:?}");
+    }
+    let issues = lint(&provider(r#""use_pkce": "yes""#), false);
+    let message = issues[0]["message"].as_str().unwrap();
+    assert!(message.contains("must be a Bool"), "{message}");
+}
+
+#[test]
 fn integer_keys_and_combined_map_options_follow_runtime_rules() {
     for args in [
         r#"[], map { 123: true }"#,
@@ -286,8 +310,7 @@ fn lint_app(files: &[(&str, &str)], target: &str) -> Vec<Value> {
         .args(["lint", "--quiet", target])
         .env("NTNT_LINT_MODE", "default")
         .current_dir(dir.path())
-        .output()
-        .unwrap();
+        .bounded_output();
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let files = report["files"].as_array().unwrap();
     files
@@ -321,6 +344,12 @@ fn a_destination_that_nothing_takes_to_the_sign_in_is_reported() {
     assert_eq!(found[0]["line"], 4, "{found:?}");
     assert_eq!(found[0]["severity"], "warning", "{found:?}");
     assert_eq!(lint_app(&[("server.tnt", &on)], "server.tnt").len(), 1);
+    // An import alone takes nothing along.
+    let imported = own.replace("get_user }", "get_user, sign_in_url }");
+    let found = lint_app(&[("server.tnt", &on), ("lib/guard.tnt", &imported)], ".");
+    let none = server("true,\n    \"protected_paths\": []");
+    assert_eq!(lint_app(&[("server.tnt", &none)], ".").len(), 1);
+    assert_eq!(found.len(), 1, "{found:?}");
 
     for (files, target) in [
         // Another file takes it along, in one way or another.
@@ -347,6 +376,19 @@ fn a_destination_that_nothing_takes_to_the_sign_in_is_reported() {
         ),
         (
             vec![("server.tnt", &server("false")), ("lib/guard.tnt", own)],
+            ".",
+        ),
+        // Files that are loaded without an import.
+        (
+            vec![("server.tnt", &format!("{on}routes(\"routes\")\n"))],
+            "server.tnt",
+        ),
+        // Not an option of `enable_auth`.
+        (
+            vec![(
+                "server.tnt",
+                "let sent = map { \"return_to_requested_url\": true }\nprint(sent)\n",
+            )],
             ".",
         ),
     ] {

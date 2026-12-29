@@ -14367,6 +14367,15 @@ response.status
         assert!(!custom("use_pkce", Value::none()).unwrap().use_pkce);
         let scopes = Value::ok(Value::array(vec![Value::some(text("email"))]));
         assert_eq!(custom("scopes", scopes).unwrap().scopes, ["email"]);
+        // A map written by hand, without `oauth()`.
+        let Value::Map(mut by_hand) = provider_to_value(&ProviderConfig {
+            name: "own".into(),
+            ..ProviderConfig::default()
+        }) else {
+            panic!("a provider is a map")
+        };
+        by_hand.insert("use_pkce".into(), Value::some(Value::Bool(true)));
+        assert!(value_to_provider(&Value::Map(by_hand)).unwrap().use_pkce);
         let error = custom("use_pkce", text("yes")).unwrap_err().to_string();
         assert!(
             error.contains("\"use_pkce\" must be a Bool, got String"),
