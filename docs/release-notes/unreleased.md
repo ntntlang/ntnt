@@ -34,10 +34,16 @@ Most apps need no changes. Check these if they apply:
 - **SQLite's `commit` and `rollback`** return a plain `true`, and an `Err` when they fail. The reference said `Ok(true)`, which only PostgreSQL's return.
 - **`None` in a template shows nothing**, as a variable that doesn't exist already did. It used to show the word "none". This covers `{{x}}`, `{{{x}}}` and filters. Text built with `"#{x}"` or `str(x)` still says `none`.
 - **An `Err` on a page or in a link:** The server logs a warning when a template shows an `Err` as its text, and when `build_query` writes a `None` or an `Err` into a link. Each place logs at most once a minute, without the error itself.
+- **Email settings that were ignored:** `configure_email` and `send_email` use what `Some` and `Ok` hold, and refuse a value of the wrong type. Before, `"username": get_env("SMTP_USER")` meant no sign-in at the mail server, a wrapped `"reply_to"` was dropped, and `"transport": Some("log")` really sent the mail.
+- **Sign-in provider settings that were ignored:** the same for `oauth()` and providers written as a map. A wrapped `"use_pkce": Some(true)` used to leave PKCE off.
+- **Live messages:** `publish` and WebSocket state accept `Ok(x)` as `x`. An `Err` is still refused.
+- **`{{#for}}` in a template** loops over the list inside `Some` or `Ok`, and takes `None` as an empty list. It used to put an error into the page.
+- **A return page that gets lost:** `ntnt lint` warns when `return_to_requested_url` is on but nothing in the app takes the visitor's page along to the sign-in, so that everyone lands on `after_login` ([#660](https://github.com/ntntlang/ntnt/issues/660)).
 
 ### Upgrading
 
 - **An app that uses `if x` to ask whether an optional yes/no was answered** now gets no for `Some(false)`. Use `x != None`.
+- **An email or provider setting of the wrong type,** such as a number for `reply_to`, is now an error. It was ignored.
 - **A page that relied on the word "none"** for a missing value now shows nothing. Use `{{x | default("none")}}`.
 - **A header that was silently left out** because its value was a number or a Bool is now sent. Check any that you set that way.
 

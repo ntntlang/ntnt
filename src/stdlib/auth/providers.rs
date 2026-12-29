@@ -1,6 +1,7 @@
 use super::ProviderConfig;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::Options;
 use std::collections::HashMap;
 
 /// Built-in provider template (without credentials)
@@ -183,71 +184,34 @@ pub(super) fn validate_provider_name(name: &str) -> std::result::Result<(), Stri
     }
 }
 
-fn get_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
-    map.get(key).and_then(|value| match value {
-        Value::String(string) => Some(string.clone()),
-        _ => None,
-    })
-}
-
-fn get_bool(map: &HashMap<String, Value>, key: &str, default: bool) -> bool {
-    match map.get(key) {
-        Some(Value::Bool(value)) => *value,
-        _ => default,
-    }
-}
-
-fn get_str_array(map: &HashMap<String, Value>, key: &str) -> Vec<String> {
-    map.get(key)
-        .and_then(|value| match value {
-            Value::Array(values) => Some(
-                values
-                    .iter()
-                    .filter_map(|value| match value {
-                        Value::String(string) => Some(string.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
-pub(super) fn value_map_to_provider(
-    map: &HashMap<String, Value>,
-) -> std::result::Result<ProviderConfig, String> {
-    let name = get_str(map, "name").ok_or("Provider must have a 'name'")?;
-    let authorize_url =
-        get_str(map, "authorize_url").ok_or("Provider must have 'authorize_url'")?;
-    let token_url = get_str(map, "token_url").ok_or("Provider must have 'token_url'")?;
-    let client_id = get_str(map, "client_id").ok_or("Provider must have 'client_id'")?;
-
-    validate_provider_name(&name)?;
-
+/// A provider from the map that `oauth()` made, or one written by hand.
+pub(super) fn value_map_to_provider(map: &HashMap<String, Value>) -> Result<ProviderConfig> {
+    let options = Options {
+        of: "Provider",
+        map,
+    };
+    let required = |key: &str| {
+        options
+            .text(key)?
+            .ok_or_else(|| IntentError::type_error(format!("Provider must have \"{key}\"")))
+    };
+    let name = required("name")?;
+    validate_provider_name(&name).map_err(IntentError::type_error)?;
+    let authorize_url = required("authorize_url")?;
+    let token_url = required("token_url")?;
     Ok(ProviderConfig {
         name,
-        client_id,
-        client_secret: get_str(map, "client_secret").unwrap_or_default(),
+        client_id: required("client_id")?,
+        client_secret: options.text("client_secret")?.unwrap_or_default(),
         authorize_url,
         token_url,
-        userinfo_url: get_str(map, "userinfo_url").unwrap_or_default(),
-        scopes: get_str_array(map, "scopes"),
-        supports_oidc: get_bool(map, "supports_oidc", false),
-        issuer: get_str(map, "issuer"),
-        jwks_uri: get_str(map, "jwks_uri"),
-        use_pkce: get_bool(map, "use_pkce", false),
-        extra_params: {
-            let mut params = HashMap::new();
-            if let Some(Value::Map(extra_params)) = map.get("extra_params") {
-                for (key, value) in extra_params {
-                    if let Value::String(string) = value {
-                        params.insert(key.clone(), string.clone());
-                    }
-                }
-            }
-            params
-        },
+        userinfo_url: options.text("userinfo_url")?.unwrap_or_default(),
+        scopes: options.texts("scopes")?.unwrap_or_default(),
+        supports_oidc: options.bool("supports_oidc")?.unwrap_or(false),
+        issuer: options.text("issuer")?,
+        jwks_uri: options.text("jwks_uri")?,
+        use_pkce: options.bool("use_pkce")?.unwrap_or(false),
+        extra_params: options.text_map("extra_params")?.unwrap_or_default(),
     })
 }
 
@@ -307,62 +271,7 @@ pub fn provider_to_value(provider: &ProviderConfig) -> Value {
 
 pub fn value_to_provider(value: &Value) -> Result<ProviderConfig> {
     match value {
-        Value::Map(map) => {
-            let get_required_str = |key: &str| -> Result<String> {
-                match map.get(key) {
-                    Some(Value::String(string)) => Ok(string.clone()),
-                    _ => Err(IntentError::type_error(format!(
-                        "Provider {} must be a string",
-                        key
-                    ))),
-                }
-            };
-
-            let name = get_required_str("name")?;
-            validate_provider_name(&name).map_err(IntentError::type_error)?;
-            let client_id = get_required_str("client_id")?;
-            let client_secret = get_required_str("client_secret")?;
-            let authorize_url = get_required_str("authorize_url")?;
-            let token_url = get_required_str("token_url")?;
-            let userinfo_url = get_str(map, "userinfo_url").unwrap_or_default();
-            let issuer = get_str(map, "issuer");
-            let jwks_uri = get_str(map, "jwks_uri");
-            let scopes = match map.get("scopes") {
-                Some(Value::Array(values)) => values
-                    .iter()
-                    .filter_map(|value| match value {
-                        Value::String(string) => Some(string.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => vec![],
-            };
-            let extra_params = match map.get("extra_params") {
-                Some(Value::Map(extra)) => extra
-                    .iter()
-                    .filter_map(|(key, value)| match value {
-                        Value::String(string) => Some((key.clone(), string.clone())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => HashMap::new(),
-            };
-
-            Ok(ProviderConfig {
-                name,
-                client_id,
-                client_secret,
-                authorize_url,
-                token_url,
-                userinfo_url,
-                issuer,
-                jwks_uri,
-                scopes,
-                extra_params,
-                use_pkce: get_bool(map, "use_pkce", false),
-                supports_oidc: get_bool(map, "supports_oidc", false),
-            })
-        }
+        Value::Map(map) => value_map_to_provider(map),
         _ => Err(IntentError::type_error(
             "Provider must be a map".to_string(),
         )),

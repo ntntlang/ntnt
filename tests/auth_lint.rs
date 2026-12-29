@@ -78,7 +78,7 @@ fn configure(opts, key, value) {
 fn return_to_requested_url_is_a_bool_option() {
     assert!(lint(
         r#"import { enable_auth } from "std/auth"
-enable_auth([], map { "after_login": "/", "return_to_requested_url": true })"#,
+enable_auth([], map { "protected_paths": ["/a"], "return_to_requested_url": true })"#,
         true
     )
     .is_empty());
@@ -271,5 +271,86 @@ fn integer_keys_and_combined_map_options_follow_runtime_rules() {
             .as_str()
             .unwrap()
             .contains("unknown option"));
+    }
+}
+
+/// The issues of an app with these files, linted as a whole.
+fn lint_app(files: &[(&str, &str)], target: &str) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(["lint", "--quiet", target])
+        .env("NTNT_LINT_MODE", "default")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files = report["files"].as_array().unwrap();
+    files
+        .iter()
+        .flat_map(|f| f["issues"].as_array().unwrap())
+        .filter(|issue| issue["rule"] == "auth_config")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_destination_that_nothing_takes_to_the_sign_in_is_reported() {
+    let server = |options: &str| {
+        format!(
+            "import {{ enable_auth, oauth }} from \"std/auth\"\nenable_auth([oauth(\"google\", \"id\", \"secret\")], map {{\n    \"session_secret\": \"fixture-secret-0123456789-abcdefghij\",\n    \"return_to_requested_url\": {options}\n}})\nlisten(0)\n"
+        )
+    };
+    let on = server("true");
+    let own = "import { get_user } from \"std/auth\"\nimport { redirect } from \"std/http/server\"\nexport fn members(req) {\n    let user = get_user(req) otherwise { return redirect(\"/login\") }\n    return user\n}\n";
+    let forwards = own
+        .replace("get_user }", "get_user, sign_in_url }")
+        .replace(
+            "redirect(\"/login\")",
+            "redirect(sign_in_url(req, \"/login\"))",
+        );
+    let by_hand = "fn link(page) { return \"/auth/google?return_to=#{page}\" }\n";
+    let imports = format!("import {{ members }} from \"./lib/guard\"\n{on}");
+
+    let found = lint_app(&[("server.tnt", &on), ("lib/guard.tnt", own)], ".");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["line"], 4, "{found:?}");
+    assert_eq!(found[0]["severity"], "warning", "{found:?}");
+    assert_eq!(lint_app(&[("server.tnt", &on)], "server.tnt").len(), 1);
+
+    for (files, target) in [
+        // Another file takes it along, in one way or another.
+        (
+            vec![("server.tnt", on.as_str()), ("lib/guard.tnt", &forwards)],
+            ".",
+        ),
+        (
+            vec![("server.tnt", &on), ("routes/login.tnt", by_hand)],
+            ".",
+        ),
+        // One file of several doesn't tell.
+        (
+            vec![("server.tnt", &imports), ("lib/guard.tnt", own)],
+            "server.tnt",
+        ),
+        // std/auth does it, or the option is off.
+        (
+            vec![(
+                "server.tnt",
+                &server("true,\n    \"protected_paths\": [\"/a\"]"),
+            )],
+            ".",
+        ),
+        (
+            vec![("server.tnt", &server("false")), ("lib/guard.tnt", own)],
+            ".",
+        ),
+    ] {
+        let found = lint_app(&files, target);
+        assert!(found.is_empty(), "{files:?}: {found:?}");
     }
 }

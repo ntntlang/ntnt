@@ -18,6 +18,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::{held, is_nothing};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -498,8 +499,11 @@ fn write_json(
     if depth > MAX_DEPTH {
         return Err(format!("event nesting exceeds {MAX_DEPTH} levels"));
     }
+    let Ok(value) = held(value) else {
+        return Err("cannot publish an Err. Handle the error first".into());
+    };
     match value {
-        Value::Unit => out.extend_from_slice(b"null"),
+        nothing if is_nothing(nothing) => out.extend_from_slice(b"null"),
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Value::Int(n) => out.extend_from_slice(n.to_string().as_bytes()),
         Value::Float(f) if f.is_finite() => {
@@ -526,14 +530,6 @@ fn write_json(
         }
         Value::Map(map) => write_object(map, out, depth, max_bytes)?,
         Value::Struct { fields, .. } => write_object(fields, out, depth, max_bytes)?,
-        Value::EnumValue {
-            enum_name,
-            variant,
-            values,
-        } if enum_name == "Option" => match (variant.as_str(), values.first()) {
-            ("Some", Some(inner)) => write_json(inner, out, depth + 1, max_bytes)?,
-            _ => out.extend_from_slice(b"null"),
-        },
         Value::Secret(_) => return Err("Secret values cannot be published".into()),
         other => return Err(format!("cannot publish a {} value", other.type_name())),
     }

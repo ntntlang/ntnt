@@ -1,0 +1,1296 @@
+# What each operation does with a value, `Some`, `None`, `Ok` and `Err`.
+# Read by tests/optional_values_table_tests.rs.
+
+[[op]]
+name = "== same text"
+value = '"worker"'
+code = 'print(v == "worker")'
+[op.results]
+plain = "true"
+some = "false"
+none = "false"
+ok = "false"
+err = "false"
+
+[[op]]
+name = "> number"
+value = '5'
+code = 'print(v > 3)'
+[op.results]
+plain = "true"
+some = "error: Type error: Cannot apply '>' to Option and Int"
+none = "error: Type error: Cannot apply '>' to Option and Int"
+ok = "error: Type error: Cannot apply '>' to Result and Int"
+err = "error: Type error: Cannot apply '>' to Result and Int"
+
+[[op]]
+name = "+ number"
+value = '5'
+code = 'print(v + 1)'
+[op.results]
+plain = "6"
+some = "error: Type error: Cannot apply '+' to Option and Int"
+none = "error: Type error: Cannot apply '+' to Option and Int"
+ok = "error: Type error: Cannot apply '+' to Result and Int"
+err = "error: Type error: Cannot apply '+' to Result and Int"
+
+[[op]]
+name = "- negate"
+value = '5'
+code = 'print(-v)'
+[op.results]
+plain = "-5"
+some = "error: Type error: Cannot negate non-numeric value"
+none = "error: Type error: Cannot negate non-numeric value"
+ok = "error: Type error: Cannot negate non-numeric value"
+err = "error: Type error: Cannot negate non-numeric value"
+
+[[op]]
+name = "+ text"
+value = '"worker"'
+code = 'print("a-" + v)'
+[op.results]
+plain = "a-worker"
+some = "a-worker [warns, stops in strict mode]"
+none = "a-none [warns, stops in strict mode]"
+ok = "a-worker [warns, stops in strict mode]"
+err = "a-error: boom [warns, stops in strict mode]"
+
+[[op]]
+name = "interpolation"
+value = '"worker"'
+code = 'print("a-#{v}")'
+[op.results]
+plain = "a-worker"
+some = "a-worker"
+none = "a-none"
+ok = "a-worker"
+err = "a-error: boom"
+
+[[op]]
+name = "str()"
+value = '"worker"'
+code = 'print(str(v))'
+[op.results]
+plain = "worker"
+some = "worker"
+none = "none"
+ok = "worker"
+err = "error: boom"
+
+[[op]]
+name = "print()"
+value = '"worker"'
+code = 'print(v)'
+[op.results]
+plain = "worker"
+some = "worker"
+none = "none"
+ok = "worker"
+err = "error: boom"
+
+[[op]]
+name = "len()"
+value = '"worker"'
+code = 'print(len(v))'
+[op.results]
+plain = "6"
+some = "error: Type error: len() requires a collection, got Option"
+none = "error: Type error: len() requires a collection, got Option"
+ok = "error: Type error: len() requires a collection, got Result"
+err = "error: Type error: len() requires a collection, got Result"
+
+[[op]]
+name = "int()"
+value = '"5"'
+code = 'print(int(v))'
+[op.results]
+plain = "5"
+some = "error: Cannot convert Option to int"
+none = "error: Cannot convert Option to int"
+ok = "error: Cannot convert Result to int"
+err = "error: Cannot convert Result to int"
+
+[[op]]
+name = "typeof()"
+value = '"worker"'
+code = 'print(typeof(v))'
+[op.results]
+plain = "String"
+some = "Option"
+none = "Option"
+ok = "Result"
+err = "Result"
+
+[[op]]
+name = "if"
+value = '"worker"'
+code = 'if v { print("yes") } else { print("no") }'
+[op.results]
+plain = "yes [warns, stops in strict mode]"
+some = "yes [warns, stops in strict mode]"
+none = "no [warns, stops in strict mode]"
+ok = "yes [warns, stops in strict mode]"
+err = "no [warns, stops in strict mode]"
+
+[[op]]
+name = "!"
+value = '"worker"'
+code = 'if !v { print("no") } else { print("yes") }'
+[op.results]
+plain = "yes [warns, stops in strict mode]"
+some = "yes [warns, stops in strict mode]"
+none = "no [warns, stops in strict mode]"
+ok = "yes [warns, stops in strict mode]"
+err = "no [warns, stops in strict mode]"
+
+[[op]]
+name = "if on Ok/Some(false)"
+value = 'false'
+code = 'if v { print("yes") } else { print("no") }'
+[op.results]
+plain = "no"
+some = "no [warns, stops in strict mode]"
+none = "no [warns, stops in strict mode]"
+ok = "no [warns, stops in strict mode]"
+err = "no [warns, stops in strict mode]"
+
+[[op]]
+name = "&&"
+value = '"worker"'
+code = 'print(v && true)'
+[op.results]
+plain = "true [warns, stops in strict mode]"
+some = "true [warns, stops in strict mode]"
+none = "false [warns, stops in strict mode]"
+ok = "true [warns, stops in strict mode]"
+err = "false [warns, stops in strict mode]"
+
+[[op]]
+name = "?? default"
+value = '"worker"'
+code = 'print(v ?? "dflt")'
+[op.results]
+plain = "worker"
+some = "worker"
+none = "dflt"
+ok = "worker"
+err = "dflt"
+
+[[op]]
+name = "match literal"
+value = '"worker"'
+code = 'print(match v { "worker" => "hit", _ => "miss" })'
+[op.results]
+plain = "hit"
+some = "miss"
+none = "miss"
+ok = "miss"
+err = "miss"
+
+[[op]]
+name = "map key read"
+value = '"worker"'
+code = '''
+let m = map { "worker": 1 }
+print(m[v])'''
+[op.results]
+plain = "1"
+some = "none [warns, stops in strict mode]"
+none = "none [warns, stops in strict mode]"
+ok = "none [warns, stops in strict mode]"
+err = "none [warns, stops in strict mode]"
+
+[[op]]
+name = "map key write"
+value = '"worker"'
+code = '''
+let mut m = map {}
+m[v] = 1
+print(m)'''
+[op.results]
+plain = "{ worker: 1 }"
+some = "error: Runtime error: Map key must be a string"
+none = "error: Runtime error: Map key must be a string"
+ok = "error: Runtime error: Map key must be a string"
+err = "error: Runtime error: Map key must be a string"
+
+[[op]]
+name = "array index"
+value = '1'
+code = 'print([10, 20, 30][v])'
+[op.results]
+plain = "20"
+some = "none [warns, stops in strict mode]"
+none = "none [warns, stops in strict mode]"
+ok = "none [warns, stops in strict mode]"
+err = "none [warns, stops in strict mode]"
+
+[[op]]
+name = "index into"
+value = 'map { "a": 1 }'
+code = 'print(v["a"])'
+[op.results]
+plain = "1"
+some = "1 [warns, stops in strict mode]"
+none = "none [warns, stops in strict mode]"
+ok = "1 [warns, stops in strict mode]"
+err = "none [warns, stops in strict mode]"
+
+[[op]]
+name = "field of"
+value = 'map { "a": 1 }'
+code = 'print(v.a)'
+[op.results]
+plain = "1"
+some = "1 [warns, stops in strict mode]"
+none = "none [warns, stops in strict mode]"
+ok = "1 [warns, stops in strict mode]"
+err = "none [warns, stops in strict mode]"
+
+[[op]]
+name = "for loop"
+value = '[3, 1, 2]'
+code = 'for x in v { print(x) }'
+[op.results]
+plain = "3 1 2"
+some = " [warns, stops in strict mode]"
+none = " [warns, stops in strict mode]"
+ok = " [warns, stops in strict mode]"
+err = " [warns, stops in strict mode]"
+
+[[op]]
+name = "range end"
+value = '5'
+code = '''
+let mut n = 0
+for x in 0..v { n = n + 1 }
+print(n)'''
+[op.results]
+plain = "5"
+some = "error: Runtime error: Range bounds must be integers"
+none = "error: Runtime error: Range bounds must be integers"
+ok = "error: Runtime error: Range bounds must be integers"
+err = "error: Runtime error: Range bounds must be integers"
+
+[[op]]
+name = "includes in list"
+import = 'import { includes } from "std/collections"'
+value = '"worker"'
+code = 'print(includes(["worker"], v))'
+[op.results]
+plain = "true"
+some = "false"
+none = "false"
+ok = "false"
+err = "false"
+
+[[op]]
+name = "push then join"
+import = 'import { join } from "std/string"'
+value = '"worker"'
+code = 'print(join(push([], v), ","))'
+[op.results]
+plain = "worker"
+some = "worker"
+none = "none"
+ok = "worker"
+err = "error: boom"
+
+[[op]]
+name = "sort"
+import = 'import { sort } from "std/collections"'
+value = '5'
+code = 'print(sort([9, v, 1]))'
+[op.results]
+plain = "[1, 5, 9]"
+some = "[1, 5, 9]"
+none = "[1, 9, none]"
+ok = "[1, 5, 9]"
+err = "[1, 9, error: boom]"
+
+[[op]]
+name = "max()"
+value = '5'
+code = 'print(max(v, 1))'
+[op.results]
+plain = "5"
+some = "error: Type error: max() requires numbers"
+none = "error: Type error: max() requires numbers"
+ok = "error: Type error: max() requires numbers"
+err = "error: Type error: max() requires numbers"
+
+[[op]]
+name = "round()"
+value = '5.4'
+code = 'print(round(v))'
+[op.results]
+plain = "5"
+some = "error: Type error: round() requires a number as first argument"
+none = "error: Type error: round() requires a number as first argument"
+ok = "error: Type error: round() requires a number as first argument"
+err = "error: Type error: round() requires a number as first argument"
+
+[[op]]
+name = "upper()"
+import = 'import { upper } from "std/string"'
+value = '"worker"'
+code = 'print(upper(v))'
+[op.results]
+plain = "WORKER"
+some = "error: Type error: upper() requires a string"
+none = "error: Type error: upper() requires a string"
+ok = "error: Type error: upper() requires a string"
+err = "error: Type error: upper() requires a string"
+
+[[op]]
+name = "trim()"
+import = 'import { trim } from "std/string"'
+value = '"worker"'
+code = 'print(trim(v))'
+[op.results]
+plain = "worker"
+some = "error: Type error: trim() requires a string"
+none = "error: Type error: trim() requires a string"
+ok = "error: Type error: trim() requires a string"
+err = "error: Type error: trim() requires a string"
+
+[[op]]
+name = "contains(v, text)"
+import = 'import { contains } from "std/string"'
+value = '"worker"'
+code = 'print(contains(v, "work"))'
+[op.results]
+plain = "true"
+some = "error: Type error: contains() requires two strings"
+none = "error: Type error: contains() requires two strings"
+ok = "error: Type error: contains() requires two strings"
+err = "error: Type error: contains() requires two strings"
+
+[[op]]
+name = "starts_with"
+import = 'import { starts_with } from "std/string"'
+value = '"worker"'
+code = 'print(starts_with(v, "work"))'
+[op.results]
+plain = "true"
+some = "error: Type error: starts_with() requires two strings"
+none = "error: Type error: starts_with() requires two strings"
+ok = "error: Type error: starts_with() requires two strings"
+err = "error: Type error: starts_with() requires two strings"
+
+[[op]]
+name = "replace"
+import = 'import { replace } from "std/string"'
+value = '"worker"'
+code = 'print(replace(v, "w", "W"))'
+[op.results]
+plain = "Worker"
+some = "error: Type error: replace() requires three strings"
+none = "error: Type error: replace() requires three strings"
+ok = "error: Type error: replace() requires three strings"
+err = "error: Type error: replace() requires three strings"
+
+[[op]]
+name = "split"
+import = 'import { split } from "std/string"'
+value = '"a,b"'
+code = 'print(split(v, ","))'
+[op.results]
+plain = "[a, b]"
+some = "error: Type error: split() requires two strings"
+none = "error: Type error: split() requires two strings"
+ok = "error: Type error: split() requires two strings"
+err = "error: Type error: split() requires two strings"
+
+[[op]]
+name = "stringify value"
+import = 'import { stringify } from "std/json"'
+value = 'map { "a": 1 }'
+code = 'print(stringify(v))'
+[op.results]
+plain = "{\"a\":1}"
+some = "{\"a\":1}"
+none = "null"
+ok = "{\"a\":1}"
+err = "\"error: boom\" [warns]"
+
+[[op]]
+name = "stringify inside map"
+import = 'import { stringify } from "std/json"'
+value = 'map { "a": 1 }'
+code = 'print(stringify(map { "x": v }))'
+[op.results]
+plain = "{\"x\":{\"a\":1}}"
+some = "{\"x\":{\"a\":1}}"
+none = "{\"x\":null}"
+ok = "{\"x\":{\"a\":1}}"
+err = "{\"x\":\"error: boom\"} [warns]"
+
+[[op]]
+name = "json() response"
+import = 'import { json } from "std/http/server"'
+value = 'map { "a": 1 }'
+code = 'print(json(map { "x": v })["body"])'
+[op.results]
+plain = "{\"x\":{\"a\":1}}"
+some = "{\"x\":{\"a\":1}}"
+none = "{\"x\":null}"
+ok = "{\"x\":{\"a\":1}}"
+err = "{\"x\":\"error: boom\"} [warns]"
+
+[[op]]
+name = "html() response"
+import = 'import { html } from "std/http/server"'
+value = '"worker"'
+code = 'print(html(v)["body"])'
+[op.results]
+plain = "worker"
+some = "error: Type error: html() body must be a string"
+none = "error: Type error: html() body must be a string"
+ok = "error: Type error: html() body must be a string"
+err = "error: Type error: html() body must be a string"
+
+[[op]]
+name = "text() response"
+import = 'import { text } from "std/http/server"'
+value = '"worker"'
+code = 'print(text(v)["body"])'
+[op.results]
+plain = "worker"
+some = "error: Type error: text() requires a string"
+none = "error: Type error: text() requires a string"
+ok = "error: Type error: text() requires a string"
+err = "error: Type error: text() requires a string"
+
+[[op]]
+name = "redirect()"
+import = 'import { redirect } from "std/http/server"'
+value = '"/next"'
+code = 'print(redirect(v)["headers"]["location"])'
+[op.results]
+plain = "/next"
+some = "error: Type error: redirect() requires a URL string"
+none = "error: Type error: redirect() requires a URL string"
+ok = "error: Type error: redirect() requires a URL string"
+err = "error: Type error: redirect() requires a URL string"
+
+[[op]]
+name = "cookie value"
+import = 'import { with_cookie, text } from "std/http/server"'
+value = '"worker"'
+code = 'print(with_cookie(text("x"), "c", v)["headers"]["set-cookie"])'
+[op.results]
+plain = "c=worker; Path=/"
+some = "error: Type error: with_cookie() value must be a string"
+none = "error: Type error: with_cookie() value must be a string"
+ok = "error: Type error: with_cookie() value must be a string"
+err = "error: Type error: with_cookie() value must be a string"
+
+[[op]]
+name = "template {{v}}"
+value = '"worker"'
+code = 'print(template("text.html", map { "v": v }))'
+[op.results]
+plain = "[worker]"
+some = "[worker]"
+none = "[]"
+ok = "[worker]"
+err = "[error: boom] [warns]"
+
+[[op]]
+name = "template if"
+value = '"worker"'
+code = 'print(template("if.html", map { "v": v }))'
+[op.results]
+plain = "yes"
+some = "yes"
+none = "no"
+ok = "yes"
+err = "no [warns]"
+
+[[op]]
+name = "template if false inside"
+value = 'false'
+code = 'print(template("if.html", map { "v": v }))'
+[op.results]
+plain = "no"
+some = "no"
+none = "no"
+ok = "no"
+err = "no [warns]"
+
+[[op]]
+name = "template for"
+value = '[3, 1, 2]'
+code = 'print(template("for.html", map { "v": v }))'
+[op.results]
+plain = "<3><1><2>"
+some = "<3><1><2>"
+none = ""
+ok = "<3><1><2>"
+err = "<!-- \u26a0\ufe0f TEMPLATE ERROR: Runtime error: Template for loop requires a collection (Array or Map), got Result --> [warns, stops in strict mode]"
+
+[[op]]
+name = "template filter"
+value = '"worker"'
+code = 'print(template("filter.html", map { "v": v }))'
+[op.results]
+plain = "WORKER"
+some = "WORKER"
+none = ""
+ok = "WORKER"
+err = "ERROR: BOOM [warns]"
+
+[[op]]
+name = "sqlite parameter"
+import = 'import { connect, query, execute } from "std/db/sqlite"'
+value = '"worker"'
+code = '''
+let db = unwrap(connect(":memory:"))
+let row = unwrap(query(db, "SELECT ? AS x, typeof(?) AS t", [v, v]))[0]
+print(row["x"])
+print(row["t"])'''
+[op.results]
+plain = "worker text"
+some = "worker text"
+none = "none null"
+ok = "worker text"
+err = "error: Runtime error: Called unwrap() on Err(Parameter 1 is an Err (boom). Handle the error before the query)"
+
+[[op]]
+name = "sqlite number"
+import = 'import { connect, query } from "std/db/sqlite"'
+value = '5'
+code = '''
+let db = unwrap(connect(":memory:"))
+let row = unwrap(query(db, "SELECT ? AS x, typeof(?) AS t", [v, v]))[0]
+print(row["x"])
+print(row["t"])'''
+[op.results]
+plain = "5 integer"
+some = "5 integer"
+none = "none null"
+ok = "5 integer"
+err = "error: Runtime error: Called unwrap() on Err(Parameter 1 is an Err (boom). Handle the error before the query)"
+
+[[op]]
+name = "kv set, get"
+import = 'import { open, set, get } from "std/kv"'
+value = '"worker"'
+code = '''
+let s = unwrap(open("sqlite:kv.db"))
+let _a = unwrap(set(s, "k", v))
+print(unwrap(get(s, "k")))'''
+[op.results]
+plain = "worker"
+some = "worker"
+none = "none"
+ok = "worker"
+err = "error: Type error: KV key \"k\" can't store this value: it is an Err (boom). Handle the error first, for example with `otherwise`"
+
+[[op]]
+name = "write_file"
+import = 'import { write_file, read_file } from "std/fs"'
+value = '"worker"'
+code = '''
+let _w = unwrap(write_file("o.txt", v))
+print(unwrap(read_file("o.txt")))'''
+[op.results]
+plain = "worker"
+some = "error: Type error: write_file() requires path and content strings"
+none = "error: Type error: write_file() requires path and content strings"
+ok = "error: Type error: write_file() requires path and content strings"
+err = "error: Type error: write_file() requires path and content strings"
+
+[[op]]
+name = "encode url"
+import = 'import { encode_component } from "std/url"'
+value = '"worker"'
+code = 'print(encode_component(v))'
+[op.results]
+plain = "worker"
+some = "error: Type error: encode_component() requires a string"
+none = "error: Type error: encode_component() requires a string"
+ok = "error: Type error: encode_component() requires a string"
+err = "error: Type error: encode_component() requires a string"
+
+[[op]]
+name = "build_query"
+import = 'import { build_query } from "std/url"'
+value = '"worker"'
+code = 'print(build_query(map { "q": v }))'
+[op.results]
+plain = "q=worker"
+some = "q=worker"
+none = "q=none [warns]"
+ok = "q=worker"
+err = "q=error%3A%20boom [warns]"
+
+[[op]]
+name = "sha256"
+import = 'import { sha256 } from "std/crypto"'
+value = '"worker"'
+code = 'print(sha256(v))'
+[op.results]
+plain = "87eba76e7f3164534045ba922e7770fb58bbd14ad732bbf5ba6f11cc56989e6e"
+some = "error: Type error: expected raw byte array or permitted UTF-8 string"
+none = "error: Type error: expected raw byte array or permitted UTF-8 string"
+ok = "error: Type error: expected raw byte array or permitted UTF-8 string"
+err = "error: Type error: expected raw byte array or permitted UTF-8 string"
+
+[[op]]
+name = "csv"
+import = 'import { stringify } from "std/csv"'
+value = '"worker"'
+code = 'print(stringify([["a", v]]))'
+[op.results]
+plain = "a,worker"
+some = "a,worker"
+none = "a,"
+ok = "a,worker"
+err = "error: Type error: CSV row 1, column 2 can't store this value: it is an Err (boom). Handle the error first, for example with `otherwise`"
+
+[[op]]
+name = "markdown"
+import = 'import { to_html } from "std/markdown"'
+value = '"worker"'
+code = 'print(to_html(v))'
+[op.results]
+plain = "<p>worker</p>"
+some = "error: Type error: to_html() requires a String argument"
+none = "error: Type error: to_html() requires a String argument"
+ok = "error: Type error: to_html() requires a String argument"
+err = "error: Type error: to_html() requires a String argument"
+
+[[op]]
+name = "typed parameter"
+value = '"worker"'
+code = '''
+fn f(x: String) { return x }
+print(f(v))'''
+[op.results]
+plain = "worker"
+some = "worker"
+none = "none"
+ok = "worker"
+err = "error: boom"
+
+[[op]]
+name = "typed return"
+value = '"worker"'
+code = '''
+fn f() -> String { return v }
+print(f())'''
+[op.results]
+plain = "worker"
+some = "worker"
+none = "none"
+ok = "worker"
+err = "error: boom"
+
+[[op]]
+name = "contract"
+value = 'false'
+code = '''
+fn f(x)
+    requires x
+{
+    return "ran"
+}
+print(f(v))'''
+[op.results]
+plain = "error: Contract violation: Precondition failed in 'f': x"
+some = "error: Contract violation: Precondition failed in 'f': x"
+none = "error: Contract violation: Precondition failed in 'f': x"
+ok = "error: Contract violation: Precondition failed in 'f': x"
+err = "error: Contract violation: Precondition failed in 'f': x"
+
+[[op]]
+name = "assert"
+value = 'false'
+code = '''
+assert(v)
+print("passed")'''
+[op.results]
+plain = "error: Contract violation: Assertion failed"
+some = "error: Contract violation: Assertion failed"
+none = "error: Contract violation: Assertion failed"
+ok = "error: Contract violation: Assertion failed"
+err = "error: Contract violation: Assertion failed"
+
+[[op]]
+name = "filter keeps"
+value = 'false'
+code = 'print(len(filter([1, 2], fn(x) { v })))'
+[op.results]
+plain = "0"
+some = "0"
+none = "0"
+ok = "0"
+err = "0 [warns]"
+
+[[op]]
+name = "while"
+value = 'false'
+code = '''
+while v { print("looped")
+ break }
+print("end")'''
+[op.results]
+plain = "end"
+some = "end [warns, stops in strict mode]"
+none = "end [warns, stops in strict mode]"
+ok = "end [warns, stops in strict mode]"
+err = "end [warns, stops in strict mode]"
+
+[[op]]
+name = "object spread / merge"
+import = 'import { merge } from "std/collections"'
+value = 'map { "a": 1 }'
+code = 'print(len(merge(map { "b": 2 }, v)))'
+[op.results]
+plain = "2"
+some = "error: Type error: merge() requires two maps"
+none = "error: Type error: merge() requires two maps"
+ok = "error: Type error: merge() requires two maps"
+err = "error: Type error: merge() requires two maps"
+
+[[op]]
+name = "keys()"
+import = 'import { keys } from "std/collections"'
+value = 'map { "a": 1 }'
+code = 'print(keys(v))'
+[op.results]
+plain = "[a]"
+some = "error: Type error: keys() requires a map"
+none = "error: Type error: keys() requires a map"
+ok = "error: Type error: keys() requires a map"
+err = "error: Type error: keys() requires a map"
+
+[[op]]
+name = "destructure list"
+value = '[3, 1, 2]'
+code = '''
+let [a, b, c] = v
+print(a)'''
+[op.results]
+plain = "3"
+some = "error: Runtime error: Pattern destructuring failed: value does not match pattern"
+none = "error: Runtime error: Pattern destructuring failed: value does not match pattern"
+ok = "error: Runtime error: Pattern destructuring failed: value does not match pattern"
+err = "error: Runtime error: Pattern destructuring failed: value does not match pattern"
+
+[[op]]
+name = "parse_json"
+import = 'import { parse_json } from "std/json"'
+value = '"{\"a\":1}"'
+code = 'print(parse_json(v))'
+[op.results]
+plain = "{ a: 1 }"
+some = "error: Type error: parse_json() requires a JSON string"
+none = "error: parse_json(): input is None/null \u2014 did you check for a missing key?"
+ok = "error: Type error: parse_json() requires a JSON string"
+err = "error: Type error: parse_json() requires a JSON string"
+
+[[op]]
+name = "email to"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"c@example.com"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": v, "subject": "s", "text": "t" })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "false"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "email to list"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"c@example.com"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": [v], "subject": "s", "text": "t" })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "false"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "email subject"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"worker"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": "b@example.com", "subject": v, "text": "t" })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "false"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "email text"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"worker"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": "b@example.com", "subject": "s", "text": v })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "false"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "email cc"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"c@example.com"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": "b@example.com", "subject": "s", "text": "t", "cc": v })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "true"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "email reply_to"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"c@example.com"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": "b@example.com", "subject": "s", "text": "t", "reply_to": v })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "true"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "email from"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"c@example.com"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": "b@example.com", "subject": "s", "text": "t", "from": v })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "true"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "email html beside text"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"worker"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com" })
+print(is_ok(send_email(map { "to": "b@example.com", "subject": "s", "text": "t", "html": v })))'''
+[op.results]
+plain = "true"
+some = "true"
+none = "true"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "configure_email username"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"worker"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com", "host": "h", "username": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: configure_email(): \"username\" must be a String, got an Err (boom)"
+
+[[op]]
+name = "configure_email password"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"worker"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com", "host": "h", "password": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: configure_email(): \"password\" must be a String, got an Err (boom)"
+
+[[op]]
+name = "configure_email from_name"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"worker"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com", "host": "h", "from_name": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: configure_email(): \"from_name\" must be a String, got an Err (boom)"
+
+[[op]]
+name = "configure_email tls"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '"none"'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com", "host": "h", "tls": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: configure_email(): \"tls\" must be a String, got an Err (boom)"
+
+[[op]]
+name = "configure_email port"
+import = 'import { configure_email, send_email } from "std/email"'
+value = '25'
+code = '''
+configure_email(map { "transport": "log", "from": "a@example.com", "host": "h", "port": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: configure_email(): port must be an Int, got an Err"
+
+[[op]]
+name = "fetch body"
+import = 'import { fetch } from "std/http"'
+value = '"worker"'
+code = 'print(match fetch(map { "url": "http://127.0.0.1:1/", "method": "POST", "body": v }) { Ok(r) => r["body"], Err(e) => e })'
+[op.results]
+plain = "HTTP request failed: error sending request. A request may have been processed"
+some = "error: Type error: fetch() body must be a String or Secret, got Option"
+none = "error: Type error: fetch() body must be a String or Secret, got Option"
+ok = "error: Type error: fetch() body must be a String or Secret, got Result"
+err = "error: Type error: fetch() body must be a String or Secret, got Result"
+
+[[op]]
+name = "fetch form value"
+import = 'import { fetch } from "std/http"'
+value = '"worker"'
+code = 'print(match fetch(map { "url": "http://127.0.0.1:1/", "method": "POST", "form": map { "x": v } }) { Ok(r) => r["body"], Err(e) => e })'
+[op.results]
+plain = "HTTP request failed: error sending request. A request may have been processed"
+some = "error: Type error: fetch() form values must be scalar or Secret, got Option"
+none = "error: Type error: fetch() form values must be scalar or Secret, got Option"
+ok = "error: Type error: fetch() form values must be scalar or Secret, got Result"
+err = "error: Type error: fetch() form values must be scalar or Secret, got Result"
+
+[[op]]
+name = "fetch header"
+import = 'import { fetch } from "std/http"'
+value = '"worker"'
+code = 'print(match fetch(map { "url": "http://127.0.0.1:1/", "method": "POST", "headers": map { "x-a": v } }) { Ok(r) => r["body"], Err(e) => e })'
+[op.results]
+plain = "HTTP request failed: error sending request. A request may have been processed"
+some = "error: Type error: fetch() header value must be a String or Secret, got Option"
+none = "error: Type error: fetch() header value must be a String or Secret, got Option"
+ok = "error: Type error: fetch() header value must be a String or Secret, got Result"
+err = "error: Type error: fetch() header value must be a String or Secret, got Result"
+
+[[op]]
+name = "fetch cookie"
+import = 'import { fetch } from "std/http"'
+value = '"worker"'
+code = 'print(match fetch(map { "url": "http://127.0.0.1:1/", "method": "POST", "cookies": map { "x": v } }) { Ok(r) => r["body"], Err(e) => e })'
+[op.results]
+plain = "HTTP request failed: error sending request. A request may have been processed"
+some = "error: Type error: fetch() cookie value must be a String or Secret, got Option"
+none = "error: Type error: fetch() cookie value must be a String or Secret, got Option"
+ok = "error: Type error: fetch() cookie value must be a String or Secret, got Result"
+err = "error: Type error: fetch() cookie value must be a String or Secret, got Result"
+
+[[op]]
+name = "fetch timeout"
+import = 'import { fetch } from "std/http"'
+value = '5'
+code = 'print(match fetch(map { "url": "http://127.0.0.1:1/", "method": "POST", "timeout": v }) { Ok(r) => r["body"], Err(e) => e })'
+[op.results]
+plain = "HTTP request failed: error sending request. A request may have been processed"
+some = "error: Type error: fetch() timeout must be a non-negative Int"
+none = "error: Type error: fetch() timeout must be a non-negative Int"
+ok = "error: Type error: fetch() timeout must be a non-negative Int"
+err = "error: Type error: fetch() timeout must be a non-negative Int"
+
+[[op]]
+name = "enable_auth after_login"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"/x"'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "after_login": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"success_url\"/\"after_login\" must be a string, got Option"
+none = "error: Type error: [auth] enable_auth() option \"success_url\"/\"after_login\" must be a string, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"success_url\"/\"after_login\" must be a string, got Result"
+err = "error: Type error: [auth] enable_auth() option \"success_url\"/\"after_login\" must be a string, got Result"
+
+[[op]]
+name = "enable_auth session_ttl"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '3600'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "session_ttl": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"session_ttl\" must be an int, got Option"
+none = "error: Type error: [auth] enable_auth() option \"session_ttl\" must be an int, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"session_ttl\" must be an int, got Result"
+err = "error: Type error: [auth] enable_auth() option \"session_ttl\" must be an int, got Result"
+
+[[op]]
+name = "enable_auth cookie_secure"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = 'false'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "cookie_secure": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"cookie_secure\" must be a bool, got Option"
+none = "error: Type error: [auth] enable_auth() option \"cookie_secure\" must be a bool, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"cookie_secure\" must be a bool, got Result"
+err = "error: Type error: [auth] enable_auth() option \"cookie_secure\" must be a bool, got Result"
+
+[[op]]
+name = "enable_auth cookie_name"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"worker"'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "cookie_name": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"cookie_name\" must be a string, got Option"
+none = "error: Type error: [auth] enable_auth() option \"cookie_name\" must be a string, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"cookie_name\" must be a string, got Result"
+err = "error: Type error: [auth] enable_auth() option \"cookie_name\" must be a string, got Result"
+
+[[op]]
+name = "enable_auth return_to_requested_url"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = 'true'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "return_to_requested_url": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"return_to_requested_url\" must be a bool, got Option"
+none = "error: Type error: [auth] enable_auth() option \"return_to_requested_url\" must be a bool, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"return_to_requested_url\" must be a bool, got Result"
+err = "error: Type error: [auth] enable_auth() option \"return_to_requested_url\" must be a bool, got Result"
+
+[[op]]
+name = "enable_auth protected_paths"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '["/x"]'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "protected_paths": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"protected_paths\" must be a string or array of strings, got Option"
+none = "error: Type error: [auth] enable_auth() option \"protected_paths\" must be a string or array of strings, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"protected_paths\" must be a string or array of strings, got Result"
+err = "error: Type error: [auth] enable_auth() option \"protected_paths\" must be a string or array of strings, got Result"
+
+[[op]]
+name = "enable_auth session_store"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"memory"'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "session_store": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"session_store\" must be a string, got Option"
+none = "error: Type error: [auth] enable_auth() option \"session_store\" must be a string, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"session_store\" must be a string, got Result"
+err = "error: Type error: [auth] enable_auth() option \"session_store\" must be a string, got Result"
+
+[[op]]
+name = "enable_auth cookie_same_site"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"Lax"'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": "fixture-secret-0123456789-abcdefghij", "cookie_same_site": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"cookie_same_site\" must be a string, got Option"
+none = "error: Type error: [auth] enable_auth() option \"cookie_same_site\" must be a string, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"cookie_same_site\" must be a string, got Result"
+err = "error: Type error: [auth] enable_auth() option \"cookie_same_site\" must be a string, got Result"
+
+[[op]]
+name = "enable_auth session_secret"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"fixture-secret-0123456789-abcdefghij"'
+code = '''
+enable_auth([oauth("google", "id", "secret")], map { "session_secret": v })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] enable_auth() option \"session_secret\" must be a string, got Option"
+none = "error: Type error: [auth] enable_auth() option \"session_secret\" must be a string, got Option"
+ok = "error: Type error: [auth] enable_auth() option \"session_secret\" must be a string, got Result"
+err = "error: Type error: [auth] enable_auth() option \"session_secret\" must be a string, got Result"
+
+[[op]]
+name = "oauth client secret"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"worker"'
+code = '''
+enable_auth([oauth("google", "id", v)], map { "session_secret": "fixture-secret-0123456789-abcdefghij" })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "error: Type error: [auth] oauth() client_secret must be a string"
+none = "error: Type error: [auth] oauth() client_secret must be a string"
+ok = "error: Type error: [auth] oauth() client_secret must be a string"
+err = "error: Type error: [auth] oauth() client_secret must be a string"
+
+[[op]]
+name = "provider use_pkce"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = 'true'
+code = '''
+enable_auth([map { "name": "p", "client_id": "c", "client_secret": "s", "authorize_url": "https://a.example/a", "token_url": "https://a.example/t", "use_pkce": v }], map { "session_secret": "fixture-secret-0123456789-abcdefghij" })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: [auth] Invalid provider at index 0: Provider: \"use_pkce\" must be a Bool, got an Err (boom)"
+
+[[op]]
+name = "provider supports_oidc"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = 'false'
+code = '''
+enable_auth([map { "name": "p", "client_id": "c", "client_secret": "s", "authorize_url": "https://a.example/a", "token_url": "https://a.example/t", "supports_oidc": v }], map { "session_secret": "fixture-secret-0123456789-abcdefghij" })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: [auth] Invalid provider at index 0: Provider: \"supports_oidc\" must be a Bool, got an Err (boom)"
+
+[[op]]
+name = "provider userinfo_url"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"https://a.example/u"'
+code = '''
+enable_auth([map { "name": "p", "client_id": "c", "client_secret": "s", "authorize_url": "https://a.example/a", "token_url": "https://a.example/t", "userinfo_url": v }], map { "session_secret": "fixture-secret-0123456789-abcdefghij" })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: [auth] Invalid provider at index 0: Provider: \"userinfo_url\" must be a String, got an Err (boom)"
+
+[[op]]
+name = "provider scopes"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '["email"]'
+code = '''
+enable_auth([map { "name": "p", "client_id": "c", "client_secret": "s", "authorize_url": "https://a.example/a", "token_url": "https://a.example/t", "scopes": v }], map { "session_secret": "fixture-secret-0123456789-abcdefghij" })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: [auth] Invalid provider at index 0: Provider: \"scopes\" must be a list of Strings, got an Err (boom)"
+
+[[op]]
+name = "provider issuer"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = '"https://a.example"'
+code = '''
+enable_auth([map { "name": "p", "client_id": "c", "client_secret": "s", "authorize_url": "https://a.example/a", "token_url": "https://a.example/t", "issuer": v }], map { "session_secret": "fixture-secret-0123456789-abcdefghij" })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: [auth] Invalid provider at index 0: Provider: \"issuer\" must be a String, got an Err (boom)"
+
+[[op]]
+name = "provider extra_params"
+import = 'import { enable_auth, oauth } from "std/auth"'
+value = 'map { "a": "x" }'
+code = '''
+enable_auth([map { "name": "p", "client_id": "c", "client_secret": "s", "authorize_url": "https://a.example/a", "token_url": "https://a.example/t", "extra_params": v }], map { "session_secret": "fixture-secret-0123456789-abcdefghij" })
+print("accepted")'''
+[op.results]
+plain = "accepted"
+some = "accepted"
+none = "accepted"
+ok = "accepted"
+err = "error: Type error: [auth] Invalid provider at index 0: Provider: \"extra_params\" must be a map of Strings, got an Err (boom)"
+
+[[op]]
+name = "publish to live pages"
+import = 'import { broadcast, publish } from "std/concurrent"'
+value = '"worker"'
+code = 'print(is_ok(publish(broadcast("b"), map { "x": v })))'
+[op.results]
+plain = "true"
+some = "true"
+none = "true"
+ok = "true"
+err = "false"
+
+[[op]]
+name = "publish event name"
+import = 'import { broadcast, publish } from "std/concurrent"'
+value = '"worker"'
+code = 'print(is_ok(publish(broadcast("b"), 1, map { "event": v })))'
+[op.results]
+plain = "true"
+some = "error: Type error: publish() option 'event' must be a String"
+none = "error: Type error: publish() option 'event' must be a String"
+ok = "error: Type error: publish() option 'event' must be a String"
+err = "error: Type error: publish() option 'event' must be a String"
+
+[[op]]
+name = "fetch auth"
+import = 'import { fetch } from "std/http"'
+value = '"p"'
+code = 'print(is_err(fetch(map { "url": "http://127.0.0.1:1/", "auth": map { "user": "u", "pass": v } })))'
+[op.results]
+plain = "true"
+some = "error: Type error: fetch() basic-auth password must be a String or Secret, got Option"
+none = "error: Type error: fetch() basic-auth password must be a String or Secret, got Option"
+ok = "error: Type error: fetch() basic-auth password must be a String or Secret, got Result"
+err = "error: Type error: fetch() basic-auth password must be a String or Secret, got Result"

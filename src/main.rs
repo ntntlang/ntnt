@@ -3895,6 +3895,64 @@ fn validate_project(path: &PathBuf) -> anyhow::Result<()> {
 }
 
 /// Lint a project for common issues and style problems
+/// Whether `return_to_requested_url` is on in an app where nothing can take the
+/// visitor's page along to the sign-in, so that the option does nothing (#660).
+#[derive(Default)]
+struct ReturnToLint {
+    /// The file and line that turn it on.
+    on: Option<(String, usize)>,
+    /// Something mentions one of the ways to take the page along.
+    used: bool,
+    /// The app has other files. Alone, this one doesn't tell.
+    imports_files: bool,
+}
+
+impl ReturnToLint {
+    fn read(&mut self, file: &str, tokens: &[ntnt::lexer::Token]) {
+        use ntnt::lexer::TokenKind::{Bool, Colon, From, Import, String as Text};
+        for (i, token) in tokens.iter().enumerate() {
+            let next = |n: usize| tokens.get(i + n).map(|token| &token.kind);
+            match &token.kind {
+                Text(text) if text == "return_to_requested_url" => {
+                    if next(1) == Some(&Colon) && next(2) == Some(&Bool(true)) {
+                        self.on.get_or_insert((file.to_string(), token.line));
+                    }
+                    continue;
+                }
+                From | Import => {
+                    if let Some(Text(source)) = next(1) {
+                        self.imports_files |= !source.starts_with("std/");
+                    }
+                }
+                _ => {}
+            }
+            // `return_to` covers `safe_return_to` and a link written by hand.
+            self.used |= [
+                "sign_in_url",
+                "return_to",
+                "protected_paths",
+                "require_auth",
+            ]
+            .iter()
+            .any(|word| token.lexeme.contains(word));
+        }
+    }
+
+    fn finding(self, whole_app: bool) -> Option<(String, serde_json::Value)> {
+        let (file, line) = self.on?;
+        (!self.used && (whole_app || !self.imports_files)).then(|| {
+            let issue = serde_json::json!({
+                "severity": "warning",
+                "rule": "auth_config",
+                "line": line,
+                "message": "`return_to_requested_url` is on, but nothing in this app takes the visitor's page along to the sign-in, so everyone lands on `after_login`",
+                "hint": "In your own guard use `redirect(sign_in_url(req, \"/login\"))`, and on the sign-in page link to `sign_in_url(req.query_params.return_to, \"/auth/google\")`. Or let std/auth do it with `protected_paths`",
+            });
+            (file, issue)
+        })
+    }
+}
+
 fn lint_project(
     path: &PathBuf,
     quiet: bool,
@@ -3927,6 +3985,7 @@ fn lint_project(
     let mut error_count = 0;
     let mut warning_count = 0;
     let mut suggestion_count = 0;
+    let mut return_to = ReturnToLint::default();
 
     for file_path in &files {
         let relative_path = file_path
@@ -3949,6 +4008,7 @@ fn lint_project(
 
         let lexer = Lexer::new(&source);
         let tokens: Vec<_> = lexer.collect();
+        return_to.read(&relative_path, &tokens);
         let mut parser = IntentParser::new(tokens).with_source_file(file_path);
 
         let (ast, parse_errors, call_lints) = parser.parse_for_lint();
@@ -4090,6 +4150,20 @@ fn lint_project(
 
                 eprintln!("{} {}", "✗".red(), relative_path);
             }
+        }
+    }
+
+    if let Some((file, issue)) = return_to.finding(path.is_dir()) {
+        warning_count += 1;
+        if !quiet {
+            eprintln!("{} {} (1 warnings)", "⚠".yellow(), file);
+        }
+        match results.iter_mut().find(|result| result["file"] == file) {
+            Some(result) => result["issues"]
+                .as_array_mut()
+                .expect("issues are a list")
+                .push(issue),
+            None => results.push(json!({ "file": file, "issues": [issue] })),
         }
     }
 

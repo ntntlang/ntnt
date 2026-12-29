@@ -206,6 +206,73 @@ pub(crate) fn query_params<'a>(
         .collect()
 }
 
+/// The options an app gives to a function. `Some` and `Ok` count as what they
+/// hold, and a missing value as an option left out. Anything else of the wrong
+/// type is refused, because falling back to the default would hide it.
+pub(crate) struct Options<'a> {
+    /// What to call the function in an error.
+    pub(crate) of: &'a str,
+    pub(crate) map: &'a HashMap<String, Value>,
+}
+
+impl<'a> Options<'a> {
+    fn read<T>(
+        &self,
+        key: &str,
+        wanted: &str,
+        convert: impl Fn(&'a Value) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let refuse = |got: String| {
+            let of = self.of;
+            IntentError::type_error(format!("{of}: \"{key}\" must be {wanted}, got {got}"))
+        };
+        match self.map.get(key).map(held) {
+            None => Ok(None),
+            Some(Ok(value)) if is_nothing(value) => Ok(None),
+            Some(Ok(value)) => match convert(value) {
+                Some(value) => Ok(Some(value)),
+                None => Err(refuse(value.type_name().to_string())),
+            },
+            Some(Err(e)) => Err(refuse(format!("an Err ({})", message(e)))),
+        }
+    }
+
+    pub(crate) fn text(&self, key: &str) -> Result<Option<String>> {
+        self.read(key, "a String", text)
+    }
+
+    pub(crate) fn bool(&self, key: &str) -> Result<Option<bool>> {
+        self.read(key, "a Bool", |value| match value {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn texts(&self, key: &str) -> Result<Option<Vec<String>>> {
+        self.read(key, "a list of Strings", |value| match value {
+            Value::Array(items) => items.iter().map(|item| text(held(item).ok()?)).collect(),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn text_map(&self, key: &str) -> Result<Option<HashMap<String, String>>> {
+        self.read(key, "a map of Strings", |value| match value {
+            Value::Map(fields) => fields
+                .iter()
+                .map(|(key, value)| Some((key.clone(), text(held(value).ok()?)?)))
+                .collect(),
+            _ => None,
+        })
+    }
+}
+
+fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 fn no_err_inside(value: &Value) -> std::result::Result<&Value, &Value> {
     match value {
         Value::Array(items) => {

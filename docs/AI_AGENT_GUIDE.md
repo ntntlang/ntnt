@@ -2438,7 +2438,7 @@ SQLite or Redis bootstrap contract is changed by this PostgreSQL separation.
 
 Set `SESSION_SECRET` to a strong random secret before running this example. `get_env` returns an option, so unwrap the required secret before passing it to `enable_auth`.
 
-`ntnt lint` checks direct `enable_auth(...)` calls. An `auth_config` error gives the line, column and a correction for a literal option, preset or provider. Empty provider arrays select local-only auth. Both direct options and preset overrides accept the same cookie keys. Computed values are checked at runtime; lint does not run your app, open session storage or validate credentials.
+`ntnt lint` checks direct `enable_auth(...)` calls. An `auth_config` error gives the line, column and a correction for a literal option, preset or provider. Empty provider arrays select local-only auth. Both direct options and preset overrides accept the same cookie keys. Computed values are checked at runtime; lint does not run your app, open session storage or validate credentials. An `auth_config` warning says that `return_to_requested_url` is on but nothing in the app takes the visitor's page along to the sign-in.
 
 The local-auth path is intentionally explicit: `std/auth` owns credentials, reset and magic-link tokens, TOTP state, sessions, cookies, CSRF, and route protection; the app owns forms, email delivery, request throttling, roles, and policy copy. Local credentials and one-time tokens are stored by the configured auth backend: memory, SQLite, PostgreSQL, or Redis/Valkey.
 

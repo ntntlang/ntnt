@@ -35,6 +35,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::{RuntimeCapability, Value};
+use crate::stdlib::plain_data::Options;
 use crate::stdlib::postgres::blocking::GenericClient;
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -1210,11 +1211,13 @@ pub fn init() -> HashMap<String, Value> {
                                 return Err(IntentError::runtime_error(msg));
                             };
 
+                        let none = HashMap::new();
+                        let map = options.as_ref().unwrap_or(&none);
+                        let options = Options { of: "[auth] oauth()", map };
+
                         // Check if PKCE is explicitly requested or required
                         let use_pkce = options
-                            .as_ref()
-                            .and_then(|o| o.get("use_pkce"))
-                            .and_then(|v| match v { Value::Bool(b) => Some(*b), _ => None })
+                            .bool("use_pkce")?
                             .unwrap_or(provider_name == "twitter"); // Twitter requires PKCE
 
                         if use_pkce && !supports_pkce {
@@ -1224,32 +1227,13 @@ pub fn init() -> HashMap<String, Value> {
                             )));
                         }
 
-                        // Override scopes if provided in options
-                        let scopes = options
-                            .as_ref()
-                            .and_then(|o| o.get("scopes"))
-                            .and_then(|v| match v {
-                                Value::Array(arr) => Some(
-                                    arr.iter()
-                                        .filter_map(|v| match v {
-                                            Value::String(s) => Some(s.clone()),
-                                            _ => None,
-                                        })
-                                        .collect()
-                                ),
-                                _ => None,
-                            })
-                            .unwrap_or(default_scopes);
+                        let scopes = options.texts("scopes")?.unwrap_or(default_scopes);
 
-                        // Extract extra params from options
+                        // Every other option goes to the provider as it is
                         let mut extra_params = HashMap::new();
-                        if let Some(opts) = &options {
-                            for (key, value) in opts {
-                                if key != "scopes" && key != "use_pkce" {
-                                    if let Value::String(v) = value {
-                                        extra_params.insert(key.clone(), v.clone());
-                                    }
-                                }
+                        for key in map.keys().filter(|key| !matches!(key.as_str(), "scopes" | "use_pkce")) {
+                            if let Some(value) = options.text(key)? {
+                                extra_params.insert(key.clone(), value);
                             }
                         }
 
@@ -1272,61 +1256,40 @@ pub fn init() -> HashMap<String, Value> {
                     }
                     Some(Value::Map(config_map)) => {
                         // Signature: oauth(name, config_map) - custom provider
-                        let get_str = |key: &str| -> Option<String> {
-                            config_map.get(key).and_then(|v| {
-                                if let Value::String(s) = v { Some(s.clone()) } else { None }
-                            })
-                        };
+                        let options = Options { of: "[auth] oauth()", map: config_map };
 
-                        let get_bool = |key: &str, default: bool| -> bool {
-                            config_map.get(key).and_then(|v| {
-                                if let Value::Bool(b) = v { Some(*b) } else { None }
-                            }).unwrap_or(default)
-                        };
-
-                        let client_id = get_str("client_id").ok_or_else(|| {
+                        let client_id = options.text("client_id")?.ok_or_else(|| {
                             IntentError::type_error(format!(
                                 "[auth] Custom provider \"{}\" missing required field \"client_id\"",
                                 provider_name
                             ))
                         })?;
 
-                        let client_secret = get_str("client_secret").unwrap_or_default();
+                        let client_secret = options.text("client_secret")?.unwrap_or_default();
 
-                        let authorize_url = get_str("authorize_url").ok_or_else(|| {
+                        let authorize_url = options.text("authorize_url")?.ok_or_else(|| {
                             IntentError::type_error(format!(
                                 "[auth] Custom provider \"{}\" missing required field \"authorize_url\"",
                                 provider_name
                             ))
                         })?;
 
-                        let token_url = get_str("token_url").ok_or_else(|| {
+                        let token_url = options.text("token_url")?.ok_or_else(|| {
                             IntentError::type_error(format!(
                                 "[auth] Custom provider \"{}\" missing required field \"token_url\"",
                                 provider_name
                             ))
                         })?;
 
-                        let userinfo_url = get_str("userinfo_url").unwrap_or_default();
-                        let issuer = get_str("issuer");
-                        let jwks_uri = get_str("jwks_uri");
+                        let userinfo_url = options.text("userinfo_url")?.unwrap_or_default();
+                        let issuer = options.text("issuer")?;
+                        let jwks_uri = options.text("jwks_uri")?;
 
-                        let scopes = config_map
-                            .get("scopes")
-                            .and_then(|v| match v {
-                                Value::Array(arr) => Some(
-                                    arr.iter()
-                                        .filter_map(|v| match v {
-                                            Value::String(s) => Some(s.clone()),
-                                            _ => None,
-                                        })
-                                        .collect()
-                                ),
-                                _ => None,
-                            })
+                        let scopes = options
+                            .texts("scopes")?
                             .unwrap_or_else(|| vec!["openid".to_string(), "email".to_string(), "profile".to_string()]);
 
-                        let supports_oidc = get_bool("supports_oidc", issuer.is_some());
+                        let supports_oidc = options.bool("supports_oidc")?.unwrap_or(issuer.is_some());
                         let config = ProviderConfig {
                             name: provider_name,
                             client_id,
@@ -1338,7 +1301,7 @@ pub fn init() -> HashMap<String, Value> {
                             jwks_uri,
                             scopes,
                             extra_params: HashMap::new(),
-                            use_pkce: get_bool("use_pkce", false),
+                            use_pkce: options.bool("use_pkce")?.unwrap_or(false),
                             supports_oidc,
                         };
 
@@ -5376,7 +5339,9 @@ pub(crate) fn parse_auth_provider(idx: usize, value: &Value) -> Result<ProviderC
         )));
     };
     value_map_to_provider(map).map_err(|e| {
-        IntentError::type_error(format!("[auth] Invalid provider at index {idx}: {e}"))
+        let e = e.to_string();
+        let reason = e.trim_start_matches("Type error: ");
+        IntentError::type_error(format!("[auth] Invalid provider at index {idx}: {reason}"))
     })
 }
 
@@ -14376,6 +14341,51 @@ response.status
             Some(val) => unsafe { std::env::set_var("NTNT_ENV", val) },
             None => unsafe { std::env::remove_var("NTNT_ENV") },
         }
+    }
+
+    #[test]
+    fn a_provider_setting_counts_as_what_some_and_ok_hold() {
+        let text = |text: &str| Value::String(text.to_string());
+        let module = init();
+        let Value::NativeFunction { func: oauth, .. } = &module["oauth"] else {
+            panic!("oauth is a function")
+        };
+        let custom = |field: &str, value: Value| {
+            let mut config = HashMap::from([
+                ("client_id".to_string(), Value::some(text("id"))),
+                ("authorize_url".to_string(), text("https://a.example/a")),
+                ("token_url".to_string(), text("https://a.example/t")),
+            ]);
+            config.insert(field.to_string(), value);
+            oauth(&[text("own"), Value::Map(config)]).and_then(|p| value_to_provider(&p))
+        };
+        assert!(
+            custom("use_pkce", Value::some(Value::Bool(true)))
+                .unwrap()
+                .use_pkce
+        );
+        assert!(!custom("use_pkce", Value::none()).unwrap().use_pkce);
+        let scopes = Value::ok(Value::array(vec![Value::some(text("email"))]));
+        assert_eq!(custom("scopes", scopes).unwrap().scopes, ["email"]);
+        let error = custom("use_pkce", text("yes")).unwrap_err().to_string();
+        assert!(
+            error.contains("\"use_pkce\" must be a Bool, got String"),
+            "{error}"
+        );
+
+        let options = |field: &str, value: Value| {
+            let options = Value::Map(HashMap::from([(field.to_string(), value)]));
+            oauth(&[text("google"), text("id"), text("secret"), options])
+                .and_then(|p| value_to_provider(&p))
+        };
+        assert!(
+            options("use_pkce", Value::ok(Value::Bool(true)))
+                .unwrap()
+                .use_pkce
+        );
+        let hinted = options("prompt", Value::some(text("consent"))).unwrap();
+        assert_eq!(hinted.extra_params["prompt"], "consent");
+        assert!(options("scopes", Value::array(vec![Value::Int(1)])).is_err());
     }
 
     #[test]

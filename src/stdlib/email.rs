@@ -12,6 +12,7 @@
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::{held, is_nothing, Options};
 use lettre::message::{header::ContentType, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
@@ -39,11 +40,9 @@ struct EmailConfig {
 #[allow(clippy::type_complexity)]
 static EMAIL_STATE: Mutex<Option<(EmailConfig, Option<SmtpTransport>)>> = Mutex::new(None);
 
-fn get_string(map: &HashMap<String, Value>, key: &str) -> Option<String> {
-    match map.get(key) {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    }
+/// A text option. Empty text counts as an option left out.
+fn get_string(options: &Options, key: &str) -> Result<Option<String>> {
+    Ok(options.text(key)?.filter(|text| !text.is_empty()))
 }
 
 /// Effective transport mode: NTNT_EMAIL_MODE env var overrides config,
@@ -56,7 +55,11 @@ fn transport_mode(config: &EmailConfig) -> String {
 }
 
 fn parse_config(map: &HashMap<String, Value>) -> Result<EmailConfig> {
-    let transport = get_string(map, "transport").unwrap_or_else(|| "smtp".to_string());
+    let options = Options {
+        of: "configure_email()",
+        map,
+    };
+    let transport = get_string(&options, "transport")?.unwrap_or_else(|| "smtp".to_string());
     if transport != "smtp" && transport != "log" {
         return Err(IntentError::type_error(format!(
             "configure_email(): transport must be \"smtp\" or \"log\", got \"{}\"",
@@ -64,11 +67,11 @@ fn parse_config(map: &HashMap<String, Value>) -> Result<EmailConfig> {
         )));
     }
 
-    let from = get_string(map, "from").ok_or_else(|| {
+    let from = get_string(&options, "from")?.ok_or_else(|| {
         IntentError::type_error("configure_email() requires a \"from\" address".to_string())
     })?;
 
-    let host = get_string(map, "host").unwrap_or_default();
+    let host = get_string(&options, "host")?.unwrap_or_default();
     if transport == "smtp" && host.is_empty() {
         return Err(IntentError::type_error(
             "configure_email() requires a \"host\" (or use \"transport\": \"log\" for development)"
@@ -76,19 +79,25 @@ fn parse_config(map: &HashMap<String, Value>) -> Result<EmailConfig> {
         ));
     }
 
-    let port = match map.get("port") {
-        Some(Value::Int(p)) if *p > 0 && *p <= 65535 => *p as u16,
-        Some(Value::Int(p)) => {
+    let port = match map.get("port").map(held) {
+        Some(Ok(Value::Int(p))) if *p > 0 && *p <= 65535 => *p as u16,
+        Some(Ok(Value::Int(p))) => {
             return Err(IntentError::type_error(format!(
                 "configure_email(): port {} is out of range (1-65535)",
                 p
             )))
         }
-        Some(Value::String(s)) => s.parse::<u16>().map_err(|_| {
+        Some(Ok(Value::String(s))) => s.parse::<u16>().map_err(|_| {
             IntentError::type_error(format!("configure_email(): invalid port \"{}\"", s))
         })?,
         None => 587,
-        Some(other) => {
+        Some(Ok(nothing)) if is_nothing(nothing) => 587,
+        Some(Err(_)) => {
+            return Err(IntentError::type_error(
+                "configure_email(): port must be an Int, got an Err".to_string(),
+            ))
+        }
+        Some(Ok(other)) => {
             return Err(IntentError::type_error(format!(
                 "configure_email(): port must be an Int, got {}",
                 other.type_name()
@@ -97,7 +106,7 @@ fn parse_config(map: &HashMap<String, Value>) -> Result<EmailConfig> {
     };
 
     // TLS mode defaults from the port: 465 implicit, 587/25 STARTTLS
-    let tls = match get_string(map, "tls") {
+    let tls = match get_string(&options, "tls")? {
         Some(mode) if ["starttls", "implicit", "none"].contains(&mode.as_str()) => mode,
         Some(mode) => {
             return Err(IntentError::type_error(format!(
@@ -117,10 +126,10 @@ fn parse_config(map: &HashMap<String, Value>) -> Result<EmailConfig> {
     Ok(EmailConfig {
         host,
         port,
-        username: get_string(map, "username"),
-        password: get_string(map, "password"),
+        username: get_string(&options, "username")?,
+        password: get_string(&options, "password")?,
         from,
-        from_name: get_string(map, "from_name"),
+        from_name: get_string(&options, "from_name")?,
         tls,
         transport,
     })
@@ -169,11 +178,11 @@ fn parse_mailbox(addr: &str, name: Option<&str>) -> Result<Mailbox> {
 
 /// Addresses for to/cc/bcc: a single string or an array of strings
 fn parse_address_list(value: &Value, field: &str) -> Result<Vec<Mailbox>> {
-    let raw: Vec<String> = match value {
+    let raw: Vec<String> = match held(value).unwrap_or(value) {
         Value::String(s) => vec![s.clone()],
         Value::Array(items) => items
             .iter()
-            .map(|item| match item {
+            .map(|item| match held(item).unwrap_or(item) {
                 Value::String(s) => Ok(s.clone()),
                 other => Err(IntentError::type_error(format!(
                     "send_email(): \"{}\" entries must be strings, got {}",
@@ -195,8 +204,18 @@ fn parse_address_list(value: &Value, field: &str) -> Result<Vec<Mailbox>> {
 
 /// Build a lettre Message from send_email() options, returning the message
 /// and its generated message id
+/// An option that is there and isn't `None`.
+fn present<'a>(opts: &'a HashMap<String, Value>, key: &str) -> Option<&'a Value> {
+    opts.get(key)
+        .filter(|value| !held(value).is_ok_and(is_nothing))
+}
+
 fn build_message(config: &EmailConfig, opts: &HashMap<String, Value>) -> Result<(Message, String)> {
-    let to_value = opts.get("to").ok_or_else(|| {
+    let options = Options {
+        of: "send_email()",
+        map: opts,
+    };
+    let to_value = present(opts, "to").ok_or_else(|| {
         IntentError::type_error("send_email() requires a \"to\" address".to_string())
     })?;
     let to_boxes = parse_address_list(to_value, "to")?;
@@ -206,12 +225,12 @@ fn build_message(config: &EmailConfig, opts: &HashMap<String, Value>) -> Result<
         ));
     }
 
-    let subject = get_string(opts, "subject").ok_or_else(|| {
+    let subject = get_string(&options, "subject")?.ok_or_else(|| {
         IntentError::type_error("send_email() requires a \"subject\"".to_string())
     })?;
 
-    let text = get_string(opts, "text");
-    let html = get_string(opts, "html");
+    let text = get_string(&options, "text")?;
+    let html = get_string(&options, "html")?;
     if text.is_none() && html.is_none() {
         return Err(IntentError::type_error(
             "send_email() requires \"text\" and/or \"html\" content".to_string(),
@@ -219,8 +238,8 @@ fn build_message(config: &EmailConfig, opts: &HashMap<String, Value>) -> Result<
     }
 
     // Per-message from override falls back to the configured sender
-    let from_addr = get_string(opts, "from").unwrap_or_else(|| config.from.clone());
-    let from_name = get_string(opts, "from_name").or_else(|| config.from_name.clone());
+    let from_addr = get_string(&options, "from")?.unwrap_or_else(|| config.from.clone());
+    let from_name = get_string(&options, "from_name")?.or_else(|| config.from_name.clone());
     let from_box = parse_mailbox(&from_addr, from_name.as_deref())?;
 
     let message_id = format!(
@@ -242,17 +261,17 @@ fn build_message(config: &EmailConfig, opts: &HashMap<String, Value>) -> Result<
     for mailbox in to_boxes {
         builder = builder.to(mailbox);
     }
-    if let Some(cc) = opts.get("cc") {
+    if let Some(cc) = present(opts, "cc") {
         for mailbox in parse_address_list(cc, "cc")? {
             builder = builder.cc(mailbox);
         }
     }
-    if let Some(bcc) = opts.get("bcc") {
+    if let Some(bcc) = present(opts, "bcc") {
         for mailbox in parse_address_list(bcc, "bcc")? {
             builder = builder.bcc(mailbox);
         }
     }
-    if let Some(reply_to) = get_string(opts, "reply_to") {
+    if let Some(reply_to) = get_string(&options, "reply_to")? {
         builder = builder.reply_to(parse_mailbox(&reply_to, None)?);
     }
 
@@ -289,22 +308,21 @@ fn sent_result(message_id: String, transport: &str) -> Value {
 }
 
 fn log_email(opts: &HashMap<String, Value>, message_id: &str) {
-    let to = match opts.get("to") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
-        _ => String::new(),
+    // The message was built from the same options, so they are valid.
+    let to = present(opts, "to")
+        .and_then(|to| parse_address_list(to, "to").ok())
+        .unwrap_or_default();
+    let to: Vec<String> = to.iter().map(ToString::to_string).collect();
+    let options = Options {
+        of: "send_email()",
+        map: opts,
     };
-    let subject = get_string(opts, "subject").unwrap_or_default();
+    let subject = options.text("subject").ok().flatten().unwrap_or_default();
     eprintln!(
         "[EMAIL:log] to: {} | subject: {} | id: {}",
-        to, subject, message_id
+        to.join(", "),
+        subject,
+        message_id
     );
 }
 
@@ -525,6 +543,47 @@ mod tests {
             ("from", s("dev@localhost")),
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn a_setting_counts_as_what_some_and_ok_hold() {
+        let config = parse_config(&map(vec![
+            ("transport", Value::some(s("log"))),
+            ("from", Value::ok(s("dev@localhost"))),
+            ("username", Value::some(s("user"))),
+            ("port", Value::some(Value::Int(25))),
+            ("password", Value::none()),
+        ]))
+        .unwrap();
+        assert_eq!((config.transport.as_str(), config.port), ("log", 25));
+        assert_eq!(config.username.as_deref(), Some("user"));
+        assert_eq!(config.password, None);
+
+        let sent = |field: &str, value: Value| {
+            let mut opts = map(vec![
+                ("to", Value::some(s("a@example.com"))),
+                ("subject", s("Hello")),
+                ("text", s("Body")),
+                ("cc", Value::none()),
+            ]);
+            opts.insert(field.to_string(), value);
+            build_message(&config, &opts)
+                .map(|(message, _)| String::from_utf8(message.formatted()).unwrap())
+                .map_err(|e| e.to_string())
+        };
+        let answer = sent("reply_to", Value::some(s("reply@example.com"))).unwrap();
+        assert!(answer.contains("Reply-To: reply@example.com"), "{answer}");
+        assert!(sent("html", Value::ok(s("<b>x</b>")))
+            .unwrap()
+            .contains("<b>x</b>"));
+        for (value, got) in [
+            (Value::err(s("down")), "got an Err (down)"),
+            (Value::Int(5), "got Int"),
+        ] {
+            let error = sent("reply_to", value).unwrap_err();
+            assert!(error.contains("\"reply_to\" must be a String"), "{error}");
+            assert!(error.contains(got), "{error}");
+        }
     }
 
     #[test]

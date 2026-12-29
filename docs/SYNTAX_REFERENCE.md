@@ -193,7 +193,7 @@ Values that evaluate to true/false in conditionals
 ### Truthy
 
 - `true`
-- `Some(x)`
+- `Some(x), unless x is false, an Err, or a Some or Ok holding one`
 - `non-empty string`
 - `non-empty array`
 - `non-empty map`

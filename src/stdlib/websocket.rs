@@ -28,6 +28,7 @@ use tokio::time::Instant;
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
+use crate::stdlib::plain_data::{held, is_nothing};
 use crate::stdlib::realtime::{PayloadCharge, StreamPermit};
 
 /// Most messages queued for one connection.
@@ -733,15 +734,14 @@ pub fn encode_state(value: &Value) -> std::result::Result<String, String> {
         if depth > 64 {
             return Err("WebSocket state is nested too deeply".into());
         }
+        let Ok(value) = held(value) else {
+            return Err("WebSocket state cannot contain an Err. Handle the error first".into());
+        };
         match value {
-            Value::Unit | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) => {
-                Ok(())
-            }
+            nothing if is_nothing(nothing) => Ok(()),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) => Ok(()),
             Value::Array(items) => items.iter().try_for_each(|v| data_only(v, depth + 1)),
             Value::Map(map) => map.values().try_for_each(|v| data_only(v, depth + 1)),
-            Value::EnumValue {
-                enum_name, values, ..
-            } if enum_name == "Option" => values.iter().try_for_each(|v| data_only(v, depth + 1)),
             Value::Secret(_) => Err("WebSocket state cannot contain secrets".into()),
             other => Err(format!(
                 "WebSocket state must be JSON data (Map, Array, String, Int, Float, Bool, None); found {}",

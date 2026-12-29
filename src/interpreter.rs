@@ -3756,8 +3756,10 @@ impl Interpreter {
                 self.ws_endpoints = previous_ws_endpoints;
                 // The edit removed a listener that had failed, so the one left
                 // is the one that serves.
-                if e.to_string().contains(LISTENER_FAILED) {
-                    self.failed_listeners = self.listeners.saturating_sub(1);
+                if (1..=self.failed_listeners).contains(&self.listeners)
+                    && e.to_string().contains(LISTENER_FAILED)
+                {
+                    self.failed_listeners = self.listeners - 1;
                     self.execution_mode = ExecutionMode::Normal;
                     return self.check_and_reload_main_source();
                 }
@@ -10199,6 +10201,14 @@ impl Interpreter {
                         )?;
                         continue 'parts;
                     }
+                    // The list inside `Some` or `Ok`. A missing one is empty.
+                    let iterable_value = match crate::stdlib::plain_data::held(&iterable_value) {
+                        Ok(list) if crate::stdlib::plain_data::is_nothing(list) => {
+                            Value::array(vec![])
+                        }
+                        Ok(list) if !std::ptr::eq(list, &iterable_value) => list.clone(),
+                        _ => iterable_value,
+                    };
 
                     match iterable_value {
                         Value::Array(ref items) if items.is_empty() => {
@@ -21047,9 +21057,11 @@ page
         }
         // Another error is still an error.
         interp.failed_listeners = 1;
-        std::fs::write(file.path(), "let x = 1 / 0\nlisten(0)\n").unwrap();
-        interp.main_source_mtime = Some(std::time::UNIX_EPOCH);
-        assert!(!interp.check_and_reload_main_source());
+        for error in ["1 / 0", &format!("unwrap(Err(\"{LISTENER_FAILED}\"))")] {
+            std::fs::write(file.path(), format!("let x = {error}\nlisten(0)\n")).unwrap();
+            interp.main_source_mtime = Some(std::time::UNIX_EPOCH);
+            assert!(!interp.check_and_reload_main_source());
+        }
     }
 
     #[test]
