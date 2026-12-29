@@ -6910,7 +6910,7 @@ close(db)  // => true  // Close an open connection
 #### `commit`
 
 ```ntnt
-commit(conn: Connection) -> Bool | Err<String>
+commit(conn: Connection) -> Bool | Err
 ```
 
 Commit the current transaction.
@@ -7106,7 +7106,7 @@ query_one(db, "SELECT * FROM users WHERE id = ?", [999])  // => Result::Ok(None)
 #### `rollback`
 
 ```ntnt
-rollback(conn: Connection) -> Bool | Err<String>
+rollback(conn: Connection) -> Bool | Err
 ```
 
 Roll back the current transaction.
