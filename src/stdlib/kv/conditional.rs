@@ -285,6 +285,7 @@ pub(super) fn guarded_call<T>(
     call: impl FnOnce(&mut RedisSocket) -> redis::RedisResult<T>,
 ) -> std::result::Result<T, StorageFailure> {
     let shared = get_redis_kv(handle).map_err(|_| StorageFailure::Other)?;
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     let mut store = lock_redis_store(&shared)?;
     store.conn.begin_job()?;
     let result = store.conn.guard(Some(role)).and_then(|_| {

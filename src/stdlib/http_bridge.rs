@@ -371,6 +371,7 @@ enum Channel {
         shared: flume::Sender<WorkerRequest>,
         primary: flume::Sender<WorkerRequest>,
         serving: Arc<AtomicBool>,
+        pool: Option<Arc<super::worker_pool::WorkerPool>>,
     },
 }
 
@@ -412,9 +413,18 @@ impl InterpreterHandle {
                 primary: primary.unwrap_or_else(|| shared.clone()),
                 serving,
                 shared,
+                pool: None,
             },
             budget,
         })
+    }
+
+    /// Tell `pool` about every request that is queued.
+    pub(crate) fn with_pool(mut self, added: Option<Arc<super::worker_pool::WorkerPool>>) -> Self {
+        if let Channel::Workers { pool, .. } = &mut self.tx {
+            *pool = added;
+        }
+        self
     }
 
     /// No HTTP request is sent until routing and body conversion are complete.
@@ -507,7 +517,10 @@ impl InterpreterHandle {
         match &self.tx {
             Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),
             Channel::Workers {
-                shared, primary, ..
+                shared,
+                primary,
+                pool,
+                ..
             } => {
                 // Keep the routing decision made before body intake even
                 // if worker 0 became busy while the upload streamed.
@@ -519,9 +532,14 @@ impl InterpreterHandle {
                 } else {
                     shared
                 };
-                tx.send_async(WorkerRequest::Handle(Box::new(handler_request), route))
+                let sent = tx
+                    .send_async(WorkerRequest::Handle(Box::new(handler_request), route))
                     .await
-                    .map_err(|_| ())
+                    .map_err(|_| ());
+                if let Some(pool) = pool {
+                    pool.grow_if_stuck();
+                }
+                sent
             }
         }
         .map_err(|_| IntentError::runtime_error("Interpreter channel closed"))?;

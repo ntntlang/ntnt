@@ -43,6 +43,12 @@ static DB_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::Laz
         .expect("Failed to create DB runtime")
 });
 
+/// Run a database call to its end. The worker is only waiting meanwhile.
+fn wait_for_db<F: std::future::Future>(call: F) -> F::Output {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
+    DB_RUNTIME.block_on(call)
+}
+
 /// Shared pool registry — maps hashed connection strings to deadpool-postgres pools.
 ///
 /// `connect(url)` is intentionally the fast path: repeated calls with the same
@@ -116,7 +122,7 @@ impl TransactionEntry {
             return;
         };
         if !client.ended {
-            let _ = DB_RUNTIME.block_on(async {
+            let _ = wait_for_db(async {
                 tokio::time::timeout(ROLLBACK_LIMIT, client.end("ROLLBACK")).await
             });
         }
@@ -655,23 +661,21 @@ fn create_verified_pool_for(
     let pg_config = target
         .pool_config()
         .map_err(|e| sanitize_connection_error(&e, connection_string))?;
-    let tls = DB_RUNTIME
-        .block_on(target.connector(runtime_tls::handshake_timeout(&pg_config)))
+    let tls = wait_for_db(target.connector(runtime_tls::handshake_timeout(&pg_config)))
         .map_err(|e| sanitize_connection_error(&e, connection_string))?;
     let pool =
         build_pool(pg_config, tls).map_err(|e| sanitize_connection_error(&e, connection_string))?;
 
     // Verify newly-created pools before caching them. Later connect(url) calls
     // reuse the verified pool directly; deadpool's recycling handles stale clients.
-    DB_RUNTIME
-        .block_on(async {
-            match pool.get().await {
-                Ok(_client) => Ok(()),
-                Err(deadpool::managed::PoolError::Backend(e)) => Err(e),
-                Err(e) => Err(e.to_string()),
-            }
-        })
-        .map_err(|e| sanitize_connection_error(&e, connection_string))?;
+    wait_for_db(async {
+        match pool.get().await {
+            Ok(_client) => Ok(()),
+            Err(deadpool::managed::PoolError::Backend(e)) => Err(e),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .map_err(|e| sanitize_connection_error(&e, connection_string))?;
 
     Ok(pool)
 }
@@ -682,9 +686,7 @@ fn build_pool(
 ) -> std::result::Result<Pool, String> {
     let manager = connect::Manager::new(pg_config, tls)?;
     // Pool size: configurable via NTNT_DB_POOL_SIZE env var, default 5.
-    // Each worker has its own process-local shared pools, so total connections =
-    // num_workers × num_databases × pool_size. With 8 workers and 2 databases,
-    // default 5 = 80 total connections (vs 320 at the old default of 20).
+    // All workers share one pool per database.
     let pool_max_size: usize = std::env::var("NTNT_DB_POOL_SIZE")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1051,7 +1053,7 @@ fn pg_query<'a>(
 
     if has_txn {
         // Use the transaction's dedicated connection
-        DB_RUNTIME.block_on(async {
+        wait_for_db(async {
             let txn_client = {
                 let registry = TXN_REGISTRY.lock().map_err(|e| {
                     IntentError::runtime_error(format!("Failed to lock txn registry: {}", e))
@@ -1070,7 +1072,7 @@ fn pg_query<'a>(
     } else {
         // Use a fresh connection from the pool
         let pool = get_pool(conn)?;
-        DB_RUNTIME.block_on(async {
+        wait_for_db(async {
             let client = pool.get().await.map_err(|e| {
                 IntentError::runtime_error(format!("Failed to get connection from pool: {}", e))
             })?;
@@ -1110,7 +1112,7 @@ fn pg_query_one<'a>(
     };
 
     if has_txn {
-        DB_RUNTIME.block_on(async {
+        wait_for_db(async {
             let txn_client = {
                 let registry = TXN_REGISTRY.lock().map_err(|e| {
                     IntentError::runtime_error(format!("Failed to lock txn registry: {}", e))
@@ -1125,7 +1127,7 @@ fn pg_query_one<'a>(
         })
     } else {
         let pool = get_pool(conn)?;
-        DB_RUNTIME.block_on(async {
+        wait_for_db(async {
             let client = pool.get().await.map_err(|e| {
                 IntentError::runtime_error(format!("Failed to get connection from pool: {}", e))
             })?;
@@ -1165,7 +1167,7 @@ fn pg_execute<'a>(
     };
 
     if has_txn {
-        DB_RUNTIME.block_on(async {
+        wait_for_db(async {
             let txn_client = {
                 let registry = TXN_REGISTRY.lock().map_err(|e| {
                     IntentError::runtime_error(format!("Failed to lock txn registry: {}", e))
@@ -1180,7 +1182,7 @@ fn pg_execute<'a>(
         })
     } else {
         let pool = get_pool(conn)?;
-        DB_RUNTIME.block_on(async {
+        wait_for_db(async {
             let client = pool.get().await.map_err(|e| {
                 IntentError::runtime_error(format!("Failed to get connection from pool: {}", e))
             })?;
@@ -1243,7 +1245,7 @@ fn pg_begin(conn: &Value) -> Result<Value> {
         )));
     }
 
-    DB_RUNTIME.block_on(async {
+    wait_for_db(async {
         match pool.get().await {
             Ok(client) => {
                 // Issue BEGIN on this dedicated connection
@@ -1252,21 +1254,24 @@ fn pg_begin(conn: &Value) -> Result<Value> {
                         // Store the dedicated client in the transaction registry
                         let txn_client = Arc::new(TransactionEntry::new(client, pool.clone()));
                         let publication = (|| -> std::result::Result<(), &'static str> {
-                            let handles = HANDLE_REGISTRY.lock().map_err(|_| {
-                                "BEGIN failed: could not lock handle registry"
-                            })?;
+                            let handles = HANDLE_REGISTRY
+                                .lock()
+                                .map_err(|_| "BEGIN failed: could not lock handle registry")?;
                             let Value::Map(map) = conn else {
                                 return Err("BEGIN failed: invalid or closed database connection");
                             };
                             let Some(Value::String(token)) = map.get("_pg_handle_token") else {
                                 return Err("BEGIN failed: invalid or closed database connection");
                             };
-                            if handles.get(&conn_id).is_none_or(|entry| entry.token != *token) {
+                            if handles
+                                .get(&conn_id)
+                                .is_none_or(|entry| entry.token != *token)
+                            {
                                 return Err("BEGIN failed: invalid or closed database connection");
                             }
-                            let mut registry = TXN_REGISTRY.lock().map_err(|_| {
-                                "BEGIN failed: could not lock transaction registry"
-                            })?;
+                            let mut registry = TXN_REGISTRY
+                                .lock()
+                                .map_err(|_| "BEGIN failed: could not lock transaction registry")?;
                             if registry.contains_key(&conn_id) {
                                 return Err("BEGIN failed: a transaction is already active on this connection");
                             }
@@ -1302,7 +1307,7 @@ fn pg_begin(conn: &Value) -> Result<Value> {
 fn pg_commit(conn: &Value) -> Result<Value> {
     let conn_id = get_connection_id(conn)?;
 
-    DB_RUNTIME.block_on(async {
+    wait_for_db(async {
         let txn_client = {
             let registry = TXN_REGISTRY.lock().map_err(|e| {
                 IntentError::runtime_error(format!("Failed to lock txn registry: {}", e))
@@ -1330,7 +1335,7 @@ fn pg_commit(conn: &Value) -> Result<Value> {
 fn pg_rollback(conn: &Value) -> Result<Value> {
     let conn_id = get_connection_id(conn)?;
 
-    DB_RUNTIME.block_on(async {
+    wait_for_db(async {
         let txn_client = {
             let registry = TXN_REGISTRY.lock().map_err(|e| {
                 IntentError::runtime_error(format!("Failed to lock txn registry: {}", e))
@@ -1379,8 +1384,8 @@ pub fn init() -> HashMap<String, Value> {
     // Same-key concurrent connects share one verification. Active handles,
     // in-flight operations and transaction snapshots prevent pool eviction.
     // Pool size defaults to 5 connections per pool (configurable via NTNT_DB_POOL_SIZE
-    // env var). Note: each worker has its own process-local shared pools, so total
-    // connections = num_workers × num_databases × pool_size.
+    // env var). All workers share the pool, so total connections =
+    // num_databases × pool_size.
     //
     // TLS follows sslmode: verify-full checks the certificate chain and host
     // name (host CA store, or sslrootcert=/absolute/ca.pem), verify-ca the chain

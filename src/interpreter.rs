@@ -1144,6 +1144,21 @@ enum WorkerExit {
     StartupFailed(String),
 }
 
+/// A worker's place in a pool that can grow.
+enum WorkerSeat {
+    Fixed(std::sync::Arc<crate::stdlib::worker_pool::WorkerPool>),
+    Added(crate::stdlib::worker_pool::Added),
+}
+
+impl WorkerSeat {
+    fn serve(&mut self) -> crate::stdlib::worker_pool::Serving {
+        match self {
+            Self::Fixed(pool) => crate::stdlib::worker_pool::Serving::start(pool.clone()),
+            Self::Added(added) => added.serve(),
+        }
+    }
+}
+
 type HttpWorkerStartup = std::sync::mpsc::Sender<(usize, std::result::Result<[u8; 32], String>)>;
 
 /// The source the server runs. A worker that starts later, for example after a
@@ -11300,6 +11315,15 @@ impl Interpreter {
 
         self.collect_after_reload = !is_production && num_workers == 1;
 
+        // Added workers must run the same code as the others, which only
+        // production guarantees.
+        let max_workers = if test.is_some() || !is_production {
+            None
+        } else {
+            crate::stdlib::worker_pool::configured_max(num_workers)
+                .map_err(IntentError::runtime_error)?
+        };
+
         // Create server config
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
         crate::stdlib::client_ip::init_from_env()?;
@@ -11315,12 +11339,22 @@ impl Interpreter {
             (None, None)
         };
         let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let interpreter_handle = Arc::new(InterpreterHandle::for_workers(
-            tx,
-            primary_tx,
-            serving.clone(),
-            test.is_some(),
-        )?);
+        let source_file = self.main_source_file.clone().unwrap_or_default();
+        let generation = CommittedGeneration::default();
+        let pool = max_workers.map(|max| {
+            let (queue, rx) = (rx.clone(), rx.clone());
+            let (source, generation) = (source_file.clone(), generation.clone());
+            crate::stdlib::worker_pool::WorkerPool::new(
+                num_workers,
+                max,
+                move || queue.len(),
+                move |pool, id| Self::add_http_worker(pool, id, &rx, &source, &generation),
+            )
+        });
+        let interpreter_handle = Arc::new(
+            InterpreterHandle::for_workers(tx, primary_tx, serving.clone(), test.is_some())?
+                .with_pool(pool.clone()),
+        );
         if let Some(limiter) = interpreter_handle.limiter() {
             eprintln!("[INFO] rate_limit: on ({})", limiter.config.summary());
             if std::env::var("NTNT_TRUSTED_PROXIES")
@@ -11340,6 +11374,7 @@ impl Interpreter {
             request_timeout_secs: self.request_timeout_secs,
             max_connections: 10_000,
             num_workers,
+            max_workers,
             cors_config: self.server_state.get_cors_config().cloned(),
             csp_config: self.server_state.get_csp_config().cloned(),
         };
@@ -11360,9 +11395,7 @@ impl Interpreter {
             crate::stdlib::websocket::reset_callback_slots();
             rx
         });
-        let source_file = self.main_source_file.clone().unwrap_or_default();
         let mut worker_handles = Vec::new();
-        let generation = CommittedGeneration::default();
         // From here on setup runs again while requests may be served: in
         // secondary workers (at startup and after a restart) and in this
         // worker's development reloads. std/auth then only adds protection
@@ -11392,6 +11425,7 @@ impl Interpreter {
                 &source_file,
                 Some(worker_startup_tx),
                 generation.clone(),
+                pool.as_ref(),
             );
             #[cfg(test)]
             let worker_startup_rx = worker_failure_tests::StartupReports(worker_startup_rx);
@@ -11455,7 +11489,7 @@ impl Interpreter {
         if !realtime_startup {
             // Development workers may pick up edits. Production ones must not
             // run code that differs from the workers beside them.
-            if is_production && num_workers > 1 {
+            if is_production && (num_workers > 1 || pool.is_some()) {
                 match self.listen_source.clone() {
                     Some(Ok(source)) => {
                         let _ = generation.set(RunningSource::Code(source));
@@ -11473,6 +11507,7 @@ impl Interpreter {
                 &source_file,
                 None,
                 generation,
+                pool.as_ref(),
             );
         }
 
@@ -11482,6 +11517,7 @@ impl Interpreter {
         let _live = callback_rx
             .as_ref()
             .map(|_| crate::stdlib::websocket::LiveWorker::start());
+        let serving_in_pool = pool.clone().map(crate::stdlib::worker_pool::Serving::start);
         let mut http_in_row = 0;
         loop {
             // Block waiting for requests or WebSocket callbacks
@@ -11520,8 +11556,12 @@ impl Interpreter {
         }
 
         // Wait for worker threads to finish (channel closed signals them too)
+        drop(serving_in_pool);
         for handle in worker_handles {
             let _ = handle.join();
+        }
+        if let Some(pool) = pool {
+            pool.join();
         }
 
         // Wait for server thread to finish
@@ -12034,6 +12074,7 @@ impl Interpreter {
         source_file: &str,
         startup: Option<HttpWorkerStartup>,
         generation: CommittedGeneration,
+        pool: Option<&std::sync::Arc<crate::stdlib::worker_pool::WorkerPool>>,
     ) -> Vec<std::thread::JoinHandle<()>> {
         (1..num_workers)
             .map(|worker_id| {
@@ -12042,6 +12083,7 @@ impl Interpreter {
                 let source = source_file.to_string();
                 let mut startup = startup.clone();
                 let generation = generation.clone();
+                let pool = pool.cloned();
                 #[cfg(test)]
                 let retry = tests::NEXT_HTTP_RETRY.take();
                 // Room for the interpreter's recursion limit, so that deep
@@ -12063,6 +12105,7 @@ impl Interpreter {
                                         &source,
                                         &mut startup,
                                         &generation,
+                                        pool.clone().map(WorkerSeat::Fixed),
                                     )
                                 }));
                             let error = match result {
@@ -12098,6 +12141,49 @@ impl Interpreter {
             .collect()
     }
 
+    /// Start a worker for the pool. It serves HTTP but takes no WebSocket
+    /// callbacks. If it can't start or crashes it isn't restarted: the pool
+    /// adds another when one is needed.
+    fn add_http_worker(
+        pool: std::sync::Arc<crate::stdlib::worker_pool::WorkerPool>,
+        worker_id: usize,
+        rx: &flume::Receiver<WorkerRequest>,
+        source_file: &str,
+        generation: &CommittedGeneration,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        // Without this the new worker could run other code than its peers.
+        if generation.get().is_none() {
+            return Err(std::io::Error::other(
+                "the running code could not be identified",
+            ));
+        }
+        let (rx, source) = (rx.clone(), source_file.to_string());
+        let generation = generation.clone();
+        std::thread::Builder::new()
+            .stack_size(crate::stdlib::concurrent::task_stack_size())
+            .spawn(move || {
+                let seat = WorkerSeat::Added(crate::stdlib::worker_pool::Added::new(pool));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::run_worker(
+                        worker_id,
+                        rx,
+                        None,
+                        &source,
+                        &mut None,
+                        &generation,
+                        Some(seat),
+                    )
+                }));
+                match result {
+                    Ok(WorkerExit::Shutdown) => {}
+                    Ok(WorkerExit::StartupFailed(error)) => {
+                        eprintln!("[worker {worker_id}] startup failed: {error}");
+                    }
+                    Err(_) => eprintln!("[worker {worker_id}] crashed (panic)"),
+                }
+            })
+    }
+
     /// Run a worker thread that processes requests from the shared channel.
     /// Each worker creates its own Interpreter, parses the source file, and
     /// processes requests independently without hot-reload.
@@ -12108,6 +12194,7 @@ impl Interpreter {
         source_file: &str,
         startup: &mut Option<HttpWorkerStartup>,
         generation: &std::sync::OnceLock<RunningSource>,
+        mut seat: Option<WorkerSeat>,
     ) -> WorkerExit {
         // Read and parse the source file
         let source = match crate::source::SourceFile::read(source_file) {
@@ -12184,6 +12271,7 @@ impl Interpreter {
         let _live = callbacks
             .as_ref()
             .map(|_| crate::stdlib::websocket::LiveWorker::start());
+        let _serving = seat.as_mut().map(WorkerSeat::serve);
         let mut http_in_row = 0;
         loop {
             // After worker 0 reloads the code, this worker still runs the old
@@ -18085,6 +18173,7 @@ if true { outer(); new_server() }
             path.to_str().unwrap(),
             &mut None,
             &Default::default(),
+            None,
         );
         assert_eq!(exit, WorkerExit::Shutdown);
         for (reply, expected) in [(health, "ready"), (guard, "guarded")] {
@@ -18109,7 +18198,7 @@ if true { outer(); new_server() }
             let (_tx, rx) = flume::unbounded();
             let path = source_file.to_str().unwrap();
             let WorkerExit::StartupFailed(error) =
-                Interpreter::run_worker(1, rx, None, path, &mut None, &Default::default())
+                Interpreter::run_worker(1, rx, None, path, &mut None, &Default::default(), None)
             else {
                 panic!("worker unexpectedly initialized: {source:?}");
             };
@@ -18204,7 +18293,8 @@ get("/file", fn(req: Request) {
                 None,
                 script.to_str().unwrap(),
                 &mut None,
-                &Default::default()
+                &Default::default(),
+                None
             ),
             WorkerExit::Shutdown
         ));
@@ -18242,6 +18332,7 @@ get("/file", fn(req: Request) {
             source_file.to_str().unwrap(),
             None,
             Default::default(),
+            None,
         );
         assert_http_workers_exit(workers);
         assert_eq!(before.try_recv().unwrap().status, 200);
@@ -18282,6 +18373,7 @@ get("/file", fn(req: Request) {
                     &path,
                     &mut Some(probe_tx),
                     &Default::default(),
+                    None,
                 )
             }
         });
@@ -18299,7 +18391,7 @@ get("/file", fn(req: Request) {
         let (rejected, attempts) = std::sync::mpsc::channel();
         let (advance, resume) = std::sync::mpsc::channel();
         NEXT_HTTP_RETRY.set(Some(RetryGate { rejected, resume }));
-        let workers = Interpreter::spawn_http_workers(2, &rx, None, &path, None, generation);
+        let workers = Interpreter::spawn_http_workers(2, &rx, None, &path, None, generation, None);
         // Each refusal is complete and the supervisor is parked. The original
         // request must still be queued, not silently consumed by a stale worker.
         for attempt in 1..=2 {
@@ -18344,6 +18436,7 @@ get("/file", fn(req: Request) {
             source_file.to_str().unwrap(),
             Some(startup_tx),
             Default::default(),
+            None,
         );
         assert!(matches!(
             startup_rx.recv_timeout(HANG_GUARD).unwrap(),
@@ -18389,6 +18482,7 @@ while !exists({}) {{ sleep_ms(10) }}
             source_file.to_str().unwrap(),
             Some(startup_tx),
             Default::default(),
+            None,
         );
         let deadline = std::time::Instant::now() + HANG_GUARD;
         while !started.try_exists().unwrap() {
@@ -18539,6 +18633,7 @@ listen(0)
                 source_file.to_str().unwrap(),
                 &mut None,
                 &Default::default(),
+                None,
             );
             done_tx.send(exit).unwrap();
         });
@@ -19382,6 +19477,7 @@ page
             path.to_str().unwrap(),
             &mut None,
             &Default::default(),
+            None,
         );
         assert_eq!(exit, WorkerExit::Shutdown);
         let response = reply.blocking_recv().unwrap();
@@ -19416,6 +19512,7 @@ page
             path.to_str().unwrap(),
             &mut None,
             &Default::default(),
+            None,
         );
         assert_eq!(exit, WorkerExit::Shutdown);
         let response = reply.blocking_recv().unwrap();

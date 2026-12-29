@@ -980,7 +980,8 @@ server 8080 {
 | `NTNT_NET_ALLOW_PRIVATE` | `1`, `true`, `yes` | Process-level opt-in for `std/net` and `std/netmon` calls to private/internal targets; calls still need `allow_private: true` |
 | `NTNT_PROCESS_ENABLE` | `1`, `true`, `yes`, `on` | Explicitly enables native `std/process` execution |
 | `NTNT_PROCESS_ALLOW` | platform-delimited paths | Optionally restricts `std/process` to exact canonical executable paths |
-| `NTNT_WORKERS` | `1` (dev) / CPU cores, up to 8 (prod) | Number of interpreter worker threads. Each runs one request at a time, so if handlers wait on slow services, set more. Each worker uses its own memory. |
+| `NTNT_WORKERS` | `1` (dev) / CPU cores, up to 8 (prod) | Number of interpreter worker threads. Each runs one request at a time, so if handlers wait on slow services, set more or set `NTNT_WORKERS_MAX`. Each worker uses its own memory. |
+| `NTNT_WORKERS_MAX` | unset | Production only. Add workers up to this number while the others wait on slow calls. |
 
 Host security policy comes from the environment that starts `ntnt`, read before application code runs: `NTNT_PROCESS_ENABLE`, `NTNT_PROCESS_ALLOW`, the `fetch()` SSRF settings (`NTNT_SSRF_PROTECTION`, `NTNT_ALLOW_LOCALHOST`, `NTNT_ALLOW_PRIVATE_IPS`, `NTNT_BLOCKED_HOSTS`), `NTNT_NET_ALLOW_PRIVATE`, `NTNT_NETMON_ENABLE` and every `NTNT_SECRETS_*` key. `load_env` skips these keys with a warning, so put them in the shell, service unit or container environment, not in `.env`.
 
@@ -1000,7 +1001,16 @@ ntnt run server.tnt --workers 4     # same, via CLI flag
 interpreter consuming the shared request queue: while one worker waits on a
 DB query or `fetch()`, the others keep handling requests. A DB-heavy app that
 serializes on one worker gets near-linear gains from more (8 concurrent
-200ms-blocking requests: 1.6s on 1 worker, 0.4s on 4). Crashed workers are
+200ms-blocking requests: 1.6s on 1 worker, 0.4s on 4). All workers share one
+pool per database, so slow queries run at most `NTNT_DB_POOL_SIZE` at a time.
+
+**`NTNT_WORKERS_MAX` adds workers when they are needed.** With
+`NTNT_WORKERS=2 NTNT_WORKERS_MAX=4`, a third starts when a request is queued and
+both others are waiting on something slow. It stays until the server stops. It
+runs the app's top-level code again: jobs, schedules and spawned tasks are not
+started twice, but a query or a write at the top of `server.tnt` runs again.
+
+Crashed workers are
 respawned automatically; the main worker ends only the request that crashed it.
 In production, a worker starts only with the code the
 server started with. If those `.tnt` files changed on disk, it stays out of service

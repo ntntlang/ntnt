@@ -230,10 +230,17 @@ description = "**Deprecated — use `NTNT_LINT_MODE=strict` instead.** Enable st
 example = "NTNT_STRICT=1 ntnt run server.tnt"
 affects = ["type-checking", "lint"]
 
+[env_vars.NTNT_WORKERS_MAX]
+values = ["any positive integer"]
+default = "unset (the number of workers is fixed)"
+description = "Production only. The most workers a server may have. A worker is added when a request is queued and every worker is waiting on a slow call: `fetch`, `download`, PostgreSQL, Redis, email, `sleep_ms`, a channel, a task or another program. Work that uses the processor adds none. Added workers stay until the server stops. Each has its own memory and runs the app's top-level code again, as a restarted worker does. A value no higher than the number of workers changes nothing."
+example = "NTNT_WORKERS=2 NTNT_WORKERS_MAX=4 ntnt run server.tnt"
+affects = ["http-server", "runtime"]
+
 [env_vars.NTNT_DB_POOL_SIZE]
 values = ["any positive integer"]
 default = "5"
-description = "Maximum number of connections per shared PostgreSQL database pool. Each worker keeps its own process-local pools keyed by connection string, so total connections = num_workers × num_databases × pool_size. Repeated connect(url) calls within a worker reuse the same shared pool. For multi-worker production deployments with multiple databases, keep this low (2-5) to avoid exhausting PostgreSQL max_connections."
+description = "Maximum number of connections per shared PostgreSQL database pool. All workers of a server share one pool per connection string, so total connections = num_databases × pool_size, however many workers there are. When more requests than this wait on the same database at once, the rest wait for a connection."
 example = "NTNT_DB_POOL_SIZE=3 ntnt run server.tnt"
 affects = ["database", "postgres"]
 

@@ -2337,6 +2337,8 @@ pub struct AsyncServerConfig {
     /// Upper bound. The open file limit usually sets a lower one.
     pub max_connections: usize,
     pub num_workers: usize,
+    /// Set when workers can be added while the others wait.
+    pub max_workers: Option<usize>,
     pub cors_config: Option<CorsConfig>,
     pub csp_config: Option<CspConfig>,
 }
@@ -2353,6 +2355,7 @@ impl Default for AsyncServerConfig {
             request_timeout_secs: 30,
             max_connections: 10_000,
             num_workers: 1,
+            max_workers: None,
             cors_config: None,
             csp_config: None,
         }
@@ -2528,7 +2531,13 @@ pub(crate) async fn start_server_with_headers(
     println!("🚀 Server running — visit {}", display_url);
     println!(
         "   Routes: {}  |  Static: {}  |  Workers: {}  |  Hot-reload: {}",
-        route_count, static_count, config.num_workers, hot_reload_status
+        route_count,
+        static_count,
+        match config.max_workers {
+            Some(max) => format!("{}, up to {max}", config.num_workers),
+            None => config.num_workers.to_string(),
+        },
+        hot_reload_status
     );
     println!();
     println!("Press Ctrl+C to stop");

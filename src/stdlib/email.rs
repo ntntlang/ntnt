@@ -352,6 +352,7 @@ fn dispatch(
         return Ok(sent_result(message_id, "log"));
     };
 
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     match transport.send(&message) {
         Ok(_) => Ok(sent_result(message_id, "smtp")),
         Err(e) => Ok(Value::err(Value::String(format!(

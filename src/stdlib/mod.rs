@@ -52,6 +52,7 @@ pub(crate) mod upload_space;
 pub mod url;
 pub mod validate;
 pub mod websocket;
+pub(crate) mod worker_pool;
 
 use crate::interpreter::Value;
 use std::collections::HashMap;

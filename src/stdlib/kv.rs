@@ -1461,9 +1461,35 @@ fn get_redis_kv(handle: &Value) -> Result<Arc<Mutex<RedisKV>>> {
     }
 }
 
+/// A locked store. The worker counts as waiting while it holds one, because
+/// it only sends commands and reads the replies.
+struct PublicRedis<'a> {
+    store: std::sync::MutexGuard<'a, RedisKV>,
+    _waiting: crate::stdlib::worker_pool::Waiting,
+}
+
+impl std::ops::Deref for PublicRedis<'_> {
+    type Target = RedisKV;
+    fn deref(&self) -> &RedisKV {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for PublicRedis<'_> {
+    fn deref_mut(&mut self) -> &mut RedisKV {
+        &mut self.store
+    }
+}
+
+fn lock_public_redis(store: &Mutex<RedisKV>) -> Result<PublicRedis<'_>> {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
+    let store = wait_for_public_redis(store)?;
+    Ok(PublicRedis { store, _waiting })
+}
+
 // Only the caller waiting for this handle may leave. In particular, a
 // cancelled job must not shut down the connection another caller owns.
-fn lock_public_redis(store: &Mutex<RedisKV>) -> Result<std::sync::MutexGuard<'_, RedisKV>> {
+fn wait_for_public_redis(store: &Mutex<RedisKV>) -> Result<std::sync::MutexGuard<'_, RedisKV>> {
     use std::sync::TryLockError;
     let Some(stop) = crate::stdlib::jobs::outcome::invocation_cancel() else {
         return store

@@ -736,6 +736,7 @@ pub fn is_current_task_cancelled() -> bool {
 /// Sleep for up to `duration`, waking instantly on cancellation.
 /// Returns true if cancelled, false if duration elapsed.
 pub fn sleep_cancellable(duration: Duration) -> bool {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     CURRENT_CANCEL_TOKEN.with(|cell| match cell.borrow().as_ref() {
         Some(token) => token.wait_timeout(duration),
         None => {
@@ -1201,6 +1202,7 @@ impl ConcurrencyRuntime {
     }
 
     fn recv(&self, channel_id: u64) -> Result<Value> {
+        let _waiting = crate::stdlib::worker_pool::Waiting::start();
         check_cancellation()?;
         let Some(receiver) = self.get_receiver_arc(channel_id)? else {
             return Ok(Value::Unit);
@@ -1223,6 +1225,7 @@ impl ConcurrencyRuntime {
     }
 
     fn recv_timeout(&self, channel_id: u64, timeout_ms: i64) -> Result<Value> {
+        let _waiting = crate::stdlib::worker_pool::Waiting::start();
         check_cancellation()?;
         let total_ms = if timeout_ms < 0 { 0 } else { timeout_ms as u64 };
         let Some(receiver) = self.get_receiver_arc(channel_id)? else {
@@ -1353,6 +1356,7 @@ impl ConcurrencyRuntime {
     /// `await_task(handle)` — blocks until task completes, then marks as Consumed.
     /// Returns `Result`: `Ok(value)` or `Err(message)`.
     fn await_task(&self, task_id: u64) -> Result<Value> {
+        let _waiting = crate::stdlib::worker_pool::Waiting::start();
         self.reap_tasks_at(Instant::now());
         let arcs = match self.get_task_arcs(task_id)? {
             Some(arcs) => arcs,
@@ -3140,6 +3144,7 @@ impl StructuredTasks<'_> {
 
     /// The next child to finish, and its result.
     fn next(&self, finished: &crossbeam::Receiver<usize>) -> Result<(usize, Value)> {
+        let _waiting = crate::stdlib::worker_pool::Waiting::start();
         loop {
             check_cancellation()?;
             match finished.recv_timeout(Duration::from_millis(50)) {

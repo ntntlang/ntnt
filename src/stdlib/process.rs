@@ -1606,6 +1606,7 @@ fn native_test_launch_env() -> HashMap<String, String> {
 }
 
 fn run_from_args(args: &[Value]) -> Result<Value> {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     let (program, arguments, options) = parse_command(args, ProcessOptions::run_defaults())?;
     if crate::stdlib::concurrent::is_current_task_cancelled() {
         return Ok(Value::err(Value::String("process cancelled".to_string())));
@@ -1809,6 +1810,7 @@ fn start_from_args(args: &[Value]) -> Result<Value> {
 }
 
 fn wait_from_args(args: &[Value]) -> Result<Value> {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     let process = match registered_process(&args[0])? {
         Ok(process) => process,
         Err(error) => return Ok(Value::err(Value::String(error))),

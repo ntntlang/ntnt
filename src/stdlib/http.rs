@@ -1358,6 +1358,7 @@ fn send_http_request(
     app_env: Option<&str>,
     cookie_store: bool,
 ) -> Result<std::result::Result<HttpResponse, String>> {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     let policy = RedirectPolicy::parse(opts)?;
     let mut effective = opts.clone();
     let mut visited = std::collections::HashSet::new();
@@ -1511,6 +1512,7 @@ fn read_redirect_body(
         if policy.expired()? {
             return Ok(Err("HTTP chain timeout".into()));
         }
+        let _waiting = crate::stdlib::worker_pool::Waiting::start();
         let read = match response.read(&mut buffer) {
             Ok(n) => n,
             Err(_) => return Ok(Err("Failed to read response body".into())),
@@ -1828,6 +1830,7 @@ fn save_download(
     file_path: &str,
     file_options: DownloadOptions,
 ) -> Result<Value> {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     let path = Path::new(file_path);
     let policy = chain.policy;
     let mut response = chain.response;
