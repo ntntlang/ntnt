@@ -696,7 +696,7 @@ thread_local! {
 pub(crate) fn starts_tasks(fn_name: &str) -> bool {
     matches!(
         fn_name,
-        "spawn" | "after" | "schedule" | "parallel" | "race"
+        "spawn" | "after" | "schedule" | "parallel" | "race" | "gather"
     )
 }
 
@@ -2340,7 +2340,7 @@ fn names_bound_by_pattern(pattern: &crate::ast::Pattern) -> HashSet<String> {
 
 /// Validate a handler is a zero-parameter Function and capture everything it
 /// needs as thread-safe data. Used by spawn(), after(), schedule(), and (through
-/// spawn) parallel() and race().
+/// spawn) parallel(), race() and gather().
 fn validate_and_capture(caller: &str, handler: &Value) -> Result<(TaskCapture, crate::ast::Block)> {
     match handler {
         Value::Function {
@@ -3091,7 +3091,7 @@ fn is_task_failure(val: &Value) -> bool {
     }
 }
 
-// --- parallel/race ---
+// --- parallel/race/gather ---
 
 impl StructuredTasks<'_> {
     /// Start one child for each function. The receiver gets the position of
@@ -3100,14 +3100,19 @@ impl StructuredTasks<'_> {
     /// uncollected ones without joining them.
     fn start(&mut self, fns: &crate::interpreter::Array) -> Result<crossbeam::Receiver<usize>> {
         let (sender, finished) = crossbeam::unbounded();
-        for (index, f) in fns.iter().enumerate() {
-            let sender = sender.clone();
-            self.handles
-                .push(concurrent_spawn_then(f, TaskKind::Ephemeral, move || {
-                    let _ = sender.send(index);
-                })?);
+        for f in fns {
+            self.start_one(f, &sender)?;
         }
         Ok(finished)
+    }
+
+    fn start_one(&mut self, f: &Value, sender: &crossbeam::Sender<usize>) -> Result<()> {
+        let (index, sender) = (self.handles.len(), sender.clone());
+        self.handles
+            .push(concurrent_spawn_then(f, TaskKind::Ephemeral, move || {
+                let _ = sender.send(index);
+            })?);
+        Ok(())
     }
 
     /// The next child to finish, and its result.
@@ -3158,6 +3163,150 @@ fn concurrent_parallel(fns_val: &Value) -> Result<Value> {
     }
 
     Ok(Value::array(results))
+}
+
+/// How many items `gather(items, handler)` runs at once unless told otherwise.
+const GATHER_LIMIT: usize = 8;
+
+fn concurrent_gather(args: &[Value]) -> Result<Value> {
+    let Value::Array(items) = &args[0] else {
+        return Err(IntentError::type_error(format!(
+            "gather() requires a list, got {}",
+            args[0].type_name()
+        )));
+    };
+    let (handler, options) = match &args[1..] {
+        [] => (None, None),
+        [options @ Value::Map(_)] => (None, Some(options)),
+        [handler] => (Some(handler), None),
+        [handler, options, ..] => (Some(handler), Some(options)),
+    };
+    if let Some(handler) = handler {
+        require_one_parameter(handler)?;
+    }
+    let limit = match options.map(gather_limit).transpose()?.flatten() {
+        Some(limit) => limit,
+        None if handler.is_some() => GATHER_LIMIT,
+        None => items.len(),
+    };
+
+    let mut children = StructuredTasks {
+        runtime: &RUNTIME,
+        handles: Vec::with_capacity(items.len()),
+    };
+    let mut waiting = items.iter().map(|item| match handler {
+        Some(handler) => call_with(handler, item),
+        None => item.clone(),
+    });
+    let (sender, finished) = crossbeam::unbounded();
+    // Dropped once every task has started, so a task that dies without a word
+    // ends the wait.
+    let mut sender = Some(sender);
+    let mut start_next = |children: &mut StructuredTasks| -> Result<()> {
+        if let (Some(task), Some(finished)) = (waiting.next(), &sender) {
+            children.start_one(&task, finished)?;
+        }
+        if children.handles.len() == items.len() {
+            sender = None;
+        }
+        Ok(())
+    };
+    for _ in 0..limit.min(items.len()) {
+        start_next(&mut children)?;
+    }
+
+    let mut results = vec![Value::Unit; items.len()];
+    for _ in items {
+        let (index, result) = children.next(&finished)?;
+        if is_task_failure(&result) {
+            return Ok(extract_inner_err(&result).unwrap_or(result));
+        }
+        // The task's own Ok, then one the function returned.
+        results[index] = without_ok(without_ok(result));
+        start_next(&mut children)?;
+    }
+    Ok(Value::array(results))
+}
+
+fn without_ok(value: Value) -> Value {
+    match value {
+        Value::EnumValue {
+            enum_name,
+            variant,
+            mut values,
+        } if enum_name == "Result" && variant == "Ok" => values.pop().unwrap_or(Value::Unit),
+        other => other,
+    }
+}
+
+fn gather_limit(options: &Value) -> Result<Option<usize>> {
+    let Value::Map(options) = options else {
+        return Err(IntentError::type_error(format!(
+            "gather() options must be a map, got {}",
+            options.type_name()
+        )));
+    };
+    if let Some(key) = options.keys().find(|key| *key != "limit") {
+        return Err(IntentError::type_error(format!(
+            "gather() has no option \"{key}\". It takes \"limit\""
+        )));
+    }
+    match options.get("limit") {
+        None => Ok(None),
+        Some(Value::Int(n)) if *n > 0 => Ok(Some(usize::try_from(*n).unwrap_or(usize::MAX))),
+        Some(other) => Err(IntentError::type_error(format!(
+            "gather() limit must be a whole number above 0, got {other}"
+        ))),
+    }
+}
+
+fn require_one_parameter(handler: &Value) -> Result<()> {
+    let accepts = match handler {
+        Value::Function { params, .. } => {
+            let required = params.iter().filter(|p| p.default.is_none()).count();
+            !params.is_empty() && required <= 1
+        }
+        Value::NativeFunction {
+            arity, max_arity, ..
+        }
+        | Value::ContextFunction {
+            arity, max_arity, ..
+        } => *max_arity == 0 || (*arity <= 1 && *max_arity >= 1),
+        _ => false,
+    };
+    if accepts {
+        return Ok(());
+    }
+    Err(IntentError::type_error(
+        "gather() needs a function that takes one item, as in gather(items, fn(item) { ... })",
+    ))
+}
+
+/// A task that calls `handler` with `item`. It is an ordinary call, so
+/// defaults, destructuring and contracts work as they do anywhere else.
+fn call_with(handler: &Value, item: &Value) -> Value {
+    use crate::ast::{Block, Expression, Statement};
+    use crate::interpreter::Environment;
+    use std::rc::Rc;
+
+    let mut scope = Environment::new();
+    scope.define("handler".to_string(), handler.clone());
+    scope.define("item".to_string(), item.clone());
+    let name = |name: &str| Expression::Identifier(name.to_string());
+    let call = Expression::Call {
+        function: Box::new(name("handler")),
+        arguments: vec![name("item")],
+    };
+    Value::Function {
+        name: "gather".to_string(),
+        params: Rc::new(vec![]),
+        body: Rc::new(Block {
+            statements: vec![Statement::Expression(call)],
+        }),
+        closure: Environment::shared(scope).into(),
+        contract: None,
+        type_params: Rc::new(vec![]),
+    }
 }
 
 fn concurrent_race(fns_val: &Value) -> Result<Value> {
@@ -3882,9 +4031,10 @@ pub fn init() -> HashMap<String, Value> {
     // @signature parallel(fns: Array<Function>) -> Array | Err
     // Runs all functions concurrently and returns results in input order.
     // The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once.
+    // Each result is wrapped in Ok, so a function that returns Ok(x) gives Ok(Ok(x)). Use gather() for plain values.
     // @param fns Array of zero-parameter functions to run
     // @returns Array of Ok values on success, or a single Err value on first failure
-    // @see_also race, spawn, await_task
+    // @see_also gather, race, spawn, await_task
     // @since v0.4.6
     // @example let [a, b] = parallel([fn() { 1 }, fn() { 2 }])
     module.insert(
@@ -3895,6 +4045,39 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: Some(RuntimeCapability::TaskSpawning),
             func: |args| concurrent_parallel(&args[0]),
+        },
+    );
+
+    // @ntnt gather
+    // @module std/concurrent
+    // @signature gather(fns: Array<Function>, options?: Map) -> Array | Err
+    // @signature gather(items: Array, handler: Function, options?: Map) -> Array | Err
+    // Runs tasks at the same time and returns their values in the order given.
+    //
+    // Pass a list of functions to run each one, or a list of items and a
+    // function to run it once for each item. A function that returns Ok(x)
+    // gives x. The first failure (a crash or a returned Err) is returned at
+    // once: running tasks are cancelled and waiting ones never start.
+    // Functions all run together unless "limit" is set. Items run 8 at a time
+    // unless "limit" says otherwise. Every task counts toward NTNT_MAX_TASKS.
+    // @param fns Array of zero-parameter functions to run
+    // @param items Array of values to pass to handler, one per task
+    // @param handler Function that takes one item
+    // @param options Optional map with "limit", how many tasks may run at once
+    // @returns Array of plain values, or a single Err value on first failure
+    // @see_also parallel, race, spawn, await_task
+    // @since v0.6.13
+    // @example let [user, orders] = gather([fn() { get_user(id) }, fn() { get_orders(id) }]) ~ "Different tasks at once"
+    // @example gather(urls, fn(url) { fetch(url) }, map { "limit": 5 }) ~ "One task per item, 5 at a time"
+    // @error TypeError ~ "gather() needs a function that takes one item" fix: "Write gather(items, fn(item) { ... })"
+    module.insert(
+        "gather".to_string(),
+        Value::NativeFunction {
+            name: "gather".to_string(),
+            arity: 1,
+            max_arity: 3,
+            requires: Some(RuntimeCapability::TaskSpawning),
+            func: concurrent_gather,
         },
     );
 
