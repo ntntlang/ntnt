@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 /// How long to leave it after a worker could not start.
 const RETRY_DELAY: Duration = Duration::from_secs(30);
-/// Starts that may fail in a row. What a failed setup had opened stays open,
-/// so trying for ever would pile that up.
-const MAX_FAILED_STARTS: usize = 3;
+/// Added workers that may be lost, by a failed start or a crash, before no more
+/// are added. What their setup had opened stays open, so it must not pile up.
+const MAX_LOST: usize = 5;
 /// Every worker must be found waiting this many times in a row.
 const LOOKS: usize = 5;
 const LOOK_EVERY: Duration = Duration::from_millis(4);
@@ -51,10 +51,22 @@ struct State {
     added: usize,
     starting: bool,
     retry_at: Option<Instant>,
-    failed_starts: usize,
+    lost: usize,
     next_id: usize,
     threads: Vec<JoinHandle<()>>,
     closed: bool,
+}
+
+impl State {
+    fn lose_one(&mut self) {
+        self.retry_at = Some(Instant::now() + RETRY_DELAY);
+        self.lost += 1;
+        if self.lost == MAX_LOST {
+            eprintln!(
+                "[ERROR] workers: {MAX_LOST} added ones could not start or crashed; none will be added until the server restarts"
+            );
+        }
+    }
 }
 
 thread_local! {
@@ -105,7 +117,7 @@ impl WorkerPool {
             && state.serving > 0
             && state.waiting >= state.serving
             && self.base + state.added < self.max
-            && state.failed_starts < MAX_FAILED_STARTS
+            && state.lost < MAX_LOST
             && self.queued.load(Ordering::Acquire) > 0
     }
 
@@ -187,7 +199,7 @@ impl WorkerPool {
                 )
             }
             Err(error) => {
-                state.retry_at = Some(Instant::now() + RETRY_DELAY);
+                state.lose_one();
                 format!("[WARN] workers: could not add one: {error}")
             }
         };
@@ -279,7 +291,6 @@ impl Added {
         let mut state = self.pool.state();
         self.ready = true;
         state.starting = false;
-        state.failed_starts = 0;
         drop(state);
         self.pool.changed();
         serving
@@ -292,13 +303,10 @@ impl Drop for Added {
         state.added -= 1;
         if !self.ready {
             state.starting = false;
-            state.retry_at = Some(Instant::now() + RETRY_DELAY);
-            state.failed_starts += 1;
-            if state.failed_starts == MAX_FAILED_STARTS {
-                eprintln!(
-                    "[ERROR] workers: {MAX_FAILED_STARTS} in a row could not start; none will be added until the server restarts"
-                );
-            }
+        }
+        // One that ends with the server is not lost.
+        if !self.ready || std::thread::panicking() {
+            state.lose_one();
         }
         drop(state);
         self.pool.changed();
@@ -456,18 +464,25 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_that_keeps_failing_is_given_up() {
+    fn workers_that_keep_failing_are_given_up() {
         let (pool, queued, started) = pool(1, 2);
         queued.store(1, Ordering::SeqCst);
         let _serving = Serving::start(pool.clone());
         let _waiting = Waiting::start();
-        for _ in 0..MAX_FAILED_STARTS + 2 {
+        for round in 0..MAX_LOST + 2 {
             pool.grow();
-            if pool.state().starting {
-                drop(Added::new(pool.clone()));
+            if !pool.state().starting {
+                continue;
             }
+            // Some fail to start, and some crash in a request.
+            let mut added = Added::new(pool.clone());
+            let crash = std::thread::spawn(move || {
+                let _serving = (round % 2 == 0).then(|| added.serve());
+                panic!("expected by this test");
+            });
+            assert!(crash.join().is_err());
         }
-        assert_eq!(started.load(Ordering::SeqCst), MAX_FAILED_STARTS);
+        assert_eq!(started.load(Ordering::SeqCst), MAX_LOST);
     }
 
     #[test]

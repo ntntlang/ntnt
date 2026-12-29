@@ -240,7 +240,7 @@ affects = ["http-server", "runtime"]
 [env_vars.NTNT_DB_POOL_SIZE]
 values = ["any positive integer"]
 default = "5"
-description = "Maximum number of connections per shared PostgreSQL database pool. All workers of a server share one pool per connection string, so a server opens at most num_databases × pool_size connections, however many workers there are. When more requests than this wait on the same database at once, the rest wait for a connection."
+description = "Maximum number of connections per shared PostgreSQL database pool. All workers of a server share one pool per connection string, so a server opens at most connection strings × pool size connections, however many workers there are. `std/auth` with PostgreSQL opens a connection of its own for each lookup. When more requests than this wait on the same database at once, the rest wait for a connection."
 example = "NTNT_DB_POOL_SIZE=3 ntnt run server.tnt"
 affects = ["database", "postgres"]
 

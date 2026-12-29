@@ -282,6 +282,7 @@ struct ValidatedHttpTarget {
 type ResolveHost<'a> = &'a dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>;
 
 fn resolve_with_system_dns(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     format!("{}:{}", host, port)
         .to_socket_addrs()
         .map(Iterator::collect)

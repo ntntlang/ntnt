@@ -1202,7 +1202,7 @@ impl ConcurrencyRuntime {
     }
 
     fn recv(&self, channel_id: u64) -> Result<Value> {
-        let _waiting = crate::stdlib::worker_pool::Waiting::start();
+        let waiting = crate::stdlib::worker_pool::Waiting::start();
         check_cancellation()?;
         let Some(receiver) = self.get_receiver_arc(channel_id)? else {
             return Ok(Value::Unit);
@@ -1214,7 +1214,11 @@ impl ConcurrencyRuntime {
         loop {
             check_cancellation()?;
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(serialized) => return Ok(serialized.to_value()),
+                Ok(serialized) => {
+                    // Building the value is work.
+                    drop(waiting);
+                    return Ok(serialized.to_value());
+                }
                 Err(crossbeam::RecvTimeoutError::Timeout) => {
                     #[cfg(test)]
                     cancel_token_tests::receive_pending();
@@ -1225,7 +1229,7 @@ impl ConcurrencyRuntime {
     }
 
     fn recv_timeout(&self, channel_id: u64, timeout_ms: i64) -> Result<Value> {
-        let _waiting = crate::stdlib::worker_pool::Waiting::start();
+        let waiting = crate::stdlib::worker_pool::Waiting::start();
         check_cancellation()?;
         let total_ms = if timeout_ms < 0 { 0 } else { timeout_ms as u64 };
         let Some(receiver) = self.get_receiver_arc(channel_id)? else {
@@ -1241,7 +1245,10 @@ impl ConcurrencyRuntime {
             }
             let slice = remaining.min(Duration::from_millis(100));
             match rx.recv_timeout(slice) {
-                Ok(serialized) => return Ok(Value::some(serialized.to_value())),
+                Ok(serialized) => {
+                    drop(waiting);
+                    return Ok(Value::some(serialized.to_value()));
+                }
                 Err(crossbeam::RecvTimeoutError::Timeout) => continue,
                 Err(crossbeam::RecvTimeoutError::Disconnected) => return Ok(Value::none()),
             }

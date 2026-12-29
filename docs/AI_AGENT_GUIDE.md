@@ -1002,7 +1002,8 @@ interpreter consuming the shared request queue: while one worker waits on a
 DB query or `fetch()`, the others keep handling requests. A DB-heavy app that
 serializes on one worker gets near-linear gains from more (8 concurrent
 200ms-blocking requests: 1.6s on 1 worker, 0.4s on 4). All workers share one
-pool per database, so slow queries run at most `NTNT_DB_POOL_SIZE` at a time.
+`std/db/postgres` pool per connection string, so slow queries run at most
+`NTNT_DB_POOL_SIZE` at a time.
 
 **`NTNT_WORKERS_MAX` adds workers when they are needed.** With
 `NTNT_WORKERS=2 NTNT_WORKERS_MAX=4`, a third starts when a request is queued and
@@ -1949,7 +1950,7 @@ Finish each transaction in the request, task or job that opened it. If tasks sha
 
 When admitting a new target at capacity, the registry closes the least-recently-connected unused pool. Live logical handles, in-flight operations, and pinned transaction clients prevent eviction. If every slot is in use or being opened, `connect()` returns a recoverable capacity `Err`; it does not exceed the cap. Concurrent calls for the same new target share one creation attempt, and a failed attempt releases its slot. A slow new target does not block cached connections to other targets.
 
-`NTNT_DB_POOL_SIZE` separately controls connections per pool (default **5**). Both settings are per process/worker; budget database connections across workers. Idle connection teardown may take a short time to become visible in PostgreSQL's server activity view.
+`NTNT_DB_POOL_SIZE` separately controls connections per pool (default **5**). Both settings are per process, and its workers share the pools. `std/auth` with PostgreSQL opens a connection of its own for each lookup. Idle connection teardown may take a short time to become visible in PostgreSQL's server activity view.
 
 **Migration:** applications using more than 32 simultaneously live targets must set a larger positive cap intentionally. Prefer stable, trusted, env-backed URLs rather than request-supplied connection strings. Always close logical handles when finished; this pool cap does not bound leaked logical handles. `close()` rolls back an open transaction. Registry metadata uses hashed keys, never raw credential-bearing URLs.
 

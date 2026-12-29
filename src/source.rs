@@ -136,6 +136,11 @@ impl SourceSnapshot {
         self.digest
     }
 
+    /// Whether exactly this file was loaded, by its real path and contents.
+    pub(crate) fn has(&self, file: &SourceFile) -> bool {
+        self.files.get(&file.path) == Some(&file.digest)
+    }
+
     /// The first code file whose contents on disk are not the ones loaded.
     pub(crate) fn changed_on_disk(&self) -> Option<&Path> {
         self.files

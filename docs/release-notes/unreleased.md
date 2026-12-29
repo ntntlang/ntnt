@@ -34,8 +34,8 @@ NTNT_ENV=production NTNT_WORKERS=2 NTNT_WORKERS_MAX=4 ntnt run server.tnt
 - **Off unless you set it.** Without a maximum the number of workers stays fixed, as before.
 - **What counts as waiting:** `fetch`, `download`, PostgreSQL, Redis, email, `sleep_ms`, channels, tasks and other programs. The server looks a few times over 20 ms, so quick queries alone don't add workers. Work that uses the processor doesn't either.
 - **Added workers stay** until the server stops. Each uses its own memory and runs the app's top-level code again, as a restarted worker does. Jobs, schedules and spawned tasks at the top level are not started twice, but a query or a write there runs again.
-- **An added worker that can't start** is tried again after 30 seconds. After three failures in a row the server logs an error and adds no more until it restarts. A worker never runs code that changed on disk since the server started; before, a restarted worker ran it first and was refused afterwards.
-- **PostgreSQL connections are shared** by all workers of a server, so adding workers opens no more of them. The documentation said each worker had its own; it is corrected.
+- **An added worker that can't start** is tried again after 30 seconds. Once five have failed to start or crashed, the server logs an error and adds no more until it restarts. In production a worker never runs code that changed on disk since the server started; before, a restarted worker ran it first and was refused afterwards.
+- **PostgreSQL connections are shared** by all workers of a server, so adding workers opens no more of them. Only `std/auth` opens its own, one for each lookup. The documentation said each worker had its own; it is corrected.
 
 ### Code after `listen()`
 

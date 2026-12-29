@@ -1683,6 +1683,8 @@ impl ExecutionMode {
     }
 }
 
+const LISTENER_FAILED: &str = "this listener failed in the main worker";
+
 /// Replaying a server block builds the handler table but never binds a socket.
 /// Finish evaluating handler expressions (including imports) before stopping.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1861,6 +1863,8 @@ pub struct Interpreter {
     /// in the main worker.
     listeners: usize,
     failed_listeners: usize,
+    /// In another worker's setup: the files the main worker loaded.
+    main_files: Option<crate::source::SourceSnapshot>,
     /// Lib modules for file-based routing (stored for hot-reload)
     lib_modules: ModuleCache,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
@@ -2200,6 +2204,7 @@ impl Interpreter {
             block_replay: BlockReplay::Off,
             listeners: 0,
             failed_listeners: 0,
+            main_files: None,
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
             lib_module_files: HashMap::new(),
@@ -2717,12 +2722,11 @@ impl Interpreter {
         reply.send(outcome);
     }
 
-    /// Record the source fingerprint the first time setup reaches a server
-    /// start (`listen` or a `server { }` block), in every execution mode.
+    /// Record the source fingerprint each time setup reaches a server start
+    /// (`listen` or a `server { }` block), in every execution mode. The last
+    /// one counts, because the app goes on only when a listener failed.
     fn record_listen_source(&mut self) {
-        if self.listen_source.is_none() {
-            self.listen_source = Some(self.source_snapshot().map_err(|error| error.to_string()));
-        }
+        self.listen_source = Some(self.source_snapshot().map_err(|error| error.to_string()));
     }
 
     /// End the setup of another worker or a reload where the main worker stays
@@ -2744,9 +2748,7 @@ impl Interpreter {
             return Ok(());
         }
         if self.listeners <= self.failed_listeners {
-            return Err(IntentError::runtime_error(
-                "this listener failed in the main worker",
-            ));
+            return Err(IntentError::runtime_error(LISTENER_FAILED));
         }
         Err(self.stop_replay())
     }
@@ -3744,6 +3746,13 @@ impl Interpreter {
             Err(e) => {
                 eprintln!("[hot-reload] Evaluation error: {}", e);
                 self.ws_endpoints = previous_ws_endpoints;
+                // The edit removed a listener that had failed, so the one left
+                // is the one that serves.
+                if e.to_string().contains(LISTENER_FAILED) {
+                    self.failed_listeners = self.listeners.saturating_sub(1);
+                    self.execution_mode = ExecutionMode::Normal;
+                    return self.check_and_reload_main_source();
+                }
                 false
             }
         };
@@ -7073,6 +7082,16 @@ impl Interpreter {
     }
 
     fn eval_file_source(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<Value> {
+        // A link can lead to another file by now. Its top-level code could
+        // write, so a worker must not run it.
+        if let (BlockReplay::Pending, Some(files)) = (self.block_replay, &self.main_files) {
+            if !files.has(source.file()) {
+                return Err(IntentError::runtime_error(format!(
+                    "loaded different source than the main worker: {} changed",
+                    source.file().path().display()
+                )));
+            }
+        }
         self.loaded_sources.record(source);
         self.eval_program(source.program())
             .inspect_err(|error| self.trace_file_exit(error, source.file().path()))
@@ -7152,6 +7171,10 @@ impl Interpreter {
         }
         let unwinding = std::mem::take(&mut self.error_trace);
         for deferred_expr in pending.into_iter().rev() {
+            // One of them may have reached the listener.
+            if self.block_replay == BlockReplay::Complete {
+                break;
+            }
             if self.eval_expression(&deferred_expr).is_err() {
                 crate::stdlib::jobs::outcome::defer_failed();
             }
@@ -12311,6 +12334,8 @@ impl Interpreter {
                 path.display()
             ));
         }
+
+        interpreter.main_files = generation.files.get().cloned();
 
         // Evaluate the source to register routes, middleware, etc.
         if let Err(e) = interpreter.replay_http_setup(&ast) {
@@ -18326,6 +18351,42 @@ if true { outer(); new_server() }
         assert!(!dir.path().join("ran").exists());
     }
 
+    /// A deploy can switch a link and leave the old files as they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_does_not_run_what_a_link_leads_to_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let marker = serde_json::to_string(file("ran").to_str().unwrap()).unwrap();
+        std::fs::write(file("old.tnt"), "export let rule = 1\n").unwrap();
+        std::fs::write(
+            file("new.tnt"),
+            format!("import {{ write_file }} from \"std/fs\"\nwrite_file({marker}, \"\")\nexport let rule = 2\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(file("old.tnt"), file("rule.tnt")).unwrap();
+        let path = file("worker.tnt");
+        std::fs::write(&path, "import { rule } from \"./rule\"\nlisten(0)\n").unwrap();
+        let source = crate::source::SourceFile::read(&path).unwrap();
+        let mut main = Interpreter::new();
+        main.set_execution_mode(ExecutionMode::Worker);
+        main.replay_http_setup(&source.parse().unwrap()).unwrap();
+        let generation = Generation::default();
+        let loaded = main.listen_source.clone().unwrap().unwrap();
+        assert_eq!(loaded.files().len(), 2);
+        generation.files.set(loaded).unwrap();
+        std::fs::remove_file(file("rule.tnt")).unwrap();
+        std::os::unix::fs::symlink(file("new.tnt"), file("rule.tnt")).unwrap();
+        let (_tx, rx) = flume::unbounded();
+        let path = path.to_str().unwrap();
+        let exit = Interpreter::run_worker(1, rx, None, path, &mut None, &generation, None);
+        assert!(
+            matches!(&exit, WorkerExit::StartupFailed(e) if e.contains("loaded different source than the main worker")),
+            "{exit:?}"
+        );
+        assert!(!file("ran").exists());
+    }
+
     /// The main worker stays in `listen`, so nothing after it runs there.
     #[test]
     fn a_worker_stops_its_setup_at_listen() {
@@ -18335,6 +18396,7 @@ if true { outer(); new_server() }
             "listen(0)",
             "fn start() { listen(0) }\nstart()",
             "fn start() { defer listen(0) }\nstart()",
+            "fn start() {\n    defer new_server()\n    defer listen(0)\n}\nstart()",
             "fn start() { listen(0) }\nlet page = \"\"\"{{start()}}\"\"\"",
         ] {
             std::fs::write(
@@ -20860,6 +20922,32 @@ page
         assert!(err
             .to_string()
             .contains("option \"protected_paths\" entries must be strings"));
+    }
+
+    /// The app was started with a listener that failed before the one that
+    /// serves. An edit then removes the failed one.
+    #[test]
+    fn a_reload_works_after_a_failed_listener_is_removed() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut interp = Interpreter::new();
+        interp.set_main_source_file(file.path().to_str().unwrap());
+        interp.server_state.hot_reload = true;
+        interp.failed_listeners = 1;
+        let route = "get(\"/quick\", fn(req) { text(\"quick\") })";
+        for source in [
+            format!("let first = try {{ listen(1) }}\n{route}\nlisten(0)\nnew_server()\n"),
+            format!("{route}\nlisten(0)\nnew_server()\n"),
+        ] {
+            std::fs::write(file.path(), source).unwrap();
+            interp.main_source_mtime = Some(std::time::UNIX_EPOCH);
+            assert!(interp.check_and_reload_main_source());
+            assert_eq!(interp.server_state.route_count(), 1);
+        }
+        // Another error is still an error.
+        interp.failed_listeners = 1;
+        std::fs::write(file.path(), "let x = 1 / 0\nlisten(0)\n").unwrap();
+        interp.main_source_mtime = Some(std::time::UNIX_EPOCH);
+        assert!(!interp.check_and_reload_main_source());
     }
 
     #[test]

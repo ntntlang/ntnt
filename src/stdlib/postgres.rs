@@ -686,7 +686,7 @@ fn build_pool(
 ) -> std::result::Result<Pool, String> {
     let manager = connect::Manager::new(pg_config, tls)?;
     // Pool size: configurable via NTNT_DB_POOL_SIZE env var, default 5.
-    // All workers share one pool per database.
+    // All workers share one pool per connection string.
     let pool_max_size: usize = std::env::var("NTNT_DB_POOL_SIZE")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1387,7 +1387,7 @@ pub fn init() -> HashMap<String, Value> {
     // in-flight operations and transaction snapshots prevent pool eviction.
     // Pool size defaults to 5 connections per pool (configurable via NTNT_DB_POOL_SIZE
     // env var). All workers share the pool, so total connections =
-    // num_databases × pool_size.
+    // connection strings × pool size.
     //
     // TLS follows sslmode: verify-full checks the certificate chain and host
     // name (host CA store, or sslrootcert=/absolute/ca.pem), verify-ca the chain

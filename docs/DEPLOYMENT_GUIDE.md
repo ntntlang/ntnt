@@ -296,7 +296,7 @@ volumes:
 
 **Connection pooling:** ntnt keeps one pool for each PostgreSQL connection string, shared by all workers of a server. `connect(url)` is the fast path; repeated calls with the same URL return new handles backed by the same shared pool.
 ```bash
-export NTNT_DB_POOL_SIZE=5  # connections per database, shared by all workers
+export NTNT_DB_POOL_SIZE=5  # connections per connection string, shared by all workers
 export NTNT_POSTGRES_MAX_SHARED_POOLS=32  # shared pools per server, including pending opens
 ```
 
