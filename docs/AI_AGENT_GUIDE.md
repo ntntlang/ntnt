@@ -2109,7 +2109,7 @@ let page = """
 - `{{expr}}` — HTML-escaped output
 - `{{{expr}}}` — Raw/unescaped output (use for HTML content like layout slots)
 
-**Optional variables:** Undefined variables render as empty string (not an error). Undefined vars in `{{#if}}` are falsy.
+**Optional variables:** Undefined variables render as empty string (not an error). `None` renders as empty string too. An `Err` renders as its text and logs a warning, so handle errors before rendering the page. Undefined vars in `{{#if}}` are falsy.
 
 **Comparisons in conditions:** `{{#if x == "val"}}`, `{{#if count > 0}}` — full expression support.
 
@@ -5065,7 +5065,20 @@ has_key(m, "b")   // false
 
 ### Truthy/Falsy Values
 
-⚠️ **`0` is truthy** — unlike JS/Python. All numbers (including 0) are truthy. Falsy values: `false`, `""`, `None`, `[]`, `map {}`, `Err(...)` and `Ok(false)`. Check zero explicitly: `if value == 0 { ... }`.
+⚠️ **`0` is truthy** — unlike JS/Python. All numbers (including 0) are truthy. Falsy values: `false`, `""`, `None`, `[]`, `map {}`, `Err(...)`, `Ok(false)` and `Some(false)`. Check zero explicitly: `if value == 0 { ... }`.
+
+`Some(false)` counts as no, like `false`. To ask whether an optional value is there at all, compare it with `None`:
+
+```ntnt
+if subscribed { ... }          // Some(true)
+if subscribed != None { ... }  // Some(true) or Some(false): they answered
+```
+
+⚠️ **A wrapped value never equals a plain one.** `get_env("MODE") == "worker"` is always false, because `get_env` returns `Some("worker")`. `ntnt lint` reports this for standard functions, in `==`, `!=`, `match` and `includes`. Take the value out first:
+
+```ntnt
+if (get_env("MODE") ?? "") == "worker" { ... }
+```
 
 Don't use a `Result` as a condition. An error counts as no and is only logged, and strict mode refuses it. Unwrap it first:
 

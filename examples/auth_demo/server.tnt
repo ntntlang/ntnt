@@ -59,7 +59,7 @@ let providers = if github_enabled { [oauth("github", github_id, github_secret)] 
 enable_auth(providers, "admin", map {
     "session_secret": session_secret,
     "session_store": session_store,
-    "cookie_secure": get_env("AUTH_COOKIE_SECURE") == "true",
+    "cookie_secure": (get_env("AUTH_COOKIE_SECURE") ?? "") == "true",
     "success_url": "/dashboard",
     "failure_url": "/?error=oauth_failed",
     "logout_url": "/?success=logged_out"

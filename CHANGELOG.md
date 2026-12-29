@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Lint for comparisons that can never match:** `get_env("MODE") == "worker"` and the like [are reported](docs/release-notes/unreleased.md#mistakes-that-are-now-reported), in `==`, `!=`, `match` and `includes` (#689).
+- **`Some(false)` counts as no** in every condition (#694).
+- **Response headers:** Numbers, Bools, `Some` and `Ok` values are sent instead of silently left out (#695).
+- **Templates:** `None` shows nothing instead of the word "none", and an `Err` shown as text logs a warning (#695).
 - **`gather()`** in `std/concurrent` [runs tasks together and returns plain values](docs/release-notes/unreleased.md#gather-run-tasks-together-and-get-plain-values) in order. It takes a list of functions, or a list of items with a function and an optional `limit`. `parallel()` still wraps each result in `Ok` (#602).
 - **`return` in a task** [now works](docs/release-notes/unreleased.md#return-in-a-task) for `spawn`, `parallel`, `race` and `after`, and a named function's contract is checked there.
 - **Values that arrive as they were sent:** Job payloads, `std/kv`, SQLite, PostgreSQL, CSV and JSON now [use what `Some` and `Ok` hold](docs/release-notes/unreleased.md#values-that-arrive-as-they-were-sent). Some of these used to lose the value or write internal text. All but JSON refuse an `Err`; JSON keeps its text and logs a warning (#601, #692, #693).

@@ -324,7 +324,8 @@ impl Value {
     /// Determine if a value is truthy for conditionals
     ///
     /// Falsy values: false, Unit, None, empty strings, empty arrays, empty maps,
-    /// Err, and Ok(false): a check that failed or said no must not read as yes
+    /// Err, and false inside Some or Ok: a check that failed or said no must
+    /// not read as yes
     /// Truthy values: everything else (including 0 and 0.0 to avoid subtle bugs)
     pub fn is_truthy(&self) -> bool {
         match self {
@@ -343,10 +344,9 @@ impl Value {
                 variant,
                 values,
             } => match (enum_name.as_str(), variant.as_str(), values.first()) {
-                // None is falsy, Some(x) is truthy
                 ("Option", "None", _) | ("Result", "Err", _) => false,
-                ("Result", "Ok", Some(inner @ (Value::Bool(_) | Value::EnumValue { .. })))
-                    if inner.is_bool_or_result() =>
+                ("Option", "Some", Some(inner)) | ("Result", "Ok", Some(inner))
+                    if inner.is_answer() =>
                 {
                     inner.is_truthy()
                 }
@@ -372,17 +372,21 @@ impl Value {
         match (enum_name.as_str(), variant.as_str(), values.first()) {
             ("Result", "Err", Some(Value::String(error))) => Some(error),
             ("Result", "Err", other) => Some(other.map_or("Err", Value::type_name)),
-            ("Result", "Ok", Some(inner)) => inner.condition_error(),
+            ("Option", "Some", Some(inner)) | ("Result", "Ok", Some(inner)) => {
+                inner.condition_error()
+            }
             _ => None,
         }
     }
 
-    /// The answers `Ok(...)` passes on to a condition. `Ok` around anything
-    /// else means the call succeeded.
-    fn is_bool_or_result(&self) -> bool {
+    /// The answers `Some(...)` and `Ok(...)` pass on to a condition. Around
+    /// anything else, they mean that there is a value.
+    fn is_answer(&self) -> bool {
         match self {
             Value::Bool(_) => true,
-            Value::EnumValue { enum_name, .. } => enum_name == "Result",
+            Value::EnumValue {
+                enum_name, variant, ..
+            } => enum_name == "Result" || (enum_name == "Option" && variant == "Some"),
             _ => false,
         }
     }
@@ -1858,6 +1862,8 @@ pub struct Interpreter {
     current_line: usize,
     /// Last known source column being executed (for runtime error reporting)
     current_col: usize,
+    /// The template file being rendered, for warnings about it.
+    template_file: Option<std::path::PathBuf>,
     /// Files and call sites of the runtime error that is unwinding. Written
     /// on error paths only, and separate from `current_file` (#412).
     error_trace: error_trace::ErrorTrace,
@@ -2179,6 +2185,7 @@ impl Interpreter {
             external_template_cache: HashMap::new(),
             current_line: 0,
             current_col: 0,
+            template_file: None,
             error_trace: error_trace::ErrorTrace::default(),
             call_depth: 0,
             suppress_index_warn: std::cell::Cell::new(false),
@@ -3447,6 +3454,7 @@ impl Interpreter {
         self.clear_contract_state();
         self.error_trace.clear();
         self.suppress_index_warn.set(false);
+        self.template_file = None;
         eprintln!("[ERROR] {what} | crashed (panic); the server keeps running");
     }
 
@@ -7776,14 +7784,57 @@ impl Interpreter {
     /// because the condition is the last place that sees it.
     pub(crate) fn reads_as_yes(&self, value: &Value) -> bool {
         if let Some(error) = value.condition_error() {
-            let origin = Environment::source_origin(&self.environment);
-            let file = match &origin {
-                Some(origin) => origin.to_string_lossy(),
-                None => self.current_file.as_deref().unwrap_or_default().into(),
-            };
-            crate::config::warn_failed_condition(&file, self.current_line, error);
+            crate::config::warn_failed_condition(&self.source_file(), self.current_line, error);
         }
         value.is_truthy()
+    }
+
+    /// The file that holds the code being run.
+    fn source_file(&self) -> String {
+        match Environment::source_origin(&self.environment) {
+            Some(origin) => origin.to_string_lossy().into_owned(),
+            None => self.current_file.clone().unwrap_or_default(),
+        }
+    }
+
+    /// The text a template shows for a value. A missing one shows nothing, as a
+    /// variable that doesn't exist does. An error shows its text, and is logged.
+    fn template_text(&self, expr: &Expression, value: &Value) -> String {
+        use crate::stdlib::plain_data::{held, is_nothing};
+        match held(value) {
+            Ok(value) if is_nothing(value) => return String::new(),
+            Ok(_) => {}
+            Err(_) => self.warn_error_shown(expr),
+        }
+        value.to_string()
+    }
+
+    /// Log that a template shows an error, without its text, because the page
+    /// may not be public.
+    fn warn_error_shown(&self, expr: &Expression) {
+        let (shown, caller) = (shown_name(expr), self.source_file());
+        let line = self.current_line;
+        let place = match &self.template_file {
+            Some(template) => format!("{}, used in {caller}", template.display()),
+            None => caller,
+        };
+        crate::config::warn_at(&format!("{place} {shown}"), line, || {
+            format!("A template shows an error as text: {{{{{shown}}}}} ({place}, line {line}). Handle the error before rendering the page")
+        });
+    }
+
+    /// Render with `file` as the template being rendered, `None` for one
+    /// written in the code.
+    fn in_template<T>(
+        &mut self,
+        file: Option<&std::path::Path>,
+        render: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let file = file.map(std::path::Path::to_path_buf);
+        let outer = std::mem::replace(&mut self.template_file, file);
+        let result = render(self);
+        self.template_file = outer;
+        result
     }
 
     /// Read a condition or a logical operand, applying the type mode to
@@ -9334,7 +9385,9 @@ impl Interpreter {
                 Ok(Value::String(result))
             }
 
-            Expression::TemplateString(parts) => self.eval_template_parts(parts),
+            Expression::TemplateString(parts) => {
+                self.in_template(None, |this| this.eval_template_parts(parts))
+            }
         }
     }
 
@@ -9583,15 +9636,6 @@ impl Interpreter {
         Ok(parts)
     }
 
-    fn get_cached_template_parts(
-        &mut self,
-        path: &str,
-        base_path: Option<&str>,
-    ) -> Result<Rc<Vec<TemplatePart>>> {
-        let resolved_path = self.resolve_template_path(path, base_path);
-        self.get_cached_template_parts_for_path(resolved_path)
-    }
-
     /// Like `path_base`: the script's own partial first, then the one a task
     /// used to find, with a warning wherever that makes a difference.
     fn task_partial_path(
@@ -9686,7 +9730,9 @@ impl Interpreter {
         source_file: &std::path::Path,
     ) -> Result<Value> {
         let parts = Rc::new(Self::parse_template_content(content, source_file)?);
-        self.render_template_parts_with_data(parts.as_slice(), data)
+        self.in_template(Some(source_file), |this| {
+            this.render_template_parts_with_data(parts.as_slice(), data)
+        })
     }
 
     fn render_template_parts_with_data(
@@ -9880,7 +9926,7 @@ impl Interpreter {
                                 )?;
                                 continue 'parts;
                             }
-                            let s = v.to_string();
+                            let s = self.template_text(expr, &v);
                             result.push_str(&html_escape_string(&s));
                         }
                         // Undefined template variables render as empty string
@@ -9902,7 +9948,7 @@ impl Interpreter {
                                 )?;
                                 continue 'parts;
                             }
-                            result.push_str(&v.to_string());
+                            result.push_str(&self.template_text(expr, &v));
                         }
                         // Undefined template variables render as empty string
                         Err(IntentError::UndefinedVariable { .. }) => {}
@@ -9947,7 +9993,7 @@ impl Interpreter {
                         if filter.name == "safe" || filter.name == "raw" {
                             skip_escape = true;
                         }
-                        match self.apply_template_filter(&value, filter) {
+                        match self.apply_template_filter(expr, &value, filter) {
                             Ok(v) => value = v,
                             Err(e) => {
                                 Self::handle_template_error(e, "filter", &mut result)?;
@@ -9967,7 +10013,7 @@ impl Interpreter {
                         )?;
                         continue 'parts;
                     }
-                    let s = value.to_string();
+                    let s = self.template_text(expr, &value);
                     if skip_escape {
                         result.push_str(&s);
                     } else {
@@ -10011,7 +10057,7 @@ impl Interpreter {
                         continue 'parts;
                     }
                     for filter in filters {
-                        match self.apply_template_filter(&value, filter) {
+                        match self.apply_template_filter(expr, &value, filter) {
                             Ok(v) => value = v,
                             Err(e) => {
                                 Self::handle_template_error(e, "raw filter", &mut result)?;
@@ -10031,7 +10077,7 @@ impl Interpreter {
                         )?;
                         continue 'parts;
                     }
-                    result.push_str(&value.to_string());
+                    result.push_str(&self.template_text(expr, &value));
                 }
                 TemplatePart::ForLoop {
                     var,
@@ -10194,16 +10240,20 @@ impl Interpreter {
                     };
 
                     // Render the partial template with data
-                    let partial_parts = self.get_cached_template_parts_for_path(partial_path)?;
+                    let partial_parts =
+                        self.get_cached_template_parts_for_path(partial_path.clone())?;
                     let rendered = match data_map {
-                        Some(data) => {
-                            self.render_template_parts_with_data(partial_parts.as_slice(), &data)?
-                        }
+                        Some(data) => self.in_template(Some(partial_path.as_ref()), |this| {
+                            this.render_template_parts_with_data(partial_parts.as_slice(), &data)
+                        })?,
                         None => {
                             let mut scope = Environment::with_parent(Rc::clone(&self.environment));
                             scope.isolated = true;
-                            self.with_template_environment(Environment::shared(scope), |interp| {
-                                interp.eval_template_parts(partial_parts.as_slice())
+                            self.in_template(Some(partial_path.as_ref()), |this| {
+                                this.with_template_environment(
+                                    Environment::shared(scope),
+                                    |interp| interp.eval_template_parts(partial_parts.as_slice()),
+                                )
                             })?
                         }
                     };
@@ -10220,9 +10270,42 @@ impl Interpreter {
     /// Apply a template filter to a value
     fn apply_template_filter(
         &mut self,
+        expr: &Expression,
         value: &Value,
         filter: &crate::ast::TemplateFilter,
     ) -> Result<Value> {
+        // A missing value stays missing, so `{{x | upper}}` shows nothing and
+        // `{{x | upper | default("-")}}` still finds it. The filter still runs,
+        // on something empty, because its name and arguments can be wrong.
+        let missing = Value::none();
+        let mut value = value;
+        match (crate::stdlib::plain_data::held(value), filter.name.as_str()) {
+            (_, "json") => {}
+            (Ok(inner), name) if crate::stdlib::plain_data::is_nothing(inner) => {
+                if name != "default" {
+                    let empty = match name {
+                        "join" => Value::Array(Vec::new().into()),
+                        _ => Value::String(String::new()),
+                    };
+                    self.apply_template_filter(expr, &empty, filter)?;
+                    return Ok(missing);
+                }
+                value = &missing;
+            }
+            // These make text of an error, which is where the page shows it.
+            (
+                Err(_),
+                "uppercase" | "upper" | "lowercase" | "lower" | "capitalize" | "trim" | "truncate"
+                | "replace" | "escape" | "number" | "url_encode",
+            ) => {
+                let text = Value::String(value.to_string());
+                let shown = self.apply_template_filter(expr, &text, filter)?;
+                self.warn_error_shown(expr);
+                return Ok(shown);
+            }
+            _ => {}
+        }
+
         // Evaluate filter arguments
         let mut args = Vec::new();
         for arg_expr in &filter.args {
@@ -13289,6 +13372,21 @@ impl Interpreter {
     }
 }
 
+/// A template expression as written, as far as a log line needs it.
+fn shown_name(expr: &Expression) -> String {
+    match expr {
+        Expression::Identifier(name) => name.clone(),
+        Expression::FieldAccess { object, field } => format!("{}.{field}", shown_name(object)),
+        Expression::Index { object, index } => match index.as_ref() {
+            Expression::String(key) => format!("{}[\"{key}\"]", shown_name(object)),
+            Expression::Integer(n) => format!("{}[{n}]", shown_name(object)),
+            _ => format!("{}[...]", shown_name(object)),
+        },
+        Expression::Call { function, .. } => format!("{}(...)", shown_name(function)),
+        _ => "...".to_string(),
+    }
+}
+
 /// HTML-escape a string for safe rendering in templates.
 fn html_escape_string(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -15645,7 +15743,11 @@ c")
             args: vec![crate::ast::Expression::Integer(3)],
         };
         let result = interp
-            .apply_template_filter(&Value::String("😀😁😂😃".to_string()), &filter)
+            .apply_template_filter(
+                &Expression::Unit,
+                &Value::String("😀😁😂😃".to_string()),
+                &filter,
+            )
             .unwrap();
         match result {
             Value::String(s) => assert_eq!(s, "😀😁😂..."),

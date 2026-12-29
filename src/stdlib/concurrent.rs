@@ -3330,7 +3330,7 @@ fn gather_limit(options: &Value) -> Result<Option<usize>> {
             options.type_name()
         )));
     };
-    if let Some(key) = options.keys().find(|key| *key != "limit") {
+    if let Some(key) = options.keys().filter(|key| *key != "limit").min() {
         return Err(IntentError::type_error(format!(
             "gather() has no option \"{key}\". It takes \"limit\""
         )));

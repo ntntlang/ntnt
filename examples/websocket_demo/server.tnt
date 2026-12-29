@@ -32,7 +32,7 @@ let demo_password = get_env("DEMO_PASSWORD") ?? "demo-password"
 enable_auth([], "admin", map {
     "session_secret": get_env("AUTH_SESSION_SECRET") ?? "dev-secret-for-the-websocket-demo-only",
     "session_store": "memory",
-    "cookie_secure": get_env("AUTH_COOKIE_SECURE") == "true",
+    "cookie_secure": (get_env("AUTH_COOKIE_SECURE") ?? "") == "true",
     "logout_url": "/"
 })
 
