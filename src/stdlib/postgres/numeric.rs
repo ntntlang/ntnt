@@ -45,7 +45,13 @@ impl<'a> FromSql<'a> for Numeric {
             }
         }
         // The first group has weight `weight`, each following group one less.
-        let exponent = 4 * (i32::from(weight) + 1 - i32::from(count));
+        let mut exponent = 4 * (i32::from(weight) + 1 - i32::from(count));
+        // Padding the last group to four digits can otherwise push a text
+        // round trip beyond PostgreSQL's maximum fractional scale.
+        while text.ends_with('0') {
+            text.pop();
+            exponent += 1;
+        }
         write!(text, "e{exponent}")?;
         let rounded = text.parse::<f64>()?;
         // Keep a nonzero number outside the Float range rather than returning

@@ -11,6 +11,42 @@ fn encode(value: Value, ty: Type) -> std::result::Result<bytes::BytesMut, String
 }
 
 #[test]
+fn json_parameters_keep_the_original_number_tokens() {
+    let input = r#"{"big":123456789012345678901,"n":1.0000000000000007}"#;
+    for ty in [Type::JSON, Type::JSONB] {
+        let raw = encode(Value::String(input.into()), ty.clone()).unwrap();
+        let json = if ty == Type::JSONB {
+            assert_eq!(raw[0], 1);
+            &raw[1..]
+        } else {
+            &raw[..]
+        };
+        assert_eq!(json, input.as_bytes());
+        assert!(encode(Value::String("{bad}".into()), ty).is_err());
+    }
+}
+
+#[test]
+fn decimal_text_is_rounded_once_to_the_destination_precision() {
+    for input in ["1.0000000596046448", "7.006492321624086e-46", "-0e99"] {
+        let actual = encode(Value::String(input.into()), Type::FLOAT4).unwrap();
+        assert_eq!(actual.as_ref(), input.parse::<f32>().unwrap().to_be_bytes());
+    }
+}
+
+#[test]
+fn narrowing_errors_name_the_original_type() {
+    assert_eq!(
+        encode(Value::Float(40000.0), Type::INT2).unwrap_err(),
+        "cannot bind Float to int2"
+    );
+    assert_eq!(
+        encode(Value::String("2e-46".into()), Type::FLOAT4).unwrap_err(),
+        "cannot bind String to float4"
+    );
+}
+
+#[test]
 fn bind_uses_the_requested_type_not_the_size_of_the_input() {
     for input in [Value::Int(5), Value::some(Value::ok(Value::Int(5)))] {
         let encoded = encode(input, Type::FLOAT4).unwrap();
@@ -148,15 +184,100 @@ fn connect_test_db() -> Connection {
     Connection(ok(pg_connect(&url)))
 }
 
+// Bound the entire test, including teardown: connect_timeout ends at login.
+fn in_parent() -> bool {
+    use crate::bounded_output::BoundedOutput;
+    const CHILD: &str = "NTNT_TEST_SQL_PARAMETERS";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .env(CHILD, name)
+        .bounded_output();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    true
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn enum_validation_is_local_and_tracks_label_changes() {
+    if in_parent() {
+        return;
+    }
+    let db = connect_test_db();
+    ok(pg_begin(&db.0));
+    ok(pg_execute(
+        &db.0,
+        "CREATE TYPE pg_temp.tint AS ENUM ('red', 'blue')",
+        &[],
+    ));
+    let ask = |name: &str| {
+        pg_query(
+            &db.0,
+            "SELECT $1::pg_temp.tint::text AS v",
+            &[Value::String(name.into())],
+        )
+    };
+    assert_eq!(ok(ask("red")).to_string(), "[{ v: red }]");
+    let err = ask("private-label").unwrap();
+    assert!(matches!(&err, Value::EnumValue { variant, .. } if variant == "Err"));
+    assert!(!err.to_string().contains("private-label"));
+    ok(pg_execute(
+        &db.0,
+        "ALTER TYPE pg_temp.tint RENAME VALUE 'red' TO 'orange'",
+        &[],
+    ));
+    assert_eq!(ok(ask("orange")).to_string(), "[{ v: orange }]");
+    assert!(ask("red")
+        .unwrap()
+        .to_string()
+        .contains("cannot bind String"));
+    assert_eq!(ok(ask("blue")).to_string(), "[{ v: blue }]");
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn postgres_accepts_compatible_text_and_verifies_json_numbers() {
+    if in_parent() {
+        return;
+    }
+    let db = connect_test_db();
+    let sql = "SELECT encode($1::bytea,'hex') = '616263' AND $2::xml::text = '<a/>' AND $3::name = '5' AND $4::name = '2.5' AND $5::name = 'false' AND $6::json::text = '123456789012345678901' AND $7::jsonb = '1.0000000000000007'::jsonb AS ok";
+    let rows = ok(pg_query(
+        &db.0,
+        sql,
+        &[
+            Value::String("abc".into()),
+            Value::String("<a/>".into()),
+            Value::Int(5),
+            Value::Float(2.5),
+            Value::Bool(false),
+            Value::String("123456789012345678901".into()),
+            Value::String("1.0000000000000007".into()),
+        ],
+    ));
+    assert_eq!(rows.to_string(), "[{ ok: true }]");
+}
+
 #[test]
 #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
 fn nulls_and_numbers_survive_a_parameter_round_trip() {
+    if in_parent() {
+        return;
+    }
     let db = connect_test_db();
     for (ty, first) in [
         ("int2", Value::Int(7)),
         ("int4", Value::Int(7)),
         ("int8", Value::Int(7)),
         ("text", Value::String("seven".into())),
+        ("name", Value::String("seven".into())),
         ("varchar", Value::String("seven".into())),
         ("real", Value::Float(2.5)),
         ("double precision", Value::Float(2.5)),
@@ -191,6 +312,9 @@ fn nulls_and_numbers_survive_a_parameter_round_trip() {
 #[test]
 #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
 fn numeric_is_not_limited_to_the_drivers_decimal_range() {
+    if in_parent() {
+        return;
+    }
     let db = connect_test_db();
     for (sql, expected) in [
         ("0", 0.0),
@@ -230,11 +354,29 @@ fn numeric_is_not_limited_to_the_drivers_decimal_range() {
     for (value, text) in values.iter().zip(expected) {
         assert!(matches!(value, Value::String(s) if s == text), "{value:?}");
     }
+    for scale in 16381..=16383 {
+        let sql = format!("SELECT 1e-{scale}::numeric AS n");
+        let rows = ok(pg_query(&db.0, &sql, &[]));
+        let Value::Array(rows) = rows else {
+            panic!("expected rows")
+        };
+        let Value::Map(row) = &rows[0] else {
+            panic!("expected a row")
+        };
+        let compare = format!("SELECT $1::text::numeric = 1e-{scale}::numeric AS ok");
+        assert_eq!(
+            ok(pg_query(&db.0, &compare, &[row["n"].clone()])).to_string(),
+            "[{ ok: true }]"
+        );
+    }
 }
 
 #[test]
 #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
 fn an_invalid_parameter_cannot_write_a_row() {
+    if in_parent() {
+        return;
+    }
     let db = connect_test_db();
     ok(pg_begin(&db.0));
     ok(pg_execute(

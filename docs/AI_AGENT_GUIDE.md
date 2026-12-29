@@ -2026,7 +2026,7 @@ query(db, "SELECT * FROM pets WHERE owner = $1", [owner])
 // Err: Parameter 1 is an Err; handle it before the query
 ```
 
-**JSONB and UUID bind parameters** (v0.4.4+): Strings are automatically coerced to the correct binary format when the target column is JSONB, JSON, or UUID. No manual casting needed:
+**JSONB and UUID bind parameters** (v0.4.4+): Strings are automatically coerced to the correct binary format when the target column is JSONB, JSON, or UUID. NTNT validates JSON text without rounding its numbers before sending it. To read a large number exactly, select the column as text. No manual casting is needed for these writes:
 ```ntnt
 // JSONB — string is parsed as JSON automatically
 let json_str = "{\"key\": \"value\"}"

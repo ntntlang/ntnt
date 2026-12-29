@@ -6,10 +6,44 @@ use crate::stdlib::data::unpack;
 use bytes::BytesMut;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
 use rust_decimal::Decimal;
-use tokio_postgres::types::{IsNull, Kind, ToSql, Type};
+use tokio_postgres::types::{IsNull, Json, Kind, ToSql, Type};
 
 type Error = Box<dyn std::error::Error + Sync + Send>;
 type Encoded = Result<IsNull, Error>;
+
+fn needs_labels(ty: &Type) -> bool {
+    match ty.kind() {
+        Kind::Enum(_) => true,
+        Kind::Domain(base) | Kind::Array(base) => needs_labels(base),
+        _ => false,
+    }
+}
+
+/// Enum labels can change without changing the type's OID. Only those
+/// statements need fresh metadata. Preparation does not execute the query.
+pub(super) async fn prepare(
+    client: &super::ClientWrapper,
+    sql: &str,
+    cached: bool,
+) -> Result<tokio_postgres::Statement, tokio_postgres::Error> {
+    let stmt = if cached {
+        client.prepare_cached(sql).await?
+    } else {
+        client.prepare(sql).await?
+    };
+    if !stmt.params().iter().any(needs_labels) {
+        return Ok(stmt);
+    }
+    client.clear_type_cache();
+    client.prepare(sql).await
+}
+
+/// Reject text that underflows to zero, but allow zero with any exponent.
+fn nonzero_mantissa(text: &str) -> bool {
+    text.bytes()
+        .take_while(|c| !matches!(c, b'e' | b'E'))
+        .any(|c| matches!(c, b'1'..=b'9'))
+}
 
 #[derive(Debug)]
 pub(super) enum SqlParam {
@@ -93,14 +127,18 @@ impl ToSql for SqlParam {
                 Type::FLOAT8 => (*n as f64).to_sql_checked(ty, out),
                 Type::NUMERIC => Decimal::from(*n).to_sql_checked(ty, out),
                 Type::JSON | Type::JSONB => serde_json::Value::from(*n).to_sql_checked(ty, out),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR => n.to_string().to_sql_checked(ty, out),
+                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => {
+                    n.to_string().to_sql_checked(ty, out)
+                }
                 _ => Err(invalid().into()),
             },
             Self::Float(n) => match *ty {
                 Type::INT2 | Type::INT4 | Type::INT8 if n.fract() == 0.0 => {
                     // Casting straight to i64 would saturate just above its maximum.
                     let whole = i64::try_from(*n as i128).map_err(|_| invalid())?;
-                    Self::Int(whole).to_sql(ty, out)
+                    Self::Int(whole)
+                        .to_sql(ty, out)
+                        .map_err(|_| invalid().into())
                 }
                 Type::JSON | Type::JSONB => Self::String(n.to_string()).to_sql(ty, out),
                 Type::FLOAT4 => {
@@ -114,13 +152,17 @@ impl ToSql for SqlParam {
                 Type::NUMERIC => Decimal::from_str_exact(&n.to_string())
                     .map_err(|_| invalid())?
                     .to_sql_checked(ty, out),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR => n.to_string().to_sql_checked(ty, out),
+                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => {
+                    n.to_string().to_sql_checked(ty, out)
+                }
                 _ => Err(invalid().into()),
             },
             Self::Bool(b) => match *ty {
                 Type::BOOL => b.to_sql_checked(ty, out),
                 Type::JSON | Type::JSONB => serde_json::Value::from(*b).to_sql_checked(ty, out),
-                Type::TEXT | Type::VARCHAR | Type::BPCHAR => b.to_string().to_sql_checked(ty, out),
+                Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => {
+                    b.to_string().to_sql_checked(ty, out)
+                }
                 _ => Err(invalid().into()),
             },
             Self::String(v) => match *ty {
@@ -136,17 +178,19 @@ impl ToSql for SqlParam {
                     .parse::<i64>()
                     .map_err(|_| invalid())?
                     .to_sql_checked(ty, out),
-                Type::FLOAT4 | Type::FLOAT8 => {
-                    let number = v.parse::<f64>().map_err(|_| invalid())?;
-                    let nonzero = || {
-                        v.bytes()
-                            .take_while(|c| !matches!(c, b'e' | b'E'))
-                            .any(|c| matches!(c, b'1'..=b'9'))
-                    };
-                    if !number.is_finite() || (number == 0.0 && nonzero()) {
+                Type::FLOAT4 => {
+                    let number = v.parse::<f32>().map_err(|_| invalid())?;
+                    if !number.is_finite() || (number == 0.0 && nonzero_mantissa(v)) {
                         return Err(invalid().into());
                     }
-                    Self::Float(number).to_sql(ty, out)
+                    number.to_sql_checked(ty, out)
+                }
+                Type::FLOAT8 => {
+                    let number = v.parse::<f64>().map_err(|_| invalid())?;
+                    if !number.is_finite() || (number == 0.0 && nonzero_mantissa(v)) {
+                        return Err(invalid().into());
+                    }
+                    number.to_sql_checked(ty, out)
                 }
                 Type::NUMERIC => Decimal::from_str_exact(v)
                     .map_err(|_| invalid())?
@@ -156,9 +200,12 @@ impl ToSql for SqlParam {
                     "false" | "f" | "0" | "no" => false.to_sql_checked(ty, out),
                     _ => Err(invalid().into()),
                 },
-                Type::JSONB | Type::JSON => serde_json::from_str::<serde_json::Value>(v)
-                    .map_err(|_| invalid())?
-                    .to_sql_checked(ty, out),
+                Type::JSONB | Type::JSON => {
+                    // Validate, but never round a JSON number through Rust's f64.
+                    let raw = serde_json::from_str::<&serde_json::value::RawValue>(v)
+                        .map_err(|_| invalid())?;
+                    Json(raw).to_sql_checked(ty, out)
+                }
                 Type::UUID => v
                     .parse::<uuid::Uuid>()
                     .map_err(|_| invalid())?
@@ -192,10 +239,14 @@ impl ToSql for SqlParam {
                         .ok_or(TemporalCoercionError("TIMESTAMPTZ; expected RFC 3339 with Z or a numeric offset, without a leap second"))?;
                     parsed.to_sql_checked(ty, out)
                 }
-                _ if <String as ToSql>::accepts(ty) || matches!(ty.kind(), Kind::Enum(_)) => {
-                    v.to_sql(ty, out)
-                }
-                _ => Err(invalid().into()),
+                Type::BYTEA => v.as_bytes().to_sql_checked(ty, out),
+                Type::XML => v.to_sql(ty, out),
+                _ => match ty.kind() {
+                    Kind::Enum(labels) if labels.contains(v) => v.to_sql_checked(&Type::TEXT, out),
+                    Kind::Enum(_) => Err(invalid().into()),
+                    _ if <String as ToSql>::accepts(ty) => v.to_sql_checked(ty, out),
+                    _ => Err(invalid().into()),
+                },
             },
             Self::Array(_) => Err(invalid().into()),
         }

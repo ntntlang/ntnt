@@ -378,7 +378,7 @@ fn postgres_value_to_intent(
         Type::INT2_ARRAY => read_list(row, idx, |n: i16| Value::Int(n.into())),
         Type::INT4_ARRAY => read_list(row, idx, |n: i32| Value::Int(n.into())),
         Type::INT8_ARRAY => read_list(row, idx, Value::Int),
-        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY => {
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY | Type::NAME_ARRAY => {
             read_list(row, idx, Value::String)
         }
         Type::FLOAT4_ARRAY => read_list(row, idx, |n: f32| Value::Float(n.into())),
@@ -743,7 +743,11 @@ async fn pg_query_direct(
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
-    match client.query(sql, param_refs).await {
+    let result = match bind::prepare(client, sql, false).await {
+        Ok(stmt) => client.query(&stmt, param_refs).await,
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(rows) => {
             let result: Vec<Value> = rows.iter().map(row_to_value).collect();
             Ok(Value::ok(Value::array(result)))
@@ -760,7 +764,7 @@ async fn pg_query_cached(
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
-    let stmt = match client.prepare_cached(sql).await {
+    let stmt = match bind::prepare(client, sql, true).await {
         Ok(stmt) => stmt,
         Err(e) => {
             return Ok(Value::err(Value::String(format_pg_error(
@@ -790,7 +794,11 @@ async fn pg_query_one_direct(
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
-    match client.query_opt(sql, param_refs).await {
+    let result = match bind::prepare(client, sql, false).await {
+        Ok(stmt) => client.query_opt(&stmt, param_refs).await,
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(Some(row)) => Ok(Value::ok(Value::some(row_to_value(&row)))),
         Ok(None) => Ok(Value::ok(sql_none())),
         Err(e) => Ok(Value::err(Value::String(format_pg_error(
@@ -805,7 +813,7 @@ async fn pg_query_one_cached(
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
-    let stmt = match client.prepare_cached(sql).await {
+    let stmt = match bind::prepare(client, sql, true).await {
         Ok(stmt) => stmt,
         Err(e) => {
             return Ok(Value::err(Value::String(format_pg_error(
@@ -833,7 +841,11 @@ async fn pg_execute_direct(
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
-    match client.execute(sql, param_refs).await {
+    let result = match bind::prepare(client, sql, false).await {
+        Ok(stmt) => client.execute(&stmt, param_refs).await,
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(count) => Ok(Value::ok(Value::Int(count as i64))),
         Err(e) => Ok(Value::err(Value::String(format_pg_error(
             "Execute failed",
@@ -847,7 +859,7 @@ async fn pg_execute_cached(
     sql: &str,
     param_refs: &[&(dyn ToSql + Sync)],
 ) -> Result<Value> {
-    let stmt = match client.prepare_cached(sql).await {
+    let stmt = match bind::prepare(client, sql, true).await {
         Ok(stmt) => stmt,
         Err(e) => {
             return Ok(Value::err(Value::String(format_pg_error(
