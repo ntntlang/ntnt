@@ -2771,6 +2771,7 @@ fn public_timeouts(url: &str, options: Option<&Value>) -> Result<KvTimeouts> {
 
 fn open_public_kv(url: &str, options: Option<&Value>) -> Result<Value> {
     let policy = public_timeouts(url, options)?;
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     open_store(
         url,
         Some(rand::random()),

@@ -741,6 +741,8 @@ fn pg_connect(connection_string: &str) -> Result<Value> {
             ))))
         }
     };
+    // Another worker may be opening the same pool.
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     let pool = match registry.get_or_create(pool_key(&target), || {
         create_verified_pool_for(&target, connection_string)
     }) {

@@ -1618,6 +1618,7 @@ pub(crate) fn http_fetch_with_app_env(
             let body = if chain.policy.bounded() {
                 read_redirect_body(response, chain.policy)?
             } else {
+                let _waiting = crate::stdlib::worker_pool::Waiting::start();
                 response.text().map_err(|e| e.without_url().to_string())
             };
             check_http_cancellation()?;

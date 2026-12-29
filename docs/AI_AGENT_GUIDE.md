@@ -1006,7 +1006,7 @@ pool per database, so slow queries run at most `NTNT_DB_POOL_SIZE` at a time.
 
 **`NTNT_WORKERS_MAX` adds workers when they are needed.** With
 `NTNT_WORKERS=2 NTNT_WORKERS_MAX=4`, a third starts when a request is queued and
-both others are waiting on something slow. It stays until the server stops. It
+both others keep waiting on something slow. It stays until the server stops. It
 runs the app's top-level code again: jobs, schedules and spawned tasks are not
 started twice, but a query or a write at the top of `server.tnt` runs again.
 

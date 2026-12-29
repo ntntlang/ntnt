@@ -3,8 +3,8 @@
 //! A worker runs one request at a time. When every worker waits on a slow
 //! service, other requests queue although the processor is idle. With
 //! `NTNT_WORKERS_MAX` set, a worker is added when a request is queued and every
-//! serving worker is waiting. Work that uses the processor adds none, because
-//! another worker wouldn't help it.
+//! serving worker keeps waiting. Work that uses the processor adds none,
+//! because another worker wouldn't help it.
 //!
 //! Added workers stay until the server stops. What an app opens during setup,
 //! such as a SQLite connection or a KV store, is registered for the process and
@@ -14,12 +14,15 @@
 //! work, so forgetting one only means the pool doesn't grow for that call.
 
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How long to leave it after a worker could not start.
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Every worker must be found waiting this many times in a row.
+const LOOKS: usize = 5;
+const LOOK_EVERY: Duration = Duration::from_millis(4);
 
 type Start = Box<dyn Fn(Arc<WorkerPool>, usize) -> std::io::Result<JoinHandle<()>> + Send + Sync>;
 
@@ -31,6 +34,9 @@ pub(crate) struct WorkerPool {
     queued: Box<dyn Fn() -> usize + Send + Sync>,
     start: Start,
     state: Mutex<State>,
+    /// The server may be stuck, or is stopping.
+    stuck: Condvar,
+    stopped: Condvar,
 }
 
 #[derive(Default)]
@@ -43,6 +49,7 @@ struct State {
     retry_at: Option<Instant>,
     next_id: usize,
     threads: Vec<JoinHandle<()>>,
+    closed: bool,
 }
 
 thread_local! {
@@ -74,50 +81,111 @@ impl WorkerPool {
                 next_id: base,
                 ..State::default()
             }),
+            stuck: Condvar::new(),
+            stopped: Condvar::new(),
         })
     }
 
+    /// Nothing panics while it holds the lock halfway through a change, so the
+    /// counts are right even after a poisoning. Guards also drop during a
+    /// panic, where a second one would end the server.
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Add a worker if a request is queued and nobody is about to take it.
-    /// Call this whenever either may have become true.
-    pub(crate) fn grow_if_stuck(self: &Arc<Self>) {
+    /// Every serving worker is waiting while a request is queued, and another
+    /// worker may be added.
+    fn is_stuck(&self, state: &State) -> bool {
+        !state.closed
+            && !state.starting
+            && state.serving > 0
+            && state.waiting >= state.serving
+            && self.base + state.added < self.max
+            && (self.queued)() > 0
+    }
+
+    /// Call this whenever the server may have become stuck.
+    pub(crate) fn changed(&self) {
+        if self.is_stuck(&self.state()) {
+            self.stuck.notify_one();
+        }
+    }
+
+    /// Start the thread that adds workers. It looks a few times before it adds
+    /// one: a quick query is a wait too, and an added worker stays.
+    pub(crate) fn watch(self: &Arc<Self>) -> std::io::Result<()> {
+        let pool = self.clone();
+        let watcher = std::thread::Builder::new()
+            .name("ntnt-workers".into())
+            .spawn(move || while pool.next_growth() {})?;
+        self.state().threads.push(watcher);
+        Ok(())
+    }
+
+    /// Wait until the server is stuck and stays so, then add a worker. False
+    /// once the server is stopping.
+    fn next_growth(self: &Arc<Self>) -> bool {
         let mut state = self.state();
-        if state.starting
-            || state.serving == 0
-            || state.waiting < state.serving
-            || self.base + state.added >= self.max
-            || (self.queued)() == 0
-            || state.retry_at.is_some_and(|at| Instant::now() < at)
+        while !self.is_stuck(&state) {
+            if state.closed {
+                return false;
+            }
+            state = self.stuck.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        // After a failed start, a little later even if nothing else happens.
+        if let Some(left) = state
+            .retry_at
+            .and_then(|at| at.checked_duration_since(Instant::now()))
         {
+            drop(self.stopped.wait_timeout_while(state, left, |s| !s.closed));
+            return true;
+        }
+        drop(state);
+        for _ in 0..LOOKS {
+            std::thread::sleep(LOOK_EVERY);
+            if !self.is_stuck(&self.state()) {
+                return true;
+            }
+        }
+        self.grow();
+        true
+    }
+
+    /// Add a worker, if the server is still stuck.
+    fn grow(self: &Arc<Self>) {
+        let mut state = self.state();
+        if !self.is_stuck(&state) {
             return;
         }
         let id = state.next_id;
         state.next_id += 1;
         // Threads that have ended need no join at shutdown.
         state.threads.retain(|thread| !thread.is_finished());
-        match (self.start)(self.clone(), id) {
+        let message = match (self.start)(self.clone(), id) {
             Ok(thread) => {
                 state.threads.push(thread);
                 state.starting = true;
                 state.added += 1;
-                eprintln!(
+                format!(
                     "[INFO] workers: adding one ({} of at most {}); the others are waiting and requests are queued",
                     self.base + state.added,
                     self.max
-                );
+                )
             }
             Err(error) => {
                 state.retry_at = Some(Instant::now() + RETRY_DELAY);
-                eprintln!("[WARN] workers: could not add one: {error}");
+                format!("[WARN] workers: could not add one: {error}")
             }
-        }
+        };
+        drop(state);
+        eprintln!("{message}");
     }
 
     /// Wait for every added worker. Call once the request queue has closed.
     pub(crate) fn join(&self) {
+        self.state().closed = true;
+        self.stuck.notify_all();
+        self.stopped.notify_all();
         loop {
             let threads = std::mem::take(&mut self.state().threads);
             if threads.is_empty() {
@@ -151,7 +219,7 @@ impl Drop for Serving {
         CURRENT.with(|current| *current.borrow_mut() = None);
         self.0.state().serving -= 1;
         // The ones left may all be waiting.
-        self.0.grow_if_stuck();
+        self.0.changed();
     }
 }
 
@@ -174,6 +242,7 @@ impl Added {
         self.ready = true;
         state.starting = false;
         drop(state);
+        self.pool.changed();
         serving
     }
 }
@@ -187,7 +256,7 @@ impl Drop for Added {
             state.retry_at = Some(Instant::now() + RETRY_DELAY);
         }
         drop(state);
-        self.pool.grow_if_stuck();
+        self.pool.changed();
     }
 }
 
@@ -206,7 +275,7 @@ impl Waiting {
         });
         if let Some(pool) = pool {
             pool.state().waiting += 1;
-            pool.grow_if_stuck();
+            pool.changed();
         }
         Self(())
     }
@@ -271,16 +340,17 @@ mod tests {
         let _serving = Serving::start(pool.clone());
         queued.store(1, Ordering::SeqCst);
         // Busy, but not waiting: another worker wouldn't help.
-        pool.grow_if_stuck();
+        pool.grow();
         assert_eq!(count(), 0);
         // Waiting, but nothing is queued.
         queued.store(0, Ordering::SeqCst);
         let waiting = Waiting::start();
+        pool.grow();
         assert_eq!(count(), 0);
         // A request arrives. One worker is added, and no second while it starts.
         queued.store(1, Ordering::SeqCst);
-        pool.grow_if_stuck();
-        pool.grow_if_stuck();
+        pool.grow();
+        pool.grow();
         assert_eq!(count(), 1);
 
         // It serves on its own thread, and waits as well: one more, the last.
@@ -288,9 +358,10 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let _serving = added.serve();
-                pool.grow_if_stuck();
+                pool.grow();
                 assert_eq!(count(), 1, "the new worker is free");
                 let _waiting = Waiting::start();
+                pool.grow();
                 assert_eq!(count(), 2);
             });
         });
@@ -300,6 +371,7 @@ mod tests {
             scope.spawn(|| {
                 let _serving = last.serve();
                 let _waiting = Waiting::start();
+                pool.grow();
                 assert_eq!(count(), 2, "never above the maximum");
             });
         });
@@ -332,14 +404,24 @@ mod tests {
         queued.store(1, Ordering::SeqCst);
         let _serving = Serving::start(pool.clone());
         let _waiting = Waiting::start();
+        pool.grow();
         assert_eq!(started.load(Ordering::SeqCst), 1);
         drop(Added::new(pool.clone()));
         assert_eq!(pool.state().added, 0);
-        pool.grow_if_stuck();
-        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert!(pool.state().retry_at.unwrap() > Instant::now());
+        // The time has come: the watcher tries again without another event.
         pool.state().retry_at = Some(Instant::now());
-        pool.grow_if_stuck();
+        assert!(pool.next_growth());
         assert_eq!(started.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_watcher_stops_with_the_server() {
+        let (pool, _, _) = pool(1, 2);
+        pool.watch().unwrap();
+        // Returns only once the watcher has ended.
+        pool.join();
+        assert!(pool.state().threads.is_empty());
     }
 
     #[test]

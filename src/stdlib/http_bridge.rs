@@ -537,7 +537,7 @@ impl InterpreterHandle {
                     .await
                     .map_err(|_| ());
                 if let Some(pool) = pool {
-                    pool.grow_if_stuck();
+                    pool.changed();
                 }
                 sent
             }

@@ -325,9 +325,11 @@ async fn development_reload_never_runs_new_callbacks_on_old_state() {
 const RESTART_APP: &str = r#"
 import { text, status, ws_endpoint, websocket, ws_send } from "std/http/server"
 import { sleep_ms } from "std/concurrent"
-import { exists } from "std/fs"
+import { exists, write_file } from "std/fs"
 print("LOADED v1")
-let mut primary = true
+// The main worker finishes its setup before any other starts.
+let primary = !exists("primary-started")
+if primary { write_file("primary-started", "") }
 fn on_message(conn, message, state) {
     print("MESSAGE v1 " + state["schema"])
     ws_send(conn, "v1:" + state["schema"])
@@ -353,8 +355,6 @@ get("/crash", fn(req) {
     test_worker_panic()
 })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-// listen() serves until shutdown on worker 0 and returns in the others.
-primary = false
 "#;
 
 #[tokio::test]
@@ -391,13 +391,12 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
     .await;
     let release =
         |name: &str| std::fs::write(server.dir.path().join(format!("release-{name}")), "").unwrap();
-    // A hot reload re-runs the file and listen() returns there too, so the
-    // reloaded worker 0 must keep `primary`.
+    // A hot reload runs the setup again, and worker 0 must stay the primary.
     write(
         &RESTART_APP
             .replace("v1", "v2")
             .replace("\"old\"", "\"new\"")
-            .replace("\nprimary = false\n", "\n"),
+            .replace("!exists(\"primary-started\")", "true"),
         2,
     );
     release("v1-primary");
@@ -466,7 +465,7 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
 const WORKER_LOSS_APP: &str = r#"
 import { text, status, ws_endpoint, websocket, ws_send } from "std/http/server"
 import { sleep_ms } from "std/concurrent"
-import { exists } from "std/fs"
+import { exists, write_file } from "std/fs"
 import { monotonic_now } from "std/time"
 fn wait_until_removed(path) {
     let deadline = monotonic_now() + GATE_GUARD_MS
@@ -480,7 +479,9 @@ if exists(RESTART_BLOCK) {
     print("RESTART_WAIT")
     wait_until_removed(RESTART_BLOCK)
 }
-let mut primary = true
+// The main worker finishes its setup before any other starts.
+let primary = !exists("primary-started")
+if primary { write_file("primary-started", "") }
 fn slow(conn, message, state) {
     print("CALLBACK_BEGIN")
     wait_until_removed(CALLBACK_BLOCK)
@@ -499,10 +500,8 @@ get("/crash", fn(req) {
     // This builtin exists only in the Rust unit-test binary.
     test_worker_panic()
 })
+if !primary { print("SECONDARY_SETUP") }
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-// listen() serves until shutdown on worker 0 and returns in the others.
-primary = false
-print("SECONDARY_SETUP")
 "#;
 
 #[tokio::test]
@@ -598,7 +597,7 @@ async fn worker_loss_keeps_a_worker_free_for_http() {
 const SATURATION_APP: &str = r#"
 import { text, status, ws_endpoint, websocket, ws_send } from "std/http/server"
 import { sleep_ms } from "std/concurrent"
-import { exists } from "std/fs"
+import { exists, write_file } from "std/fs"
 import { monotonic_now } from "std/time"
 fn wait_until_removed(path) {
     let deadline = monotonic_now() + GATE_GUARD_MS
@@ -612,7 +611,9 @@ if exists(RESTART_BLOCK) {
     print("RESTART_WAIT")
     wait_until_removed(RESTART_BLOCK)
 }
-let mut primary = true
+// The main worker finishes its setup before any other starts.
+let primary = !exists("primary-started")
+if primary { write_file("primary-started", "") }
 fn gated(conn, message, state) {
     let id = message["data"]
     print("CALLBACK_BEGIN " + id)
@@ -645,10 +646,8 @@ get("/crash", fn(req) {
     // This builtin exists only in the Rust unit-test binary.
     test_worker_panic()
 })
+if !primary { print("SECONDARY_SETUP") }
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-// listen() serves until shutdown on worker 0 and returns in the others.
-primary = false
-print("SECONDARY_SETUP")
 "#;
 
 /// Ids of the callbacks that have begun, in order.
@@ -865,8 +864,8 @@ get("/crash", fn(req) {
     }
     test_worker_panic()
 })
+if !primary { print("SECOND_WORKER_LOADED") }
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-print("SECOND_WORKER_LOADED")
 "#;
 
 #[tokio::test]

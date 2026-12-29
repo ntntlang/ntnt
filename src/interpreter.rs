@@ -2702,11 +2702,19 @@ impl Interpreter {
         }
     }
 
+    /// End the setup of another worker or a reload where the main worker stays
+    /// in its listener. What follows never ran there, and could clear routes.
+    /// The error unwinds to `replay_http_setup`; a normal return would be
+    /// consumed by a function or argument list.
+    fn stop_replay(&mut self) -> IntentError {
+        self.block_replay = BlockReplay::Complete;
+        IntentError::runtime_error("HTTP setup reached its listener")
+    }
+
     fn sa_listen(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
         interp.record_listen_source();
-        // A later server block is unreachable when listen() owns the socket.
         if interp.block_replay == BlockReplay::Pending {
-            interp.block_replay = BlockReplay::Off;
+            return Err(interp.stop_replay());
         }
         // listen() only runs in Normal mode (no server in Worker/HotReload/Job/UnitTest)
         if interp.execution_mode != ExecutionMode::Normal {
@@ -2890,8 +2898,8 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
-    /// A secondary worker replays past listen(), where the primary would
-    /// already be serving. Only replay registrations made before that point.
+    /// Whether this is another worker's setup, which registers what the main
+    /// worker did before it started to listen.
     fn is_worker_replay(&self) -> bool {
         self.execution_mode == ExecutionMode::Worker
             && self.http_worker_phase == Some(HttpWorkerPhase::Setup)
@@ -11320,7 +11328,7 @@ impl Interpreter {
         let max_workers = if test.is_some() || !is_production {
             None
         } else {
-            crate::stdlib::worker_pool::configured_max(num_workers)
+            crate::stdlib::worker_pool::configured_max(num_workers.max(1))
                 .map_err(IntentError::runtime_error)?
         };
 
@@ -11345,7 +11353,8 @@ impl Interpreter {
             let (queue, rx) = (rx.clone(), rx.clone());
             let (source, generation) = (source_file.clone(), generation.clone());
             crate::stdlib::worker_pool::WorkerPool::new(
-                num_workers,
+                // The main worker serves even with `NTNT_WORKERS=0`.
+                num_workers.max(1),
                 max,
                 move || queue.len(),
                 move |pool, id| Self::add_http_worker(pool, id, &rx, &source, &generation),
@@ -11517,6 +11526,11 @@ impl Interpreter {
         let _live = callback_rx
             .as_ref()
             .map(|_| crate::stdlib::websocket::LiveWorker::start());
+        if let Some(pool) = &pool {
+            if let Err(error) = pool.watch() {
+                eprintln!("[WARN] workers: none will be added: {error}");
+            }
+        }
         let serving_in_pool = pool.clone().map(crate::stdlib::worker_pool::Serving::start);
         let mut http_in_row = 0;
         loop {
@@ -13268,12 +13282,7 @@ impl Interpreter {
         // handler factories; taking the snapshot on block entry misses them.
         self.record_listen_source();
         if self.execution_mode != ExecutionMode::Normal {
-            self.block_replay = BlockReplay::Complete;
-            // Use the evaluator's short-circuit path to unwind to replay_http_setup.
-            // A normal return would be consumed by a function or argument list.
-            return Err(IntentError::runtime_error(
-                "HTTP setup reached its listener",
-            ));
+            return Err(self.stop_replay());
         }
 
         let port_val = self.eval_expression(port)?;
@@ -18180,6 +18189,34 @@ if true { outer(); new_server() }
             let response = reply.blocking_recv().unwrap();
             assert_eq!(response.status, 200);
             assert_eq!(response.body, expected);
+        }
+    }
+
+    /// The main worker stays in `listen`, so nothing after it runs there.
+    #[test]
+    fn a_worker_stops_its_setup_at_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.tnt");
+        for start in ["listen(0)", "fn start() { listen(0) }\nstart()"] {
+            std::fs::write(
+                &path,
+                format!("get(\"/health\", fn(req) {{ text(\"ready\") }})\n{start}\nnew_server()\nassert(false)\n"),
+            )
+            .unwrap();
+            let (tx, rx) = flume::unbounded();
+            let health = enqueue_worker_get(&tx, "/health");
+            drop(tx);
+            let exit = Interpreter::run_worker(
+                1,
+                rx,
+                None,
+                path.to_str().unwrap(),
+                &mut None,
+                &Default::default(),
+                None,
+            );
+            assert_eq!(exit, WorkerExit::Shutdown, "{start}");
+            assert_eq!(health.blocking_recv().unwrap().body, "ready", "{start}");
         }
     }
 

@@ -612,9 +612,11 @@ async fn editing_a_route_file_in_place_closes_open_sockets() {
 
 const STALE_WORKER_APP: &str = r#"
 import { text, ws_endpoint, websocket, ws_send } from "std/http/server"
-import { exists } from "std/fs"
+import { exists, write_file } from "std/fs"
 import { sleep_ms } from "std/concurrent"
-let mut primary = true
+// The main worker finishes its setup before any other starts.
+let primary = !exists("primary-started")
+if primary { write_file("primary-started", "") }
 fn on_message(conn, message, state) {
     print("MESSAGE v1 " + state["schema"])
     ws_send(conn, "v1:" + state["schema"])
@@ -631,7 +633,6 @@ get("/hold", fn(req) {
     return text(name)
 })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-primary = false
 "#;
 
 #[tokio::test]
@@ -651,13 +652,13 @@ async fn stale_development_worker_never_mixes_old_and_new_code() {
     ];
     marker(&server, "HOLD v1-primary").await;
     marker(&server, "HOLD v1-secondary").await;
-    // listen returns during replay, so the reloaded primary must keep its role.
+    // A hot reload runs the setup again, and worker 0 must stay the primary.
     edit(
         &app,
         STALE_WORKER_APP
             .replace("v1", "v2")
             .replace("\"old\"", "\"new\"")
-            .replace("\nprimary = false\n", "\n"),
+            .replace("!exists(\"primary-started\")", "true"),
     );
     release(&server, "release-v1-primary");
     assert_eq!(get_body(addr, "/version").await, "v2");

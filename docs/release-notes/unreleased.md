@@ -25,16 +25,20 @@ Most apps need no changes. Check these if they apply:
 
 ## Slow requests that don't block the others
 
-A worker runs one request at a time, so when every worker waited on a slow service, all other visitors waited too. Set `NTNT_WORKERS_MAX` and the server adds a worker when a request is queued and every worker is only waiting ([#606](https://github.com/ntntlang/ntnt/issues/606)).
+A worker runs one request at a time, so when every worker waited on a slow service, all other visitors waited too. Set `NTNT_WORKERS_MAX` and the server adds a worker when a request is queued and every worker keeps waiting ([#606](https://github.com/ntntlang/ntnt/issues/606)).
 
 ```sh
 NTNT_ENV=production NTNT_WORKERS=2 NTNT_WORKERS_MAX=4 ntnt run server.tnt
 ```
 
 - **Off unless you set it.** Without a maximum the number of workers stays fixed, as before.
-- **What counts as waiting:** `fetch`, `download`, PostgreSQL, Redis, email, `sleep_ms`, channels, tasks and other programs. Work that uses the processor adds no workers.
+- **What counts as waiting:** `fetch`, `download`, PostgreSQL, Redis, email, `sleep_ms`, channels, tasks and other programs. The server looks a few times over 20 ms, so quick queries alone don't add workers. Work that uses the processor doesn't either.
 - **Added workers stay** until the server stops. Each uses its own memory and runs the app's top-level code again, as a restarted worker does. Jobs, schedules and spawned tasks at the top level are not started twice, but a query or a write there runs again.
-- **Database connections are shared** by all workers of a server, so adding workers opens no more of them. The documentation said each worker had its own; it is corrected.
+- **PostgreSQL connections are shared** by all workers of a server, so adding workers opens no more of them. The documentation said each worker had its own; it is corrected.
+
+### Code after `listen()`
+
+The main worker stays in `listen()`, so code after it doesn't run there until the server stops. Other workers ran it while they started, and so did a reload in development. A `new_server()` there cleared their routes, and most requests got a 404. Now every worker stops its setup at `listen()`, as it already did at a `server { }` block.
 
 ## `gather`: run tasks together and get plain values
 
