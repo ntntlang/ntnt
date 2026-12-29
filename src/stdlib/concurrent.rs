@@ -3000,18 +3000,20 @@ fn concurrent_spawn(handler: &Value) -> Result<Value> {
 }
 
 fn concurrent_spawn_kind(handler: &Value, kind: TaskKind) -> Result<Value> {
-    concurrent_spawn_then(handler, kind, || {})
+    concurrent_spawn_then("spawn", handler, kind, || {})
 }
 
-/// `finished` runs on the task's thread once its result can be collected.
+/// `caller` is the function the app called, for errors. `finished` runs on the
+/// task's thread once its result can be collected.
 fn concurrent_spawn_then(
+    caller: &str,
     handler: &Value,
     kind: TaskKind,
     finished: impl FnOnce() + Send + 'static,
 ) -> Result<Value> {
     RUNTIME.try_reap_expired_tasks();
     check_task_limit()?;
-    let (captured, body) = validate_and_capture("spawn", handler)?;
+    let (captured, body) = validate_and_capture(caller, handler)?;
 
     let cancelled = Arc::new(CancelToken::new());
     let task_id = RUNTIME.register_task_kind(Arc::clone(&cancelled), kind)?;
@@ -3106,20 +3108,33 @@ impl StructuredTasks<'_> {
     /// each child as it finishes. The guard owns every child from the first
     /// successful registration onward: all exit paths cancel and forget the
     /// uncollected ones without joining them.
-    fn start(&mut self, fns: &crate::interpreter::Array) -> Result<crossbeam::Receiver<usize>> {
+    fn start(
+        &mut self,
+        caller: &str,
+        fns: &crate::interpreter::Array,
+    ) -> Result<crossbeam::Receiver<usize>> {
         let (sender, finished) = crossbeam::unbounded();
         for f in fns {
-            self.start_one(f, &sender)?;
+            self.start_one(caller, f, &sender)?;
         }
         Ok(finished)
     }
 
-    fn start_one(&mut self, f: &Value, sender: &crossbeam::Sender<usize>) -> Result<()> {
+    fn start_one(
+        &mut self,
+        caller: &str,
+        f: &Value,
+        sender: &crossbeam::Sender<usize>,
+    ) -> Result<()> {
         let (index, sender) = (self.handles.len(), sender.clone());
-        self.handles
-            .push(concurrent_spawn_then(f, TaskKind::Ephemeral, move || {
+        self.handles.push(concurrent_spawn_then(
+            caller,
+            f,
+            TaskKind::Ephemeral,
+            move || {
                 let _ = sender.send(index);
-            })?);
+            },
+        )?);
         Ok(())
     }
 
@@ -3156,7 +3171,7 @@ fn concurrent_parallel(fns_val: &Value) -> Result<Value> {
         runtime: &RUNTIME,
         handles: Vec::with_capacity(fns.len()),
     };
-    let finished = children.start(fns)?;
+    let finished = children.start("parallel", fns)?;
 
     // Collect each as it finishes, so a failure ends the call at once wherever
     // it is in the list.
@@ -3212,7 +3227,7 @@ fn concurrent_gather(args: &[Value]) -> Result<Value> {
     let mut sender = Some(sender);
     let mut start_next = |children: &mut StructuredTasks| -> Result<()> {
         if let (Some(task), Some(finished)) = (waiting.next(), &sender) {
-            children.start_one(&task, finished)?;
+            children.start_one("gather", &task, finished)?;
         }
         if children.handles.len() == items.len() {
             sender = None;
@@ -3339,7 +3354,7 @@ fn concurrent_race(fns_val: &Value) -> Result<Value> {
         runtime: &RUNTIME,
         handles: Vec::with_capacity(fns.len()),
     };
-    let finished = children.start(fns)?;
+    let finished = children.start("race", fns)?;
 
     let mut last_error = None;
     for _ in fns {
