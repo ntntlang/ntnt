@@ -120,9 +120,22 @@ fn what_a_name_means_decides_whether_it_is_reported() {
         ("import * from \"lib/own_get_env\"\nprint(get_env(\"MODE\") == \"worker\")", 0),
         ("import * from \"std/fs\"\nprint(file_size(\"a\") == 0)", 1),
         ("import { get_env } from \"std/env\"\nimport * from \"lib/own_get_env\"\nprint(get_env(\"MODE\") == \"worker\")", 0),
-        // Another line of the file runs first, or a map holds the function.
+        // Another line of the file runs first, or a module has the function.
         ("let mode = get_env(\"MODE\")\nlet check = fn() { return mode == \"worker\" }\nmode = \"worker\"\nprint(check())", 0),
-        ("fn check(m) { return m.get_env(\"MODE\") == \"worker\" }\nprint(check(map { \"get_env\": fn(name) { \"worker\" } }))", 0),
+        ("fn check(m) { return m.get_env(\"MODE\") == \"worker\" }\nimport \"lib/own\" as own\nprint(check(own))", 0),
+        ("let mode = get_env(\"MODE\")\nfn show() { return mode == \"worker\" }\nmode\n    = \"worker\"\nprint(show())", 0),
+        ("let mode = get_env(\"MODE\")\nlet show = fn() { return mode == \"worker\" }\nlet mode: String = \"worker\"\nprint(show())", 0),
+        ("import { get_env as env } from \"std/env\"\nlet show = fn() { return env(\"MODE\") == \"worker\" }\nlet env = fn(name) { return \"worker\" }\nprint(show())", 0),
+        ("fn f() {\n    fn int(s) { return 5 }\n    return int(\"5\") == 5\n}\nprint(f())", 0),
+        ("import \"std/env\" as env\nenv.get_env = fn(name) { return \"worker\" }\nprint(env.get_env(\"MODE\") == \"worker\")", 0),
+        // Text that looks like an assignment changes nothing.
+        ("let mode = get_env(\"MODE\")\nprint(\"mode=worker\")\nprint(mode == \"worker\")", 1),
+        // Everything a standard module has replaces what had its name, and
+        // nothing else.
+        ("import { get_env as upper } from \"std/env\"\nimport * from \"std/string\"\nprint(upper(\"a\") == \"A\")", 0),
+        ("import * from \"std/log\"\nprint(get_env(\"MODE\") == \"worker\")", 1),
+        // A map is the first argument, like any other value.
+        ("let row = map { \"a\": 1 }\nprint(row.get_key(\"a\") == 1)", 1),
         ("let mode = get_env(\"MODE\")\nlet f = fn() { return mode == \"worker\" }\nlet mode = mode ?? \"worker\"\nprint(f())", 0),
         ("import { get_env as lookup } from \"std/env\"\nlookup = fn(k) { return \"worker\" }\nprint(lookup(\"MODE\") == \"worker\")", 0),
         ("import { includes } from \"std/collections\"\nincludes = fn(a, b) { return true }\nprint(includes([\"worker\"], get_env(\"MODE\")))", 0),
@@ -160,6 +173,27 @@ fn each_comparison_is_reported_on_its_own_line() {
     assert_eq!(lines, ["2", "6"], "{found:?}");
 }
 
+#[test]
+fn each_line_of_a_job_is_reported() {
+    let line = "        print(get_env(\"MODE\") == \"worker\")\n";
+    let code = format!("job Check on default {{\n    perform() {{\n{line}{line}    }}\n}}\n");
+    let found = reported(&code);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(
+        found[0].starts_with("3:") && found[1].starts_with("4:"),
+        "{found:?}"
+    );
+}
+
+/// Two lines fit, and only one of them is wrong.
+#[test]
+fn a_comparison_that_could_be_on_either_line_is_reported_at_its_statement() {
+    let code = "let all = [\n    get_env(\"MODE\") == Some(\"worker\"),\n    get_env(\"MODE\") == \"boss\"\n]\n";
+    let found = reported(code);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("1:"), "{found:?}");
+}
+
 /// What lint says about these is also what happens.
 #[test]
 fn the_reported_comparisons_never_match() {
@@ -175,6 +209,8 @@ print(match mode {{ "worker" => true, _ => false }})
 print(includes(["worker"], mode))
 print(first([1, 2]) == 1)
 print(int("5") == 5)
+let row = map {{ "a": 1 }}
+print(row.get_key("a") == 1)
 "#
         ),
     )
@@ -186,7 +222,7 @@ print(int("5") == 5)
         .bounded_output();
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "false\n".repeat(6),
+        "false\n".repeat(7),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

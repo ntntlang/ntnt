@@ -201,6 +201,8 @@ fn header_text(name: &str, value: &Value) -> Option<String> {
         Ok(other) => format!("a {} can't be sent in a header", other.type_name()),
         Err(_) => "its value is an Err".to_string(),
     };
+    // The name can come from a request, and is remembered.
+    let name: String = name.chars().take(80).collect();
     crate::config::warn_at(&format!("header {name}"), 0, || {
         format!("The response header {name:?} was left out: {problem}")
     });

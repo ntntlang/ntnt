@@ -124,10 +124,8 @@ pub struct TypeContext {
     statement_line: usize,
     /// The last line before the next statement.
     statement_end: usize,
-    /// Names that get another value somewhere in the file.
-    assigned: HashSet<String>,
-    /// Names that `let` declares more than once in the file.
-    redeclared: HashSet<String>,
+    /// How often the file declares each name.
+    declared_names: HashMap<String, usize>,
     /// When true, warn about untyped function parameters and missing return types
     strict_lint: bool,
     /// True when an import could not be resolved — unknown-method warnings
@@ -297,6 +295,7 @@ fn check_program_with_options(
     file_path: Option<&str>,
 ) -> Vec<TypeDiagnostic> {
     let mut ctx = TypeContext::new(source);
+    ctx.declared_names = wrapped::declared_names(ast);
     ctx.strict_lint = strict_lint;
     ctx.current_file = file_path.map(|s| s.to_string());
     ctx.register_builtins();
@@ -784,7 +783,6 @@ fn comparison_type_hint(left_type: &Type, right_type: &Type, left_expr: &Express
 
 impl TypeContext {
     fn new(source: &str) -> Self {
-        let (assigned, redeclared) = wrapped::changing_names(source);
         TypeContext {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
@@ -800,8 +798,7 @@ impl TypeContext {
             search_after: 0,
             statement_line: 0,
             statement_end: usize::MAX,
-            assigned,
-            redeclared,
+            declared_names: HashMap::new(),
             strict_lint: false,
             has_unresolved_import: false,
             has_unseen_names: false,
@@ -1318,7 +1315,8 @@ impl TypeContext {
     }
 
     /// The line in the statement being checked with `first` and `then` after
-    /// it, else the one with `first`, else where the statement starts.
+    /// it, else the one with `first`. Where the statement starts if several
+    /// lines fit, as nothing says which of them it is.
     fn line_in_statement(&self, first: &str, then: &str) -> usize {
         let start = self.statement_line;
         let lines = || {
@@ -1328,12 +1326,21 @@ impl TypeContext {
                 .take(self.statement_end)
                 .skip(start.saturating_sub(1))
         };
-        let both = lines().find(|(_, line)| {
-            line.split_once(first)
-                .is_some_and(|(_, rest)| rest.contains(then))
-        });
-        both.or_else(|| lines().find(|(_, line)| !first.is_empty() && line.contains(first)))
-            .map_or(start, |(index, _)| index + 1)
+        let fits = |then: &str| {
+            let mut fitting = lines().filter(|(_, line)| {
+                line.split_once(first)
+                    .is_some_and(|(_, rest)| !first.is_empty() && rest.contains(then))
+            });
+            let (index, _) = fitting.next()?;
+            Some(fitting.next().map_or(index + 1, |_| start))
+        };
+        fits(then).or_else(|| fits("")).unwrap_or(start)
+    }
+
+    fn check_statements(&mut self, statements: &[Statement]) {
+        for (i, statement) in statements.iter().enumerate() {
+            self.at_statement(statement, statements.get(i + 1), Self::check_statement);
+        }
     }
 
     /// Run `check` on `statement`, which ends before `next` starts.
@@ -2536,9 +2543,7 @@ impl TypeContext {
                         .unwrap_or(Type::Any);
                     self.bind(&param.name, typ);
                 }
-                for stmt in &perform_body.statements {
-                    self.check_statement(stmt);
-                }
+                self.check_statements(&perform_body.statements);
                 self.pop_scope();
 
                 // Type-check on_failure body if present
@@ -2552,9 +2557,7 @@ impl TypeContext {
                             .unwrap_or(Type::Any);
                         self.bind(&param.name, typ);
                     }
-                    for stmt in &failure_body.statements {
-                        self.check_statement(stmt);
-                    }
+                    self.check_statements(&failure_body.statements);
                     self.pop_scope();
                 }
             }
@@ -4611,15 +4614,18 @@ impl TypeContext {
 
         if wildcard {
             let module_sigs = get_module_signatures(source);
-            if !module_sigs.is_empty() {
-                for (name, sig) in module_sigs {
-                    self.mark_wrapped(&name, Some(wrapped::imported(source, &name)));
-                    self.builtin_sigs.insert(name, sig);
-                }
-                // The signatures above don't name every function.
-                for (name, known) in wrapped::documented_in(source) {
-                    self.mark_wrapped(name, Some(known));
-                }
+            let mut standard = !module_sigs.is_empty();
+            for (name, sig) in module_sigs {
+                self.mark_wrapped(&name, Some(wrapped::imported(source, &name)));
+                self.builtin_sigs.insert(name, sig);
+            }
+            // The signatures above don't name every function or module.
+            for (name, known) in wrapped::exported_by(source) {
+                self.has_unresolved_import |= !standard;
+                self.mark_wrapped(name, Some(known));
+            }
+            standard |= wrapped::exported_by(source).next().is_some();
+            if standard {
                 return;
             }
 

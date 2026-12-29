@@ -6,9 +6,10 @@
 //! it returns with plain text can never be true.
 
 use super::TypeContext;
-use crate::ast::{Expression, MatchArm, Pattern, UnaryOp};
+use crate::ast::{Expression, MatchArm, Pattern, Program, UnaryOp};
 use crate::types::Type;
-use std::collections::{HashMap, HashSet};
+use serde_json::Value as Json;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +49,9 @@ impl Returns {
     }
 }
 
-/// Standard functions that wrap what they return, by module and name. Global
-/// functions have an empty module.
-static DOCUMENTED: LazyLock<HashMap<(String, String), Returns>> = LazyLock::new(|| {
+/// The standard functions by module and name, and how they wrap what they
+/// return, if they do. Global functions have an empty module.
+static DOCUMENTED: LazyLock<HashMap<(String, String), Option<Returns>>> = LazyLock::new(|| {
     #[derive(serde::Deserialize)]
     struct Entry {
         name: String,
@@ -61,10 +62,10 @@ static DOCUMENTED: LazyLock<HashMap<(String, String), Returns>> = LazyLock::new(
         serde_json::from_str(crate::DOC_DATA).expect("the built-in documentation is valid JSON");
     entries
         .into_iter()
-        .filter_map(|entry| {
-            let returns = returns(entry.signature.as_deref()?)?;
+        .map(|entry| {
+            let returns = entry.signature.as_deref().and_then(returns);
             let module = entry.module.filter(|m| m.starts_with("std/"));
-            Some(((module.unwrap_or_default(), entry.name), returns))
+            ((module.unwrap_or_default(), entry.name), returns)
         })
         .collect()
 });
@@ -92,7 +93,9 @@ fn returns(signature: &str) -> Option<Returns> {
 pub(super) fn documented(module: &str, name: &str) -> Option<Wrapped> {
     DOCUMENTED
         .get(&(module.to_string(), name.to_string()))
-        .map(|returns| Wrapped::Function(*returns))
+        .copied()
+        .flatten()
+        .map(Wrapped::Function)
 }
 
 /// What `import { name } from module` binds, under any name.
@@ -103,7 +106,7 @@ pub(super) fn imported(module: &str, name: &str) -> Wrapped {
     }
 }
 
-/// A standard module with functions that wrap.
+/// A standard module.
 pub(super) fn module(source: &str) -> Option<Wrapped> {
     DOCUMENTED
         .keys()
@@ -111,63 +114,112 @@ pub(super) fn module(source: &str) -> Option<Wrapped> {
         .map(|(module, _)| Wrapped::Module(module))
 }
 
-/// Every wrapping function of a module, for `import * from`.
-pub(super) fn documented_in(module: &str) -> impl Iterator<Item = (&'static str, Wrapped)> + '_ {
+/// What `import * from module` binds.
+pub(super) fn exported_by(module: &str) -> impl Iterator<Item = (&'static str, Wrapped)> + '_ {
     DOCUMENTED
-        .iter()
-        .filter(move |((of, _), _)| of == module)
-        .map(|((_, name), returns)| (name.as_str(), Wrapped::Function(*returns)))
+        .keys()
+        .filter(move |(of, _)| !of.is_empty() && of == module)
+        .map(|(of, name)| (name.as_str(), imported(of, name)))
 }
 
-/// Names that get another value somewhere, by `name = ...` without `let`, and
-/// names that `let` declares more than once. A function or a loop can run such
-/// a line before one above it, so the place doesn't matter. Text and comments
-/// may add names, which only means fewer warnings.
-pub(super) fn changing_names(source: &str) -> (HashSet<String>, HashSet<String>) {
-    let (mut assigned, mut redeclared) = (HashSet::new(), HashSet::new());
-    let mut declared = HashSet::new();
-    for line in source.lines() {
-        for (at, _) in line.match_indices('=') {
-            let before = &line[..at];
-            if line[at + 1..].starts_with(['=', '>']) || before.ends_with(['=', '!', '<', '>']) {
-                continue;
-            }
-            let before = before
-                .trim_end_matches(['+', '-', '*', '/', '%'])
-                .trim_end();
-            let start = before
-                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-                .map_or(0, |at| {
-                    at + before[at..].chars().next().map_or(1, char::len_utf8)
-                });
-            let name = &before[start..];
-            let word = before[..start].split_whitespace().next_back();
-            if name.is_empty() {
-                continue;
-            } else if !matches!(word, Some("let" | "mut")) {
-                assigned.insert(name.to_string());
-            } else if !declared.insert(name.to_string()) {
-                redeclared.insert(name.to_string());
-            }
-        }
+/// How often each name of a file is declared by `let` or an import, or
+/// [`CHANGES`] when it is assigned to or a function has it. A function or a loop
+/// can run such a line before one above it, so the place doesn't matter.
+pub(super) fn declared_names(program: &Program) -> HashMap<String, usize> {
+    let mut names = HashMap::new();
+    // As JSON, so that no kind of statement or expression can be forgotten.
+    if let Ok(program) = serde_json::to_value(program) {
+        count_names(&program, &mut names);
     }
-    (assigned, redeclared)
+    names
+}
+
+/// A name that is something else at some point.
+const CHANGES: usize = usize::MAX;
+
+fn count_names(node: &Json, names: &mut HashMap<String, usize>) {
+    let mut declare = |name: &str, times: usize| {
+        let count = names.entry(name.to_string()).or_insert(0);
+        *count = count.saturating_add(times);
+    };
+    match node {
+        Json::Array(items) => items.iter().for_each(|item| count_names(item, names)),
+        Json::Object(fields) => {
+            for (kind, node) in fields {
+                match kind.as_str() {
+                    "Assign" => {
+                        // Also `module.get_env = ...`, which replaces a function.
+                        let target = &node["target"];
+                        let name = target["Identifier"]
+                            .as_str()
+                            .or(target["FieldAccess"]["object"]["Identifier"].as_str());
+                        if let Some(name) = name {
+                            declare(name, CHANGES);
+                        }
+                    }
+                    "Function" => {
+                        if let Some(name) = node["name"].as_str() {
+                            declare(name, CHANGES);
+                        }
+                    }
+                    "Let" if node["pattern"].is_null() => {
+                        if let Some(name) = node["name"].as_str() {
+                            declare(name, 1);
+                        }
+                    }
+                    "Let" => each_text(&node["pattern"], &mut |name| declare(name, 1)),
+                    "Import" => {
+                        for item in node["items"].as_array().into_iter().flatten() {
+                            let name = item["alias"].as_str().or(item["name"].as_str());
+                            declare(name.unwrap_or_default(), 1);
+                        }
+                        if node["wildcard"] == true {
+                            for (name, _) in exported_by(node["source"].as_str().unwrap_or("")) {
+                                declare(name, 1);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fields.values().for_each(|node| count_names(node, names));
+        }
+        _ => {}
+    }
+}
+
+/// Every text in a pattern: the names it binds, and some it doesn't, which only
+/// means fewer warnings.
+fn each_text(node: &Json, found: &mut impl FnMut(&str)) {
+    match node {
+        Json::String(text) => found(text),
+        Json::Array(items) => items.iter().for_each(|item| each_text(item, found)),
+        Json::Object(fields) => fields.values().for_each(|item| each_text(item, found)),
+        _ => {}
+    }
 }
 
 impl TypeContext {
     fn wrapped_name(&self, name: &str) -> Option<Wrapped> {
-        if self.assigned.contains(name) {
+        let declared = self.declared_names.get(name).copied().unwrap_or(0);
+        if declared == CHANGES {
             return None;
         }
         for (scope, wrapped) in self.scopes.iter().zip(&self.wrapped).rev() {
             if let Some(known) = wrapped.get(name) {
-                return Some(*known);
+                let depth = match known {
+                    Wrapped::Value(_, depth) => *depth,
+                    _ => 0,
+                };
+                // A function sees the name as it is when the function runs.
+                let settled = declared < 2 || self.function_depth <= depth;
+                return settled.then_some(*known);
             }
             if scope.contains_key(name) {
                 return None;
             }
         }
-        if self.has_unseen_names {
+        if self.has_unseen_names || declared > 0 {
             return None;
         }
         // The functions of these modules that need no import and wrap.
@@ -194,10 +246,14 @@ impl TypeContext {
     /// Whether `name` is the standard `includes` here.
     fn is_standard_includes(&self, name: &str) -> bool {
         !self.functions.contains_key(name)
-            && !self.assigned.contains(name)
             && match self.wrapped_name(name) {
                 Some(known) => matches!(known, Wrapped::Includes),
-                None => name == "includes" && !self.has_unseen_names && self.lookup(name).is_none(),
+                None => {
+                    name == "includes"
+                        && !self.has_unseen_names
+                        && !self.declared_names.contains_key(name)
+                        && self.lookup(name).is_none()
+                }
             }
     }
 
@@ -242,15 +298,22 @@ impl TypeContext {
         }
     }
 
-    /// Whether `value.name()` calls the function `name`. On a map or a module it
-    /// calls what the field `name` holds.
+    /// Whether `value.name()` certainly calls the function `name`. On a module it
+    /// calls the module's own.
     fn takes_functions_as_methods(&self, value: &Expression) -> bool {
         match value {
             Expression::Identifier(name) => matches!(
                 self.lookup(name),
-                Some(Type::Array(_) | Type::String | Type::Int | Type::Float | Type::Bool)
+                Some(
+                    Type::Array(_)
+                        | Type::Map { .. }
+                        | Type::String
+                        | Type::Int
+                        | Type::Float
+                        | Type::Bool
+                )
             ),
-            _ => written_out(value).is_some_and(|plain| plain != "Map"),
+            _ => written_out(value).is_some(),
         }
     }
 
@@ -262,12 +325,6 @@ impl TypeContext {
         };
         match expr {
             Expression::Identifier(name) => match self.wrapped_name(name)? {
-                // A function sees the variable as it is when the function runs.
-                Wrapped::Value(_, depth)
-                    if self.function_depth > depth && self.redeclared.contains(name) =>
-                {
-                    None
-                }
                 Wrapped::Value(wrapper, _) => Some((wrapper, name.clone())),
                 _ => None,
             },
@@ -454,15 +511,34 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_names_that_get_another_value() {
-        let source = "let a = 1\nlet mut b = 2\nb = 3\nif c == 4 { d += 1 }\nfn(x) => x\ne != 5\nf<=6\ngé = 7\nmap { \"h\": 1 }\n    i=8";
-        let (assigned, _) = changing_names(source);
-        let mut names: Vec<_> = assigned.into_iter().collect();
-        names.sort_unstable();
-        assert_eq!(names, ["b", "d", "gé", "i"]);
-        let (assigned, redeclared) = changing_names("let a = 1\nlet a = a + 1\nlet mut c = 1");
-        assert!(assigned.is_empty());
-        assert_eq!(redeclared, HashSet::from(["a".to_string()]));
+    fn counts_what_can_change_a_name() {
+        let source = r#"import { get_env as env, trim } from "std/env"
+let a = 1
+let mut b = 2
+b
+    = 3
+let c: String = "d = 1"
+fn f(x) {
+    fn nested() { let c = 1 }
+    if x == 4 { e = e + 1 }
+    let [g, h] = x
+}
+let s = """{{i = 2}}"""
+"#;
+        let tokens = crate::lexer::Lexer::new(source).collect();
+        let program = crate::parser::Parser::new(tokens).parse().unwrap();
+        let names = declared_names(&program);
+        let count = |name: &str| names.get(name).copied().unwrap_or(0);
+        for name in ["b", "e", "f", "nested"] {
+            assert_eq!(count(name), CHANGES, "{name}");
+        }
+        for name in ["env", "trim", "a", "g", "h", "s"] {
+            assert_eq!(count(name), 1, "{name}");
+        }
+        assert_eq!(count("c"), 2);
+        for name in ["d", "x", "get_env"] {
+            assert_eq!(count(name), 0, "{name}");
+        }
     }
 
     #[test]
