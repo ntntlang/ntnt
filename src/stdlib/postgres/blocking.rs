@@ -13,7 +13,7 @@
 mod blocking_tests;
 
 use super::connect::Manager;
-use super::{runtime_tls, DB_RUNTIME};
+use super::{runtime_tls, wait_for_db};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,21 +41,21 @@ pub(crate) trait GenericClient {
     where
         T: ?Sized + ToStatement,
     {
-        DB_RUNTIME.block_on(self.client().execute(statement, params))
+        wait_for_db(self.client().execute(statement, params))
     }
 
     fn query<T>(&mut self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error>
     where
         T: ?Sized + ToStatement,
     {
-        DB_RUNTIME.block_on(self.client().query(statement, params))
+        wait_for_db(self.client().query(statement, params))
     }
 
     fn query_one<T>(&mut self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error>
     where
         T: ?Sized + ToStatement,
     {
-        DB_RUNTIME.block_on(self.client().query_one(statement, params))
+        wait_for_db(self.client().query_one(statement, params))
     }
 
     fn query_opt<T>(
@@ -66,11 +66,11 @@ pub(crate) trait GenericClient {
     where
         T: ?Sized + ToStatement,
     {
-        DB_RUNTIME.block_on(self.client().query_opt(statement, params))
+        wait_for_db(self.client().query_opt(statement, params))
     }
 
     fn batch_execute(&mut self, statements: &str) -> Result<(), Error> {
-        DB_RUNTIME.block_on(self.client().batch_execute(statements))
+        wait_for_db(self.client().batch_execute(statements))
     }
 }
 
@@ -89,9 +89,7 @@ impl GenericClient for Transaction<'_> {
 impl Client {
     pub(crate) fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
         let (session, _) = self.open.as_mut().expect("open session");
-        DB_RUNTIME
-            .block_on(session.transaction())
-            .map(|transaction| Transaction(Some(transaction)))
+        wait_for_db(session.transaction()).map(|transaction| Transaction(Some(transaction)))
     }
 }
 
@@ -99,7 +97,7 @@ impl Drop for Client {
     fn drop(&mut self) {
         if let Some((session, connection)) = self.open.take() {
             drop(session);
-            DB_RUNTIME.block_on(close_within(self.limit, connection));
+            wait_for_db(close_within(self.limit, connection));
         }
     }
 }
@@ -119,7 +117,7 @@ pub(super) async fn close_within(limit: Duration, mut connection: JoinHandle<()>
 impl Transaction<'_> {
     pub(crate) fn commit(mut self) -> Result<(), Error> {
         let transaction = self.0.take().expect("open transaction");
-        DB_RUNTIME.block_on(transaction.commit())
+        wait_for_db(transaction.commit())
     }
 }
 
@@ -129,7 +127,7 @@ impl Drop for Transaction<'_> {
             // As in the `postgres` crate: a rollback that cannot be delivered
             // means the session is already broken, and the server rolls back
             // when it ends.
-            let _ = DB_RUNTIME.block_on(transaction.rollback());
+            let _ = wait_for_db(transaction.rollback());
         }
     }
 }
@@ -139,7 +137,7 @@ impl Drop for Transaction<'_> {
 pub(crate) fn connect(connection_string: &str) -> Result<Client, String> {
     let manager = prepared(connection_string)?;
     // The connection task runs on the database runtime until the session ends.
-    let session = DB_RUNTIME.block_on(manager.connect())?;
+    let session = wait_for_db(manager.connect())?;
     Ok(Client {
         open: Some(session),
         limit: manager.limit(),

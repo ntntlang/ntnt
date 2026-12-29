@@ -313,6 +313,8 @@ pub struct HandlerRequest {
     /// It gets the version of the code that let the request through. Without
     /// one, the response is a refusal.
     pub(crate) before_body: Option<oneshot::Sender<u64>>,
+    /// Its place in the queue, when the number of workers can grow.
+    pub(crate) queued: Option<Arc<super::worker_pool::Queued>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -512,7 +514,17 @@ impl InterpreterHandle {
             guarded,
             held,
             before_body,
+            queued: match &self.tx {
+                Channel::Workers {
+                    pool: Some(pool), ..
+                } => Some(pool.enqueue()),
+                _ => None,
+            },
         };
+        let _visitor = handler_request
+            .queued
+            .clone()
+            .map(super::worker_pool::Visitor);
 
         match &self.tx {
             Channel::Direct(tx) => tx.send_async(handler_request).await.map_err(|_| ()),

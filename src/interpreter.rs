@@ -1163,7 +1163,23 @@ type HttpWorkerStartup = std::sync::mpsc::Sender<(usize, std::result::Result<[u8
 
 /// The source the server runs. A worker that starts later, for example after a
 /// crash, serves only if it loaded the same.
-type CommittedGeneration = std::sync::Arc<std::sync::OnceLock<RunningSource>>;
+type CommittedGeneration = std::sync::Arc<Generation>;
+
+#[derive(Default)]
+struct Generation {
+    running: std::sync::OnceLock<RunningSource>,
+    /// The files the main worker loaded, to compare before running them again.
+    files: std::sync::OnceLock<crate::source::SourceSnapshot>,
+    /// How many listeners failed in the main worker before the one that serves.
+    failed_listens: std::sync::atomic::AtomicUsize,
+}
+
+impl std::ops::Deref for Generation {
+    type Target = std::sync::OnceLock<RunningSource>;
+    fn deref(&self) -> &Self::Target {
+        &self.running
+    }
+}
 
 #[derive(Debug)]
 enum RunningSource {
@@ -1448,6 +1464,7 @@ mod serve_wait_tests {
             guarded: None,
             held: None,
             before_body: None,
+            queued: None,
         }
     }
 
@@ -1840,6 +1857,10 @@ pub struct Interpreter {
     execution_mode: ExecutionMode,
     http_worker_phase: Option<HttpWorkerPhase>,
     block_replay: BlockReplay,
+    /// Listeners this setup has reached, and how many of the first ones failed
+    /// in the main worker.
+    listeners: usize,
+    failed_listeners: usize,
     /// Lib modules for file-based routing (stored for hot-reload)
     lib_modules: ModuleCache,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
@@ -2177,6 +2198,8 @@ impl Interpreter {
             execution_mode: ExecutionMode::Normal,
             http_worker_phase: None,
             block_replay: BlockReplay::Off,
+            listeners: 0,
+            failed_listeners: 0,
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
             lib_module_files: HashMap::new(),
@@ -2711,11 +2734,25 @@ impl Interpreter {
         IntentError::runtime_error("HTTP setup reached its listener")
     }
 
-    fn sa_listen(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        interp.record_listen_source();
-        if interp.block_replay == BlockReplay::Pending {
-            return Err(interp.stop_replay());
+    /// Setup reached a listener. When it runs again for another worker or a
+    /// reload, that ends it, unless the app tried this listener, it failed, and
+    /// the app went on to another one. Then it fails here too.
+    fn reach_listener(&mut self) -> Result<()> {
+        self.record_listen_source();
+        self.listeners += 1;
+        if self.block_replay != BlockReplay::Pending {
+            return Ok(());
         }
+        if self.listeners <= self.failed_listeners {
+            return Err(IntentError::runtime_error(
+                "this listener failed in the main worker",
+            ));
+        }
+        Err(self.stop_replay())
+    }
+
+    fn sa_listen(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
+        interp.reach_listener()?;
         // listen() only runs in Normal mode (no server in Worker/HotReload/Job/UnitTest)
         if interp.execution_mode != ExecutionMode::Normal {
             return Ok(Value::Unit);
@@ -2903,7 +2940,6 @@ impl Interpreter {
     fn is_worker_replay(&self) -> bool {
         self.execution_mode == ExecutionMode::Worker
             && self.http_worker_phase == Some(HttpWorkerPhase::Setup)
-            && self.listen_source.is_none()
     }
 
     fn sa_on_error(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
@@ -7021,6 +7057,7 @@ impl Interpreter {
 
     fn replay_http_setup(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<()> {
         self.block_replay = BlockReplay::Pending;
+        self.listeners = 0;
         let outcome = if self.execution_mode == ExecutionMode::Worker {
             self.eval_source(source)
         } else {
@@ -7150,6 +7187,11 @@ impl Interpreter {
             Statement::Located { line, col, stmt } => {
                 self.current_line = *line;
                 self.current_col = *col;
+                // Something that ignores errors, such as `defer` or a template,
+                // may have swallowed the one that ends the setup.
+                if self.block_replay == BlockReplay::Complete {
+                    return Err(self.stop_replay());
+                }
                 // Annotate errors with line info if they don't already have it
                 self.eval_statement(stmt)
                     .map_err(|e| self.error_left_statement(e, *line))
@@ -7857,6 +7899,9 @@ impl Interpreter {
             Statement::Located { line, col, stmt } => {
                 self.current_line = *line;
                 self.current_col = *col;
+                if self.block_replay == BlockReplay::Complete {
+                    return Err(self.stop_replay());
+                }
                 self.eval_statement_for_control(stmt)
                     .map_err(|e| self.error_left_statement(e, *line))
             }
@@ -11285,7 +11330,10 @@ impl Interpreter {
         });
         crate::stdlib::realtime::configure(options.realtime)?;
         // Enable hot-reload unless in production mode
-        let is_production = is_production_mode();
+        // Read now, like the listener does: `load_env` may have changed it since
+        // `is_production_mode` first looked.
+        let is_production =
+            std::env::var("NTNT_ENV").is_ok_and(|mode| mode == "production" || mode == "prod");
         self.server_state.hot_reload = !is_production;
 
         if is_production {
@@ -11349,14 +11397,23 @@ impl Interpreter {
         let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let source_file = self.main_source_file.clone().unwrap_or_default();
         let generation = CommittedGeneration::default();
+        // This is the listener that serves, unless it fails as well.
+        self.failed_listeners = self.listeners.saturating_sub(1);
+        generation
+            .failed_listens
+            .store(self.failed_listeners, std::sync::atomic::Ordering::Release);
+        if is_production {
+            if let Some(Ok(source)) = self.listen_source.clone() {
+                let _ = generation.files.set(source);
+            }
+        }
         let pool = max_workers.map(|max| {
-            let (queue, rx) = (rx.clone(), rx.clone());
+            let rx = rx.clone();
             let (source, generation) = (source_file.clone(), generation.clone());
             crate::stdlib::worker_pool::WorkerPool::new(
                 // The main worker serves even with `NTNT_WORKERS=0`.
                 num_workers.max(1),
                 max,
-                move || queue.len(),
                 move |pool, id| Self::add_http_worker(pool, id, &rx, &source, &generation),
             )
         });
@@ -11662,6 +11719,9 @@ impl Interpreter {
                 let _ = ready.send(!self.main_source_reload_incomplete);
             }
             WorkerRequest::Handle(request, prepared) => {
+                if let Some(queued) = &request.queued {
+                    queued.taken();
+                }
                 // The visitor left or the request timed out while it waited.
                 // Running it anyway would let cancelled requests keep every
                 // worker busy.
@@ -12207,7 +12267,7 @@ impl Interpreter {
         callbacks: Option<crate::stdlib::websocket::CallbackReceiver>,
         source_file: &str,
         startup: &mut Option<HttpWorkerStartup>,
-        generation: &std::sync::OnceLock<RunningSource>,
+        generation: &Generation,
         mut seat: Option<WorkerSeat>,
     ) -> WorkerExit {
         // Read and parse the source file
@@ -12235,6 +12295,22 @@ impl Interpreter {
         interpreter.http_worker_phase = Some(HttpWorkerPhase::Setup);
         interpreter.server_state.hot_reload = false; // Workers don't hot-reload
         interpreter.set_current_file(source_file);
+
+        interpreter.failed_listeners = generation
+            .failed_listens
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        // Look before running it: top-level code can write.
+        if let Some(path) = generation
+            .files
+            .get()
+            .and_then(crate::source::SourceSnapshot::changed_on_disk)
+        {
+            return WorkerExit::StartupFailed(format!(
+                "loaded different source than the running generation ({} changed); not serving until it matches or the server restarts",
+                path.display()
+            ));
+        }
 
         // Evaluate the source to register routes, middleware, etc.
         if let Err(e) = interpreter.replay_http_setup(&ast) {
@@ -13280,10 +13356,7 @@ impl Interpreter {
 
         // Both primary and secondary fingerprints include imports made by
         // handler factories; taking the snapshot on block entry misses them.
-        self.record_listen_source();
-        if self.execution_mode != ExecutionMode::Normal {
-            return Err(self.stop_replay());
-        }
+        self.reach_listener()?;
 
         let port_val = self.eval_expression(port)?;
         let port_num = match port_val {
@@ -18192,12 +18265,78 @@ if true { outer(); new_server() }
         }
     }
 
+    /// The first listener failed in the main worker, which went on to another.
+    #[test]
+    fn a_worker_goes_on_after_a_listener_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.tnt");
+        std::fs::write(
+            &path,
+            "let first = try { listen(1) }\nget(\"/health\", fn(req) { text(\"ready\") })\nlisten(0)\nnew_server()\n",
+        )
+        .unwrap();
+        let (tx, rx) = flume::unbounded();
+        let health = enqueue_worker_get(&tx, "/health");
+        drop(tx);
+        let generation = Generation::default();
+        generation
+            .failed_listens
+            .store(1, std::sync::atomic::Ordering::Release);
+        let path = path.to_str().unwrap();
+        let exit = Interpreter::run_worker(1, rx, None, path, &mut None, &generation, None);
+        assert_eq!(exit, WorkerExit::Shutdown);
+        assert_eq!(health.blocking_recv().unwrap().body, "ready");
+    }
+
+    /// Code that changed on disk is refused before any of it runs.
+    #[test]
+    fn a_worker_does_not_run_code_that_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.tnt");
+        std::fs::write(&path, "listen(0)\n").unwrap();
+        let source = crate::source::SourceFile::read(&path).unwrap();
+        let mut main = Interpreter::new();
+        main.set_execution_mode(ExecutionMode::Worker);
+        main.replay_http_setup(&source.parse().unwrap()).unwrap();
+        let generation = Generation::default();
+        let loaded = main.listen_source.clone().unwrap().unwrap();
+        generation.files.set(loaded).unwrap();
+        let marker = serde_json::to_string(dir.path().join("ran").to_str().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "import {{ write_file }} from \"std/fs\"\nwrite_file({marker}, \"\")\nlisten(0)\n"
+            ),
+        )
+        .unwrap();
+        let (_tx, rx) = flume::unbounded();
+        let exit = Interpreter::run_worker(
+            1,
+            rx,
+            None,
+            path.to_str().unwrap(),
+            &mut None,
+            &generation,
+            None,
+        );
+        assert!(
+            matches!(&exit, WorkerExit::StartupFailed(e) if e.contains("worker.tnt changed")),
+            "{exit:?}"
+        );
+        assert!(!dir.path().join("ran").exists());
+    }
+
     /// The main worker stays in `listen`, so nothing after it runs there.
     #[test]
     fn a_worker_stops_its_setup_at_listen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker.tnt");
-        for start in ["listen(0)", "fn start() { listen(0) }\nstart()"] {
+        for start in [
+            "listen(0)",
+            "fn start() { listen(0) }\nstart()",
+            "fn start() { defer listen(0) }\nstart()",
+            "fn start() { listen(0) }\nlet page = \"\"\"{{start()}}\"\"\"",
+        ] {
             std::fs::write(
                 &path,
                 format!("get(\"/health\", fn(req) {{ text(\"ready\") }})\n{start}\nnew_server()\nassert(false)\n"),
@@ -18272,6 +18411,7 @@ if true { outer(); new_server() }
             guarded: None,
             held: None,
             before_body: None,
+            queued: None,
         };
         tx.send(WorkerRequest::Handle(Box::new(request), None))
             .unwrap();
@@ -18655,6 +18795,7 @@ listen(0)
                 guarded: None,
                 held: None,
                 before_body: None,
+                queued: None,
             };
             tx.send(WorkerRequest::Handle(Box::new(request), None))
                 .unwrap();

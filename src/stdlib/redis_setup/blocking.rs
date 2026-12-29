@@ -32,6 +32,7 @@ fn drive<T: Send>(work: impl Future<Output = T> + Send) -> RedisResult<T> {
     let clock = super::TEST_RUNTIME.with_borrow(Clone::clone);
     #[cfg(test)]
     let handle = clock.as_ref().unwrap_or(handle);
+    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     if Handle::try_current().is_err() {
         return Ok(handle.block_on(work));
     }

@@ -82,6 +82,7 @@ fn a_file_chosen_before_a_reload_is_not_served_after_it() {
             reply_tx,
             held: None,
             before_body: None,
+            queued: None,
             guarded: Some(GuardedFile::new(
                 Some(path.to_string_lossy().into_owned()),
                 chosen_by,

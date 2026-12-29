@@ -14,12 +14,16 @@
 //! work, so forgetting one only means the pool doesn't grow for that call.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How long to leave it after a worker could not start.
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Starts that may fail in a row. What a failed setup had opened stays open,
+/// so trying for ever would pile that up.
+const MAX_FAILED_STARTS: usize = 3;
 /// Every worker must be found waiting this many times in a row.
 const LOOKS: usize = 5;
 const LOOK_EVERY: Duration = Duration::from_millis(4);
@@ -30,8 +34,8 @@ pub(crate) struct WorkerPool {
     /// Workers that are always there.
     base: usize,
     max: usize,
-    /// Requests in the queue.
-    queued: Box<dyn Fn() -> usize + Send + Sync>,
+    /// Requests in the queue that a visitor still waits for.
+    queued: Arc<AtomicUsize>,
     start: Start,
     state: Mutex<State>,
     /// The server may be stuck, or is stopping.
@@ -47,6 +51,7 @@ struct State {
     added: usize,
     starting: bool,
     retry_at: Option<Instant>,
+    failed_starts: usize,
     next_id: usize,
     threads: Vec<JoinHandle<()>>,
     closed: bool,
@@ -66,7 +71,6 @@ impl WorkerPool {
     pub(crate) fn new(
         base: usize,
         max: usize,
-        queued: impl Fn() -> usize + Send + Sync + 'static,
         start: impl Fn(Arc<WorkerPool>, usize) -> std::io::Result<JoinHandle<()>>
             + Send
             + Sync
@@ -75,7 +79,7 @@ impl WorkerPool {
         Arc::new(Self {
             base,
             max,
-            queued: Box::new(queued),
+            queued: Arc::default(),
             start: Box::new(start),
             state: Mutex::new(State {
                 next_id: base,
@@ -101,7 +105,17 @@ impl WorkerPool {
             && state.serving > 0
             && state.waiting >= state.serving
             && self.base + state.added < self.max
-            && (self.queued)() > 0
+            && state.failed_starts < MAX_FAILED_STARTS
+            && self.queued.load(Ordering::Acquire) > 0
+    }
+
+    /// Count a request that is about to be queued.
+    pub(crate) fn enqueue(&self) -> Arc<Queued> {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Queued {
+            queue: self.queued.clone(),
+            counted: AtomicBool::new(true),
+        })
     }
 
     /// Call this whenever the server may have become stuck.
@@ -198,6 +212,30 @@ impl WorkerPool {
     }
 }
 
+/// A request in the queue. It stops counting when a worker takes it or its
+/// visitor leaves, whichever is first.
+pub(crate) struct Queued {
+    queue: Arc<AtomicUsize>,
+    counted: AtomicBool,
+}
+
+impl Queued {
+    pub(crate) fn taken(&self) {
+        if self.counted.swap(false, Ordering::AcqRel) {
+            self.queue.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Held on the visitor's side for as long as the visitor waits.
+pub(crate) struct Visitor(pub(crate) Arc<Queued>);
+
+impl Drop for Visitor {
+    fn drop(&mut self) {
+        self.0.taken();
+    }
+}
+
 /// Held by a worker thread while it takes requests.
 pub(crate) struct Serving(Arc<WorkerPool>);
 
@@ -241,6 +279,7 @@ impl Added {
         let mut state = self.pool.state();
         self.ready = true;
         state.starting = false;
+        state.failed_starts = 0;
         drop(state);
         self.pool.changed();
         serving
@@ -254,6 +293,12 @@ impl Drop for Added {
         if !self.ready {
             state.starting = false;
             state.retry_at = Some(Instant::now() + RETRY_DELAY);
+            state.failed_starts += 1;
+            if state.failed_starts == MAX_FAILED_STARTS {
+                eprintln!(
+                    "[ERROR] workers: {MAX_FAILED_STARTS} in a row could not start; none will be added until the server restarts"
+                );
+            }
         }
         drop(state);
         self.pool.changed();
@@ -315,21 +360,16 @@ fn max_from(value: Option<&str>, workers: usize) -> std::result::Result<Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A pool whose added workers do nothing; the test plays each worker.
     fn pool(base: usize, max: usize) -> (Arc<WorkerPool>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let (queued, started) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (queue, starts) = (queued.clone(), started.clone());
-        let pool = WorkerPool::new(
-            base,
-            max,
-            move || queue.load(Ordering::SeqCst),
-            move |_, _| {
-                starts.fetch_add(1, Ordering::SeqCst);
-                Ok(std::thread::spawn(|| {}))
-            },
-        );
+        let started = Arc::new(AtomicUsize::new(0));
+        let starts = started.clone();
+        let pool = WorkerPool::new(base, max, move |_, _| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            Ok(std::thread::spawn(|| {}))
+        });
+        let queued = pool.queued.clone();
         (pool, queued, started)
     }
 
@@ -413,6 +453,34 @@ mod tests {
         pool.state().retry_at = Some(Instant::now());
         assert!(pool.next_growth());
         assert_eq!(started.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_setup_that_keeps_failing_is_given_up() {
+        let (pool, queued, started) = pool(1, 2);
+        queued.store(1, Ordering::SeqCst);
+        let _serving = Serving::start(pool.clone());
+        let _waiting = Waiting::start();
+        for _ in 0..MAX_FAILED_STARTS + 2 {
+            pool.grow();
+            if pool.state().starting {
+                drop(Added::new(pool.clone()));
+            }
+        }
+        assert_eq!(started.load(Ordering::SeqCst), MAX_FAILED_STARTS);
+    }
+
+    #[test]
+    fn a_request_counts_until_it_is_taken_or_its_visitor_leaves() {
+        let (pool, queued, _) = pool(1, 2);
+        let count = || queued.load(Ordering::SeqCst);
+        let (first, second) = (pool.enqueue(), pool.enqueue());
+        let visitors = (Visitor(first.clone()), Visitor(second));
+        assert_eq!(count(), 2);
+        first.taken();
+        assert_eq!(count(), 1);
+        drop(visitors);
+        assert_eq!(count(), 0, "each counts once");
     }
 
     #[test]

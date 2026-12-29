@@ -3557,7 +3557,6 @@ fn concurrent_cancel_schedule(handle: &Value) -> Result<Value> {
 /// All return shapes include a `status` key for consistent pattern matching.
 /// This is a cancellation yield point.
 fn concurrent_select(args: &[Value]) -> Result<Value> {
-    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     // Yield point: check cancellation
     check_cancellation()?;
 
@@ -3686,7 +3685,11 @@ fn concurrent_select(args: &[Value]) -> Result<Value> {
             }
         }
 
-        match sel.ready_timeout(remaining) {
+        let ready = {
+            let _waiting = crate::stdlib::worker_pool::Waiting::start();
+            sel.ready_timeout(remaining)
+        };
+        match ready {
             Ok(sel_index) => {
                 let orig_index = sel_to_orig[sel_index];
                 // A receiver is ready — try to receive from it

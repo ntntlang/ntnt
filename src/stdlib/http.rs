@@ -1358,7 +1358,6 @@ fn send_http_request(
     app_env: Option<&str>,
     cookie_store: bool,
 ) -> Result<std::result::Result<HttpResponse, String>> {
-    let _waiting = crate::stdlib::worker_pool::Waiting::start();
     let policy = RedirectPolicy::parse(opts)?;
     let mut effective = opts.clone();
     let mut visited = std::collections::HashSet::new();
@@ -1416,7 +1415,11 @@ fn send_http_request(
         } else {
             request
         };
-        let response = match request.send() {
+        let sent = {
+            let _waiting = crate::stdlib::worker_pool::Waiting::start();
+            request.send()
+        };
+        let response = match sent {
             Ok(response) => response,
             Err(error) => {
                 if effective.contains_key("body_file") {

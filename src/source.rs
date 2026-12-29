@@ -136,6 +136,15 @@ impl SourceSnapshot {
         self.digest
     }
 
+    /// The first code file whose contents on disk are not the ones loaded.
+    pub(crate) fn changed_on_disk(&self) -> Option<&Path> {
+        self.files
+            .iter()
+            .filter(|(path, _)| !self.templates.contains(*path))
+            .find(|(path, digest)| SourceFile::read(path).map_or(true, |f| f.digest != **digest))
+            .map(|(path, _)| path.as_path())
+    }
+
     /// The first file showing that `other` is not the same program: code only
     /// one of them loaded, or any file whose contents differ. A template only
     /// one of them rendered doesn't count, because setup can render one just
