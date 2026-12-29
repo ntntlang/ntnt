@@ -3175,7 +3175,7 @@ No retention configuration is required for normal use. `std/concurrent` keeps ex
 - `await_task()` consumes the result/error and releases the registry's heavy execution entry. The returned value belongs to the caller; consuming a task does not invalidate that value.
 - Compact history retains task ID, kind, state/outcome, timing and duration—not captures, full results, arbitrary error text, or synchronization objects. Its defaults are **24 hours after retirement**, **100,000 records**, and **64 MiB of conservatively estimated record/index storage**, whichever limit is reached first.
 - `try_await()` reports `consumed` or `expired` with `result: None` while that compact record remains. Once history is pruned, the handle is invalid; history is best-effort, not permanent.
-- `parallel()`/`race()` children belong to their enclosing operation. They do not become public recent history and are removed on collection or cleanup. Their actively owned results are not subject to the public unconsumed-result retention budget. A cancelled, non-cooperative loser may keep running until it exits; cleanup does not block a successful `race()` winner waiting for that loser.
+- `gather()`/`parallel()`/`race()` children belong to their enclosing operation. They do not become public recent history and are removed on collection or cleanup. Their actively owned results are not subject to the public unconsumed-result retention budget. A cancelled, non-cooperative loser may keep running until it exits; cleanup does not block a successful `race()` winner waiting for that loser.
 
 These budgets cover runtime-retained task state, not all process RSS: active execution, caller-owned values, separately owned channel buffers and allocator overhead have their own lifetimes. History disappears when the process restarts. Use the existing KV-backed `std/jobs` abstraction for durable/cross-process job status; this task-retention change does not modify durable job retention or add a global task-list API.
 
@@ -3250,24 +3250,43 @@ sleep_ms(1000)         // Cancelling the task interrupts the sleep
 let cpus = thread_count()  // Available CPU threads
 ```
 
-### Composition: parallel and race
+### Composition: gather and race
+
+`gather` runs tasks at the same time and gives their values in the order you
+listed them:
 
 ```ntnt
-import { parallel, race } from "std/concurrent"
+import { gather, race } from "std/concurrent"
 
-// Run N functions concurrently, wait for all, return results in input order
-// The first task to fail (crash or returned Err) cancels the rest, and its Err is returned at once
-let [a, b, c] = parallel([fn() { fetch(url1) }, fn() { fetch(url2) }, fn() { fetch(url3) }])
-let results = parallel([]) // Empty array → []
+// Different tasks, all at once
+let [user, orders] = gather([
+    fn() { get_user(id) },
+    fn() { get_orders(id) }
+]) otherwise { return json(map { "error": str(err) }, 503) }
 
+// One task for each item, 5 at a time (8 unless you set a limit)
+let pages = gather(urls, fn(url) { fetch(url) }, map { "limit": 5 }) otherwise { return [] }
+```
+
+A task that returns `Ok(x)` gives `x`, so `user` above is the user and not
+`Ok(user)`. The first failure (a crash or a returned `Err`) is returned at once:
+running tasks are cancelled and waiting ones never start.
+
+To keep the results of the tasks that worked, handle the error inside the task,
+where it becomes an ordinary value:
+
+```ntnt
+let pages = gather(urls, fn(url) { fetch(url) ?? None })
+```
+
+`parallel(fns)` is the older form. It wraps every result in `Ok`, so a task that
+returns `Ok(x)` gives `Ok(Ok(x))`. Existing code keeps working; use `gather` in
+new code.
+
+```ntnt
 // Race N functions — first Ok wins, cancel the rest
 // Tasks that fail or return Err are skipped; all fail → returns last Err
 let winner = race([fn() { fetch(primary) }, fn() { fetch(fallback) }])
-```
-
-Use `otherwise` with parallel for error handling:
-```ntnt
-let results = parallel([fn() { fetch(url) }]) otherwise { return [] }
 ```
 
 ---

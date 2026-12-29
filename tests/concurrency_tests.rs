@@ -552,7 +552,7 @@ print("len: " + str(len(results)))
 fn assert_siblings_cancelled(operation: &str, expected_outcome: &str) {
     let (stdout, stderr, code) = run_ntnt_code(&format!(
         r#"
-import {{ spawn, cancel_task, await_task, parallel, race, channel, send, recv }} from "std/concurrent"
+import {{ spawn, cancel_task, await_task, gather, parallel, race, channel, send, recv }} from "std/concurrent"
 
 let [tx, rx] = channel()
 let [ready_tx, ready_rx] = channel()
@@ -742,6 +742,257 @@ let result = await_task(task)
 #[test]
 fn test_race_parent_cancellation_cancels_children() {
     assert_parent_cancels_children("race");
+}
+
+// =============================================================================
+// Gather tests
+// =============================================================================
+
+fn assert_prints(code: &str, env: &[(&str, &str)], expected: &[&str]) {
+    let (stdout, stderr, status) = run_ntnt_code_with_env(code, env);
+    assert_eq!(status, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        expected,
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn gather_gives_the_value_of_each_function_in_order() {
+    assert_prints(
+        r##"
+import { gather, channel, send, recv } from "std/concurrent"
+let [go_tx, go_rx] = channel()
+// The first can only finish after the second has.
+let [a, b, c, d] = gather([
+    fn() { recv(go_rx); map { "name": "Ada" } },
+    fn() { send(go_tx, true); Ok(7) },
+    fn() { None },
+    fn() { Some(1) }
+]) otherwise { print("failed"); return }
+print("#{a["name"]} #{b == 7} #{c == None} #{d == Some(1)}")
+print(len(gather([])))
+print(len(gather([], fn(x) { x })))
+"##,
+        &[],
+        &["Ada true true true", "0", "0"],
+    );
+}
+
+/// The last item finishes first, and each needs the one after it.
+#[test]
+fn gather_runs_a_function_for_each_item_at_the_same_time() {
+    assert_prints(
+        r##"
+import { gather, channel, send, recv } from "std/concurrent"
+let [a_tx, a_rx] = channel()
+let [b_tx, b_rx] = channel()
+print(gather([1, 2, 3], fn(n) {
+    if n == 1 { recv(a_rx) }
+    if n == 2 { recv(b_rx); send(a_tx, true) }
+    if n == 3 { send(b_tx, true) }
+    return Ok(n * 10)
+}))
+"##,
+        &[],
+        &["[10, 20, 30]"],
+    );
+}
+
+/// With room for only two tasks, a third at once would be refused.
+#[test]
+fn gather_starts_no_more_than_the_limit() {
+    let source = |options: &str| {
+        format!(
+            r##"
+import {{ gather, channel, send, recv }} from "std/concurrent"
+let [left_tx, left_rx] = channel()
+let [right_tx, right_rx] = channel()
+let all = gather([1, 2, 3, 4, 5, 6], fn(n) {{
+    // Each pair meets, so two really do run at once.
+    if n % 2 == 1 {{ send(left_tx, true); recv(right_rx) }} else {{ send(right_tx, true); recv(left_rx) }}
+    return n
+}}{options}) otherwise {{ print(contains(str(err), "Maximum concurrent task limit")); return }}
+print(all)
+"##
+        )
+        .replacen("import", "import { contains } from \"std/string\"\nimport", 1)
+    };
+    let room_for_two = [("NTNT_MAX_TASKS", "2")];
+    let limited = source(r#", map { "limit": 2 }"#);
+    assert_prints(&limited, &room_for_two, &["[1, 2, 3, 4, 5, 6]"]);
+    let (stdout, stderr, _) = run_ntnt_code_with_env(&source(""), &room_for_two);
+    assert!(!stdout.contains("[1"), "{stdout}");
+    assert!(
+        format!("{stdout}{stderr}").contains("Maximum concurrent task limit reached (2)"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
+fn gather_limits_functions_too() {
+    assert_prints(
+        r##"
+import { gather } from "std/concurrent"
+print(gather([fn() { 1 }, fn() { 2 }, fn() { 3 }], map { "limit": 1 }))
+"##,
+        &[("NTNT_MAX_TASKS", "1")],
+        &["[1, 2, 3]"],
+    );
+}
+
+/// The first task can only end by being cancelled, and with a limit of two the
+/// third would have to start after the second failed.
+#[test]
+fn gather_returns_the_first_failure_and_starts_nothing_more() {
+    assert_prints(
+        r##"
+import { gather, channel, send, recv, try_recv } from "std/concurrent"
+let [never_tx, never_rx] = channel()
+let [ran_tx, ran_rx] = channel()
+let result = gather([1, 2, 3], fn(n) {
+    if n == 1 { recv(never_rx) }
+    if n == 2 { return Err("second failed") }
+    send(ran_tx, n)
+    return n
+}, map { "limit": 2 })
+print(result)
+print(try_recv(ran_rx) == None)
+send(never_tx, true)
+"##,
+        &[],
+        &["error: second failed", "true"],
+    );
+}
+
+#[test]
+fn gather_failure_cancels_the_others() {
+    assert_siblings_cancelled(
+        r#"
+let result = gather([
+    fn() { assert(recv(ready_rx)); assert(recv(ready_rx)); 1 / 0 },
+    fn() { sibling("a") },
+    fn() { sibling("b") }
+])
+"#,
+        "err: Division by zero",
+    );
+}
+
+#[test]
+fn gather_parent_cancellation_cancels_children() {
+    assert_parent_cancels_children("gather");
+}
+
+#[test]
+fn gather_calls_the_function_like_any_other() {
+    assert_prints(
+        r##"
+import { gather } from "std/concurrent"
+import { upper } from "std/string"
+fn half(n: Int, by: Int = 2) -> Int
+    requires n > 0
+{
+    return n / by
+}
+print(gather([4, 6], half))
+print(gather(["a", "b"], upper))
+print(gather(["1", "2"], int))
+print(gather([[1, 2], [3, 4]], fn([a, b]) { a + b }))
+match gather([4, 0], half) { Err(e) => print("refused"), _ => print("ran") }
+"##,
+        &[],
+        &["[2, 3]", "[A, B]", "[1, 2]", "[3, 7]", "refused"],
+    );
+}
+
+/// Every way to start a task: a `return` ends it with that value, from inside
+/// a block too, and a named function's contract is checked.
+#[test]
+fn a_task_can_return_and_checks_its_contract() {
+    assert_prints(
+        r##"
+import { gather, parallel, race, spawn, after, await_task } from "std/concurrent"
+let ready = false
+fn early() {
+    for n in [1, 2, 3] { if n == 2 { return n } }
+    return 9
+}
+fn guarded()
+    requires ready
+{
+    return "ran"
+}
+print(gather([fn() { return 7 }, early, fn() { return Ok(8) }]))
+print(gather([1, 2], fn(n) { return n * 2 }))
+print(parallel([fn() { return 7 }, early]))
+print(race([fn() { return 7 }]))
+print(await_task(spawn(early)))
+print(await_task(after(1, early)))
+fn refused(result) {
+    return match result { Err(e) => contains(str(e), "Precondition failed in 'guarded'"), _ => false }
+}
+print(refused(gather([guarded])))
+print(refused(parallel([guarded])))
+print(refused(race([guarded])))
+print(refused(await_task(spawn(guarded))))
+print(refused(await_task(after(1, guarded))))
+"##
+        .replacen(
+            "import",
+            "import { contains } from \"std/string\"\nimport",
+            1,
+        )
+        .as_str(),
+        &[],
+        &[
+            "[7, 2, 8]", "[2, 4]", "[7, 2]", "7", "2", "2", "true", "true", "true", "true", "true",
+        ],
+    );
+}
+
+#[test]
+fn a_wrong_call_is_explained_by_the_function_that_was_called() {
+    for (call, message) in [
+        ("gather(5)", "gather() requires a list, got Int"),
+        (
+            "gather([1], fn() { 1 })",
+            "gather() needs a function that takes one item",
+        ),
+        (
+            "gather([1], fn(a, b) { a })",
+            "gather() needs a function that takes one item",
+        ),
+        (
+            "gather([1], 3)",
+            "gather() needs a function that takes one item",
+        ),
+        (
+            r#"gather([1], fn(a) { a }, map { "limit": 0 })"#,
+            "gather() limit must be a whole number above 0, got 0",
+        ),
+        (
+            r#"gather([1], fn(a) { a }, map { "limt": 2 })"#,
+            r#"gather() has no option "limt". It takes "limit""#,
+        ),
+        (
+            "gather([1], fn(a) { a }, 2)",
+            "gather() options must be a map, got Int",
+        ),
+        ("gather([1, 2])", "gather() requires a function"),
+        ("parallel([1, 2])", "parallel() requires a function"),
+        (
+            "race([fn(a) { a }])",
+            "race() handler must be a zero-parameter function",
+        ),
+    ] {
+        let code =
+            format!("import {{ gather, parallel, race }} from \"std/concurrent\"\nprint({call})");
+        let (stdout, stderr, status) = run_ntnt_code(&code);
+        assert_ne!(status, 0, "{call}: {stdout}");
+        assert!(stderr.contains(message), "{call}: {stderr}");
+    }
 }
 
 // =============================================================================
@@ -2003,15 +2254,16 @@ print("still running")
 fn test_parallel_race_after_share_helper_rule() {
     let (stdout, stderr, code) = run_ntnt_code(
         r#"
-import { parallel, race, after, await_task } from "std/concurrent"
+import { gather, parallel, race, after, await_task } from "std/concurrent"
 fn inc(v) { return v + 1 }
 print(parallel([fn() { inc(1) }, fn() { inc(2) }]))
+print(gather([1, 2], fn(v) { inc(v) }))
 print(race([fn() { inc(10) }]))
 print(await_task(after(1, fn() { inc(20) })))
 "#,
     );
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout.trim(), "[2, 3]\n11\n21");
+    assert_eq!(stdout.trim(), "[2, 3]\n[2, 3]\n11\n21");
 }
 
 #[test]
