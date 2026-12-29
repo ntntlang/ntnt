@@ -4826,8 +4826,7 @@ import { channel, send, recv } from "std/concurrent"
 | [`cancel_task`](#cancel_task) | Requests cooperative cancellation of a task. Sets the cancellation flag; the task thread will exit at the next yield point (recv, recv_timeout, sleep_ms, or fetch). Does NOT force immediate termination. Returns true if the task existed, false otherwise. |
 | [`channel`](#channel) | Creates a new unbounded channel and returns a [sender, receiver] pair. |
 | [`close`](#close) | Closes a channel receiver by removing it from the registry. Once removed, future send(tx, ...) returns false (crossbeam Disconnected). recv(rx) immediately returns Unit since the id is no longer found. Returns true if existed, false otherwise. |
-| [`gather`](#gather) | Runs tasks at the same time and returns their values in the order given. |
-| [`parallel`](#parallel) | Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once. Each result is wrapped in Ok, so a function that returns Ok(x) gives Ok(Ok(x)). Use gather() for plain values. |
+| [`parallel`](#parallel) | Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once. |
 | [`publish`](#publish) | Publish a JSON-compatible value to every current subscriber of a bus. |
 | [`race`](#race) | Runs all functions concurrently and returns the first successful result. Failed or panicked tasks are skipped; all remaining tasks are cancelled on success. If all tasks fail, returns the last Err result. |
 | [`recv`](#recv) | Receives a value from a channel. Blocks until a value is available. Returns Unit if all senders have been dropped (Disconnected) or the receiver was closed. This is a cancellation yield point: a cancelled task will exit here. Single-consumer: the receiver lock is held for the blocking duration. |
@@ -5034,50 +5033,13 @@ close(rx)  // => true
 
 ---
 
-#### `gather`
-
-```ntnt
-gather(fns: Array<Function>, options?: Map) -> Array | Err
-gather(items: Array, handler: Function, options?: Map) -> Array | Err
-```
-
-Runs tasks at the same time and returns their values in the order given.
-
-Pass a list of functions to run each one, or a list of items and a function to run it once for each item. A function that returns Ok(x) gives x. The first failure (a crash or a returned Err) is returned at once: running tasks are cancelled and waiting ones never start. Functions all run together unless "limit" is set. Items run 8 at a time unless "limit" says otherwise. Every task counts toward NTNT_MAX_TASKS.
-
-**Parameters:**
-
-- `fns` — Array of zero-parameter functions to run
-- `items` — Array of values to pass to handler, one per task
-- `handler` — Function that takes one item
-- `options` — Optional map with "limit", how many tasks may run at once
-
-**Returns:** Array of plain values, or a single Err value on first failure
-
-**Examples:**
-
-```ntnt
-let [user, orders] = gather([fn() { get_user(id) }, fn() { get_orders(id) }])  // Different tasks at once
-gather(urls, fn(url) { fetch(url) }, map { "limit": 5 })  // One task per item, 5 at a time
-```
-
-**Errors:**
-
-- **TypeError**: gather() needs a function that takes one item — *Fix: Write gather(items, fn(item) { ... })*
-
-**See also:** `parallel`, `race`, `spawn`, `await_task`
-
-*Since v0.6.13*
-
----
-
 #### `parallel`
 
 ```ntnt
 parallel(fns: Array<Function>) -> Array | Err
 ```
 
-Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once. Each result is wrapped in Ok, so a function that returns Ok(x) gives Ok(Ok(x)). Use gather() for plain values.
+Runs all functions concurrently and returns results in input order. The first failure (a crash or a returned Err) cancels the tasks still running and is returned at once.
 
 **Parameters:**
 
@@ -5091,7 +5053,7 @@ Runs all functions concurrently and returns results in input order. The first fa
 let [a, b] = parallel([fn() { 1 }, fn() { 2 }])
 ```
 
-**See also:** `gather`, `race`, `spawn`, `await_task`
+**See also:** `race`, `spawn`, `await_task`
 
 *Since v0.4.6*
 
@@ -6394,7 +6356,7 @@ parse_csv(csv: String) -> Array<Array<String>>
 
 Parses a CSV string into an array of rows, where each row is an array of strings.
 
-Handles quoted fields with commas and escaped double-quotes. Empty rows are automatically skipped, except a line of "". Supports both LF and CRLF line endings.
+Handles quoted fields with commas and escaped double-quotes. Empty rows are automatically skipped. Supports both LF and CRLF line endings.
 
 **Parameters:**
 
@@ -6458,7 +6420,7 @@ stringify(rows: Array<Array<Any>>) -> String
 
 Converts an array of rows to a CSV string.
 
-Values are converted to strings. Fields containing commas, quotes, or newlines are automatically quoted with escaped double-quotes. Some(x) and Ok(x) are written as x, None leaves the field empty, and an Err, a function or a handle is refused. A row with one empty field is written as "".
+Values are converted to strings. Fields containing commas, quotes, or newlines are automatically quoted with escaped double-quotes.
 
 **Parameters:**
 
@@ -6490,7 +6452,7 @@ stringify_with_headers(rows: Array<Map>, headers: Array<String>) -> String
 
 Converts an array of maps to a CSV string with a header row.
 
-The headers array defines both the column order and the header row. Each map row is serialized by looking up the header keys. Values are written as `stringify` writes them.
+The headers array defines both the column order and the header row. Each map row is serialized by looking up the header keys.
 
 **Parameters:**
 
@@ -6713,7 +6675,7 @@ query(conn: Connection, sql: String, params: Array | Unit) -> Result<Array<Map>,
 
 Execute a SQL query and return all matching rows.
 
-Runs a parameterized SELECT (or any row-returning statement) against the database. Parameters use PostgreSQL $1, $2, ... placeholders. Each returned row is a Map whose keys are column names. Pass an empty array or Unit when no parameters are needed. Strings bind directly to DATE (YYYY-MM-DD), TIME (HH:MM:SS[.fraction]), TIMESTAMP (date + T/space + time, no timezone), and TIMESTAMPTZ (RFC 3339 with Z or a numeric offset). Fractions truncate to microseconds. Invalid temporal strings, including leap seconds, return Err without echoing input. Numbers and Bools are sent as the type the query asks for, and Some(x) and Ok(x) as x. A value that doesn't fit, or an Err, returns Err.
+Runs a parameterized SELECT (or any row-returning statement) against the database. Parameters use PostgreSQL $1, $2, ... placeholders. Each returned row is a Map whose keys are column names. Pass an empty array or Unit when no parameters are needed. Strings bind directly to DATE (YYYY-MM-DD), TIME (HH:MM:SS[.fraction]), TIMESTAMP (date + T/space + time, no timezone), and TIMESTAMPTZ (RFC 3339 with Z or a numeric offset). Fractions truncate to microseconds. Invalid temporal strings, including leap seconds, return Err without echoing input.
 
 **Parameters:**
 
@@ -10009,7 +9971,7 @@ enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
 
 Enqueue a background job for processing, or buffer a job into an open batch.
 
-Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique. The payload holds JSON data: Some(x) and Ok(x) arrive as x, and an Err, a function or a handle is refused. On unconfirmed admission inspect the job and its effects before retrying. A persistent parent failing after an unconfirmed publication preserves the candidate ID for job_reconciliation instead of automatically retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total) in memory, returning Ok(Unit), not a job ID. Seal also checks the size of the encoded records before publishing anything.
+Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique and JSON data for its payload. On unconfirmed admission inspect the job and its effects before retrying. A persistent parent failing after an unconfirmed publication preserves the candidate ID for job_reconciliation instead of automatically retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total) in memory, returning Ok(Unit), not a job ID. Seal also checks the size of the encoded records before publishing anything.
 
 **Parameters:**
 
@@ -10596,7 +10558,7 @@ stringify(value: Any) -> String
 
 Converts a value to a compact JSON string.
 
-Maps, arrays, strings, numbers, booleans, and Unit are serialized to their JSON equivalents. Structs are serialized as JSON objects. Some(v) and Ok(v) become v, and None becomes null. An Err becomes its text with a warning.
+Maps, arrays, strings, numbers, booleans, and Unit are serialized to their JSON equivalents. Structs are serialized as JSON objects. Option values are unwrapped: None becomes null, Some(v) becomes v.
 
 **Parameters:**
 
@@ -11141,7 +11103,7 @@ set(kv: KVStore, key: String, value: Any, opts?: Map) -> Result<Unit, String>
 
 Set a key-value pair in the KV store.
 
-Values are automatically serialized. Maps and arrays are stored as JSON. `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes the key. An `Err`, a function or a handle is refused.
+Values are automatically serialized. Maps and arrays are stored as JSON. Setting a value to None deletes the key.
 
 **Parameters:**
 
@@ -11169,7 +11131,7 @@ set_nx(handle: KVStore, key: String, value: Any, opts?: Map) -> Result<Bool, Str
 
 Set a key only if it doesn't already exist (atomic NX operation).
 
-Returns Ok(true) if the key was set (it did not exist before), or Ok(false) if the key already existed. For SQLite, expired keys are treated as non-existent. For Redis, uses SET NX which is atomic. Values are stored as `set` stores them, and None is refused because there is nothing to store.
+Returns Ok(true) if the key was set (it did not exist before), or Ok(false) if the key already existed. For SQLite, expired keys are treated as non-existent. For Redis, uses SET NX which is atomic.
 
 **Parameters:**
 

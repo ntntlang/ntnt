@@ -16,7 +16,6 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use crate::stdlib::plain_data::query_params;
 use crate::stdlib::unit_of_work;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
@@ -270,10 +269,6 @@ fn sqlite_query<'a>(
     let conn_arc = get_connection(conn)?;
     let conn_guard = lock(&conn_arc)?;
 
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
-    };
     let sqlite_params: Vec<rusqlite::types::Value> = params
         .into_iter()
         .map(value_to_sqlite)
@@ -319,10 +314,6 @@ fn sqlite_query_one<'a>(
     let conn_arc = get_connection(conn)?;
     let conn_guard = lock(&conn_arc)?;
 
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
-    };
     let sqlite_params: Vec<rusqlite::types::Value> = params
         .into_iter()
         .map(value_to_sqlite)
@@ -358,10 +349,6 @@ fn sqlite_execute<'a>(
     let conn_arc = get_connection(conn)?;
     let conn_guard = lock(&conn_arc)?;
 
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
-    };
     let sqlite_params: Vec<rusqlite::types::Value> = params
         .into_iter()
         .map(value_to_sqlite)

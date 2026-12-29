@@ -1736,7 +1736,6 @@ The type checker tracks types through common operations:
 - **`transform()` infers callback return** — `transform(Array<T>, fn(T)->R)` → `Array<R>` when callback is a typed named function
 - **`html()`, `json()`, `text()`, `redirect()`** — all return `Response`
 - **`parse_json()`** — returns `Result<Map<String, Any>, String>` (unwrap gives a map). JSON `null` becomes `None`.
-- **`json()` and `stringify()`** — write `Some(x)` and `Ok(x)` as `x`, and `None` as `null`. An `Err` is written as its text, with a warning.
 - **`fetch()`** — returns `Result<Response, String>` (unwrap gives `Response`)
 - **`parse_datetime()`** — returns `Result<Int, String>`
 - **`parse_csv()`** — returns `Array<Array<String>>`
@@ -2014,16 +2013,9 @@ close(db)  // Invalidates this handle; leaves the unused pool cached until evict
 let form = parse_form(req)
 let age = int(form["age"]) otherwise { return status(400, "age must be an integer") }
 let price = float(form["price"]) ?? 0.0
-execute(db, "INSERT INTO users (age, price) VALUES ($1, $2)", [age, price])
-```
 
-PostgreSQL parameters are sent as the type the query asks for, so an `Int` fits a `SMALLINT`, `BIGINT`, `REAL`, `NUMERIC` or `TEXT` column without a cast. A value that doesn't fit returns an `Err` that names both types: `2.5` for a `BIGINT`, a number for a `TIMESTAMP`, a `Bool` for an `INTEGER`. Lists follow the same rule for each item, and `None` in a list is NULL, in both directions.
-
-SQLite and PostgreSQL both send `Some(x)` and `Ok(x)` as `x`. An `Err` in the parameters makes the query return an `Err`:
-```ntnt
-let owner = find_owner(id)                          // Err("lookup failed")
-query(db, "SELECT * FROM pets WHERE owner = $1", [owner])
-// Err: Parameter 1 is an Err (lookup failed). Handle the error before the query
+// WRONG - String to integer column causes "db error"
+execute(db, "INSERT INTO users (age) VALUES ($1)", [form["age"]])
 ```
 
 **JSONB and UUID bind parameters** (v0.4.4+): Strings are automatically coerced to the correct binary format when the target column is JSONB, JSON, or UUID. No manual casting needed:
@@ -3018,14 +3010,6 @@ fn ensure_cache(url) {
 }
 ```
 
-### What KV Stores
-
-`set` and `set_nx` store text, numbers, Bools, maps and lists. `Some(x)` and
-`Ok(x)` are stored as `x`, at any depth. `set(store, key, None)` deletes the key.
-An `Err`, a function or a handle is refused, and so is NaN or infinity inside a
-map or list, because JSON has neither. The error names the key:
-`KV key "cart:7" can't store "total": it is an Err (...)`.
-
 ### KV Typed Helpers
 
 Typed helpers use defaults for missing or unparseable values. A transport timeout raises an error instead of returning the default:
@@ -3175,7 +3159,7 @@ No retention configuration is required for normal use. `std/concurrent` keeps ex
 - `await_task()` consumes the result/error and releases the registry's heavy execution entry. The returned value belongs to the caller; consuming a task does not invalidate that value.
 - Compact history retains task ID, kind, state/outcome, timing and duration—not captures, full results, arbitrary error text, or synchronization objects. Its defaults are **24 hours after retirement**, **100,000 records**, and **64 MiB of conservatively estimated record/index storage**, whichever limit is reached first.
 - `try_await()` reports `consumed` or `expired` with `result: None` while that compact record remains. Once history is pruned, the handle is invalid; history is best-effort, not permanent.
-- `gather()`/`parallel()`/`race()` children belong to their enclosing operation. They do not become public recent history and are removed on collection or cleanup. Their actively owned results are not subject to the public unconsumed-result retention budget. A cancelled, non-cooperative loser may keep running until it exits; cleanup does not block a successful `race()` winner waiting for that loser.
+- `parallel()`/`race()` children belong to their enclosing operation. They do not become public recent history and are removed on collection or cleanup. Their actively owned results are not subject to the public unconsumed-result retention budget. A cancelled, non-cooperative loser may keep running until it exits; cleanup does not block a successful `race()` winner waiting for that loser.
 
 These budgets cover runtime-retained task state, not all process RSS: active execution, caller-owned values, separately owned channel buffers and allocator overhead have their own lifetimes. History disappears when the process restarts. Use the existing KV-backed `std/jobs` abstraction for durable/cross-process job status; this task-retention change does not modify durable job retention or add a global task-list API.
 
@@ -3250,43 +3234,24 @@ sleep_ms(1000)         // Cancelling the task interrupts the sleep
 let cpus = thread_count()  // Available CPU threads
 ```
 
-### Composition: gather and race
-
-`gather` runs tasks at the same time and gives their values in the order you
-listed them:
+### Composition: parallel and race
 
 ```ntnt
-import { gather, race } from "std/concurrent"
+import { parallel, race } from "std/concurrent"
 
-// Different tasks, all at once
-let [user, orders] = gather([
-    fn() { get_user(id) },
-    fn() { get_orders(id) }
-]) otherwise { return json(map { "error": str(err) }, 503) }
+// Run N functions concurrently, wait for all, return results in input order
+// The first task to fail (crash or returned Err) cancels the rest, and its Err is returned at once
+let [a, b, c] = parallel([fn() { fetch(url1) }, fn() { fetch(url2) }, fn() { fetch(url3) }])
+let results = parallel([]) // Empty array → []
 
-// One task for each item, 5 at a time (8 unless you set a limit)
-let pages = gather(urls, fn(url) { fetch(url) }, map { "limit": 5 }) otherwise { return [] }
-```
-
-A task that returns `Ok(x)` gives `x`, so `user` above is the user and not
-`Ok(user)`. The first failure (a crash or a returned `Err`) is returned at once:
-running tasks are cancelled and waiting ones never start.
-
-To keep the results of the tasks that worked, handle the error inside the task,
-where it becomes an ordinary value:
-
-```ntnt
-let pages = gather(urls, fn(url) { fetch(url) ?? None })
-```
-
-`parallel(fns)` is the older form. It wraps every result in `Ok`, so a task that
-returns `Ok(x)` gives `Ok(Ok(x))`. Existing code keeps working; use `gather` in
-new code.
-
-```ntnt
 // Race N functions — first Ok wins, cancel the rest
 // Tasks that fail or return Err are skipped; all fail → returns last Err
 let winner = race([fn() { fetch(primary) }, fn() { fetch(fallback) }])
+```
+
+Use `otherwise` with parallel for error handling:
+```ntnt
+let results = parallel([fn() { fetch(url) }]) otherwise { return [] }
 ```
 
 ---
@@ -3568,11 +3533,8 @@ A bare reservation is not proof of admission. Never strip or edit the tag.
 Job options cannot shadow queue fields such as `id`, `status`, `payload`,
 `pending_key`, `batch_id`, `child_admissions`, or names beginning with `_`. Use positive
 integer seconds for `unique` or omit it. For ordinary unique jobs, pass JSON
-data (finite numbers, strings, booleans, null, maps and arrays).
-
-In every job payload, `Some(x)` and `Ok(x)` arrive as `x`. An `Err`, a function,
-a handle, NaN or infinity anywhere in it is refused, and the error names the key:
-`A job can't store "order.total": it is an Err (...)`.
+data (finite numbers, strings, booleans, null, maps and arrays). Unwrap `Some`
+and `Result` explicitly; otherwise different values could hash as the same null.
 
 ### Running Workers
 
@@ -4276,10 +4238,6 @@ let maps = parse_with_headers("name,age\nAlice,30\nBob,25")
 let csv_str = stringify([["a", "b"], [1, 2]])
 let csv_str = stringify_with_headers(maps, ["name", "age"])
 ```
-
-`Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. An
-`Err`, a function or a handle is refused, and the error names its row and column.
-Parsing skips blank lines, so a row with one empty field is written as `""`.
 
 ---
 

@@ -383,19 +383,14 @@ unwrap(enqueue("Invalid",map {{}}))"#
 #[test]
 fn distinct_values_must_not_collapse_into_a_null_dedup_key() {
     let tmp = tempfile::tempdir().unwrap();
-    let bad = r#"unwrap(enqueue("Member",map { "n": [Err(1)] }))"#;
+    let bad = r#"unwrap(enqueue("Member",map { "n": [Some(1)] }))"#;
     let error = rejected(run(tmp.path(), "jobs.db", bad));
-    assert!(error.contains(r#"A job can't store "n[0]""#), "{error}");
-    let bulk = r#"unwrap(enqueue_batch("Member", [map {"n":1}, map {"n":[Err(2)]}]))"#;
+    assert!(error.contains("payload"), "{error}");
+    let bulk = r#"unwrap(enqueue_batch("Member", [map {"n":1}, map {"n":[Some(2)]}]))"#;
     let err = rejected(run(tmp.path(), "jobs.db", bulk));
-    assert!(err.contains("item 1") && err.contains(r#""n[0]""#), "{err}");
+    assert!(err.contains("item 1") && err.contains("payload"), "{err}");
     let db = rusqlite::Connection::open(tmp.path().join("jobs.db")).unwrap();
     assert_eq!(count(&db, "data"), 0);
-
-    let some = |n| format!(r#"print(unwrap(enqueue("Member", map {{ "n": Some({n}) }})))"#);
-    let one = success(run(tmp.path(), "jobs.db", &some(1)));
-    assert_eq!(success(run(tmp.path(), "jobs.db", SUBMIT)), one);
-    assert_ne!(success(run(tmp.path(), "jobs.db", &some(2))), one);
 }
 
 #[test]

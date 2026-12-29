@@ -738,7 +738,7 @@ impl<'a> Store<'a> {
     }
     fn snapshot(&self, value: &Value) -> R<Snapshot> {
         if self.sql.is_some() {
-            let (raw, kind) = serialize_value("Job state", value).map_err(err)?;
+            let (raw, kind) = serialize_value(value).map_err(err)?;
             Ok(Snapshot {
                 raw,
                 kind: Some(kind),
@@ -746,7 +746,7 @@ impl<'a> Store<'a> {
             })
         } else {
             Ok(Snapshot {
-                raw: serialize_value_envelope("Job state", value).map_err(err)?,
+                raw: serialize_value_envelope(value).map_err(err)?,
                 kind: None,
                 redis: true,
             })

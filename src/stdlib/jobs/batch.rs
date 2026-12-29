@@ -32,7 +32,7 @@ fn prepare(
     if ttl.is_some_and(|n| n > i64::MAX / 2000) {
         return Err(IntentError::runtime_error("invalid job uniqueness TTL"));
     }
-    if !matches!(payload, Value::Map(_)) {
+    if !matches!(payload, Value::Map(_)) || !valid_unique_payload(&payload) {
         return Err(IntentError::type_error(
             "tracked batch payload must be a JSON map",
         ));

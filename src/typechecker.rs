@@ -5349,8 +5349,6 @@ fn get_module_signatures(module: &str) -> HashMap<String, FunctionSig> {
             // parallel/race accept Array<Function> but typed as Array<Any> — runtime validates via spawn()
             sig!("parallel", ["fns" => Type::Array(Box::new(Type::Any))], Type::Any);
             sig!("race", ["fns" => Type::Array(Box::new(Type::Any))], Type::Any);
-            // gather(fns, options?) or gather(items, handler, options?)
-            sig!("gather", ["items" => Type::Array(Box::new(Type::Any)), "handler" => Type::Any, "options" => Type::Any], Type::Any, required(1));
             sig!("after", ["delay" => Type::Union(vec![Type::Int, Type::String]), "handler" => Type::Any], Type::Named("Task".to_string()));
             // Schedule operations
             sig!("schedule", ["interval" => Type::Union(vec![Type::String, Type::Int]), "handler" => Type::Any], Type::Named("Schedule".to_string()));

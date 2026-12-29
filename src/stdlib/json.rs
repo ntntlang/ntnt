@@ -1,6 +1,5 @@
 //! std/json module - JSON parsing and stringification
 
-use crate::config::{get_type_mode, type_warn_dedup, TypeMode};
 use crate::error::IntentError;
 use crate::interpreter::Value;
 use crate::stdlib::body_values;
@@ -260,33 +259,11 @@ fn convert_json(
             },
             _ => serde_json::Value::String(value.to_string()),
         },
-        Value::EnumValue {
-            enum_name,
-            variant,
-            values,
-        } if enum_name == "Result" && variant == "Ok" => match values.first() {
-            Some(inner) => convert_json(inner, policy)?,
-            None => serde_json::Value::Null,
-        },
         other if policy == SecretSerialization::Expose && other.contains_secret() => {
             return Err(IntentError::type_error(
-                "Secret values in outbound JSON must be leaves inside maps, arrays, structs, Option or Ok"
+                "Secret values in outbound JSON must be leaves inside maps, arrays, structs, or Option"
                     .to_string(),
             ))
-        }
-        Value::EnumValue {
-            enum_name, variant, ..
-        } if enum_name == "Result" && variant == "Err" => {
-            // Not refused in strict mode: nothing is lost, and apps turn a whole
-            // result into text on purpose, to check what an error gives away.
-            if get_type_mode() != TypeMode::Forgiving {
-                // Without the error itself, which may not belong in a log.
-                type_warn_dedup(
-                    "json:err",
-                    "JSON holds an Err as text. Handle the error before writing JSON.",
-                );
-            }
-            serde_json::Value::String(value.to_string())
         }
         // For other types, preserve the existing string representation.
         _ => serde_json::Value::String(value.to_string()),
@@ -355,8 +332,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Maps, arrays, strings, numbers, booleans, and Unit are serialized to
     // their JSON equivalents. Structs are serialized as JSON objects.
-    // Some(v) and Ok(v) become v, and None becomes null. An Err becomes its text
-    // with a warning.
+    // Option values are unwrapped: None becomes null, Some(v) becomes v.
     // @param value The value to serialize
     // @returns Compact JSON string with no extra whitespace
     // @see_also stringify_pretty, parse_json

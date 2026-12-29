@@ -171,10 +171,10 @@ fn buffer_limits_and_payload_validation_precede_publication() {
         assert!(
             enqueue(Value::Map(HashMap::from([(
                 "n".into(),
-                Value::err(Value::Int(1))
+                Value::some(Value::Int(1))
             )])))
             .is_err(),
-            "must not silently hash Err as null"
+            "must not silently hash Some as null"
         );
         for n in 0..kv::job_leases::batch::MAX_MEMBERS {
             enqueue(payload(n as i64)).unwrap();
