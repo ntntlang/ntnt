@@ -20,7 +20,7 @@ mod transport;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use crate::stdlib::json::parse_json_text;
-use crate::stdlib::plain_data::{held, is_none, plain_data};
+use crate::stdlib::plain_data::{held, is_nothing, plain_data};
 pub(super) use crate::stdlib::redis_setup::KvTimeouts;
 use redis::Commands;
 use rusqlite::{params, Connection};
@@ -196,20 +196,23 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Serialize a Value to string for storage.
-fn serialize_value(value: &Value) -> Result<(String, String)> {
+/// Serialize a Value to string for storage. `what` names it in an error.
+fn serialize_value(what: &str, value: &Value) -> Result<(String, String)> {
     if value.contains_secret() {
         return Err(IntentError::type_error(
             "Secret values cannot be persisted in std/kv".to_string(),
         ));
     }
 
-    let value = plain_data(value, "KV")?;
+    // A float on its own is stored as text, which has NaN and infinity.
+    if let Ok(Value::Float(n)) = held(value) {
+        return Ok((n.to_string(), "float".to_string()));
+    }
+    let value = plain_data(value, what)?;
     let value = value.as_ref();
     Ok(match value {
         Value::String(s) => (s.clone(), "string".to_string()),
         Value::Int(i) => (i.to_string(), "int".to_string()),
-        Value::Float(f) => (f.to_string(), "float".to_string()),
         Value::Bool(b) => (b.to_string(), "bool".to_string()),
         Value::Array(_) => {
             let json = serde_json::to_string(&value_to_json(value)).unwrap_or_default();
@@ -219,7 +222,7 @@ fn serialize_value(value: &Value) -> Result<(String, String)> {
             let json = serde_json::to_string(&value_to_json(value)).unwrap_or_default();
             (json, "map".to_string())
         }
-        _ => return Err(no_value()),
+        _ => return Err(no_value(what)),
     })
 }
 
@@ -261,14 +264,14 @@ fn check_key_name(key: &str) -> Result<()> {
 /// Serialize a Value to a JSON envelope for Redis storage.
 /// Non-string types get wrapped: {"__ntnt_t":"<type>","v":<json_value>}
 /// Plain strings are stored as-is for backward compatibility and efficiency.
-fn serialize_value_envelope(value: &Value) -> Result<String> {
+fn serialize_value_envelope(what: &str, value: &Value) -> Result<String> {
     if value.contains_secret() {
         return Err(IntentError::type_error(
             "Secret values cannot be persisted in std/kv".to_string(),
         ));
     }
 
-    let value = plain_data(value, "KV")?;
+    let value = plain_data(value, what)?;
     let value = value.as_ref();
     Ok(match value {
         // Text that looks like an envelope would come back as what it describes.
@@ -288,12 +291,18 @@ fn serialize_value_envelope(value: &Value) -> Result<String> {
             let json_val = value_to_json(value);
             serde_json::json!({"__ntnt_t": type_name, "v": json_val}).to_string()
         }
-        _ => return Err(no_value()),
+        _ => return Err(no_value(what)),
     })
 }
 
-fn no_value() -> IntentError {
-    IntentError::type_error("KV can't store this value: there is nothing in it")
+fn no_value(what: &str) -> IntentError {
+    IntentError::type_error(format!(
+        "{what} can't store this value: there is nothing in it"
+    ))
+}
+
+fn named(key: &str) -> String {
+    format!("KV key \"{key}\"")
 }
 
 /// Deserialize a Redis value using envelope format, with backward compatibility.
@@ -480,12 +489,12 @@ impl SQLiteKV {
 
     /// Set a value with optional TTL
     pub fn set(&self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<()> {
-        // Setting Unit deletes the key
-        if matches!(value, Value::Unit) {
+        // Setting nothing deletes the key
+        if held(value).is_ok_and(is_nothing) {
             return self.del(key).map(|_| ());
         }
 
-        let (serialized, type_hint) = serialize_value(value)?;
+        let (serialized, type_hint) = serialize_value(&named(key), value)?;
         let expires_at = ttl_seconds.map(|ttl| self.clock.now() + ttl);
 
         self.conn
@@ -515,7 +524,7 @@ impl SQLiteKV {
                 IntentError::runtime_error(format!("KV set_nx delete expired error: {}", e))
             })?;
 
-        let (serialized, type_hint) = serialize_value(value)?;
+        let (serialized, type_hint) = serialize_value(&named(key), value)?;
         let expires_at = ttl_seconds.map(|ttl| now + ttl);
 
         let changes = self
@@ -931,13 +940,13 @@ impl RedisKV {
 
     /// Set a value with optional TTL
     pub fn set(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<()> {
-        // Setting Unit deletes the key
-        if matches!(value, Value::Unit) {
+        // Setting nothing deletes the key
+        if held(value).is_ok_and(is_nothing) {
             return self.del(key).map(|_| ());
         }
 
         // Use envelope format — single key, no __type sibling
-        let serialized = serialize_value_envelope(value)?;
+        let serialized = serialize_value_envelope(&named(key), value)?;
         self.conn.begin()?;
 
         if job_leases::is_pending_key(key) {
@@ -985,7 +994,7 @@ impl RedisKV {
     /// Uses `SET key value NX [EX ttl]` — atomic in Redis.
     /// Returns `Ok(true)` if set, `Ok(false)` if the key already existed.
     pub fn set_nx(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<bool> {
-        let serialized = serialize_value_envelope(value)?;
+        let serialized = serialize_value_envelope(&named(key), value)?;
         self.conn.begin()?;
 
         let result: Option<String> = if job_leases::is_pending_key(key) {
@@ -2135,11 +2144,6 @@ pub fn create_kv_module() -> HashMap<String, Value> {
                 } else {
                     None
                 };
-
-                if matches!(held(value), Ok(value) if is_none(value)) {
-                    kv_del(&args[0], &key)?;
-                    return Ok(Value::ok(Value::Unit));
-                }
 
                 let backend = get_backend_type(&args[0])?;
                 match backend {
@@ -3623,7 +3627,7 @@ mod tests {
             "plain",
             "{}",
         ] {
-            let stored = serialize_value_envelope(&Value::String(text.to_string())).unwrap();
+            let stored = serialize_value_envelope("KV", &Value::String(text.to_string())).unwrap();
             match decode_envelope(&stored) {
                 Some(Value::String(back)) => assert_eq!(back, text),
                 Some(other) => panic!("{other:?}"),
@@ -3632,7 +3636,7 @@ mod tests {
         }
         // Ordinary text is still stored as it is, for older versions to read.
         assert_eq!(
-            serialize_value_envelope(&Value::String("plain".into())).unwrap(),
+            serialize_value_envelope("KV", &Value::String("plain".into())).unwrap(),
             "plain"
         );
     }
@@ -4101,13 +4105,13 @@ mod tests {
                 r#"{"__ntnt_t":"map","v":{"n":1}}"#,
             ),
         ] {
-            let (raw, kind) = serialize_value(&value).unwrap();
+            let (raw, kind) = serialize_value("KV", &value).unwrap();
             assert_eq!((raw.as_str(), kind.as_str()), sqlite);
-            assert_eq!(serialize_value_envelope(&value).unwrap(), redis);
+            assert_eq!(serialize_value_envelope("KV", &value).unwrap(), redis);
         }
         for value in [Value::err(Value::Int(1)), Value::none(), Value::Unit] {
-            assert!(serialize_value(&value).is_err());
-            assert!(serialize_value_envelope(&value).is_err());
+            assert!(serialize_value("KV", &value).is_err());
+            assert!(serialize_value_envelope("KV", &value).is_err());
         }
     }
 
@@ -4119,10 +4123,11 @@ mod tests {
         );
         let nested = Value::Map(HashMap::from([("secret".to_string(), secret)]));
 
-        let direct_error = serialize_value(&nested).expect_err("KV must reject nested secrets");
+        let direct_error =
+            serialize_value("KV", &nested).expect_err("KV must reject nested secrets");
         assert!(!direct_error.to_string().contains("kv-secret-canary"));
-        let envelope_error =
-            serialize_value_envelope(&nested).expect_err("Redis envelope must reject secrets");
+        let envelope_error = serialize_value_envelope("KV", &nested)
+            .expect_err("Redis envelope must reject secrets");
         assert!(!envelope_error.to_string().contains("kv-secret-canary"));
 
         let defensive_json = value_to_json_public(&nested).to_string();

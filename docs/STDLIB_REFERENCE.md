@@ -6356,7 +6356,7 @@ parse_csv(csv: String) -> Array<Array<String>>
 
 Parses a CSV string into an array of rows, where each row is an array of strings.
 
-Handles quoted fields with commas and escaped double-quotes. Empty rows are automatically skipped. Supports both LF and CRLF line endings.
+Handles quoted fields with commas and escaped double-quotes. Empty rows are automatically skipped, except a line of "". Supports both LF and CRLF line endings.
 
 **Parameters:**
 
@@ -6420,7 +6420,7 @@ stringify(rows: Array<Array<Any>>) -> String
 
 Converts an array of rows to a CSV string.
 
-Values are converted to strings. Fields containing commas, quotes, or newlines are automatically quoted with escaped double-quotes. Some(x) and Ok(x) are written as x, None leaves the field empty, and an Err is refused.
+Values are converted to strings. Fields containing commas, quotes, or newlines are automatically quoted with escaped double-quotes. Some(x) and Ok(x) are written as x, None leaves the field empty, and an Err, a function or a handle is refused. A row with one empty field is written as "".
 
 **Parameters:**
 

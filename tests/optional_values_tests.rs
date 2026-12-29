@@ -2,7 +2,20 @@
 //! `Some`, `None`, `Ok` or `Err`.
 
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+
+#[path = "support/bounded_output.rs"]
+mod bounded_output;
+use bounded_output::{BoundedOutput, DEADLINE};
+
+/// Stops the worker however the test ends.
+struct Worker(Child);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 /// Run an app in its own folder. Gives its output and its errors.
 fn run(source: &str, mode: &str) -> (String, String) {
@@ -13,8 +26,7 @@ fn run(source: &str, mode: &str) -> (String, String) {
         .current_dir(dir.path())
         .env("NTNT_TYPE_MODE", mode)
         .env_remove("NTNT_ENV")
-        .output()
-        .unwrap();
+        .bounded_output();
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
     (text(out.stdout), text(out.stderr))
 }
@@ -68,24 +80,29 @@ job Send on mail (retry: 1) {
     }
 }
 let _q = unwrap(configure_queue(map { "store": "sqlite:./q.db" }))
-let _j = enqueue("Send", map { "to": Some("ada"), "nested": map { "ok": Ok(7) } })
+let queued = enqueue("Send", map { "to": Some("ada"), "nested": map { "ok": Ok(7) } })
+// A worker loads this file again, where enqueue does nothing.
+if typeof(queued) == "Result" { unwrap(queued) }
 work_jobs()
 "#;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.tnt"), app).unwrap();
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_ntnt"))
-        .args(["run", "app.tnt"])
-        .current_dir(dir.path())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let received = BufReader::new(worker.stdout.take().unwrap())
-        .lines()
-        .map(|line| line.unwrap())
-        .find(|line| line.starts_with("to="));
-    worker.kill().unwrap();
-    worker.wait().unwrap();
+    let mut worker = Worker(
+        Command::new(env!("CARGO_BIN_EXE_ntnt"))
+            .args(["run", "app.tnt"])
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let lines = BufReader::new(worker.0.stdout.take().unwrap()).lines();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = lines.map_while(Result::ok);
+        let _ = send.send(lines.find(|line| line.starts_with("to=")));
+    });
+    let received = receive.recv_timeout(DEADLINE).expect("the job never ran");
     assert_eq!(received.as_deref(), Some("to=ada nested={ ok: 7 }"));
 }
 
@@ -134,11 +151,14 @@ let _a = unwrap(set(s, "k", "old"))
 let _b = unwrap(set(s, "k", None))
 print(unwrap(has(s, "k")))
 print(unwrap(get(s, "k")) == None)
-let _c = unwrap(set(s, "never", None))
-print(unwrap(has(s, "never")))
+for nothing in [None, (), Ok(()), Some(None)] {{
+    let _c = unwrap(set(s, "again", 1))
+    let _d = unwrap(set(s, "again", nothing))
+    print(unwrap(has(s, "again")))
+}}
 "#
     );
-    prints(&app, &["false", "true", "false"]);
+    prints(&app, &["false", "true", "false", "false", "false", "false"]);
 }
 
 #[test]
@@ -146,17 +166,17 @@ fn kv_refuses_what_it_cannot_store() {
     for (value, message) in [
         (
             r#"Err("down")"#,
-            "KV can't store this value: it is an Err (down)",
+            r#"KV key "k" can't store this value: it is an Err (down)"#,
         ),
         (
             r#"map { "a": map { "b": Err("down") } }"#,
-            r#"KV can't store "a.b": it is an Err (down)"#,
+            r#"KV key "k" can't store "a.b": it is an Err (down)"#,
         ),
         (
             r#"map { "f": fn() { 1 } }"#,
-            r#"KV can't store "f": Function is not data"#,
+            r#"KV key "k" can't store "f": Function is not data"#,
         ),
-        ("print", "KV can't store this value: "),
+        ("print", r#"KV key "k" can't store this value: "#),
     ] {
         for set in ["set", "set_nx"] {
             let app = format!("{KV}\nlet _x = {set}(s, \"k\", {value})\nprint(\"went on\")");
@@ -165,7 +185,7 @@ fn kv_refuses_what_it_cannot_store() {
     }
     stops(
         &format!("{KV}\nlet _x = set_nx(s, \"k\", None)\nprint(\"went on\")"),
-        "KV can't store this value: there is nothing in it",
+        r#"KV key "k" can't store this value: there is nothing in it"#,
     );
 }
 
@@ -179,11 +199,13 @@ fn kind(v) { return unwrap(query(db, "SELECT typeof(?) AS t", [v]))[0]["t"] }
 print("#{kind(Some(5))} #{kind(Ok(2.5))} #{kind(Some(true))} #{kind(Some("x"))} #{kind(Some(None))}")
 match query(db, "SELECT ? AS a, ? AS b", [1, Err("lookup failed")]) { Ok(_) => print("sent"), Err(e) => print(e) }
 match execute(db, "CREATE TABLE t (a)", [Err("no")]) { Ok(_) => print("ran"), Err(e) => print(e) }
+match query(db, "SELECT ? AS a, ? AS b", [1, [2, Err("no")]]) { Ok(_) => print("sent"), Err(e) => print(e) }
 "##,
         &[
             "integer real integer text null",
             "Parameter 2 is an Err (lookup failed). Handle the error before the query",
             "Parameter 1 is an Err (no). Handle the error before the query",
+            "Parameter 2 holds an Err (no). Handle the error before the query",
         ],
     );
 }
@@ -206,7 +228,7 @@ print(stringify_with_headers([map {{ "x": Some(1), "y": None }}], ["x", "y"]))
 let _x = stringify([["a"], ["b", Err("down")]])
 print("went on")"#
         ),
-        "CSV row 2, column 2 is an Err (down)",
+        "CSV row 2, column 2 can't store this value: it is an Err (down)",
     );
     stops(
         &format!(
@@ -214,7 +236,41 @@ print("went on")"#
 let _x = stringify_with_headers([map {{ "x": Err("down") }}], ["x"])
 print("went on")"#
         ),
-        "CSV row 1, column x is an Err (down)",
+        "CSV row 1, column x can't store this value: it is an Err (down)",
+    );
+}
+
+#[test]
+fn csv_refuses_what_is_not_data() {
+    for (value, message) in [
+        ("print", "CSV row 1, column 1 can't store this value: "),
+        (r#"[1, Err("down")]"#, "store \"[1]\": it is an Err (down)"),
+    ] {
+        stops(
+            &format!(
+                r#"import {{ stringify }} from "std/csv"
+let _x = stringify([[{value}]])
+print("went on")"#
+            ),
+            message,
+        );
+    }
+}
+
+#[test]
+fn a_row_with_one_empty_field_survives_csv() {
+    prints(
+        r#"
+import { parse_csv, parse_with_headers, stringify, stringify_with_headers } from "std/csv"
+let rows = parse_csv(stringify([["a"], [None], [""], ["b"]]))
+print(len(rows))
+print(rows[1][0] == "" && rows[3][0] == "b")
+let maps = parse_with_headers(stringify_with_headers([map { "x": 1 }, map { "x": None }], ["x"]))
+print(len(maps))
+print(maps[1]["x"] == "")
+print(len(parse_csv("a\n\nb\n")))
+"#,
+        &["4", "true", "2", "true", "2"],
     );
 }
 
@@ -240,7 +296,7 @@ print(stringify(map { "x": Err("down") }))
     for mode in ["warn", "strict"] {
         let (out, err) = run(app, mode);
         assert_eq!(out.trim(), r#"{"x":"error: down"}"#, "{mode}");
-        let warning = "[WARN] JSON holds an Err as text (error: down)";
-        assert!(err.contains(warning), "{mode}: {err}");
+        assert!(err.contains("[WARN] JSON holds an Err as text"), "{err}");
+        assert!(!err.contains("down"), "{mode}: {err}");
     }
 }

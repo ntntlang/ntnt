@@ -26,9 +26,15 @@ pub(crate) fn held(mut value: &Value) -> std::result::Result<&Value, &Value> {
     Ok(value)
 }
 
-pub(crate) fn is_none(value: &Value) -> bool {
-    matches!(value, Value::EnumValue { enum_name, variant, .. }
-        if enum_name == "Option" && variant == "None")
+/// `None` or `()`, the two ways to have no value.
+pub(crate) fn is_nothing(value: &Value) -> bool {
+    match value {
+        Value::Unit => true,
+        Value::EnumValue {
+            enum_name, variant, ..
+        } => enum_name == "Option" && variant == "None",
+        _ => false,
+    }
 }
 
 /// The same value with only data in it, for something that stores JSON. `what`
@@ -72,7 +78,8 @@ fn convert(value: &Value) -> std::result::Result<Cow<'_, Value>, Refused> {
         ))
     })?;
     match data {
-        Value::Unit | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) => {
+        Value::Float(n) if !n.is_finite() => Err(refuse(format!("JSON has no {n}"))),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) => {
             Ok(Cow::Borrowed(data))
         }
         Value::Array(items) => {
@@ -110,7 +117,7 @@ fn convert(value: &Value) -> std::result::Result<Cow<'_, Value>, Refused> {
             }
             Ok(Cow::Owned(Value::Map(fields)))
         }
-        none if is_none(none) => Ok(Cow::Borrowed(data)),
+        nothing if is_nothing(nothing) => Ok(Cow::Borrowed(data)),
         other => Err(refuse(format!("{} is not data", other.type_name()))),
     }
 }
@@ -123,14 +130,25 @@ pub(crate) fn query_params<'a>(
         .into_iter()
         .enumerate()
         .map(|(i, value)| {
-            held(value).map_err(|e| {
-                format!(
-                    "Parameter {} is an Err ({e}). Handle the error before the query",
+            let data = held(value).map_err(|e| ("is", e));
+            match data.and_then(|data| no_err_in_list(data).map_err(|e| ("holds", e))) {
+                Ok(data) => Ok(data),
+                Err((how, e)) => Err(format!(
+                    "Parameter {} {how} an Err ({e}). Handle the error before the query",
                     i + 1
-                )
-            })
+                )),
+            }
         })
         .collect()
+}
+
+fn no_err_in_list(value: &Value) -> std::result::Result<&Value, &Value> {
+    if let Value::Array(items) = value {
+        for item in items.dense_values().unwrap_or_default() {
+            no_err_in_list(held(item)?)?;
+        }
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -211,6 +229,10 @@ mod tests {
                     },
                 )]),
                 "Jobs can't store \"r\": Range is not data",
+            ),
+            (
+                map(&[("n", Value::some(Value::Float(f64::NAN)))]),
+                "Jobs can't store \"n\": JSON has no NaN",
             ),
         ] {
             let got = plain_data(&value, "Jobs").unwrap_err().to_string();

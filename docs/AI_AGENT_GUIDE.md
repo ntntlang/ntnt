@@ -2017,7 +2017,7 @@ let price = float(form["price"]) ?? 0.0
 execute(db, "INSERT INTO users (age, price) VALUES ($1, $2)", [age, price])
 ```
 
-PostgreSQL parameters are sent as the type the query asks for, so an `Int` fits a `SMALLINT`, `BIGINT`, `REAL`, `NUMERIC` or `TEXT` column without a cast. A value that doesn't fit returns an `Err` that names both types: `2.5` for a `BIGINT`, a number for a `TIMESTAMP`, a `Bool` for an `INTEGER`. Lists follow the same rule for each item, and `None` in a list is NULL.
+PostgreSQL parameters are sent as the type the query asks for, so an `Int` fits a `SMALLINT`, `BIGINT`, `REAL`, `NUMERIC` or `TEXT` column without a cast. A value that doesn't fit returns an `Err` that names both types: `2.5` for a `BIGINT`, a number for a `TIMESTAMP`, a `Bool` for an `INTEGER`. Lists follow the same rule for each item, and `None` in a list is NULL, in both directions.
 
 SQLite and PostgreSQL both send `Some(x)` and `Ok(x)` as `x`. An `Err` in the parameters makes the query return an `Err`:
 ```ntnt
@@ -3022,7 +3022,9 @@ fn ensure_cache(url) {
 
 `set` and `set_nx` store text, numbers, Bools, maps and lists. `Some(x)` and
 `Ok(x)` are stored as `x`, at any depth. `set(store, key, None)` deletes the key.
-An `Err`, a function or a handle is refused, and the error names the key.
+An `Err`, a function or a handle is refused, and so is NaN or infinity inside a
+map or list, because JSON has neither. The error names the key:
+`KV key "cart:7" can't store "total": it is an Err (...)`.
 
 ### KV Typed Helpers
 
@@ -3549,8 +3551,8 @@ Job options cannot shadow queue fields such as `id`, `status`, `payload`,
 integer seconds for `unique` or omit it. For ordinary unique jobs, pass JSON
 data (finite numbers, strings, booleans, null, maps and arrays).
 
-In every job payload, `Some(x)` and `Ok(x)` arrive as `x`. An `Err`, a function
-or a handle anywhere in it is refused, and the error names the key:
+In every job payload, `Some(x)` and `Ok(x)` arrive as `x`. An `Err`, a function,
+a handle, NaN or infinity anywhere in it is refused, and the error names the key:
 `A job can't store "order.total": it is an Err (...)`.
 
 ### Running Workers
@@ -4257,7 +4259,8 @@ let csv_str = stringify_with_headers(maps, ["name", "age"])
 ```
 
 `Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. An
-`Err` is refused, and the error names its row and column.
+`Err`, a function or a handle is refused, and the error names its row and column.
+Parsing skips blank lines, so a row with one empty field is written as `""`.
 
 ---
 

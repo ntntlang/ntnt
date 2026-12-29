@@ -1132,27 +1132,11 @@ fn reject_secret_job_payload(payload: &Value) -> Result<()> {
 /// The payload a worker will receive.
 fn job_payload(payload: Value) -> Result<Value> {
     reject_secret_job_payload(&payload)?;
-    if let Cow::Owned(plain) = plain_data(&payload, "A job")? {
-        return Ok(plain);
-    }
-    Ok(payload)
-}
-
-// JSON has no NaN or infinity, so KV writes null. Hashing that could identify
-// two different submissions as the same job.
-fn valid_unique_payload(value: &Value) -> bool {
-    match value {
-        Value::Unit | Value::Bool(_) | Value::String(_) | Value::Int(_) => true,
-        Value::Float(f) => f.is_finite(),
-        Value::Map(m) => m.values().all(valid_unique_payload),
-        Value::Array(a) => a.iter().all(valid_unique_payload),
-        Value::EnumValue {
-            enum_name,
-            variant,
-            values,
-        } => enum_name == "Option" && variant == "None" && values.is_empty(),
-        _ => false,
-    }
+    let changed = match plain_data(&payload, "A job")? {
+        Cow::Borrowed(plain) if std::ptr::eq(plain, &payload) => None,
+        plain => Some(plain.into_owned()),
+    };
+    Ok(changed.unwrap_or(payload))
 }
 
 impl EnqueueResult {
@@ -1247,11 +1231,6 @@ fn job_options(
         _ => None,
     };
     let dedup_key = if unique_secs.is_some() {
-        if batch_id.is_none() && !valid_unique_payload(payload) {
-            return Err(IntentError::type_error(
-                "unique job payload must contain only JSON data; NaN and infinity are not",
-            ));
-        }
         let pjson = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(payload))
             .map_err(|e| {
                 IntentError::runtime_error(format!(
@@ -4411,11 +4390,6 @@ pub fn init() -> HashMap<String, Value> {
                             }
                         };
                         let payload = job_payload(payload)?;
-                        // Validate before JSON conversion can turn two different
-                        // buffered inputs into the same null-valued payload.
-                        if !valid_unique_payload(&payload) {
-                            return Err(IntentError::type_error("tracked batch payload must contain only JSON data"));
-                        }
                         let payload_json = serde_json::to_string(
                             &kv::value_to_json_public(&payload),
                         )
@@ -5677,15 +5651,9 @@ pub fn init() -> HashMap<String, Value> {
                                 item.type_name()
                             )));
                         }
-                        let item = job_payload(item).map_err(|e| {
+                        job_payload(item).map_err(|e| {
                             IntentError::type_error(format!("enqueue_batch: item {i}: {e}"))
-                        })?;
-                        if job_def.options.contains_key("unique") && !valid_unique_payload(&item) {
-                            return Err(IntentError::type_error(format!(
-                                "enqueue_batch: item {i} has a non-JSON unique job payload"
-                            )));
-                        }
-                        Ok(item)
+                        })
                     })
                     .collect::<Result<Vec<_>>>()?;
 

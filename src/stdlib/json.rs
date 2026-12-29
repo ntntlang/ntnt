@@ -280,9 +280,10 @@ fn convert_json(
             // Not refused in strict mode: nothing is lost, and apps turn a whole
             // result into text on purpose, to check what an error gives away.
             if get_type_mode() != TypeMode::Forgiving {
+                // Without the error itself, which may not belong in a log.
                 type_warn_dedup(
                     "json:err",
-                    &format!("JSON holds an Err as text ({value}). Handle the error first."),
+                    "JSON holds an Err as text. Handle the error before writing JSON.",
                 );
             }
             serde_json::Value::String(value.to_string())

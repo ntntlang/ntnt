@@ -14,7 +14,7 @@ type Sent = Result<IsNull, Box<dyn Error + Sync + Send>>;
 /// Why a value can't be sent. It names types and never the value, so it can be
 /// shown where the driver hides its own cause.
 #[derive(Debug)]
-pub(super) struct CannotSend(pub(super) String);
+pub(super) struct CannotSend(String);
 
 impl std::fmt::Display for CannotSend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,6 +75,8 @@ pub(super) fn send_float(n: f64, ty: &Type, out: &mut BytesMut) -> Sent {
             narrow.to_sql(ty, out)
         }
         Type::FLOAT8 => n.to_sql(ty, out),
+        // A Float is already rounded, so NUMERIC may round it past 28 decimals.
+        // Refusing would fail a sum that ends in 1e-29 instead of zero.
         Type::NUMERIC => Decimal::from_str(&n.to_string())
             .map_err(|_| cannot_send("this Float", ty))?
             .to_sql(ty, out),
@@ -141,6 +143,8 @@ mod tests {
             arrives(value, Type::JSONB, serde_json::json!(5));
         }
         arrives(Value::Float(2.5), Type::NUMERIC, Decimal::new(25, 1));
+        arrives(Value::Float(1e-28), Type::NUMERIC, Decimal::new(1, 28));
+        arrives(Value::Float(1e-29), Type::NUMERIC, Decimal::ZERO);
         arrives(Value::Float(2.5), Type::TEXT, "2.5".to_string());
         arrives(Value::Int(5_000_000_000), Type::FLOAT8, 5e9);
     }
@@ -227,13 +231,5 @@ mod tests {
             vec![1.0, 2.5],
         );
         arrives(Value::array(vec![]), Type::INT4_ARRAY, Vec::<i32>::new());
-        let failed = Value::array(vec![
-            Value::Int(1),
-            Value::err(Value::String("down".into())),
-        ]);
-        assert_eq!(
-            sent(failed, &Type::INT4_ARRAY).unwrap_err(),
-            "a list item is an Err. Handle the error before the query"
-        );
     }
 }

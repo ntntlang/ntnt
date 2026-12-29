@@ -12,7 +12,7 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use crate::stdlib::plain_data::{held, is_none, query_params};
+use crate::stdlib::plain_data::{held, is_nothing, query_params};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use deadpool_postgres::{ClientWrapper, Runtime};
 use rust_decimal::Decimal;
@@ -220,9 +220,6 @@ enum SqlParam {
     Bool(bool),
     Null,
     List(Vec<SqlParam>),
-    /// A value PostgreSQL can't take. Binding it fails like any value that
-    /// doesn't fit its column, so the caller gets an `Err`.
-    Unsendable(String),
 }
 
 /// Only this safe, input-free diagnostic is exposed through driver error chains.
@@ -348,7 +345,6 @@ impl ToSql for SqlParam {
                 Kind::Array(_) => items.to_sql(ty, out),
                 _ => Err(params::cannot_send("a list", ty)),
             },
-            SqlParam::Unsendable(problem) => Err(Box::new(CannotSend(problem.clone()))),
         }
     }
 
@@ -368,18 +364,14 @@ fn value_to_sql_param(value: &Value) -> Result<SqlParam> {
         ));
     }
 
-    let Ok(value) = held(value) else {
-        return Ok(SqlParam::Unsendable(
-            "a list item is an Err. Handle the error before the query".to_string(),
-        ));
-    };
+    let value = held(value)
+        .map_err(|_| IntentError::type_error("A PostgreSQL parameter can't be an Err"))?;
     Ok(match value {
         Value::Int(i) => SqlParam::Int(*i),
         Value::Float(f) => SqlParam::Float(*f),
         Value::String(s) => SqlParam::String(s.clone()),
         Value::Bool(b) => SqlParam::Bool(*b),
-        Value::Unit => SqlParam::Null,
-        none if is_none(none) => SqlParam::Null,
+        nothing if is_nothing(nothing) => SqlParam::Null,
         Value::Array(items) => SqlParam::List(
             items
                 .iter()
@@ -520,45 +512,13 @@ fn postgres_value_to_intent(
             Err(_) => Value::Unit,
         },
 
-        // Integer arrays
-        Type::INT2_ARRAY => match row.try_get::<_, Option<Vec<i16>>>(idx) {
-            Ok(Some(v)) => Value::array(v.into_iter().map(|i| Value::Int(i.into())).collect()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-        Type::INT4_ARRAY => match row.try_get::<_, Option<Vec<i32>>>(idx) {
-            Ok(Some(v)) => Value::Array(v.into_iter().map(|i| Value::Int(i as i64)).collect()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-        Type::INT8_ARRAY => match row.try_get::<_, Option<Vec<i64>>>(idx) {
-            Ok(Some(v)) => Value::Array(v.into_iter().map(Value::Int).collect()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // String arrays
-        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => {
-            match row.try_get::<_, Option<Vec<String>>>(idx) {
-                Ok(Some(v)) => Value::Array(v.into_iter().map(Value::String).collect()),
-                Ok(None) => sql_none(),
-                Err(_) => Value::Unit,
-            }
-        }
-
-        // Float arrays
-        Type::FLOAT8_ARRAY => match row.try_get::<_, Option<Vec<f64>>>(idx) {
-            Ok(Some(v)) => Value::Array(v.into_iter().map(Value::Float).collect()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Boolean arrays
-        Type::BOOL_ARRAY => match row.try_get::<_, Option<Vec<bool>>>(idx) {
-            Ok(Some(v)) => Value::Array(v.into_iter().map(Value::Bool).collect()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
+        // Lists. An item can be NULL without losing the others.
+        Type::INT2_ARRAY => list(row, idx, |n: i16| Value::Int(n.into())),
+        Type::INT4_ARRAY => list(row, idx, |n: i32| Value::Int(n.into())),
+        Type::INT8_ARRAY => list(row, idx, Value::Int),
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => list(row, idx, Value::String),
+        Type::FLOAT8_ARRAY => list(row, idx, Value::Float),
+        Type::BOOL_ARRAY => list(row, idx, Value::Bool),
 
         // Fallback for unknown types
         _ => {
@@ -577,6 +537,23 @@ fn postgres_value_to_intent(
             }
             Value::Unit
         }
+    }
+}
+
+fn list<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a tokio_postgres::Row,
+    idx: usize,
+    item: impl Fn(T) -> Value,
+) -> Value {
+    match row.try_get::<_, Option<Vec<Option<T>>>>(idx) {
+        Ok(Some(items)) => Value::array(
+            items
+                .into_iter()
+                .map(|n| n.map_or_else(sql_none, &item))
+                .collect(),
+        ),
+        Ok(None) => sql_none(),
+        Err(_) => Value::Unit,
     }
 }
 
@@ -1918,6 +1895,37 @@ mod tests {
         ] {
             let got = ask(&format!("SELECT $1::{ty} AS v"), value);
             assert!(got.contains(reason), "{ty}: {got}");
+        }
+        pg_close(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn a_null_in_a_list_comes_back_as_none_beside_the_others() {
+        let conn = pooled_handle(1);
+        let items = |a: Value, b: Value| Value::array(vec![Value::some(a), Value::none(), b]);
+        let (one, two) = (Value::Int(1), Value::Int(2));
+        let text = |s: &str| Value::String(s.into());
+        for (ty, sent, back) in [
+            ("smallint", items(one.clone(), two.clone()), "[1, none, 2]"),
+            ("integer", items(one.clone(), two.clone()), "[1, none, 2]"),
+            ("bigint", items(one, two), "[1, none, 2]"),
+            ("text", items(text("a"), text("b")), "[a, none, b]"),
+            ("varchar", items(text("a"), text("b")), "[a, none, b]"),
+            (
+                "double precision",
+                items(Value::Float(1.5), Value::Int(2)),
+                "[1.5, none, 2]",
+            ),
+            (
+                "boolean",
+                items(Value::Bool(true), Value::Bool(false)),
+                "[true, none, false]",
+            ),
+        ] {
+            let sql = format!("SELECT $1::{ty}[] AS v");
+            let row = pg_query_one(&conn, &sql, &[sent]).unwrap();
+            assert_eq!(row.to_string(), format!("{{ v: {back} }}"), "{ty}");
         }
         pg_close(&conn).unwrap();
     }
