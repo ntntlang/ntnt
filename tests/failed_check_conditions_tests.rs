@@ -73,7 +73,7 @@ fn not(value) { return if !value { "no" } else { "yes" } }
 fn kept(value) { return if len(filter([1], fn(n) { value })) == 1 { "yes" } else { "no" } }
 fn page(value) { return """{{#if value}}yes{{#else}}no{{/if}}""" }
 for read in [yes, guarded, looped, either, both, not, kept, page] {
-    let answers = [Ok(true), Ok(false), Ok(Ok(false)), Err("broken"), Ok(Err("broken")), Ok(0), Ok(""), Ok(None), Some(false), None]
+    let answers = [Ok(true), Ok(false), Ok(Ok(false)), Err("broken"), Ok(Err("broken")), Ok(0), Ok(""), Ok(None), Some(true), Some(0), Some(false), Ok(Some(false)), Some(Ok(false)), None]
     let mut line = []
     for answer in answers { line = push(line, read(answer)) }
     print(join(line, " "))
@@ -83,10 +83,26 @@ for read in [yes, guarded, looped, either, both, not, kept, page] {
         .as_str(),
     );
     assert!(ok, "{err}");
-    // Only a refused or failed Result changed: Ok around any other value
-    // still means the call succeeded.
-    let expected = "yes no no no no yes yes yes yes no\n";
+    // Ok or Some around false says no. Around any other value they mean that
+    // the call succeeded, or that there is a value.
+    let expected = "yes no no no no yes yes yes yes yes no no no no\n";
     assert_eq!(out, expected.repeat(8), "{err}");
+}
+
+#[test]
+fn a_contract_and_assert_refuse_some_false() {
+    for mode in ["warn", "strict"] {
+        for check in ["assert(answer)", "needs(answer)"] {
+            let app = format!(
+                "fn needs(ok)\n    requires ok\n{{\n    return 1\n}}\nlet answer = Some(false)\n{check}\nprint(\"went on\")\n"
+            );
+            let (out, err, ok) = run(mode, &app);
+            assert!(
+                !ok && err.contains("Contract violation"),
+                "{check}: {out}{err}"
+            );
+        }
+    }
 }
 
 #[test]

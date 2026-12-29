@@ -4,10 +4,11 @@
 //! are something else: eight bytes of Float are also a valid BIGINT.
 
 use super::SqlParam;
+use crate::interpreter::Value;
 use rust_decimal::Decimal;
 use std::error::Error;
 use std::str::FromStr;
-use tokio_postgres::types::{private::BytesMut, IsNull, ToSql, Type};
+use tokio_postgres::types::{private::BytesMut, FromSql, IsNull, ToSql, Type};
 
 type Sent = Result<IsNull, Box<dyn Error + Sync + Send>>;
 
@@ -72,6 +73,9 @@ pub(super) fn send_float(n: f64, ty: &Type, out: &mut BytesMut) -> Sent {
             if narrow.is_infinite() && n.is_finite() {
                 return Err(cannot_send("a Float this large", ty));
             }
+            if narrow == 0.0 && n != 0.0 {
+                return Err(cannot_send("a Float this small", ty));
+            }
             narrow.to_sql(ty, out)
         }
         Type::FLOAT8 => n.to_sql(ty, out),
@@ -93,6 +97,76 @@ pub(super) fn send_bool(value: bool, ty: &Type, out: &mut BytesMut) -> Sent {
     }
 }
 
+/// A Float written as text. Reading `1e500` gives infinity and `1e-500` zero,
+/// which is not what it says.
+pub(super) fn send_float_text(text: &str, ty: &Type, out: &mut BytesMut) -> Sent {
+    let unreadable = |_| format!("Cannot coerce string \"{text}\" to FLOAT");
+    // Read as what it becomes: rounding twice can end up somewhere else.
+    let n = match *ty {
+        Type::FLOAT4 => f64::from(text.parse::<f32>().map_err(unreadable)?),
+        _ => text.parse::<f64>().map_err(unreadable)?,
+    };
+    let digits = text.split(['e', 'E']).next().unwrap_or(text);
+    if n.is_infinite() && digits.contains(|c: char| c.is_ascii_digit()) {
+        return Err(cannot_send("a number this large", ty));
+    }
+    if n == 0.0 && digits.contains(|c: char| ('1'..='9').contains(&c)) {
+        return Err(cannot_send("a number this small", ty));
+    }
+    send_float(n, ty, out)
+}
+
+/// A NUMERIC that was read, as digits and an exponent. PostgreSQL's go far past
+/// what `Decimal` holds, and reading `1e32` into one panics.
+pub(super) struct Numeric(String);
+
+impl Numeric {
+    /// A Float, or text when it is too large for one.
+    pub(super) fn into_value(self) -> Value {
+        let written_out = self.0.ends_with(|c: char| c.is_ascii_digit());
+        match self.0.parse::<f64>() {
+            Ok(n) if n.is_finite() || !written_out => Value::Float(n),
+            _ => Value::String(self.0),
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for Numeric {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let words: Vec<u16> = raw
+            .as_chunks()
+            .0
+            .iter()
+            .map(|word| u16::from_be_bytes(*word))
+            .collect();
+        let [count, weight, sign, _scale, groups @ ..] = &words[..] else {
+            return Err("a NUMERIC is too short".into());
+        };
+        if groups.len() != usize::from(*count) {
+            return Err("a NUMERIC has the wrong length".into());
+        }
+        let sign = match *sign {
+            0x0000 => "",
+            0x4000 => "-",
+            0xC000 => return Ok(Self("NaN".into())),
+            0xD000 => return Ok(Self("Infinity".into())),
+            0xF000 => return Ok(Self("-Infinity".into())),
+            _ => return Err("a NUMERIC has an unknown sign".into()),
+        };
+        // Groups of four digits. The first counts 10000^weight.
+        let digits: String = groups.iter().map(|group| format!("{group:04}")).collect();
+        let exponent = 4 * (i32::from(*weight as i16) + 1 - i32::from(*count));
+        Ok(Self(match digits.trim_start_matches('0') {
+            "" => "0".into(),
+            digits => format!("{sign}{digits}e{exponent}"),
+        }))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+}
+
 /// A number written as text, with every digit kept.
 pub(super) fn send_numeric_text(text: &str, ty: &Type, out: &mut BytesMut) -> Sent {
     Decimal::from_str_exact(text)
@@ -104,8 +178,6 @@ pub(super) fn send_numeric_text(text: &str, ty: &Type, out: &mut BytesMut) -> Se
 mod tests {
     use super::super::value_to_sql_param;
     use super::*;
-    use crate::interpreter::Value;
-    use tokio_postgres::types::FromSql;
 
     fn sent(value: Value, ty: &Type) -> Result<BytesMut, String> {
         let mut out = BytesMut::new();
@@ -122,6 +194,61 @@ mod tests {
     {
         let bytes = sent(value, &ty).unwrap();
         assert_eq!(T::from_sql(&ty, &bytes).unwrap(), expected, "{ty}");
+    }
+
+    #[test]
+    fn a_number_out_of_range_is_refused_not_rounded_to_zero_or_infinity() {
+        let text = |t: &str| Value::String(t.into());
+        for (value, ty) in [
+            (Value::Float(1e-50), Type::FLOAT4),
+            (Value::Float(1e50), Type::FLOAT4),
+            (text("1e-50"), Type::FLOAT4),
+            (text("1e500"), Type::FLOAT8),
+            (text("-1e500"), Type::FLOAT4),
+            (text("0.1e-500"), Type::FLOAT8),
+        ] {
+            let got = sent(value.clone(), &ty).unwrap_err();
+            assert!(
+                got.contains("this large") || got.contains("this small"),
+                "{value}: {got}"
+            );
+        }
+        arrives(Value::Float(0.0), Type::FLOAT4, 0f32);
+        arrives(text("0e10"), Type::FLOAT8, 0f64);
+        // Just inside the range of a REAL.
+        let smallest = f32::from_bits(1);
+        arrives(text("7.0064923216240855e-46"), Type::FLOAT4, smallest);
+        arrives(text("3.4028235677973366e38"), Type::FLOAT4, f32::MAX);
+        arrives(text("Infinity"), Type::FLOAT8, f64::INFINITY);
+        arrives(text("-inf"), Type::FLOAT4, f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn a_numeric_of_any_size_can_be_read() {
+        let read = |words: &[u16]| {
+            let raw: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+            Numeric::from_sql(&Type::NUMERIC, &raw).map(Numeric::into_value)
+        };
+        let minus_one = u16::MAX;
+        for (words, expected) in [
+            (&[0, 0, 0, 0][..], "0"),
+            (&[1, 0, 0, 0, 1], "1"),
+            (&[2, 0, 0x4000, 1, 12, 5000], "-12.5"),
+            (&[1, minus_one, 0, 4, 1], "0.0001"),
+            (&[1, 8, 0, 0, 1], &1e32.to_string()),
+            (&[0, 0, 0xC000, 0], "NaN"),
+            (&[0, 0, 0xF000, 0], &f64::NEG_INFINITY.to_string()),
+        ] {
+            let got = read(words).unwrap();
+            assert!(matches!(got, Value::Float(_)), "{words:?}");
+            assert_eq!(
+                got.to_string(),
+                Value::Float(expected.parse().unwrap()).to_string()
+            );
+        }
+        let huge = read(&[1, 100, 0, 0, 12]).unwrap();
+        assert!(matches!(huge, Value::String(text) if text == "12e400"));
+        assert!(read(&[2, 0, 0, 0, 1]).is_err());
     }
 
     #[test]

@@ -15,7 +15,6 @@ use crate::interpreter::Value;
 use crate::stdlib::plain_data::{held, is_nothing, query_params};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use deadpool_postgres::{ClientWrapper, Runtime};
-use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -285,12 +284,7 @@ impl ToSql for SqlParam {
                         .map_err(|_| format!("Cannot coerce string \"{}\" to BIGINT", v))?;
                     parsed.to_sql(ty, out)
                 }
-                Type::FLOAT4 | Type::FLOAT8 => {
-                    let parsed: f64 = v
-                        .parse()
-                        .map_err(|_| format!("Cannot coerce string \"{}\" to FLOAT", v))?;
-                    params::send_float(parsed, ty, out)
-                }
+                Type::FLOAT4 | Type::FLOAT8 => params::send_float_text(v, ty, out),
                 Type::NUMERIC => params::send_numeric_text(v, ty, out),
                 Type::BOOL => {
                     let parsed = match v.to_lowercase().as_str() {
@@ -451,21 +445,11 @@ fn postgres_value_to_intent(
             Err(_) => Value::Unit,
         },
 
-        // NUMERIC/DECIMAL - proper handling via rust_decimal
-        Type::NUMERIC => {
-            match row.try_get::<_, Option<Decimal>>(idx) {
-                Ok(Some(v)) => {
-                    // Convert Decimal to f64 for NTNT
-                    use rust_decimal::prelude::ToPrimitive;
-                    match v.to_f64() {
-                        Some(f) => Value::Float(f),
-                        None => Value::String(v.to_string()),
-                    }
-                }
-                Ok(None) => sql_none(),
-                Err(_) => Value::Unit,
-            }
-        }
+        Type::NUMERIC => match row.try_get::<_, Option<params::Numeric>>(idx) {
+            Ok(Some(v)) => v.into_value(),
+            Ok(None) => sql_none(),
+            Err(_) => Value::Unit,
+        },
 
         // Strings
         Type::VARCHAR | Type::TEXT | Type::BPCHAR | Type::NAME => {
@@ -523,7 +507,10 @@ fn postgres_value_to_intent(
         Type::INT4_ARRAY => list(row, idx, |n: i32| Value::Int(n.into())),
         Type::INT8_ARRAY => list(row, idx, Value::Int),
         Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => list(row, idx, Value::String),
+        Type::FLOAT4_ARRAY => list(row, idx, |n: f32| Value::Float(n.into())),
         Type::FLOAT8_ARRAY => list(row, idx, Value::Float),
+        Type::NUMERIC_ARRAY => list(row, idx, params::Numeric::into_value),
+        Type::UUID_ARRAY => list(row, idx, |id: uuid::Uuid| Value::String(id.to_string())),
         Type::BOOL_ARRAY => list(row, idx, Value::Bool),
 
         // Fallback for unknown types
@@ -1908,6 +1895,37 @@ mod tests {
 
     #[test]
     #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+    fn a_numeric_of_any_size_comes_back() {
+        let conn = pooled_handle(1);
+        for (sql, expected) in [
+            ("1e32::numeric", vec![1e32]),
+            ("-1234567.891::numeric", vec![-1234567.891]),
+            (
+                "ARRAY[1, 1e32, 1e100, 1e-50, 0]::numeric[]",
+                vec![1.0, 1e32, 1e100, 1e-50, 0.0],
+            ),
+        ] {
+            let row = pg_query_one(&conn, &format!("SELECT {sql} AS v"), &[]).unwrap();
+            let Ok(Value::Map(row)) = held(&row) else {
+                panic!("{sql}: {row}")
+            };
+            let items = match &row["v"] {
+                Value::Array(items) => items.dense_values().unwrap().to_vec(),
+                one => vec![one.clone()],
+            };
+            assert_eq!(items.len(), expected.len(), "{sql}");
+            for (item, expected) in items.iter().zip(expected) {
+                assert!(
+                    matches!(item, Value::Float(n) if *n == expected),
+                    "{sql}: {item}"
+                );
+            }
+        }
+        pg_close(&conn).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
     fn a_null_in_a_list_comes_back_as_none_beside_the_others() {
         let conn = pooled_handle(1);
         let items = |a: Value, b: Value| Value::array(vec![Value::some(a), Value::none(), b]);
@@ -1921,6 +1939,16 @@ mod tests {
             ("varchar", items(text("a"), text("b")), "[a, none, b]"),
             (
                 "double precision",
+                items(Value::Float(1.5), Value::Int(2)),
+                "[1.5, none, 2]",
+            ),
+            (
+                "real",
+                items(Value::Float(1.5), Value::Int(2)),
+                "[1.5, none, 2]",
+            ),
+            (
+                "numeric",
                 items(Value::Float(1.5), Value::Int(2)),
                 "[1.5, none, 2]",
             ),

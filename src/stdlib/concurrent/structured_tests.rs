@@ -186,3 +186,25 @@ fn structured_error_panic_and_partial_validation_exits_leave_no_recorded_childre
     ]))
     .is_err());
 }
+
+#[test]
+fn the_task_limit_holds_for_callers_at_the_same_moment() {
+    let runtime = super::ConcurrencyRuntime::new();
+    let take = || super::TaskPlace::take_in(&runtime, 100);
+    let barrier = std::sync::Barrier::new(8);
+    let taken = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                while let Ok(place) = take() {
+                    taken.lock().unwrap().push(place);
+                }
+            });
+        }
+    });
+    let mut taken = taken.into_inner().unwrap();
+    assert_eq!(taken.len(), 100);
+    taken.pop();
+    assert!(take().is_ok(), "a place was not given back");
+}

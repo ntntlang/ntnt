@@ -72,8 +72,8 @@ mod stats_tests;
 mod structured_tests;
 #[cfg(test)]
 mod timer_tests;
-pub(crate) use retention::TaskStartGuard;
 use retention::*;
+pub(crate) use retention::{TaskKind, TaskStartGuard};
 
 // =============================================================================
 // CancelToken — cooperative cancellation with instant Condvar wakeup
@@ -1297,6 +1297,7 @@ impl ConcurrencyRuntime {
     // -------------------------------------------------------------------------
 
     /// Register a new task and return its ID. The caller must spawn the thread.
+    #[cfg(test)]
     pub(crate) fn register_task(&self, cancelled: Arc<CancelToken>) -> Result<u64> {
         self.register_task_kind(cancelled, TaskKind::Worker)
     }
@@ -2993,17 +2994,62 @@ fn concurrent_close(ch: &Value) -> Result<Value> {
 
 // --- Tasks ---
 
+/// Refuse early, before any work for the task. [`TaskPlace`] decides.
 pub(crate) fn check_task_limit() -> Result<()> {
     let active = RUNTIME.active_tasks.load(AtomicOrdering::Acquire);
     let limit = max_tasks();
     if active >= limit {
-        return Err(IntentError::runtime_error(format!(
-            "Maximum concurrent task limit reached ({}). \
-             Set NTNT_MAX_TASKS to increase the limit.",
-            limit
-        )));
+        return Err(task_limit_reached(limit));
     }
     Ok(())
+}
+
+fn task_limit_reached(limit: u64) -> IntentError {
+    IntentError::runtime_error(format!(
+        "Maximum concurrent task limit reached ({limit}). \
+         Set NTNT_MAX_TASKS to increase the limit."
+    ))
+}
+
+/// A place among the running tasks. Checking the limit and counting the task
+/// are one step, so two callers can't both take the last place. The place is
+/// given back unless the task's own guard takes it over.
+pub(crate) struct TaskPlace<'a>(&'a ConcurrencyRuntime);
+
+impl TaskPlace<'static> {
+    pub(crate) fn take() -> Result<Self> {
+        Self::take_in(&RUNTIME, max_tasks())
+    }
+}
+
+impl<'a> TaskPlace<'a> {
+    fn take_in(runtime: &'a ConcurrencyRuntime, limit: u64) -> Result<Self> {
+        runtime
+            .active_tasks
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |active| {
+                (active < limit).then_some(active + 1)
+            })
+            .map_err(|_| task_limit_reached(limit))?;
+        Ok(Self(runtime))
+    }
+
+    /// Register the task and leave its place to the guard.
+    pub(crate) fn register(
+        self,
+        cancelled: &Arc<CancelToken>,
+        kind: TaskKind,
+    ) -> Result<(u64, TaskStartGuard<'a>)> {
+        let runtime = self.0;
+        let id = runtime.register_task_kind(Arc::clone(cancelled), kind)?;
+        std::mem::forget(self);
+        Ok((id, TaskStartGuard::new(runtime, id)))
+    }
+}
+
+impl Drop for TaskPlace<'_> {
+    fn drop(&mut self) {
+        self.0.active_tasks.fetch_sub(1, AtomicOrdering::Release);
+    }
 }
 
 fn concurrent_spawn(handler: &Value) -> Result<Value> {
@@ -3027,9 +3073,7 @@ fn concurrent_spawn_then(
     let (captured, body) = validate_and_capture(caller, handler)?;
 
     let cancelled = Arc::new(CancelToken::new());
-    let task_id = RUNTIME.register_task_kind(Arc::clone(&cancelled), kind)?;
-    RUNTIME.active_tasks.fetch_add(1, AtomicOrdering::Release);
-    let start_guard = TaskStartGuard::new(&RUNTIME, task_id);
+    let (task_id, start_guard) = TaskPlace::take()?.register(&cancelled, kind)?;
     // Safe: task_id was just returned by register_task(), so it must exist in the registry
     let arcs = RUNTIME
         .get_task_arcs(task_id)?
@@ -3149,6 +3193,15 @@ impl StructuredTasks<'_> {
         Ok(())
     }
 
+    /// A child that has already finished, and its result.
+    fn finished(&self, finished: &crossbeam::Receiver<usize>) -> Result<Option<(usize, Value)>> {
+        let Ok(index) = finished.try_recv() else {
+            return Ok(None);
+        };
+        let result = concurrent_await_task(&self.handles[index])?;
+        Ok(Some((index, result)))
+    }
+
     /// The next child to finish, and its result.
     fn next(&self, finished: &crossbeam::Receiver<usize>) -> Result<(usize, Value)> {
         let _waiting = crate::stdlib::worker_pool::Waiting::start();
@@ -3237,28 +3290,36 @@ fn concurrent_gather(args: &[Value]) -> Result<Value> {
     // Dropped once every task has started, so a task that dies without a word
     // ends the wait.
     let mut sender = Some(sender);
-    let mut start_next = |children: &mut StructuredTasks| -> Result<()> {
-        if let (Some(task), Some(finished)) = (waiting.next(), &sender) {
-            children.start_one("gather", &task, finished)?;
-        }
-        if children.handles.len() == items.len() {
-            sender = None;
-        }
-        Ok(())
-    };
-    for _ in 0..limit.min(items.len()) {
-        start_next(&mut children)?;
-    }
-
     let mut results = vec![Value::Unit; items.len()];
-    for _ in items {
-        let (index, result) = children.next(&finished)?;
+    let mut collected = 0;
+    while collected < items.len() {
+        // Look at every task that has finished before another one starts: a
+        // failure among them means that none may. One that fails while the
+        // next is being started cancels that one with the rest.
+        let next = match children.finished(&finished)? {
+            Some(done) => Some(done),
+            None if children.handles.len() - collected < limit => match (waiting.next(), &sender) {
+                (Some(task), Some(finished)) => {
+                    check_cancellation()?;
+                    children.start_one("gather", &task, finished)?;
+                    if children.handles.len() == items.len() {
+                        sender = None;
+                    }
+                    None
+                }
+                _ => Some(children.next(&finished)?),
+            },
+            None => Some(children.next(&finished)?),
+        };
+        let Some((index, result)) = next else {
+            continue;
+        };
         if is_task_failure(&result) {
             return Ok(extract_inner_err(&result).unwrap_or(result));
         }
         // The task's own Ok, then one the function returned.
         results[index] = without_ok(without_ok(result));
-        start_next(&mut children)?;
+        collected += 1;
     }
     Ok(Value::array(results))
 }
@@ -3281,7 +3342,7 @@ fn gather_limit(options: &Value) -> Result<Option<usize>> {
             options.type_name()
         )));
     };
-    if let Some(key) = options.keys().find(|key| *key != "limit") {
+    if let Some(key) = options.keys().filter(|key| *key != "limit").min() {
         return Err(IntentError::type_error(format!(
             "gather() has no option \"{key}\". It takes \"limit\""
         )));
@@ -3424,9 +3485,7 @@ fn concurrent_after(delay: &Value, handler: &Value) -> Result<Value> {
     let clock = timer_tests::NEXT.take();
 
     let cancelled = Arc::new(CancelToken::new());
-    let task_id = RUNTIME.register_task_kind(Arc::clone(&cancelled), TaskKind::After)?;
-    RUNTIME.active_tasks.fetch_add(1, AtomicOrdering::Release);
-    let start_guard = TaskStartGuard::new(&RUNTIME, task_id);
+    let (task_id, start_guard) = TaskPlace::take()?.register(&cancelled, TaskKind::After)?;
     // Safe: task_id was just returned by register_task(), so it must exist in the registry
     let arcs = RUNTIME
         .get_task_arcs(task_id)?

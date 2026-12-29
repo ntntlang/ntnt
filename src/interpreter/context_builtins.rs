@@ -78,8 +78,11 @@ pub(crate) fn template(interp: &mut Interpreter, args: &[Value]) -> Result<Value
         ));
     };
     let base_path = interp.path_base(path);
-    let parts = interp.get_cached_template_parts(path, base_path.as_deref())?;
-    interp.render_template_parts_with_data(parts.as_slice(), data)
+    let file = interp.resolve_template_path(path, base_path.as_deref());
+    let parts = interp.get_cached_template_parts_for_path(file.clone())?;
+    interp.in_template(Some(&file), |interp| {
+        interp.render_template_parts_with_data(parts.as_slice(), data)
+    })
 }
 
 pub(crate) fn compile(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {

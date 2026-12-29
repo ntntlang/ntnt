@@ -210,6 +210,7 @@ Values that evaluate to true/false in conditionals
 - `map {} (empty map)`
 - `Err(...)`
 - `Ok(false)`
+- `Some(false)`
 
 ---
 

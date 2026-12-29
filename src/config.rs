@@ -250,41 +250,65 @@ pub fn type_warn_dedup(key: &str, message: &str) -> bool {
     })
 }
 
-/// How often one condition logs the errors it counts as no.
-const FAILED_CONDITION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often one place logs the same kind of warning.
+const PLACE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How many places are remembered. A name can come from a request, such as a
+/// header built from one, so the list must not grow with them. When this many
+/// logged within a minute, new ones stay quiet.
+const MAX_PLACES: usize = 1000;
 
-thread_local! {
-    /// When each condition last logged an error, by file and line.
-    static FAILED_CONDITIONS: RefCell<HashMap<(String, usize), Instant>> =
-        RefCell::new(HashMap::new());
+/// When each place last logged a warning, by name and line. Shared, so that
+/// several workers don't each log it.
+static WARNED_PLACES: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, usize), Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Log a warning about one place, at most once a minute, so a loop or a busy
+/// route can't fill the log.
+pub(crate) fn warn_at(place: &str, line: usize, message: impl FnOnce() -> String) {
+    if place_is_due(place, line, Instant::now()) {
+        eprintln!("[WARN] {}", message());
+    }
 }
 
-/// Log an error that a condition counted as no. A condition logs at most once
-/// a minute, so a loop or a busy route can't fill the log.
+/// Log an error that a condition counted as no.
 pub(crate) fn warn_failed_condition(file: &str, line: usize, error: &str) {
-    if failed_condition_is_due(file, line, Instant::now()) {
+    warn_at(file, line, || {
         // The text can come from a request, so it must stay on one line.
         let error: String = error
             .chars()
             .take(300)
             .flat_map(char::escape_debug)
             .collect();
-        eprintln!("[WARN] An error was used as a condition and counted as no: {error} ({file}, line {line})");
-    }
+        format!("An error was used as a condition and counted as no: {error} ({file}, line {line})")
+    });
 }
 
-fn failed_condition_is_due(file: &str, line: usize, now: Instant) -> bool {
-    FAILED_CONDITIONS.with(|logged| {
-        let mut logged = logged.borrow_mut();
-        let key = (file.to_string(), line);
-        let due = logged
-            .get(&key)
-            .is_none_or(|last| now.duration_since(*last) >= FAILED_CONDITION_INTERVAL);
-        if due {
-            logged.insert(key, now);
+fn place_is_due(file: &str, line: usize, now: Instant) -> bool {
+    let mut logged = WARNED_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    remember(&mut logged, file, line, now)
+}
+
+fn remember(
+    logged: &mut HashMap<(String, usize), Instant>,
+    file: &str,
+    line: usize,
+    now: Instant,
+) -> bool {
+    let key = (file.to_string(), line);
+    let due = logged
+        .get(&key)
+        .is_none_or(|last| now.duration_since(*last) >= PLACE_INTERVAL);
+    if !due {
+        return false;
+    }
+    if logged.len() >= MAX_PLACES && !logged.contains_key(&key) {
+        logged.retain(|_, last| now.duration_since(*last) < PLACE_INTERVAL);
+        if logged.len() >= MAX_PLACES {
+            return false;
         }
-        due
-    })
+    }
+    logged.insert(key, now);
+    true
 }
 
 /// Clear the warning dedup set. Call at the start of each request
@@ -302,12 +326,30 @@ mod failed_condition_tests {
         let start = Instant::now();
         let due = |line, seconds| {
             let now = start + std::time::Duration::from_secs(seconds);
-            failed_condition_is_due("app.tnt", line, now)
+            place_is_due("once-a-minute.tnt", line, now)
         };
         assert!(due(1, 0));
         assert!(!due(1, 59));
         assert!(due(2, 59));
         assert!(due(1, 60));
-        assert!(!due(1, 61));
+        // Another worker doesn't log it again.
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(!due(1, 61)));
+        });
+    }
+
+    #[test]
+    fn names_from_requests_do_not_pile_up() {
+        let mut logged = HashMap::new();
+        let start = Instant::now();
+        for i in 0..MAX_PLACES {
+            assert!(remember(&mut logged, &format!("header x-{i}"), 0, start));
+        }
+        assert!(!remember(&mut logged, "one too many", 0, start));
+        assert_eq!(logged.len(), MAX_PLACES);
+        // A minute later the old ones make room.
+        let later = start + PLACE_INTERVAL;
+        assert!(remember(&mut logged, "one too many", 0, later));
+        assert_eq!(logged.len(), 1);
     }
 }

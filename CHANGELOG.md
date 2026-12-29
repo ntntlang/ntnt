@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Lint for comparisons that can never match:** `get_env("MODE") == "worker"` and the like [are reported](docs/release-notes/unreleased.md#mistakes-that-are-now-reported), in `==`, `!=`, `match` and `includes` (#689).
+- **`Some(false)` counts as no** in every condition (#694).
+- **Response headers:** Numbers, Bools, `Some` and `Ok` values are sent instead of silently left out (#695).
+- **Templates:** `None` shows nothing instead of the word "none", and an `Err` shown as text logs a warning (#695).
 - **Slow requests:** With `NTNT_WORKERS_MAX` set, a production server [adds workers](docs/release-notes/unreleased.md#slow-requests-that-dont-block-the-others) when requests are queued and every worker is only waiting (#606).
 - **`gather()`** in `std/concurrent` [runs tasks together and returns plain values](docs/release-notes/unreleased.md#gather-run-tasks-together-and-get-plain-values) in order. It takes a list of functions, or a list of items with a function and an optional `limit`. `parallel()` still wraps each result in `Ok` (#602).
 - **`return` in a task** [now works](docs/release-notes/unreleased.md#return-in-a-task) for `spawn`, `parallel`, `race` and `after`, and a named function's contract is checked there.

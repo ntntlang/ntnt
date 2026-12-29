@@ -39,10 +39,10 @@ use crate::error::{IntentError, Result};
 use crate::interpreter::{FunctionContract, RuntimeCapability, Value};
 use crate::stdlib::concurrent::{
     check_task_limit, finalize_task, is_current_task_cancelled, sleep_cancellable, CancelToken,
-    TaskStartGuard, CURRENT_CANCEL_TOKEN, RUNTIME,
+    TaskKind, TaskPlace, CURRENT_CANCEL_TOKEN, RUNTIME,
 };
 use crate::stdlib::kv;
-use crate::stdlib::plain_data::plain_data;
+use crate::stdlib::plain_data::{plain_data, JOB_DEPTH};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -1132,7 +1132,7 @@ fn reject_secret_job_payload(payload: &Value) -> Result<()> {
 /// The payload a worker will receive.
 fn job_payload(payload: Value) -> Result<Value> {
     reject_secret_job_payload(&payload)?;
-    let changed = match plain_data(&payload, "A job")? {
+    let changed = match plain_data(&payload, "A job", Some(JOB_DEPTH))? {
         Cow::Borrowed(plain) if std::ptr::eq(plain, &payload) => None,
         plain => Some(plain.into_owned()),
     };
@@ -3171,9 +3171,7 @@ fn spawn_worker_task(
 
     let cancelled = Arc::new(CancelToken::new());
     let cancel_clone = Arc::clone(&cancelled);
-    let task_id = RUNTIME.register_task(Arc::clone(&cancelled))?;
-    RUNTIME.active_tasks.fetch_add(1, AtomicOrdering::Release);
-    let start_guard = TaskStartGuard::new(&RUNTIME, task_id);
+    let (task_id, start_guard) = TaskPlace::take()?.register(&cancelled, TaskKind::Worker)?;
     // Safe: task_id was just returned by register_task(), so it must be in the registry
     let arcs = RUNTIME
         .get_task_arcs(task_id)?
@@ -5139,7 +5137,7 @@ pub fn init() -> HashMap<String, Value> {
                 };
 
                 let expected = match args.get(1) {
-                    Some(args) => Some(plain_data(args, "assert_enqueued()")?),
+                    Some(args) => Some(plain_data(args, "assert_enqueued()", Some(JOB_DEPTH))?),
                     None => None,
                 };
                 let expected_args = match expected.as_deref() {
