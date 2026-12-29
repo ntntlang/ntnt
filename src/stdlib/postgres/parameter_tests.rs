@@ -226,7 +226,9 @@ fn enum_validation_is_local_and_tracks_label_changes() {
     };
     assert_eq!(ok(ask("red")).to_string(), "[{ v: red }]");
     let err = ask("private-label").unwrap();
-    assert!(matches!(&err, Value::EnumValue { variant, .. } if variant == "Err"));
+    assert!(
+        matches!(&err, Value::EnumValue { enum_name, variant, .. } if enum_name == "Result" && variant == "Err")
+    );
     assert!(!err.to_string().contains("private-label"));
     ok(pg_execute(
         &db.0,
@@ -388,11 +390,62 @@ fn an_invalid_parameter_cannot_write_a_row() {
     for bad in [Value::Float(2.5), Value::some(Value::err(Value::Int(9)))] {
         let result = pg_execute(&db.0, sql, &[bad]).unwrap();
         assert!(
-            matches!(result, Value::EnumValue { ref variant, .. } if variant == "Err"),
+            matches!(&result, Value::EnumValue { enum_name, variant, .. } if enum_name == "Result" && variant == "Err"),
             "{result}"
         );
     }
     ok(pg_execute(&db.0, sql, &[Value::some(Value::Int(5))]));
     let rows = ok(pg_query(&db.0, "SELECT id FROM amounts", &[]));
     assert_eq!(rows.to_string(), "[{ id: 5 }]");
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn bad_json_parameters_leave_the_transaction_usable() {
+    if in_parent() {
+        return;
+    }
+    let db = connect_test_db();
+    ok(pg_begin(&db.0));
+    let sql = "SELECT $1::jsonb AS doc";
+    for input in [
+        r#"{"v":"\uD800"}"#,
+        r#"{"v":"\uDC00"}"#,
+        r#"{"ok":true,"n":1e400}"#,
+    ] {
+        let result = pg_query(&db.0, sql, &[Value::String(input.into())]).unwrap();
+        assert!(
+            matches!(&result, Value::EnumValue { enum_name, variant, .. } if enum_name == "Result" && variant == "Err")
+        );
+        assert!(result.to_string().contains("cannot bind String"));
+        assert_eq!(
+            ok(pg_query(&db.0, "SELECT 1 AS n", &[])).to_string(),
+            "[{ n: 1 }]"
+        );
+    }
+    ok(pg_query(
+        &db.0,
+        sql,
+        &[Value::String(r#"{"v":"\uD83D\uDE00"}"#.into())],
+    ));
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn existing_out_of_range_json_is_preserved_as_text_not_sql_null() {
+    if in_parent() {
+        return;
+    }
+    let db = connect_test_db();
+    let sql =
+        r#"SELECT v, v::text AS expected FROM (VALUES ('{"ok":true,"n":1e400}'::jsonb)) t(v)"#;
+    let Value::Array(rows) = ok(pg_query(&db.0, sql, &[])) else {
+        panic!("expected rows")
+    };
+    let Value::Map(row) = &rows[0] else {
+        panic!("expected row")
+    };
+    assert!(
+        matches!((&row["v"], &row["expected"]), (Value::String(v),Value::String(expected)) if v==expected)
+    );
 }

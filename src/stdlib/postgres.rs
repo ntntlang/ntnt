@@ -337,7 +337,14 @@ fn postgres_value_to_intent(
         Type::JSON | Type::JSONB => match row.try_get::<_, Option<serde_json::Value>>(idx) {
             Ok(Some(v)) => json_to_intent_value(&v),
             Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
+            // PostgreSQL can hold numbers beyond the JSON reader's range.
+            // Recover the whole document from the same row, without a query.
+            Err(_) => match row
+                .try_get::<_, tokio_postgres::types::Json<&serde_json::value::RawValue>>(idx)
+            {
+                Ok(raw) => Value::String(raw.0.get().to_owned()),
+                Err(_) => Value::Unit,
+            },
         },
 
         // Date

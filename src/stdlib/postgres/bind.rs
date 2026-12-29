@@ -201,7 +201,10 @@ impl ToSql for SqlParam {
                     _ => Err(invalid().into()),
                 },
                 Type::JSONB | Type::JSON => {
-                    // Validate, but never round a JSON number through Rust's f64.
+                    // RawValue alone accepts unpaired surrogate escapes. Require
+                    // a document the normal reader can decode, but send its
+                    // original tokens, not the reader's rounded numbers.
+                    serde_json::from_str::<serde_json::Value>(v).map_err(|_| invalid())?;
                     let raw = serde_json::from_str::<&serde_json::value::RawValue>(v)
                         .map_err(|_| invalid())?;
                     Json(raw).to_sql_checked(ty, out)
