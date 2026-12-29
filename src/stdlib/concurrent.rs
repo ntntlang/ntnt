@@ -2347,6 +2347,7 @@ fn validate_and_capture(caller: &str, handler: &Value) -> Result<(TaskCapture, c
             params,
             closure,
             body,
+            contract,
             ..
         } => {
             if !params.is_empty() {
@@ -2354,6 +2355,10 @@ fn validate_and_capture(caller: &str, handler: &Value) -> Result<(TaskCapture, c
                     "{}() handler must be a zero-parameter function",
                     caller
                 )));
+            }
+            if contract.is_some() {
+                // The task runs a body. Calling the function checks its contract.
+                return validate_and_capture(caller, &call_of(handler, None));
             }
             let mut builder = CaptureBuilder::default();
             let body_scope = builder.scope_index(closure);
@@ -2865,7 +2870,10 @@ fn run_task_body(
     let global = interp.snapshot_env();
     interp.restore_env(std::rc::Rc::clone(&scopes.0[capture.body_scope]));
     let unit = crate::stdlib::unit_of_work::UnitOfWork::enter("task".into());
-    let result = interp.eval_block(body);
+    let result = interp.eval_block(body).map(|value| match value {
+        Value::Return(value) => *value,
+        value => value,
+    });
     drop(unit);
     interp.restore_env(global);
     // The guard runs here and on unwind, before the outer task panic handler.
@@ -3195,7 +3203,7 @@ fn concurrent_gather(args: &[Value]) -> Result<Value> {
         handles: Vec::with_capacity(items.len()),
     };
     let mut waiting = items.iter().map(|item| match handler {
-        Some(handler) => call_with(handler, item),
+        Some(handler) => call_of(handler, Some(item)),
         None => item.clone(),
     });
     let (sender, finished) = crossbeam::unbounded();
@@ -3282,20 +3290,22 @@ fn require_one_parameter(handler: &Value) -> Result<()> {
     ))
 }
 
-/// A task that calls `handler` with `item`. It is an ordinary call, so
-/// defaults, destructuring and contracts work as they do anywhere else.
-fn call_with(handler: &Value, item: &Value) -> Value {
+/// A task that calls `handler`, with `item` if there is one. It is an ordinary
+/// call, so defaults, destructuring and contracts work as they do anywhere else.
+fn call_of(handler: &Value, item: Option<&Value>) -> Value {
     use crate::ast::{Block, Expression, Statement};
     use crate::interpreter::Environment;
     use std::rc::Rc;
 
     let mut scope = Environment::new();
     scope.define("handler".to_string(), handler.clone());
-    scope.define("item".to_string(), item.clone());
+    if let Some(item) = item {
+        scope.define("item".to_string(), item.clone());
+    }
     let name = |name: &str| Expression::Identifier(name.to_string());
     let call = Expression::Call {
         function: Box::new(name("handler")),
-        arguments: vec![name("item")],
+        arguments: item.map(|_| name("item")).into_iter().collect(),
     };
     Value::Function {
         name: "gather".to_string(),

@@ -907,6 +907,51 @@ match gather([4, 0], half) { Err(e) => print("refused"), _ => print("ran") }
     );
 }
 
+/// Every way to start a task: a `return` ends it with that value, from inside
+/// a block too, and a named function's contract is checked.
+#[test]
+fn a_task_can_return_and_checks_its_contract() {
+    assert_prints(
+        r##"
+import { gather, parallel, race, spawn, after, await_task } from "std/concurrent"
+let ready = false
+fn early() {
+    for n in [1, 2, 3] { if n == 2 { return n } }
+    return 9
+}
+fn guarded()
+    requires ready
+{
+    return "ran"
+}
+print(gather([fn() { return 7 }, early, fn() { return Ok(8) }]))
+print(gather([1, 2], fn(n) { return n * 2 }))
+print(parallel([fn() { return 7 }, early]))
+print(race([fn() { return 7 }]))
+print(await_task(spawn(early)))
+print(await_task(after(1, early)))
+fn refused(result) {
+    return match result { Err(e) => contains(str(e), "Precondition failed in 'guarded'"), _ => false }
+}
+print(refused(gather([guarded])))
+print(refused(parallel([guarded])))
+print(refused(race([guarded])))
+print(refused(await_task(spawn(guarded))))
+print(refused(await_task(after(1, guarded))))
+"##
+        .replacen(
+            "import",
+            "import { contains } from \"std/string\"\nimport",
+            1,
+        )
+        .as_str(),
+        &[],
+        &[
+            "[7, 2, 8]", "[2, 4]", "[7, 2]", "7", "2", "2", "true", "true", "true", "true", "true",
+        ],
+    );
+}
+
 #[test]
 fn gather_explains_a_wrong_call() {
     for (call, message) in [

@@ -37,4 +37,8 @@ let pages = gather(urls, fn(url) { fetch(url) }, map { "limit": 5 }) otherwise {
 
 Results come back in the order given. A task that returns `Ok(x)` gives `x`. The first failure is returned at once: running tasks are cancelled and waiting ones never start. With a list of items, 8 run at a time unless you set a limit ([#602](https://github.com/ntntlang/ntnt/issues/602)).
 
-`parallel()` is unchanged. It wraps every result in `Ok`, which its documentation now says.
+`parallel()` still wraps every result in `Ok`, which its documentation now says.
+
+### `return` in a task
+
+`return` now works in a function given to `spawn`, `parallel`, `race` or `after`. It used to fail with "Task returned a non-serializable value (Return)", so a task had to end with a bare value. A named function's `requires` and `ensures` are checked in a task too; they were skipped.
