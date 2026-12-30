@@ -16,6 +16,7 @@ Changes since [0.6.12](v0.6.12.md).
 - **CSV:** `Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. They used to write NTNT's internal text. An `Err`, a function or a handle is refused, and the error gives the row and column. A row with one empty field is written as `""`, and `parse_csv` keeps it, so it is no longer lost.
 - **NaN and infinity** in a job payload, or inside a stored map or list, are refused. JSON has neither, so they became nothing.
 - **`set(store, key, None)`** deletes the key, as its documentation has always said. It used to store internal text.
+- **Unique jobs:** Sealing a batch could change `90.28571428571429` to `90.28571428571428`. Adding the original payload again with `enqueue_into` then created a second job. The shared JSON reader now preserves finite Float values written by NTNT. Adding the same unique job and payload to that batch while its reservation is active returns the original job ID. This does not repair values already rounded by an older writer ([#719](https://github.com/ntntlang/ntnt/issues/719)).
 
 ### Upgrading
 

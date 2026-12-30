@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Unique jobs:** Sealing a batch no longer rounds a Float to a neighboring value and lets the same job in twice (#719).
 - **`gather()`** in `std/concurrent` [runs tasks together and returns plain values](docs/release-notes/unreleased.md#gather-run-tasks-together-and-get-plain-values) in order. It takes a list of functions, or a list of items with a function and an optional `limit`. `parallel()` still wraps each result in `Ok` (#602).
 - **`return` in a task** [now works](docs/release-notes/unreleased.md#return-in-a-task) for `spawn`, `parallel`, `race` and `after`, and a named function's contract is checked there.
 - **Values that arrive as they were sent:** Job payloads, `std/kv`, SQLite, PostgreSQL, CSV and JSON now [use what `Some` and `Ok` hold](docs/release-notes/unreleased.md#values-that-arrive-as-they-were-sent). Some of these used to lose the value or write internal text. All but JSON refuse an `Err`; JSON keeps its text and logs a warning (#601, #692, #693).

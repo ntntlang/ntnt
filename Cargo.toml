@@ -21,7 +21,8 @@ toml = "0.8"
 
 # Serialization (for AST export)
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["raw_value"] }
+# A buffered job must keep its Float values when seal reads its JSON payload.
+serde_json = { version = "1.0.157", features = ["raw_value", "float_roundtrip"] }
 
 # Pretty printing and colors
 colored = "2.0"
