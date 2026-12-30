@@ -19,8 +19,9 @@ mod transport;
 
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
+use crate::stdlib::data::unpack;
 use crate::stdlib::json::parse_json_text;
-use crate::stdlib::plain_data::{held, is_nothing, plain_data};
+use crate::stdlib::plain_data::plain_data;
 pub(super) use crate::stdlib::redis_setup::KvTimeouts;
 use redis::Commands;
 use rusqlite::{params, Connection};
@@ -205,7 +206,7 @@ fn serialize_value(what: &str, value: &Value) -> Result<(String, String)> {
     }
 
     // A float on its own is stored as text, which has NaN and infinity.
-    if let Ok(Value::Float(n)) = held(value) {
+    if let Ok(Some(Value::Float(n))) = unpack(value) {
         return Ok((n.to_string(), "float".to_string()));
     }
     let value = plain_data(value, what)?;
@@ -490,7 +491,7 @@ impl SQLiteKV {
     /// Set a value with optional TTL
     pub fn set(&self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<()> {
         // Setting nothing deletes the key
-        if held(value).is_ok_and(is_nothing) {
+        if matches!(unpack(value), Ok(None)) {
             return self.del(key).map(|_| ());
         }
 
@@ -941,7 +942,7 @@ impl RedisKV {
     /// Set a value with optional TTL
     pub fn set(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<()> {
         // Setting nothing deletes the key
-        if held(value).is_ok_and(is_nothing) {
+        if matches!(unpack(value), Ok(None)) {
             return self.del(key).map(|_| ());
         }
 
@@ -4087,6 +4088,28 @@ mod tests {
             matches!(unwrap_err(r), Value::String(message) if message.contains("out of range")),
             "i64::MIN decr_by should not panic or wrap"
         );
+    }
+
+    #[test]
+    fn redis_rejects_a_none_with_payload_before_sending_a_write() {
+        use crate::stdlib::redis_test_server::{self, Event, Plan};
+        let server = redis_test_server::start(vec![Plan::Serve], None);
+        let mut store = RedisKV::new(&format!("redis://127.0.0.1:{}/0", server.port)).unwrap();
+        let other_none = Value::EnumValue {
+            enum_name: "Option".into(),
+            variant: "None".into(),
+            values: vec![Value::Int(4)],
+        };
+        let result = store.set("k", &other_none, None);
+        drop(store);
+        let Event::Served { commands, .. } = server.next() else {
+            panic!("expected the Redis connection to close")
+        };
+        assert!(
+            !commands.iter().any(|c| matches!(c.as_str(), "DEL" | "SET")),
+            "{commands:?}"
+        );
+        assert!(result.is_err());
     }
 
     #[test]

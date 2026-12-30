@@ -3,39 +3,10 @@
 //! `Some(x)` and `Ok(x)` leave as `x`, and `None` as nothing. An `Err` is
 //! refused, because writing it down would turn a failure into data.
 
+use super::data::{held, is_nothing};
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
 use std::borrow::Cow;
-
-/// What `Some` and `Ok` hold, or the value itself. `Err` gives back what an
-/// `Err` holds.
-pub(crate) fn held(mut value: &Value) -> std::result::Result<&Value, &Value> {
-    while let Value::EnumValue {
-        enum_name,
-        variant,
-        values,
-    } = value
-    {
-        let inner = values.first().unwrap_or(&Value::Unit);
-        match (enum_name.as_str(), variant.as_str()) {
-            ("Option", "Some") | ("Result", "Ok") => value = inner,
-            ("Result", "Err") => return Err(inner),
-            _ => break,
-        }
-    }
-    Ok(value)
-}
-
-/// `None` or `()`, the two ways to have no value.
-pub(crate) fn is_nothing(value: &Value) -> bool {
-    match value {
-        Value::Unit => true,
-        Value::EnumValue {
-            enum_name, variant, ..
-        } => enum_name == "Option" && variant == "None",
-        _ => false,
-    }
-}
 
 /// The same value with only data in it, for something that stores JSON. `what`
 /// names what was asked to store it.
