@@ -160,14 +160,19 @@ pub enum KVBackend {
     Redis,
 }
 
+// serde_json accepts 127 nested containers on read.
+pub(super) const JSON_DEPTH: usize = 127;
+
 impl KVBackend {
+    pub(super) fn value_depth_limit(self) -> usize {
+        match self {
+            Self::SQLite => JSON_DEPTH,
+            Self::Redis => JSON_DEPTH - 1, // type envelope
+        }
+    }
+
     fn check_write_depth(self, key: &str, value: &Value) -> Result<()> {
-        // serde_json accepts 127 nested containers on read. Redis uses one
-        // for its type envelope. Some and Ok add no containers on disk.
-        let limit = match self {
-            Self::SQLite => 127,
-            Self::Redis => 126,
-        };
+        let limit = self.value_depth_limit();
         if !fits_json_depth(value, limit) {
             return Err(IntentError::type_error(format!(
                 "{} exceeds the JSON nesting limit of {limit} maps or lists",
@@ -179,7 +184,7 @@ impl KVBackend {
 }
 
 // Check before recursive conversion. Packed byte lists have no nested items.
-fn fits_json_depth(value: &Value, remaining: usize) -> bool {
+pub(super) fn fits_json_depth(value: &Value, remaining: usize) -> bool {
     match unpack(value) {
         Ok(Some(Value::Array(items))) => {
             remaining > 0

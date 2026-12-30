@@ -191,6 +191,65 @@ fn job_options_cannot_replace_queue_fields() {
 }
 
 #[test]
+fn invalid_priority_does_not_open_the_default_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = r#"import { enqueue, enqueue_batch } from "std/jobs"
+job Invalid on default (priority: 100) { perform() { 1 } }
+print(is_err(try { enqueue("Invalid", map {}) }))
+print(is_err(try { enqueue_batch("Invalid", [map {}]) }))"#;
+    std::fs::write(tmp.path().join("producer.tnt"), source).unwrap();
+    let output = success(produce(tmp.path(), "unused"));
+    assert_eq!(output.lines().collect::<Vec<_>>(), ["true", "true"]);
+    assert!(!tmp.path().join("jobs.db").exists());
+}
+
+// The store has to read the job record, not just its payload.
+fn nested_batch(lists: usize) -> String {
+    format!(
+        r#"
+let nested = [7]
+for i in 1..{lists} {{ nested = [nested] }}
+let ids = unwrap(enqueue_batch("Member", [map {{ "n": 1 }}, map {{ "n": Some(Ok(nested)) }}]))
+print(len(ids))
+"#
+    )
+}
+
+#[test]
+fn sqlite_batch_checks_the_job_record_before_publishing_any_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let submit = |lists| run(tmp.path(), "jobs.db", &nested_batch(lists));
+    let out = submit(126);
+    let db = rusqlite::Connection::open(tmp.path().join("jobs.db")).unwrap();
+    for prefix in ["data", "pending", "dispatch", "unique"] {
+        assert_eq!(count(&db, prefix), 0, "unexpected {prefix} after rejection");
+    }
+    let err = rejected(out);
+    assert!(err.contains("item 1") && err.contains("nesting"), "{err}");
+    assert_eq!(success(submit(125)), "2");
+    assert_eq!(count(&db, "data"), 2);
+}
+
+#[test]
+fn testing_batch_checks_the_payload_without_a_store_wrapper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = r#"
+import { drain_jobs } from "std/jobs"
+unwrap(configure_queue(map { "mode": "testing" }))
+job Capture on mail { perform(n: Any) { print(typeof(n)) } }
+let nested = [7]
+for i in 1..126 { nested = [nested] }
+let valid = map { "n": nested }
+let _prior = unwrap(enqueue_batch("Capture", [valid]))
+let bad = try { enqueue_batch("Capture", [valid, map { "n": [nested] }]) }
+print(is_err(bad))
+print(unwrap(drain_jobs()))
+"#;
+    let output = success(run(tmp.path(), "jobs.db", src));
+    assert_eq!(output.lines().collect::<Vec<_>>(), ["true", "Array", "1"]);
+}
+
+#[test]
 #[ignore = "requires a disposable NTNT_ADMISSION_REDIS database (cleared)"]
 fn redis_rejected_publication_leaves_no_reservation() {
     let url = std::env::var("NTNT_ADMISSION_REDIS").unwrap();
@@ -203,6 +262,10 @@ fn redis_rejected_publication_leaves_no_reservation() {
     let dir = tmp.path();
     redis::cmd("FLUSHDB").query::<()>(&mut db).unwrap();
     success(run(dir, &url, ""));
+    // The Redis type envelope takes one more level than SQLite.
+    let err = rejected(run(dir, &url, &nested_batch(125)));
+    assert!(err.contains("item 1") && err.contains("nesting"), "{err}");
+    assert_eq!(redis::cmd("DBSIZE").query::<usize>(&mut db).unwrap(), 1);
     redis::cmd("SET")
         .arg("jobs:ready")
         .arg("wrong type")
@@ -281,6 +344,7 @@ unwrap(cancel_job("{id}"))"#
             .unwrap(),
         0
     );
+    assert_eq!(success(run(dir, &url, &nested_batch(124))), "2");
 }
 
 #[test]

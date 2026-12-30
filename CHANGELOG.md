@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Job batches:** `enqueue_batch` now rejects a payload nested too deeply for its queue before any job in the call is queued or captured (#726).
 - **CSV:** Keep whitespace inside quoted fields and headers, and quote it on export so column names and values survive a round trip (#722).
 - **Unique jobs:** Sealing a batch no longer rounds a Float to a neighboring value and lets the same job in twice (#719).
 - **`gather()`** in `std/concurrent` [runs tasks together and returns plain values](docs/release-notes/unreleased.md#gather-run-tasks-together-and-get-plain-values) in order. It takes a list of functions, or a list of items with a function and an optional `limit`. `parallel()` still wraps each result in `Ok` (#602).

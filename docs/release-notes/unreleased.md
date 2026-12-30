@@ -22,6 +22,7 @@ Changes since [0.6.12](v0.6.12.md).
 
 Most apps need no changes. Check these if they apply:
 
+- **Job batches:** `enqueue_batch` checks how deeply each payload is nested before it queues or captures any job. Previously a later item could leave earlier jobs queued, or arrive without its arguments in testing mode. This does not make the batch a transaction: a storage failure can still leave earlier jobs queued ([#726](https://github.com/ntntlang/ntnt/issues/726)).
 - **KV:** `set` and `set_nx` now reject values deeper than the reader can handle: 127 nested maps or lists on SQLite, 126 on Redis/Valkey. Previously the write succeeded but the value could come back as `()` or raw text. Existing records are unchanged ([#724](https://github.com/ntntlang/ntnt/issues/724)).
 - **CSV:** Quoted fields and headers keep their spaces, tabs and line breaks. For example, `" x "` and `x` are now distinct column names. Unquoted fields still trim surrounding whitespace. Both writers quote values that would otherwise lose whitespace ([#722](https://github.com/ntntlang/ntnt/issues/722)).
 - **An app that stores or sends an `Err`** in a job, `std/kv`, a database or a CSV file now gets an error where it used to save or lose it. So does one that stores NaN in a job, map or list.
