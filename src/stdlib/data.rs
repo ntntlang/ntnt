@@ -16,23 +16,39 @@ pub(super) fn bind_parameters<'a, T>(
         .collect()
 }
 
-/// The three outcomes are a value, no value, and failure. Match the complete
-/// constructor: an application enum called `Option` may have a `None(Int)`.
-pub(super) fn unpack(mut value: &Value) -> Result<Option<&Value>, &Value> {
-    loop {
-        match value {
-            Value::Unit => return Ok(None),
-            Value::EnumValue {
-                enum_name,
-                variant,
-                values,
-            } => match (enum_name.as_str(), variant.as_str(), values.as_slice()) {
-                ("Option", "Some", [v]) | ("Result", "Ok", [v]) => value = v,
-                ("Option", "None", []) => return Ok(None),
-                ("Result", "Err", [e]) => return Err(e),
-                _ => return Ok(Some(value)),
-            },
-            _ => return Ok(Some(value)),
+/// Only unwrap single-field constructors. Application enums can reuse these
+/// names with different shapes and must reach ordinary validation.
+pub(super) fn held(mut value: &Value) -> Result<&Value, &Value> {
+    while let Value::EnumValue {
+        enum_name,
+        variant,
+        values,
+    } = value
+    {
+        match (enum_name.as_str(), variant.as_str(), values.as_slice()) {
+            ("Option", "Some", [v]) | ("Result", "Ok", [v]) => value = v,
+            ("Result", "Err", [e]) => return Err(e),
+            _ => break,
         }
     }
+    Ok(value)
+}
+
+/// A user-defined `Option::None(Int)` is not a request to delete a key.
+pub(super) fn is_nothing(value: &Value) -> bool {
+    match value {
+        Value::Unit => true,
+        Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } => enum_name == "Option" && variant == "None" && values.is_empty(),
+        _ => false,
+    }
+}
+
+/// The three outcomes are a value, no value, and failure.
+pub(super) fn unpack(value: &Value) -> Result<Option<&Value>, &Value> {
+    let inner = held(value)?;
+    Ok((!is_nothing(inner)).then_some(inner))
 }

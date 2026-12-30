@@ -162,6 +162,45 @@ for nothing in [None, (), Ok(()), Some(None)] {{
 }
 
 #[test]
+fn kv_rejects_lookalike_options_without_changing_the_key() {
+    prints(
+        r#"
+import { open, set, get_int, set_nx, has } from "std/kv"
+let s = unwrap(open("k.db"))
+enum Option { None(Int), Some(Int, Int) }
+for value in [None(4), Some(1, 2), Ok(None(4)), map { "v": None(4) }] {
+    let _old = unwrap(set(s, "k", 42))
+    let answer = try { set(s, "k", value) }
+    print(is_err(answer))
+    print(get_int(s, "k", -1))
+}
+let inserted = try { set_nx(s, "other", Some(3, 4)) }
+print(is_err(inserted))
+print(unwrap(has(s, "other")))
+"#,
+        &[
+            "true", "42", "true", "42", "true", "42", "true", "42", "true", "false",
+        ],
+    );
+}
+
+#[test]
+fn kv_rejects_a_two_field_ok_instead_of_writing_its_first_field() {
+    prints(
+        r#"
+import { open, set, get_int } from "std/kv"
+let s = unwrap(open("k.db"))
+let _old = unwrap(set(s, "k", 42))
+enum Result { Ok(Int, Int), Err(String) }
+let answer = try { set(s, "k", Ok(5, 6)) }
+print(is_err(answer))
+print(get_int(s, "k", -1))
+"#,
+        &["true", "42"],
+    );
+}
+
+#[test]
 fn kv_refuses_what_it_cannot_store() {
     for (value, message) in [
         (

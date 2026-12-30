@@ -2,7 +2,8 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use crate::stdlib::plain_data::{held, is_nothing, plain_data};
+use crate::stdlib::data::unpack;
+use crate::stdlib::plain_data::plain_data;
 use std::collections::HashMap;
 
 /// Initialize the std/csv module
@@ -394,9 +395,9 @@ fn escape_csv_field(field: &str, delimiter: char) -> String {
 
 /// The text of one cell. `None` leaves it empty.
 fn cell(value: &Value, row: usize, column: &str) -> crate::error::Result<String> {
-    match held(value) {
-        Ok(nothing) if is_nothing(nothing) => Ok(String::new()),
-        Ok(Value::Float(n)) => Ok(n.to_string()),
+    match unpack(value) {
+        Ok(None) => Ok(String::new()),
+        Ok(Some(Value::Float(n))) => Ok(n.to_string()),
         _ => Ok(plain_data(value, &format!("CSV row {row}, column {column}"))?.to_string()),
     }
 }
