@@ -4066,9 +4066,19 @@ let ids = unwrap(enqueue_batch("SendEmail", [
 ]))
 ```
 
-The job type, argument maps and unique payloads are checked before any writes.
-A storage failure can leave a committed prefix. Inspect the failing item index
-before resubmitting. Testing mode captures each item without deduplication.
+`enqueue_batch` checks every argument map before it queues or captures the
+first job. Count the outer map as one level, and each nested map or list as
+another. SQLite allows 126 levels and Redis/Valkey allows 125. Testing mode
+stores just the payload, so it allows 127 levels and captures each item
+without deduplication. `Some` and `Ok` don't add a level.
+
+If a map's first key in sorted order is `$serde_json::private::RawValue`,
+the JSON reader treats it as a special marker. `enqueue_batch` rejects such
+maps, even inside a list, rather than changing their contents.
+
+An invalid payload leaves the batch unqueued. A storage failure during
+publication can still leave earlier jobs queued. Check the failing item's
+zero-based index before resubmitting.
 
 ### Child admission in a persistent job
 

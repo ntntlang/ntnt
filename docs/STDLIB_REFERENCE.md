@@ -10068,7 +10068,7 @@ enqueue_batch(job_name: String, args: Array<Map>) -> Result<Array<String>, Strin
 
 Enqueue multiple jobs of the same type in one call.
 
-Validates the job, all argument maps and unique payloads before writing. Returns one ID per item. In persistent queues, a repeated unique item returns the prior ID while its window is live. Testing mode captures every item with a fresh ID. A later failure cannot roll back earlier children. A failing persistent parent that created a prefix records child_admission_partial rather than retrying. Inspect the failed item and earlier IDs with job_reconciliation.
+Checks all argument maps, including their stored nesting depth, before publishing or capturing any item. The outer argument map counts as one level. The limit is 126 levels on SQLite, 125 on Redis/Valkey and 127 in testing mode. A map whose first sorted key is `$serde_json::private::RawValue` is refused because the JSON reader would reinterpret it. A bad payload is reported by its zero-based index. Returns one ID per item. In persistent queues, a repeated unique item returns the prior ID while its window is live. Testing mode captures every item with a fresh ID. A later failure cannot roll back earlier children. A failing persistent parent that created a prefix records child_admission_partial rather than retrying. Inspect the failed item and earlier IDs with job_reconciliation.
 
 **Parameters:**
 

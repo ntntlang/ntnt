@@ -1174,7 +1174,10 @@ fn enqueue_internal(
         }
     };
 
-    enqueue_internal_with_def(&job_def, job_name, payload, pending_ts, scheduled_at)
+    let payload = job_payload(payload)?;
+    with_enqueue_target(&job_def, |mut target| {
+        enqueue_prepared(&mut target, &job_def, payload, pending_ts, scheduled_at)
+    })
 }
 
 fn job_priority(job_def: &JobDefinition) -> Result<u8> {
@@ -1335,24 +1338,61 @@ fn ready_record(
     (job_data, pending_key)
 }
 
-fn enqueue_internal_with_def(
+// Run on normalized, depth-checked payloads. The writer sorts map keys;
+// serde_json's raw_value reader treats this key specially only in first
+// position. Its value can fail decoding or replace the whole map.
+fn has_raw_json_marker(value: &Value) -> bool {
+    const MARKER: &str = "$serde_json::private::RawValue";
+    match value {
+        Value::Map(fields) => {
+            (fields.contains_key(MARKER) && fields.keys().all(|k| k.as_str() >= MARKER))
+                || fields.values().any(has_raw_json_marker)
+        }
+        Value::Array(items) => items
+            .dense_values()
+            .is_some_and(|values| values.iter().any(has_raw_json_marker)),
+        _ => false,
+    }
+}
+
+enum EnqueueTarget<'a> {
+    Capture(&'a mut TestQueue),
+    Store(Value),
+}
+
+// Select once: a queue change between preflight and publication must not
+// send a checked payload to a store with a different nesting limit.
+fn with_enqueue_target<T>(
+    def: &JobDefinition,
+    submit: impl FnOnce(EnqueueTarget<'_>) -> Result<T>,
+) -> Result<T> {
+    // Priority is checked at enqueue time, not registration. Reject a bad
+    // definition before opening (and potentially creating) the default queue.
+    job_priority(def)?;
+    let captures = bootstrap::test_queue();
+    let mut test = captures
+        .lock()
+        .map_err(|_| IntentError::runtime_error("job test queue poisoned"))?;
+    if let Some(queue) = test.as_mut() {
+        return submit(EnqueueTarget::Capture(queue));
+    }
+    drop(test);
+    submit(EnqueueTarget::Store(JOB_RUNTIME.get_or_init_kv()?))
+}
+
+fn enqueue_prepared(
+    target: &mut EnqueueTarget<'_>,
     job_def: &JobDefinition,
-    job_name: &str,
     payload: Value,
     pending_ts: &str,
     scheduled_at: Option<&str>,
 ) -> Result<EnqueueResult> {
-    let payload = job_payload(payload)?;
+    let job_name = &job_def.name;
     let (priority, dedup_key, unique_secs) = job_options(job_def, job_name, &payload, None)?;
     let job_id = Uuid::new_v4().to_string();
-
-    // Check test mode
-    {
-        let mut test_queue = JOB_RUNTIME
-            .test_queue
-            .lock()
-            .map_err(|e| IntentError::runtime_error(format!("Lock error: {}", e)))?;
-        if let Some(ref mut queue) = *test_queue {
+    let kv_handle = match target {
+        EnqueueTarget::Store(handle) => handle,
+        EnqueueTarget::Capture(queue) => {
             let payload_json = serde_json::to_string(&crate::stdlib::kv::value_to_json_public(
                 &payload,
             ))
@@ -1367,9 +1407,7 @@ fn enqueue_internal_with_def(
             });
             return Ok(EnqueueResult::Captured(job_id));
         }
-    }
-
-    let kv_handle = JOB_RUNTIME.get_or_init_kv()?;
+    };
     let (job_data, _) = ready_record(
         job_def,
         job_name,
@@ -1383,9 +1421,9 @@ fn enqueue_internal_with_def(
     );
 
     let data_key = format!("jobs:data:{job_id}");
-    let write = history::Prepared::new(&kv_handle, &data_key, None, job_data)?;
+    let write = history::Prepared::new(kv_handle, &data_key, None, job_data)?;
     let unique = dedup_key.as_deref().zip(unique_secs);
-    if let Some(existing) = write.admit(&kv_handle, &job_id, unique)? {
+    if let Some(existing) = write.admit(kv_handle, &job_id, unique)? {
         return Ok(EnqueueResult::Deduplicated(existing));
     }
 
@@ -5569,7 +5607,12 @@ pub fn init() -> HashMap<String, Value> {
     // @signature enqueue_batch(job_name: String, args: Array<Map>) -> Result<Array<String>, String>
     // Enqueue multiple jobs of the same type in one call.
     //
-    // Validates the job, all argument maps and unique payloads before writing.
+    // Checks all argument maps, including their stored nesting depth, before
+    // publishing or capturing any item. The outer argument map counts as one
+    // level. The limit is 126 levels on SQLite, 125 on Redis/Valkey and 127
+    // in testing mode. A map whose first sorted key is `$serde_json::private::RawValue`
+    // is refused because the JSON reader would reinterpret it. A bad payload
+    // is reported by its zero-based index.
     // Returns one ID per item. In persistent queues, a repeated unique item
     // returns the prior ID while its window is live. Testing mode captures
     // every item with a fresh ID.
@@ -5657,30 +5700,51 @@ pub fn init() -> HashMap<String, Value> {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                // Use base timestamp + per-item offset to preserve FIFO ordering within
-                // the batch — wall-clock resolution is too coarse for tight loops.
-                let base_nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos();
-                let mut accepted = Vec::with_capacity(items.len());
-                for (i, item) in items.into_iter().enumerate() {
-                    let ts = format!("{:020}", base_nanos + i as u128);
-                    match enqueue_internal_with_def(&job_def, &job_name, item, &ts, None,) {
-                        Ok(result) => accepted.push(result),
-                        Err(e) => {
-                            // A duplicate also returns an ID, but did not publish
-                            // a new child. Keep only creations from this call.
-                            let created = accepted.into_iter().filter_map(|result| match result {
-                                EnqueueResult::Created(id) => Some(id),
-                                EnqueueResult::Captured(_) | EnqueueResult::Deduplicated(_) => None,
-                            }).collect();
-                            outcome::partial(i, created);
-                            return Err(IntentError::runtime_error(format!("enqueue_batch: item {i} failed: {e}")));
+                with_enqueue_target(&job_def, |mut target| {
+                    // A capture holds only the payload. A persistent queue also
+                    // stores the job record and any backend-specific envelope.
+                    let limit = match &target {
+                        EnqueueTarget::Capture(_) => kv::JSON_DEPTH,
+                        EnqueueTarget::Store(handle) => kv::get_backend_type(handle)?.value_depth_limit() - 1,
+                    };
+                    for (i, item) in items.iter().enumerate() {
+                        if !kv::fits_json_depth(item, limit) {
+                            return Err(IntentError::type_error(format!(
+                                "enqueue_batch: item {i} for job {job_name:?} exceeds the JSON nesting limit of {limit} maps or lists"
+                            )));
+                        }
+                        if has_raw_json_marker(item) {
+                            return Err(IntentError::type_error(format!(
+                                "enqueue_batch: item {i} for job {job_name:?} starts a map with the reserved JSON key $serde_json::private::RawValue"
+                            )));
                         }
                     }
-                }
-                Ok(Value::ok(Value::array(accepted.into_iter().map(EnqueueResult::into_value).collect())))
+
+                    // Use base timestamp + per-item offset to preserve FIFO ordering within
+                    // the batch — wall-clock resolution is too coarse for tight loops.
+                    let base_nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos();
+                    let mut accepted = Vec::with_capacity(items.len());
+                    for (i, item) in items.into_iter().enumerate() {
+                        let ts = format!("{:020}", base_nanos + i as u128);
+                        match enqueue_prepared(&mut target, &job_def, item, &ts, None) {
+                            Ok(result) => accepted.push(result),
+                            Err(e) => {
+                                // A duplicate also returns an ID, but did not publish
+                                // a new child. Keep only creations from this call.
+                                let created = accepted.into_iter().filter_map(|result| match result {
+                                    EnqueueResult::Created(id) => Some(id),
+                                    EnqueueResult::Captured(_) | EnqueueResult::Deduplicated(_) => None,
+                                }).collect();
+                                outcome::partial(i, created);
+                                return Err(IntentError::runtime_error(format!("enqueue_batch: item {i} failed: {e}")));
+                            }
+                        }
+                    }
+                    Ok(Value::ok(Value::array(accepted.into_iter().map(EnqueueResult::into_value).collect())))
+                })
             },
         },
     );
