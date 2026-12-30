@@ -38,7 +38,6 @@ fn snapshot(runtime: &ConcurrencyRuntime) -> HashMap<String, i64> {
 fn publish(runtime: &ConcurrencyRuntime, result: Result<Value>, at: Instant) -> u64 {
     let id = runtime.register_task(Arc::new(CancelToken::new())).unwrap();
     let arcs = runtime.get_task_arcs(id).unwrap().unwrap();
-    runtime.active_tasks.fetch_add(1, AtomicOrdering::Release);
     runtime.finish_task(id, Ok(result), &arcs.inner, &arcs.completed_notify, at);
     id
 }
@@ -155,7 +154,6 @@ fn task_stats_keeps_forgotten_but_unfinished_work_in_active_accounting() {
     let runtime = isolated_runtime();
     let id = runtime.register_task(Arc::new(CancelToken::new())).unwrap();
     let arcs = runtime.get_task_arcs(id).unwrap().unwrap();
-    runtime.active_tasks.fetch_add(1, AtomicOrdering::Release);
     runtime.forget_task(id);
     let forgotten = snapshot(&runtime);
     assert_eq!(forgotten["active_tasks"], 1);

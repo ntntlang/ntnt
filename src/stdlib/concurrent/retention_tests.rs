@@ -19,7 +19,6 @@ fn cancelled_delayed_task_has_no_execution_start_or_duration() {
         .register_task_kind(Arc::clone(&token), TaskKind::After)
         .unwrap();
     let arcs = runtime.get_task_arcs(id).unwrap().unwrap();
-    runtime.active_tasks.fetch_add(1, AtomicOrdering::Release);
     token.cancel();
     runtime.finish_task(
         id,
@@ -50,11 +49,62 @@ fn await_cannot_revive_an_inactive_expired_result_before_reaper_tick() {
 }
 
 #[test]
+fn only_one_registration_can_take_the_last_task_slot() {
+    let runtime = ConcurrencyRuntime::new();
+    let limit = max_tasks();
+    // Leave one slot without creating a pool of idle threads. Neither task
+    // can finish until both attempts have returned, regardless of scheduling.
+    assert!(limit > 0);
+    runtime
+        .active_tasks
+        .store(limit - 1, AtomicOrdering::Release);
+    let ready = std::sync::Barrier::new(2);
+    let register = |kind| {
+        ready.wait();
+        runtime.register_task_kind(Arc::new(CancelToken::new()), kind)
+    };
+    let (left, right) = thread::scope(|scope| {
+        let left = scope.spawn(|| register(TaskKind::Spawn));
+        let right = register(TaskKind::After);
+        (left.join().unwrap(), right)
+    });
+    let (id, err) = match (left, right) {
+        (Ok(id), Err(err)) | (Err(err), Ok(id)) => (id, err),
+        other => panic!("expected exactly one registration, got {other:?}"),
+    };
+    let full = format!("Maximum concurrent task limit reached ({limit})");
+    assert!(err.to_string().contains(&full), "{err}");
+    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), limit);
+    assert!(runtime.register_task(Arc::new(CancelToken::new())).is_err());
+    assert!(runtime
+        .register_task_kind(Arc::new(CancelToken::new()), TaskKind::Ephemeral)
+        .is_err());
+    assert_eq!(runtime.tasks.lock().unwrap().entries.len(), 1);
+
+    // A completed but unconsumed result must not keep the slot.
+    let arcs = runtime.get_task_arcs(id).unwrap().unwrap();
+    runtime.finish_task(
+        id,
+        Ok(Ok(Value::Int(42))),
+        &arcs.inner,
+        &arcs.completed_notify,
+        Instant::now(),
+    );
+    let worker = runtime.register_task(Arc::new(CancelToken::new())).unwrap();
+    let guard = TaskStartGuard::new(&runtime, worker);
+    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), limit);
+    drop(guard);
+    assert_eq!(
+        runtime.active_tasks.load(AtomicOrdering::Acquire),
+        limit - 1
+    );
+}
+
+#[test]
 fn failed_thread_start_rolls_back_registration_and_active_count() {
     let runtime = ConcurrencyRuntime::new();
     let token = Arc::new(CancelToken::new());
     let id = runtime.register_task(Arc::clone(&token)).unwrap();
-    runtime.active_tasks.fetch_add(1, AtomicOrdering::Release);
     {
         let _registration = TaskStartGuard::new(&runtime, id);
         // Same guard drop as a fallible OS spawn or unwind before handoff.
@@ -177,7 +227,6 @@ fn completion_enforces_public_result_cardinality_immediately() {
     for _ in 0..3 {
         let id = runtime.register_task(Arc::new(CancelToken::new())).unwrap();
         let arcs = runtime.get_task_arcs(id).unwrap().unwrap();
-        runtime.active_tasks.fetch_add(1, AtomicOrdering::Release);
         runtime.finish_task(
             id,
             Ok(Ok(Value::Unit)),
@@ -196,7 +245,6 @@ fn completion_enforces_public_result_cardinality_immediately() {
 fn completed(runtime: &ConcurrencyRuntime, value: SerializedValue, at: Instant) -> (u64, TaskArcs) {
     let id = runtime.register_task(Arc::new(CancelToken::new())).unwrap();
     let arcs = runtime.get_task_arcs(id).unwrap().unwrap();
-    runtime.active_tasks.fetch_add(1, AtomicOrdering::Release);
     runtime.finish_task(
         id,
         Ok(Ok(value.to_value())),

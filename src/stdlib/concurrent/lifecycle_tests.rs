@@ -33,7 +33,6 @@ fn task(runtime: &ConcurrencyRuntime, kind: TaskKind) -> (u64, TaskArcs, Arc<Can
     let id = runtime
         .register_task_kind(Arc::clone(&token), kind)
         .unwrap();
-    runtime.active_tasks.fetch_add(1, AtomicOrdering::Release);
     (id, runtime.get_task_arcs(id).unwrap().unwrap(), token)
 }
 

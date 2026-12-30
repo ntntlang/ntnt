@@ -1028,7 +1028,7 @@ struct ScheduleEntry {
 pub struct ConcurrencyRuntime {
     /// Monotonic ID counter shared by tasks, channels, and schedules.
     id_counter: AtomicU64,
-    /// Number of currently active (Running) tasks. Incremented on spawn, decremented on finalize.
+    /// Reserved slots, including forgotten children until they finish.
     pub(crate) active_tasks: AtomicU64,
     /// Running/unconsumed entries plus bounded compact history; coherent accounting.
     tasks: Mutex<TaskRegistry>,
@@ -1286,13 +1286,24 @@ impl ConcurrencyRuntime {
     // Tasks
     // -------------------------------------------------------------------------
 
-    /// Register a new task and return its ID. The caller must spawn the thread.
+    // Before capturing a closure this is only a fast rejection. Registration
+    // checks again with the registry locked, after competing captures may finish.
+    fn check_task_limit(&self) -> Result<()> {
+        let limit = max_tasks();
+        if self.active_tasks.load(AtomicOrdering::Acquire) >= limit {
+            return Err(IntentError::runtime_error(format!(
+                "Maximum concurrent task limit reached ({limit}). Set NTNT_MAX_TASKS to increase the limit."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Register a job worker. TaskStartGuard rolls back a failed thread start.
     pub(crate) fn register_task(&self, cancelled: Arc<CancelToken>) -> Result<u64> {
         self.register_task_kind(cancelled, TaskKind::Worker)
     }
 
     fn register_task_kind(&self, cancelled: Arc<CancelToken>, kind: TaskKind) -> Result<u64> {
-        let id = self.next_id();
         let entry = TaskEntry {
             kind,
             created_at: Instant::now(),
@@ -1312,7 +1323,11 @@ impl ConcurrencyRuntime {
             .tasks
             .lock()
             .map_err(|_| IntentError::runtime_error("Task registry poisoned".to_string()))?;
+        // Every task kind takes its slot here, before releasing the lock.
+        self.check_task_limit()?;
+        let id = self.next_id();
         tasks.entries.insert(id, entry);
+        self.active_tasks.fetch_add(1, AtomicOrdering::Release);
         Ok(id)
     }
 
@@ -1656,8 +1671,6 @@ fn task_removal_ttl() -> Duration {
         .unwrap_or(Duration::from_secs(86400)) // 24 hours of compact history
 }
 
-/// Maximum number of concurrent active tasks.
-/// Configurable via NTNT_MAX_TASKS env var. Default: 1024.
 /// Stack for task threads, in bytes. NTNT_TASK_STACK overrides it (testing aid).
 pub(crate) fn task_stack_size() -> usize {
     std::env::var("NTNT_TASK_STACK")
@@ -1671,6 +1684,7 @@ pub(crate) fn task_stack_size() -> usize {
 /// overflowing the thread stack and aborting the whole process.
 const TASK_STACK_SIZE: usize = 16 * 1024 * 1024;
 
+/// Process-wide task limit, including delayed tasks and job workers.
 fn max_tasks() -> u64 {
     std::env::var("NTNT_MAX_TASKS")
         .ok()
@@ -2982,19 +2996,6 @@ fn concurrent_close(ch: &Value) -> Result<Value> {
 
 // --- Tasks ---
 
-pub(crate) fn check_task_limit() -> Result<()> {
-    let active = RUNTIME.active_tasks.load(AtomicOrdering::Acquire);
-    let limit = max_tasks();
-    if active >= limit {
-        return Err(IntentError::runtime_error(format!(
-            "Maximum concurrent task limit reached ({}). \
-             Set NTNT_MAX_TASKS to increase the limit.",
-            limit
-        )));
-    }
-    Ok(())
-}
-
 fn concurrent_spawn(handler: &Value) -> Result<Value> {
     concurrent_spawn_kind(handler, TaskKind::Spawn)
 }
@@ -3012,12 +3013,11 @@ fn concurrent_spawn_then(
     finished: impl FnOnce() + Send + 'static,
 ) -> Result<Value> {
     RUNTIME.try_reap_expired_tasks();
-    check_task_limit()?;
+    RUNTIME.check_task_limit()?;
     let (captured, body) = validate_and_capture(caller, handler)?;
 
     let cancelled = Arc::new(CancelToken::new());
     let task_id = RUNTIME.register_task_kind(Arc::clone(&cancelled), kind)?;
-    RUNTIME.active_tasks.fetch_add(1, AtomicOrdering::Release);
     let start_guard = TaskStartGuard::new(&RUNTIME, task_id);
     // Safe: task_id was just returned by register_task(), so it must exist in the registry
     let arcs = RUNTIME
@@ -3387,7 +3387,7 @@ fn concurrent_sleep_ms(ms: i64) -> Result<Value> {
 
 fn concurrent_after(delay: &Value, handler: &Value) -> Result<Value> {
     RUNTIME.try_reap_expired_tasks();
-    check_task_limit()?;
+    RUNTIME.check_task_limit()?;
 
     let delay_duration = match delay {
         Value::Int(ms) => {
@@ -3413,7 +3413,6 @@ fn concurrent_after(delay: &Value, handler: &Value) -> Result<Value> {
 
     let cancelled = Arc::new(CancelToken::new());
     let task_id = RUNTIME.register_task_kind(Arc::clone(&cancelled), TaskKind::After)?;
-    RUNTIME.active_tasks.fetch_add(1, AtomicOrdering::Release);
     let start_guard = TaskStartGuard::new(&RUNTIME, task_id);
     // Safe: task_id was just returned by register_task(), so it must exist in the registry
     let arcs = RUNTIME
@@ -3940,9 +3939,9 @@ pub fn init() -> HashMap<String, Value> {
     // Returns six process-local, nonnegative Int accounting fields in constant
     // time: active_tasks, tracked_tasks, retained_results, retained_result_bytes,
     // history_records, history_bytes. No IDs, payloads, errors or captures.
-    // active_tasks samples the existing capacity counter, including delayed work,
-    // workers and forgotten structured children until finalization. It can briefly
-    // straddle registry updates; do not derive it from the other counts.
+    // active_tasks counts slots reserved against NTNT_MAX_TASKS at registration,
+    // including delayed tasks, job workers and unfinished structured children.
+    // Completed tasks no longer occupy slots, even before the result is read.
     // tracked_tasks includes running and completed heavy entries (also structured
     // children), excluding compact history. retained_results counts unconsumed
     // public outcomes, including failures/panics, not structured child results.
@@ -4651,6 +4650,7 @@ mod tests {
         // Create a task handle with a known cancel token
         let cancelled = Arc::new(CancelToken::new());
         let task_id = RUNTIME.register_task(Arc::clone(&cancelled)).unwrap();
+        let _start = TaskStartGuard::new(&RUNTIME, task_id);
         let handle = create_handle_value("Task", task_id);
 
         // Cancel should set the flag

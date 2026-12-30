@@ -293,8 +293,7 @@ impl SerializedValue {
 
 impl ConcurrencyRuntime {
     /// Fixed-size, read-only accounting. Never lock an entry or touch result
-    /// recency. The active capacity counter is sampled separately from the
-    /// coherent registry fields; starts/finalization can briefly straddle it.
+    /// recency. Forgotten children keep their slots until finalization.
     pub(super) fn task_stats(&self) -> Result<Value> {
         let counts = {
             let tasks = self
@@ -413,10 +412,11 @@ impl ConcurrencyRuntime {
                 inner.result = None;
                 inner.error_msg = None;
             }
+            // Release the slot before another caller can observe the result.
+            self.active_tasks.fetch_sub(1, AtomicOrdering::Release);
             drop(inner);
             tasks.enforce(now, &self.retention);
         }
-        self.active_tasks.fetch_sub(1, AtomicOrdering::Release);
         let mut done = notify.0.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
         notify.1.notify_all();
