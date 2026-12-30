@@ -3285,8 +3285,10 @@ let pages = gather(urls, fn(url) { fetch(url) }, map { "limit": 5 }) otherwise {
 ```
 
 A task that returns `Ok(x)` gives `x`, so `user` above is the user and not
-`Ok(user)`. The first failure (a crash or a returned `Err`) is returned at once:
-running tasks are cancelled and waiting ones never start.
+`Ok(user)`. `gather` returns the first failure a child reports, whether it
+crashes or returns `Err`. Once a child reports failure or the caller is
+cancelled, waiting callbacks don't start. Running callbacks are asked to stop.
+Cancellation can't undo writes or other effects that have already happened.
 
 To keep the results of the tasks that worked, handle the error inside the task,
 where it becomes an ordinary value:

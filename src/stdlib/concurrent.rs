@@ -55,7 +55,7 @@ use crossbeam_channel::{self as crossbeam};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -962,6 +962,7 @@ pub(crate) struct TaskInner {
 
 struct TaskEntry {
     kind: TaskKind,
+    gather: Option<Arc<GatherState>>,
     created_at: Instant,
     started_at: Option<Instant>,
     /// Core mutable state — one lock instead of four.
@@ -1320,8 +1321,18 @@ impl ConcurrencyRuntime {
     }
 
     fn register_task_kind(&self, cancelled: Arc<CancelToken>, kind: TaskKind) -> Result<u64> {
+        self.register_child(cancelled, kind, None)
+    }
+
+    fn register_child(
+        &self,
+        cancelled: Arc<CancelToken>,
+        kind: TaskKind,
+        gather: Option<Arc<GatherState>>,
+    ) -> Result<u64> {
         let entry = TaskEntry {
             kind,
+            gather,
             created_at: Instant::now(),
             started_at: None,
             inner: Arc::new(Mutex::new(TaskInner {
@@ -1339,6 +1350,11 @@ impl ConcurrencyRuntime {
             .tasks
             .lock()
             .map_err(|_| IntentError::runtime_error("Task registry poisoned".to_string()))?;
+        // A sibling may have failed while the caller was copying the closure.
+        // Publication and admission use the same registry lock.
+        if let Some(group) = &entry.gather {
+            group.check_open()?;
+        }
         // Every task kind takes its slot here, before releasing the lock.
         self.check_task_limit()?;
         let id = self.next_id();
@@ -2868,7 +2884,7 @@ pub(crate) fn finalize_task(
 
 /// Run a captured task in a fresh interpreter. Used inside catch_unwind in task threads.
 fn run_in_fresh_interpreter(capture: &TaskCapture, body: &crate::ast::Block) -> Result<Value> {
-    run_task_body(capture, body).0
+    run_task_body(capture, body, None).0
 }
 
 /// Own rebuilt scopes until normal return or panic unwind. Clearing bindings
@@ -2888,6 +2904,7 @@ impl Drop for TaskScopeCleanup {
 fn run_task_body(
     capture: &TaskCapture,
     body: &crate::ast::Block,
+    gather: Option<&GatherState>,
 ) -> (
     Result<Value>,
     Vec<std::rc::Weak<std::cell::RefCell<crate::interpreter::Environment>>>,
@@ -2902,10 +2919,17 @@ fn run_task_body(
     let global = interp.snapshot_env();
     interp.restore_env(std::rc::Rc::clone(&scopes.0[capture.body_scope]));
     let unit = crate::stdlib::unit_of_work::UnitOfWork::enter("task".into());
-    let result = interp.eval_block(body).map(|value| match value {
-        Value::Return(value) => *value,
-        value => value,
-    });
+    // A registered child can still be waiting to enter its callback.
+    let result = gather
+        .map_or(Ok(()), |group| {
+            check_cancellation()?;
+            group.check_open()
+        })
+        .and_then(|()| interp.eval_block(body))
+        .map(|value| match value {
+            Value::Return(value) => *value,
+            value => value,
+        });
     drop(unit);
     interp.restore_env(global);
     // The guard runs here and on unwind, before the outer task panic handler.
@@ -3019,7 +3043,7 @@ fn concurrent_spawn(handler: &Value) -> Result<Value> {
 }
 
 fn concurrent_spawn_kind(handler: &Value, kind: TaskKind) -> Result<Value> {
-    concurrent_spawn_then("spawn", handler, kind, || {})
+    concurrent_spawn_then("spawn", handler, kind, None, || {})
 }
 
 /// `caller` is the function the app called, for errors. `finished` runs on the
@@ -3028,6 +3052,7 @@ fn concurrent_spawn_then(
     caller: &str,
     handler: &Value,
     kind: TaskKind,
+    gather: Option<Arc<GatherState>>,
     finished: impl FnOnce() + Send + 'static,
 ) -> Result<Value> {
     RUNTIME.try_reap_expired_tasks();
@@ -3035,7 +3060,7 @@ fn concurrent_spawn_then(
     let (captured, body) = validate_and_capture(caller, handler)?;
 
     let cancelled = Arc::new(CancelToken::new());
-    let task_id = RUNTIME.register_task_kind(Arc::clone(&cancelled), kind)?;
+    let task_id = RUNTIME.register_child(Arc::clone(&cancelled), kind, gather.clone())?;
     let start_guard = TaskStartGuard::new(&RUNTIME, task_id);
     // Safe: task_id was just returned by register_task(), so it must exist in the registry
     let arcs = RUNTIME
@@ -3050,9 +3075,13 @@ fn concurrent_spawn_then(
             });
             let result = catch_unwind(AssertUnwindSafe(|| {
                 RUNTIME.mark_task_started(task_id);
-                run_in_fresh_interpreter(&captured, &body)
+                run_task_body(&captured, &body, gather.as_deref()).0
             }));
             finalize_task(task_id, result, &arcs.inner, &arcs.completed_notify);
+            #[cfg(test)]
+            if let Some(gate) = structured_tests::BEFORE_NOTIFY.take() {
+                gate();
+            }
             finished();
         })
         .map_err(|e| IntentError::runtime_error(format!("Failed to spawn task thread: {e}")))?;
@@ -3133,7 +3162,7 @@ impl StructuredTasks<'_> {
     ) -> Result<crossbeam::Receiver<usize>> {
         let (sender, finished) = crossbeam::unbounded();
         for f in fns {
-            self.start_one(caller, f, &sender)?;
+            self.start_one(caller, f, &sender, None)?;
         }
         Ok(finished)
     }
@@ -3143,12 +3172,14 @@ impl StructuredTasks<'_> {
         caller: &str,
         f: &Value,
         sender: &crossbeam::Sender<usize>,
+        gather: Option<Arc<GatherState>>,
     ) -> Result<()> {
         let (index, sender) = (self.handles.len(), sender.clone());
         self.handles.push(concurrent_spawn_then(
             caller,
             f,
             TaskKind::Ephemeral,
+            gather,
             move || {
                 let _ = sender.send(index);
             },
@@ -3158,10 +3189,15 @@ impl StructuredTasks<'_> {
 
     /// The next child to finish, and its result.
     fn next(&self, finished: &crossbeam::Receiver<usize>) -> Result<(usize, Value)> {
+        let index = Self::next_index(finished)?;
+        Ok((index, concurrent_await_task(&self.handles[index])?))
+    }
+
+    fn next_index(finished: &crossbeam::Receiver<usize>) -> Result<usize> {
         loop {
             check_cancellation()?;
             match finished.recv_timeout(Duration::from_millis(50)) {
-                Ok(index) => return Ok((index, concurrent_await_task(&self.handles[index])?)),
+                Ok(index) => return Ok(index),
                 Err(crossbeam::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam::RecvTimeoutError::Disconnected) => {
                     return Err(IntentError::runtime_error("A task ended without a result"))
@@ -3231,42 +3267,76 @@ fn concurrent_gather(args: &[Value]) -> Result<Value> {
         None => items.len(),
     };
 
+    let group = Arc::new(GatherState {
+        parent: CURRENT_CANCEL_TOKEN.with(|token| token.borrow().clone()),
+        first_failure: OnceLock::new(),
+    });
     let mut children = StructuredTasks {
         runtime: &RUNTIME,
-        handles: Vec::with_capacity(items.len()),
+        handles: Vec::new(),
     };
-    let mut waiting = items.iter().map(|item| match handler {
-        Some(handler) => call_of(handler, Some(item)),
-        None => item.clone(),
-    });
-    let (sender, finished) = crossbeam::unbounded();
-    // Dropped once every task has started, so a task that dies without a word
-    // ends the wait.
-    let mut sender = Some(sender);
-    let mut start_next = |children: &mut StructuredTasks| -> Result<()> {
-        if let (Some(task), Some(finished)) = (waiting.next(), &sender) {
-            children.start_one("gather", &task, finished)?;
-        }
-        if children.handles.len() == items.len() {
-            sender = None;
+    let result = group.collect(&mut children, items, handler, limit);
+    // Read the original failure while the guard still owns all uncollected
+    // children. A later notification or a failed capture must not replace it.
+    if let Some(&id) = group.first_failure.get() {
+        return RUNTIME.await_task(id).map(without_ok);
+    }
+    result
+}
+
+struct GatherState {
+    parent: Option<Arc<CancelToken>>,
+    first_failure: OnceLock<u64>,
+}
+
+impl GatherState {
+    fn check_open(&self) -> Result<()> {
+        if self.parent.as_ref().is_some_and(|p| p.is_cancelled())
+            || self.first_failure.get().is_some()
+        {
+            return Err(IntentError::runtime_error("Task cancelled"));
         }
         Ok(())
-    };
-    for _ in 0..limit.min(items.len()) {
-        start_next(&mut children)?;
     }
 
-    let mut results = vec![Value::Unit; items.len()];
-    for _ in items {
-        let (index, result) = children.next(&finished)?;
-        if is_task_failure(&result) {
-            return Ok(extract_inner_err(&result).unwrap_or(result));
+    fn collect(
+        self: &Arc<Self>,
+        children: &mut StructuredTasks<'_>,
+        items: &crate::interpreter::Array,
+        handler: Option<&Value>,
+        limit: usize,
+    ) -> Result<Value> {
+        let (sender, finished) = crossbeam::unbounded();
+        let mut sender = Some(sender);
+        let mut results = Vec::new();
+        for done in 0..items.len() {
+            if let Some(tx) = &sender {
+                // Each completion frees one place in the window. Don't expand a
+                // packed input into result slots for work we never admit.
+                while results.len() < items.len() && results.len() - done < limit {
+                    self.check_open()?;
+                    let item = &items[results.len()];
+                    let task = match handler {
+                        Some(handler) => call_of(handler, Some(item)),
+                        None => item.clone(),
+                    };
+                    children.start_one("gather", &task, tx, Some(Arc::clone(self)))?;
+                    results.push(Value::Unit);
+                }
+                if results.len() == items.len() {
+                    // Only the children can send further notifications.
+                    sender = None;
+                }
+            }
+            let index = StructuredTasks::next_index(&finished)?;
+            // Notification order need not match publication order. Never
+            // consume a failure here: the caller collects the first one.
+            self.check_open()?;
+            let result = concurrent_await_task(&children.handles[index])?;
+            results[index] = without_ok(without_ok(result));
         }
-        // The task's own Ok, then one the function returned.
-        results[index] = without_ok(without_ok(result));
-        start_next(&mut children)?;
+        Ok(Value::array(results))
     }
-    Ok(Value::array(results))
 }
 
 fn without_ok(value: Value) -> Value {
@@ -4098,8 +4168,9 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Pass a list of functions to run each one, or a list of items and a
     // function to run it once for each item. A function that returns Ok(x)
-    // gives x. The first failure (a crash or a returned Err) is returned at
-    // once: running tasks are cancelled and waiting ones never start.
+    // gives x. The first published failure (a crash or a returned Err) stops
+    // waiting tasks from starting, as does cancellation of the caller. Running
+    // tasks are asked to stop; cancellation cannot undo their effects.
     // Functions all run together unless "limit" is set. Items run 8 at a time
     // unless "limit" says otherwise. Every task counts toward NTNT_MAX_TASKS.
     // @param fns Array of zero-parameter functions to run
@@ -5232,7 +5303,7 @@ mod tests {
             type_params: vec![].into(),
         };
         let (capture, body) = validate_and_capture("spawn", &handler).expect("capture");
-        let (result, scopes) = run_task_body(&capture, &body);
+        let (result, scopes) = run_task_body(&capture, &body, None);
         assert!(matches!(result, Ok(Value::Int(1))), "{result:?}");
         assert!(!scopes.is_empty());
         assert!(

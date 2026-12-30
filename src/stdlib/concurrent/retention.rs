@@ -398,6 +398,14 @@ impl ConcurrencyRuntime {
                 return;
             }
             if let Some(entry) = tasks.entries.get_mut(&id) {
+                if let Some(group) = &entry.gather {
+                    let returned_err = matches!(&completion.result,
+                        Some(SerializedValue::EnumValue { enum_name, variant, .. })
+                        if enum_name == "Result" && variant == "Err");
+                    if completion.state != TaskState::Completed || returned_err {
+                        group.first_failure.get_or_init(|| id);
+                    }
+                }
                 *inner = completion;
                 if entry.kind != TaskKind::Ephemeral {
                     entry.last_checked_at = Some(now);
