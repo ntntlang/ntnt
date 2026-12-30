@@ -11141,7 +11141,7 @@ set(kv: KVStore, key: String, value: Any, opts?: Map) -> Result<Unit, String>
 
 Set a key-value pair in the KV store.
 
-Values are automatically serialized. Maps and arrays are stored as JSON. `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes the key. An `Err`, a function or a handle is refused.
+Values are automatically serialized. Maps and arrays are stored as JSON. `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes the key. An `Err`, a function or a handle is refused. Maps and lists can nest up to 127 levels on SQLite or 126 on Redis/Valkey. A deeper value is refused without changing the key or its expiry.
 
 **Parameters:**
 
@@ -11169,7 +11169,7 @@ set_nx(handle: KVStore, key: String, value: Any, opts?: Map) -> Result<Bool, Str
 
 Set a key only if it doesn't already exist (atomic NX operation).
 
-Returns Ok(true) if the key was set (it did not exist before), or Ok(false) if the key already existed. For SQLite, expired keys are treated as non-existent. For Redis, uses SET NX which is atomic. Values are stored as `set` stores them, and None is refused because there is nothing to store.
+Returns Ok(true) if the key was set (it did not exist before), or Ok(false) if the key already existed. For SQLite, expired keys are treated as non-existent. For Redis, uses SET NX which is atomic. Values are stored as `set` stores them, including the same nesting limits. None is refused because there is nothing to store.
 
 **Parameters:**
 

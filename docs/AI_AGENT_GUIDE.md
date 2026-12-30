@@ -3026,6 +3026,11 @@ An `Err`, a function or a handle is refused, and so is NaN or infinity inside a
 map or list, because JSON has neither. The error names the key:
 `KV key "cart:7" can't store "total": it is an Err (...)`.
 
+Maps and lists can nest up to 127 levels on SQLite or 126 on Redis/Valkey,
+which uses one level for the type tag. Count the outermost map or list, but
+not `Some` or `Ok`. Both writes reject deeper values before changing the key
+or its expiry.
+
 ### KV Typed Helpers
 
 Typed helpers use defaults for missing or unparseable values. A transport timeout raises an error instead of returning the default:
