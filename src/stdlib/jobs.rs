@@ -1338,6 +1338,23 @@ fn ready_record(
     (job_data, pending_key)
 }
 
+// Run on normalized, depth-checked payloads. The writer sorts map keys;
+// serde_json's raw_value reader treats this key specially only in first
+// position. Its value can fail decoding or replace the whole map.
+fn has_raw_json_marker(value: &Value) -> bool {
+    const MARKER: &str = "$serde_json::private::RawValue";
+    match value {
+        Value::Map(fields) => {
+            (fields.contains_key(MARKER) && fields.keys().all(|k| k.as_str() >= MARKER))
+                || fields.values().any(has_raw_json_marker)
+        }
+        Value::Array(items) => items
+            .dense_values()
+            .is_some_and(|values| values.iter().any(has_raw_json_marker)),
+        _ => false,
+    }
+}
+
 enum EnqueueTarget<'a> {
     Capture(&'a mut TestQueue),
     Store(Value),
@@ -5593,7 +5610,9 @@ pub fn init() -> HashMap<String, Value> {
     // Checks all argument maps, including their stored nesting depth, before
     // publishing or capturing any item. The outer argument map counts as one
     // level. The limit is 126 levels on SQLite, 125 on Redis/Valkey and 127
-    // in testing mode. A bad payload is reported by its zero-based index.
+    // in testing mode. A map whose first sorted key is `$serde_json::private::RawValue`
+    // is refused because the JSON reader would reinterpret it. A bad payload
+    // is reported by its zero-based index.
     // Returns one ID per item. In persistent queues, a repeated unique item
     // returns the prior ID while its window is live. Testing mode captures
     // every item with a fresh ID.
@@ -5692,6 +5711,11 @@ pub fn init() -> HashMap<String, Value> {
                         if !kv::fits_json_depth(item, limit) {
                             return Err(IntentError::type_error(format!(
                                 "enqueue_batch: item {i} for job {job_name:?} exceeds the JSON nesting limit of {limit} maps or lists"
+                            )));
+                        }
+                        if has_raw_json_marker(item) {
+                            return Err(IntentError::type_error(format!(
+                                "enqueue_batch: item {i} for job {job_name:?} starts a map with the reserved JSON key $serde_json::private::RawValue"
                             )));
                         }
                     }

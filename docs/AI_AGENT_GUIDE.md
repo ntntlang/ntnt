@@ -4072,6 +4072,10 @@ another. SQLite allows 126 levels and Redis/Valkey allows 125. Testing mode
 stores just the payload, so it allows 127 levels and captures each item
 without deduplication. `Some` and `Ok` don't add a level.
 
+If a map's first key in sorted order is `$serde_json::private::RawValue`,
+the JSON reader treats it as a special marker. `enqueue_batch` rejects such
+maps, even inside a list, rather than changing their contents.
+
 An invalid payload leaves the batch unqueued. A storage failure during
 publication can still leave earlier jobs queued. Check the failing item's
 zero-based index before resubmitting.

@@ -231,6 +231,20 @@ fn sqlite_batch_checks_the_job_record_before_publishing_any_item() {
 }
 
 #[test]
+fn batch_rejects_maps_the_json_reader_would_reinterpret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = r#"
+let bad = map { "$serde_json::private::RawValue": 7 }
+unwrap(enqueue_batch("Member", [map { "n": 1 }, map { "n": [Some(Ok(bad))] }]))
+"#;
+    let err = rejected(run(tmp.path(), "jobs.db", src));
+    assert!(err.contains("item 1") && err.contains("reserved"), "{err}");
+    let db = rusqlite::Connection::open(tmp.path().join("jobs.db")).unwrap();
+    assert_eq!(count(&db, "data"), 0);
+    assert_eq!(count(&db, "unique"), 0);
+}
+
+#[test]
 fn testing_batch_checks_the_payload_without_a_store_wrapper() {
     let tmp = tempfile::tempdir().unwrap();
     let src = r#"
@@ -243,10 +257,19 @@ let valid = map { "n": nested }
 let _prior = unwrap(enqueue_batch("Capture", [valid]))
 let bad = try { enqueue_batch("Capture", [valid, map { "n": [nested] }]) }
 print(is_err(bad))
+let marker = map { "$serde_json::private::RawValue": "42" }
+let changed = try { enqueue_batch("Capture", [valid, map { "n": marker }]) }
+print(is_err(changed))
+// Only a first key in serialized order is special. The text itself is ordinary data.
+let data = map { "!": "$serde_json::private::RawValue", "$serde_json::private::RawValue": 7 }
+let _accepted = unwrap(enqueue_batch("Capture", [map { "n": data }]))
 print(unwrap(drain_jobs()))
 "#;
     let output = success(run(tmp.path(), "jobs.db", src));
-    assert_eq!(output.lines().collect::<Vec<_>>(), ["true", "Array", "1"]);
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        ["true", "true", "Array", "Map", "2"]
+    );
 }
 
 #[test]
