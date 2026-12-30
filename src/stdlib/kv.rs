@@ -160,6 +160,41 @@ pub enum KVBackend {
     Redis,
 }
 
+impl KVBackend {
+    fn check_write_depth(self, key: &str, value: &Value) -> Result<()> {
+        // serde_json accepts 127 nested containers on read. Redis uses one
+        // for its type envelope. Some and Ok add no containers on disk.
+        let limit = match self {
+            Self::SQLite => 127,
+            Self::Redis => 126,
+        };
+        if !fits_json_depth(value, limit) {
+            return Err(IntentError::type_error(format!(
+                "{} exceeds the JSON nesting limit of {limit} maps or lists",
+                named(key)
+            )));
+        }
+        Ok(())
+    }
+}
+
+// Check before recursive conversion. Packed byte lists have no nested items.
+fn fits_json_depth(value: &Value, remaining: usize) -> bool {
+    match unpack(value) {
+        Ok(Some(Value::Array(items))) => {
+            remaining > 0
+                && items
+                    .dense_values()
+                    .is_none_or(|items| items.iter().all(|v| fits_json_depth(v, remaining - 1)))
+        }
+        Ok(Some(Value::Map(fields) | Value::Struct { fields, .. })) => {
+            remaining > 0 && fields.values().all(|v| fits_json_depth(v, remaining - 1))
+        }
+        // Leave rejection of non-data values to the existing serializer.
+        _ => true,
+    }
+}
+
 /// Wrapper for SQLite connection
 pub struct SQLiteKV {
     conn: Connection,
@@ -522,6 +557,7 @@ impl SQLiteKV {
 
     /// Set a value with optional TTL
     pub fn set(&self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<()> {
+        KVBackend::SQLite.check_write_depth(key, value)?;
         // Setting nothing deletes the key
         if matches!(unpack(value), Ok(None)) {
             return self.del(key).map(|_| ());
@@ -545,6 +581,7 @@ impl SQLiteKV {
     /// First deletes any expired entry for the key, then attempts INSERT OR IGNORE.
     /// Returns `Ok(true)` if the key was set, `Ok(false)` if it already existed (and is not expired).
     pub fn set_nx(&self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<bool> {
+        KVBackend::SQLite.check_write_depth(key, value)?;
         let now = self.clock.now();
 
         // Delete any expired entry for this key first (treat expired as non-existent)
@@ -973,6 +1010,7 @@ impl RedisKV {
 
     /// Set a value with optional TTL
     pub fn set(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<()> {
+        KVBackend::Redis.check_write_depth(key, value)?;
         // Setting nothing deletes the key
         if matches!(unpack(value), Ok(None)) {
             return self.del(key).map(|_| ());
@@ -1027,6 +1065,7 @@ impl RedisKV {
     /// Uses `SET key value NX [EX ttl]` — atomic in Redis.
     /// Returns `Ok(true)` if set, `Ok(false)` if the key already existed.
     pub fn set_nx(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<bool> {
+        KVBackend::Redis.check_write_depth(key, value)?;
         let serialized = serialize_value_envelope(&named(key), value)?;
         self.conn.begin()?;
 
@@ -2132,7 +2171,9 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     //
     // Values are automatically serialized. Maps and arrays are stored as JSON.
     // `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes
-    // the key. An `Err`, a function or a handle is refused.
+    // the key. An `Err`, a function or a handle is refused. Maps and lists can
+    // nest up to 127 levels on SQLite or 126 on Redis/Valkey. A deeper value
+    // is refused without changing the key or its expiry.
     // @param kv The KV store handle from open()
     // @param key The key to set
     // @param value The value to store (string, int, float, bool, map, or array)
@@ -2207,7 +2248,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // Returns Ok(true) if the key was set (it did not exist before), or Ok(false)
     // if the key already existed. For SQLite, expired keys are treated as non-existent.
     // For Redis, uses SET NX which is atomic. Values are stored as `set` stores
-    // them, and None is refused because there is nothing to store.
+    // them, including the same nesting limits. None is refused because there
+    // is nothing to store.
     // @param handle The KV store handle from open()
     // @param key The key to set
     // @param value The value to store
@@ -4164,6 +4206,90 @@ mod tests {
             matches!(unwrap_err(r), Value::String(message) if message.contains("out of range")),
             "i64::MIN decr_by should not panic or wrap"
         );
+    }
+
+    fn nested_lists(depth: usize) -> Value {
+        (0..depth).fold(Value::Int(7), |value, _| Value::array(vec![value]))
+    }
+
+    #[test]
+    fn sqlite_rejects_unreadable_writes_without_changing_the_key() {
+        let mut store = SQLiteKV::new(":memory:").unwrap();
+        store.clock.fixed = Some(100);
+        let limit = nested_lists(127);
+        store
+            .set("saved", &Value::some(limit.clone()), Some(60))
+            .unwrap();
+        let too_deep = Value::Map(HashMap::from([("more".into(), limit)]));
+        let replace = store.set("saved", &too_deep, None);
+        let insert = store.set_nx("new", &too_deep, None);
+        let saved = store.get("saved").unwrap().unwrap();
+        assert_eq!(value_to_json(&saved), value_to_json(&nested_lists(127)));
+        assert_eq!(store.ttl("saved").unwrap(), Some(60));
+        assert!(store.get("new").unwrap().is_none());
+
+        // A rejected set_nx must not even run the expired-row cleanup.
+        store.set("expired", &Value::Int(42), Some(-1)).unwrap();
+        let expired_row = || -> (String, String, i64) {
+            store
+                .conn
+                .query_row(
+                    "SELECT value, type, expires_at FROM _kv WHERE key = 'expired'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        let before = expired_row();
+        let expired = store.set_nx("expired", &too_deep, None);
+        assert_eq!(expired_row(), before);
+        for error in [
+            replace.unwrap_err(),
+            insert.unwrap_err(),
+            expired.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("nesting"), "{error}");
+        }
+    }
+
+    #[test]
+    fn redis_rejects_unreadable_writes_before_sending_a_command() {
+        use crate::stdlib::redis_test_server::{self, Event, Plan};
+        let server = redis_test_server::start(vec![Plan::Serve], None);
+        let mut store = RedisKV::with_timeouts(
+            &format!("redis://127.0.0.1:{}/0", server.port),
+            KvTimeouts {
+                operation: Some(redis_test_server::HANG_GUARD),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Redis wraps the value in one more JSON object than SQLite.
+        let limit = Value::ok(nested_lists(126));
+        let raw = serialize_value_envelope("KV", &limit).unwrap();
+        assert_eq!(
+            value_to_json(&decode_envelope(&raw).unwrap()),
+            value_to_json(&nested_lists(126))
+        );
+        assert!(store.set_nx("fits", &limit, None).unwrap());
+        let too_deep = Value::array(vec![limit]);
+        let replace = store.set("saved", &too_deep, None);
+        let insert = store.set_nx("new", &too_deep, None);
+        drop(store);
+        let Event::Served { commands, .. } = server.next() else {
+            panic!("expected the Redis connection to close")
+        };
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cmd| matches!(cmd.as_str(), "SET" | "DEL"))
+                .collect::<Vec<_>>(),
+            ["SET"],
+            "{commands:?}"
+        );
+        for error in [replace.unwrap_err(), insert.unwrap_err()] {
+            assert!(error.to_string().contains("nesting"), "{error}");
+        }
     }
 
     #[test]
