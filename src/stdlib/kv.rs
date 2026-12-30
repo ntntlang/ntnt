@@ -276,7 +276,7 @@ fn serialize_value_envelope(what: &str, value: &Value) -> Result<String> {
     let value = value.as_ref();
     Ok(match value {
         // Text that looks like an envelope would come back as what it describes.
-        Value::String(s) if decode_envelope(s).is_some() => {
+        Value::String(s) if parse_envelope(s).is_some() => {
             serde_json::json!({"__ntnt_t": "string", "v": s}).to_string()
         }
         Value::String(s) => s.clone(),
@@ -312,10 +312,28 @@ fn deserialize_value_envelope(data: &str, legacy_type_hint: Option<&str>) -> Val
     decode_envelope(data).unwrap_or_else(|| decode_legacy(data, legacy_type_hint))
 }
 
-fn decode_envelope(data: &str) -> Option<Value> {
+// Escape even noncanonical lookalikes on write: older readers recognize
+// envelopes by their keys alone.
+fn parse_envelope(data: &str) -> Option<serde_json::Value> {
     let parsed = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    parsed.get("__ntnt_t")?.as_str()?;
+    parsed.get("v")?;
+    Some(parsed)
+}
+
+fn decode_envelope(data: &str) -> Option<Value> {
+    let parsed = parse_envelope(data)?;
     let t = parsed.get("__ntnt_t")?.as_str()?;
     let v = parsed.get("v")?;
+    // Before float_roundtrip, numbers just beyond f64::MAX could make the
+    // writer store an envelope-shaped string verbatim. Only the compact JSON
+    // emitted by the writer is a typed value. Redis INCR's Lua encoder can
+    // also emit the two keys in reverse order.
+    if serde_json::to_vec(&parsed).ok()? != data.as_bytes()
+        && !(t == "int" && v.is_i64() && data == format!(r#"{{"v":{v},"__ntnt_t":"int"}}"#))
+    {
+        return None;
+    }
     Some(match t {
         "int" => v.as_i64().map(Value::Int).unwrap_or(Value::Unit),
         "float" => v.as_f64().map(Value::Float).unwrap_or(Value::Unit),
@@ -3640,6 +3658,26 @@ mod tests {
             serialize_value_envelope("KV", &Value::String("plain".into())).unwrap(),
             "plain"
         );
+    }
+
+    #[test]
+    fn redis_text_from_before_float_roundtripping_stays_text() {
+        // 0.6.12 rejected these numbers as out of range and stored the
+        // strings verbatim. Read those bytes, not a new writer's output.
+        for raw in [
+            r#"{"__ntnt_t":"float","v":1.7976931348623158e308}"#,
+            r#"{"__ntnt_t":"map","v":{"n":[-1.7976931348623158e308]}}"#,
+            r#"{"__ntnt_t":"int","v":1.7976931348623158e308,"v":3}"#,
+        ] {
+            assert!(matches!(deserialize_value_envelope(raw, None), Value::String(s) if s == raw));
+        }
+        // A real maximum Float written by NTNT is still a number.
+        let raw = serialize_value_envelope("KV", &Value::Float(f64::MAX)).unwrap();
+        assert!(matches!(decode_envelope(&raw), Some(Value::Float(n)) if n == f64::MAX));
+        assert!(matches!(
+            decode_envelope(r#"{"v":7,"__ntnt_t":"int"}"#),
+            Some(Value::Int(7))
+        ));
     }
 
     #[test]
