@@ -2839,17 +2839,28 @@ fn update_settings(req) {
 ### Session Data
 
 ```ntnt
-import { get_user, get_session, set_session, session_data } from "std/auth"
+import { set_session, session_data } from "std/auth"
+import { response, text } from "std/http/server"
 
-// Store custom data in session
-set_session(req, map { "theme": "dark", "role": "admin" })
-
-// Retrieve session data
-let data = session_data(req)  // Returns the custom data map
-
-// get_user(req) returns Option<User> with: name, email, picture, provider, raw, csrf_token
-// get_session(req) returns Option<Session> with full session including tokens and timestamps
+// In a handler, replace the whole map, not just the fields that changed.
+fn save_theme(req: Request) -> Response {
+    let result = set_session(req, map { "theme": "dark" })
+    if is_err(result) { return response(400, map {}, "Could not save preferences") }
+    let data = session_data(req) ?? map {}
+    return text(data.theme ?? "default")
+}
 ```
+
+`set_session` stores `Some(x)` and `Ok(x)` as `x`, and `None` as JSON null.
+An empty map clears custom data. If a field contains an `Err`, a secret, a
+function, a runtime handle or a non-finite number, the call returns `Err`
+without changing the saved map. The same applies beyond 127 nested maps or
+lists (including the outer map), or if a map's first sorted key is the JSON
+reader's reserved `$serde_json::private::RawValue` marker.
+
+Handle maps include those with a string `_batch_id` or an integer
+`_kv_store_id`, `_sqlite_connection_id`, `_pg_connection_id`, `_cache_id` or
+`_template_id`. Use other names for application IDs.
 
 ### CSRF Protection in Forms
 

@@ -120,6 +120,43 @@ fn a_job_refuses_an_err_and_names_it() {
     }
 }
 
+#[test]
+fn rejected_session_updates_leave_the_saved_preferences_intact() {
+    prints(
+        r#"
+import { enable_auth, create_session_from_oauth, set_session, session_data, get_session } from "std/auth"
+import { open, close } from "std/kv"
+enable_auth([], map { "session_secret": "local fixture only", "cookie_secure": false })
+let session = unwrap(create_session_from_oauth("github", map { "id": "fixture" }))
+let req = map { "headers": map { "cookie": session.cookie } }
+let store = unwrap(open(":memory:"))
+let nested = [7]
+for i in 1..126 { nested = [nested] }
+unwrap(set_session(req, map { "theme": Some(Ok("light")), "items": nested }))
+for bad in [Err("lookup failed"), store, open, map { "_batch_id": Some("test") }, map { "$serde_json::private::RawValue": "42" }, nested] {
+    let result = set_session(req, map { "theme": "dark", "prefs": [Some(Ok(bad))] })
+    let saved = unwrap(session_data(req))
+    let full = unwrap(get_session(req))
+    print(is_err(result) && saved.theme == "light" && full.data.theme == "light")
+}
+unwrap(close(store))
+let leaf = unwrap(session_data(req)).items
+for i in 1..126 { leaf = leaf[0] }
+print(leaf[0] == 7)
+// Ordinary fields and a non-leading marker are still data.
+unwrap(set_session(req, map { "!": "ok", "$serde_json::private::RawValue": 7, "_batch_id": 2 }))
+let ordinary = unwrap(session_data(req))
+print(ordinary["$serde_json::private::RawValue"] == 7 && ordinary["_batch_id"] == 2)
+unwrap(set_session(req, map { "only": [Ok(3), None] }))
+let data = unwrap(session_data(req))
+print(len(data) == 1 && data.only[0] == 3 && is_none(data.only[1]))
+unwrap(set_session(req, map {}))
+print(is_none(session_data(req)))
+"#,
+        &["true"; 10],
+    );
+}
+
 const KV: &str = r#"
 import { open, set, set_nx, get, has } from "std/kv"
 let s = unwrap(open("k.db"))

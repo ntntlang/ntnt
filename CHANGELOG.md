@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Session data:** `set_session` returns `Err` and keeps saved preferences when a replacement contains unsupported data (#728).
 - **Job batches:** `enqueue_batch` now rejects a payload nested too deeply for its queue before any job in the call is queued or captured (#726).
 - **CSV:** Keep whitespace inside quoted fields and headers, and quote it on export so column names and values survive a round trip (#722).
 - **Unique jobs:** Sealing a batch no longer rounds a Float to a neighboring value and lets the same job in twice (#719).

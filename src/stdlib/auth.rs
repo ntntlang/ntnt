@@ -2568,10 +2568,11 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt set_session
     // @module std/auth
     // @signature set_session(req: Request, data: Map) -> Result<Unit, String>
-    // Store custom data in the current session.
+    // Replace the current session's custom data.
     //
-    // Use this to store user roles, permissions, preferences, or other application-specific
-    // data that should persist across requests. Data is stored as JSON in the session.
+    // Pass an empty map to clear the data. Some(x) and Ok(x) store x; None stores
+    // JSON null. If any field cannot be stored, including a nested Err, secret,
+    // function, handle or non-finite number, returns Err and keeps the previous data.
     // @param req The HTTP request object
     // @param data The custom data map to store
     // @returns Result indicating success or error message
@@ -2593,19 +2594,15 @@ pub fn init() -> HashMap<String, Value> {
                     ));
                 }
 
-                let data_map = match &args[1] {
-                    Value::Map(m) => m.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] set_session() data must be a map".to_string(),
-                        ))
-                    }
-                };
+                if !matches!(&args[1], Value::Map(_)) {
+                    return Err(IntentError::type_error(
+                        "[auth] set_session() data must be a map".to_string(),
+                    ));
+                }
 
                 let session_id = get_session_id_from_request(&args[0]);
                 if let Some(id) = session_id {
-                    let data_json = value_map_to_json_string(&data_map);
-                    if let Err(e) = update_session_data(&id, &data_json) {
+                    if let Err(e) = update_session_data(&id, &args[1]) {
                         return Ok(make_err(Value::String(e)));
                     }
                     return Ok(make_ok(Value::Unit));
@@ -6606,6 +6603,54 @@ mod tests {
         run_magic_link_delivery_cleanup_race_contract(store, "redis");
     }
 
+    fn check_session_data_replacement(session: &Session) {
+        let cookie =
+            build_signed_session_cookie(&get_auth_config().unwrap(), &session.id, None).unwrap();
+        let req = request_with_cookie(&cookie);
+        let set = module_fn(&init(), "set_session");
+        let data = || {
+            get_session_record(backend(), &session.id)
+                .unwrap()
+                .unwrap()
+                .data_json
+        };
+        let saved = Value::Map(HashMap::from([
+            (
+                "theme".into(),
+                Value::some(Value::ok(Value::String("light".into()))),
+            ),
+            (
+                "items".into(),
+                Value::array(vec![Value::Int(7), Value::none()]),
+            ),
+        ]));
+        let result = set(&[req.clone(), saved]).unwrap();
+        assert!(
+            matches!(result, Value::EnumValue { enum_name, variant, values }
+            if enum_name == "Result" && variant == "Ok" && matches!(values.as_slice(), [Value::Unit]))
+        );
+        let before = data();
+        assert_eq!(before, r#"{"items":[7,null],"theme":"light"}"#);
+        for invalid in [
+            Value::err(Value::String("private detail".into())),
+            Value::Float(f64::NAN),
+            Value::Secret(
+                crate::interpreter::SecretValue::new("TEST_VALUE", "private detail").unwrap(),
+            ),
+        ] {
+            let update = Value::Map(HashMap::from([
+                ("theme".into(), Value::String("dark".into())),
+                (
+                    "prefs".into(),
+                    Value::array(vec![Value::some(Value::ok(invalid))]),
+                ),
+            ]));
+            let error = result_err_string(set(&[req.clone(), update]).unwrap());
+            assert!(!error.contains("private detail"));
+            assert_eq!(data(), before);
+        }
+    }
+
     fn run_auth_storage_contract_round_trip(store_kind: SessionStore, label: &str) {
         reset_auth_test_state();
         // PostgreSQL stores and reads OAuth state destinations only for apps
@@ -6646,6 +6691,7 @@ mod tests {
             Some("ua-sqlite-1")
         );
         assert_eq!(stored_session.last_ip_hash.as_deref(), Some("ip-sqlite-1"));
+        check_session_data_replacement(&session);
         update_session_record_data(&session.id, r#"{"role":"admin"}"#)
             .unwrap_or_else(|e| panic!("{} session data update should succeed: {}", label, e));
         update_session_record_tokens(
@@ -11598,6 +11644,7 @@ mod tests {
                 .id,
             session.id
         );
+        check_session_data_replacement(&session);
         update_session_record_data(&session.id, r#"{"role":"admin"}"#)
             .expect("sqlite session data update should succeed");
         update_session_record_tokens(

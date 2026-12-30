@@ -22,6 +22,7 @@ Changes since [0.6.12](v0.6.12.md).
 
 Most apps need no changes. Check these if they apply:
 
+- **Session data:** Check the result of `set_session` before reporting that preferences were saved. A nested `Err`, function, handle, secret, non-finite number or map the session reader cannot decode unchanged now rejects the whole update. The previous data stays intact. Valid maps still replace all custom data, and an empty map clears it ([#728](https://github.com/ntntlang/ntnt/issues/728)).
 - **Job batches:** Before queuing or capturing any job, `enqueue_batch` rejects excessive nesting and maps whose first sorted key is the JSON reader's reserved `$serde_json::private::RawValue` marker. Previously a later item could leave earlier jobs queued, or arrive with missing or changed arguments in testing mode. A storage failure can still leave earlier jobs queued ([#726](https://github.com/ntntlang/ntnt/issues/726)).
 - **KV:** `set` and `set_nx` now reject values deeper than the reader can handle: 127 nested maps or lists on SQLite, 126 on Redis/Valkey. Previously the write succeeded but the value could come back as `()` or raw text. Existing records are unchanged ([#724](https://github.com/ntntlang/ntnt/issues/724)).
 - **CSV:** Quoted fields and headers keep their spaces, tabs and line breaks. For example, `" x "` and `x` are now distinct column names. Unquoted fields still trim surrounding whitespace. Both writers quote values that would otherwise lose whitespace ([#722](https://github.com/ntntlang/ntnt/issues/722)).
