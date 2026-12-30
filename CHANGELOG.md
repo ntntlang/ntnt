@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **CSV:** Keep whitespace inside quoted fields and headers, and quote it on export so column names and values survive a round trip (#722).
 - **Unique jobs:** Sealing a batch no longer rounds a Float to a neighboring value and lets the same job in twice (#719).
 - **`gather()`** in `std/concurrent` [runs tasks together and returns plain values](docs/release-notes/unreleased.md#gather-run-tasks-together-and-get-plain-values) in order. It takes a list of functions, or a list of items with a function and an optional `limit`. `parallel()` still wraps each result in `Ok` (#602).
 - **`return` in a task** [now works](docs/release-notes/unreleased.md#return-in-a-task) for `spawn`, `parallel`, `race` and `after`, and a named function's contract is checked there.
