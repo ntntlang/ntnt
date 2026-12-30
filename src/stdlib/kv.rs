@@ -276,7 +276,7 @@ fn serialize_value_envelope(what: &str, value: &Value) -> Result<String> {
     let value = value.as_ref();
     Ok(match value {
         // Text that looks like an envelope would come back as what it describes.
-        Value::String(s) if decode_envelope(s).is_some() => {
+        Value::String(s) if looks_like_envelope(s) => {
             serde_json::json!({"__ntnt_t": "string", "v": s}).to_string()
         }
         Value::String(s) => s.clone(),
@@ -312,12 +312,44 @@ fn deserialize_value_envelope(data: &str, legacy_type_hint: Option<&str>) -> Val
     decode_envelope(data).unwrap_or_else(|| decode_legacy(data, legacy_type_hint))
 }
 
+// Readers can disagree about a number at the edge of the Float range.
+// Look for the envelope keys without converting any numbers on write.
+fn looks_like_envelope(data: &str) -> bool {
+    use serde_json::value::RawValue;
+    serde_json::from_str::<HashMap<String, &RawValue>>(data)
+        .is_ok_and(|obj| obj.contains_key("__ntnt_t") && obj.contains_key("v"))
+}
+
 fn decode_envelope(data: &str) -> Option<Value> {
     let parsed = serde_json::from_str::<serde_json::Value>(data).ok()?;
     let t = parsed.get("__ntnt_t")?.as_str()?;
     let v = parsed.get("v")?;
+    // Redis Lua can emit either key order, and cjson writes large counters
+    // in scientific notation. Check the whole token, not just the last `v`.
+    if t == "int" {
+        let raw = data
+            .strip_prefix(r#"{"__ntnt_t":"int","v":"#)
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| {
+                data.strip_prefix(r#"{"v":"#)?
+                    .strip_suffix(r#","__ntnt_t":"int"}"#)
+            })?;
+        if let Ok(n) = raw.parse::<i64>() {
+            return Some(Value::Int(n));
+        }
+        let decimal = rust_decimal::Decimal::from_scientific(raw).ok()?;
+        if !decimal.fract().is_zero() {
+            return None;
+        }
+        return i64::try_from(decimal).ok().map(Value::Int);
+    }
+    // Before float_roundtrip, numbers just beyond f64::MAX could make the
+    // writer store an envelope-shaped string verbatim. Only the compact JSON
+    // emitted by the writer is a typed value.
+    if serde_json::to_vec(&parsed).ok()? != data.as_bytes() {
+        return None;
+    }
     Some(match t {
-        "int" => v.as_i64().map(Value::Int).unwrap_or(Value::Unit),
         "float" => v.as_f64().map(Value::Float).unwrap_or(Value::Unit),
         "bool" => v.as_bool().map(Value::Bool).unwrap_or(Value::Unit),
         "string" => Value::String(v.as_str().unwrap_or(data).to_string()),
@@ -3640,6 +3672,50 @@ mod tests {
             serialize_value_envelope("KV", &Value::String("plain".into())).unwrap(),
             "plain"
         );
+    }
+
+    #[test]
+    fn redis_text_from_before_float_roundtripping_stays_text() {
+        // 0.6.12 rejected these numbers as out of range and stored the
+        // strings verbatim. Read those bytes, not a new writer's output.
+        for raw in [
+            r#"{"__ntnt_t":"float","v":1.7976931348623158e308}"#,
+            r#"{"__ntnt_t":"map","v":{"n":[-1.7976931348623158e308]}}"#,
+            r#"{"__ntnt_t":"int","v":1.7976931348623158e308,"v":3}"#,
+        ] {
+            assert!(matches!(deserialize_value_envelope(raw, None), Value::String(s) if s == raw));
+        }
+        // A real maximum Float written by NTNT is still a number.
+        let raw = serialize_value_envelope("KV", &Value::Float(f64::MAX)).unwrap();
+        assert!(matches!(decode_envelope(&raw), Some(Value::Float(n)) if n == f64::MAX));
+        assert!(matches!(
+            decode_envelope(r#"{"v":7,"__ntnt_t":"int"}"#),
+            Some(Value::Int(7))
+        ));
+    }
+
+    #[test]
+    fn redis_text_is_escaped_even_when_only_the_old_reader_accepts_the_number() {
+        let raw = r#"{"__ntnt_t":"float","v":1.79769313486231581e308}"#;
+        let stored = serialize_value_envelope("KV", &Value::String(raw.into())).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({"__ntnt_t":"string", "v":raw}).to_string()
+        );
+        assert!(matches!(decode_envelope(&stored), Some(Value::String(s)) if s == raw));
+    }
+
+    #[test]
+    fn redis_lua_counter_notation_is_not_returned_as_text() {
+        for (raw, expected) in [
+            (r#"{"v":1e+14,"__ntnt_t":"int"}"#, 100_000_000_000_000),
+            (r#"{"__ntnt_t":"int","v":-1.2e+14}"#, -120_000_000_000_000),
+        ] {
+            assert!(
+                matches!(decode_envelope(raw), Some(Value::Int(n)) if n == expected),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

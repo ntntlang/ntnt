@@ -46,6 +46,40 @@ pub(super) fn check_counts(id: &str, pending: i64, total: i64) {
 }
 
 #[test]
+fn a_unique_float_job_keeps_its_value_and_identity_across_seal() {
+    with_temp_kv("float", |h| {
+        kv::set_sqlite_test_time(h, 100);
+        let module = init();
+        let batch = buffered(&[]);
+        let id = batch_id_from_handle(&batch);
+        let args = |n| Value::Map(HashMap::from([("n".into(), Value::Float(n))]));
+        // The default JSON reader used to move this value one Float lower.
+        let n = 90.28571428571429_f64;
+        get_fn(&module, "enqueue")(&[batch.clone(), Value::String("Member".into()), args(n)])
+            .unwrap();
+        get_fn(&module, "seal")(&[batch]).unwrap();
+        let members = batch_job_ids(h, &id);
+        assert_eq!(members.len(), 1);
+        let original = &members[0];
+
+        let repeated = enqueue_to_sealed_batch(&id, "Member", args(n)).unwrap();
+        assert_eq!(&repeated, original);
+        check_counts(&id, 1, 1);
+
+        let neighbor = enqueue_to_sealed_batch(&id, "Member", args(n.next_down())).unwrap();
+        assert_ne!(neighbor, repeated);
+        check_counts(&id, 2, 2);
+        for (job, expected) in [(original, n), (&neighbor, n.next_down())] {
+            let record = job_record(&module, job);
+            let Value::Map(fields) = &record["payload"] else {
+                panic!("missing job payload");
+            };
+            assert!(matches!(fields["n"], Value::Float(v) if v.to_bits() == expected.to_bits()));
+        }
+    });
+}
+
+#[test]
 fn cannot_claim_or_cancel_an_unversioned_member() {
     with_temp_kv("incompatible_member", |h| {
         let b = buffered(&[1]);
