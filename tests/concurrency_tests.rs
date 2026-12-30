@@ -1873,8 +1873,7 @@ for i in 0..3 { assert(recv(ready_rx)) }
 assert(task_stats().active_tasks == 3)
 expect_full()
 
-// Task finalization publishes its result separately from freeing capacity.
-// Wait for the slot itself and leave the first result unconsumed.
+// Wait for the slot to be released without consuming the first result.
 assert(send(first_tx, true))
 while task_stats().active_tasks == 3 {}
 assert(task_stats().active_tasks == 2)

@@ -3210,14 +3210,14 @@ print(stats.retained_result_bytes)
 
 `task_stats()` returns a fixed six-key map of nonnegative `Int` values:
 
-- `active_tasks`: the existing active-capacity counter, including delayed tasks, worker tasks, and forgotten structured children until they finish.
+- `active_tasks`: slots reserved against the process-wide `NTNT_MAX_TASKS` limit (default 1024). Registration reserves a slot before the thread starts. Delayed tasks count during the delay, job workers count while running, and cancelled children count until they finish. A failed thread start gives its slot back.
 - `tracked_tasks`: heavy task-registry entries, including running tasks and unconsumed completions (also structured children); excludes compact history.
 - `retained_results`: unconsumed public task outcomes, including failures and panics; excludes structured-operation child results.
 - `retained_result_bytes`: the existing estimated serialized-result and error-string storage charge for those public outcomes.
 - `history_records`: retained compact consumed/expired records.
 - `history_bytes`: the existing conservative compact-record/index storage charge; zero when history is empty.
 
-The registry fields are read together under one lock; `active_tasks` samples a separate counter whose updates can straddle registration/finalization. Do not expect it to equal `tracked_tasks - retained_results`: forgotten work may still be running, and structured children have separate result ownership. These are current gauges, not lifetime totals.
+A completed task frees its slot even if you haven't read the result. Do not expect `active_tasks` to equal `tracked_tasks - retained_results`: forgotten work may still be running, and structured children have separate result ownership. These are current gauges, not lifetime totals.
 
 Inspection is constant-time, contains no task IDs, payloads, error text or captured values, and does not consume results, refresh their inactivity clocks, or trigger eviction. Normal reaping/completion/observation still enforces retention. Byte counts are **not total process memory**: they exclude active captures, structured child results, separately owned channels, caller-owned values and allocator scratch. Statistics cover the whole process, not just the calling interpreter or HTTP request; they reset when that process restarts. There are no new retention settings or task-list API.
 

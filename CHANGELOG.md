@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Task limits:** Concurrent callers can no longer take the same last `NTNT_MAX_TASKS` slot (#714).
 - **Session data:** `set_session` returns `Err` and keeps saved preferences when a replacement contains unsupported data (#728).
 - **Job batches:** `enqueue_batch` now rejects a payload nested too deeply for its queue before any job in the call is queued or captured (#726).
 - **CSV:** Keep whitespace inside quoted fields and headers, and quote it on export so column names and values survive a round trip (#722).

@@ -31,6 +31,10 @@ Most apps need no changes. Check these if they apply:
 - **PostgreSQL parameters that only worked by accident:** a number for a `TIMESTAMP`, `DATE` or `BOOLEAN` is refused. Convert it in the query, for example with `to_timestamp($1)`.
 - **Database parameters:** Pass scalar values, or a one-dimensional list for a PostgreSQL array. To store a map or list as JSON, call `stringify` explicitly. Non-finite numbers and conversions that overflow or underflow a floating-point parameter are rejected. For a `NUMERIC` parameter outside the driver's decimal range, pass decimal text through `$1::text::numeric`.
 
+## Concurrent task limit
+
+Two callers could both take the last `NTNT_MAX_TASKS` slot. Now only one succeeds; the other gets the existing task-limit error. Delayed tasks, job workers and children of `gather`, `parallel` and `race` share the same process-wide limit. Completed tasks free their slots even if the caller hasn't read the results ([#714](https://github.com/ntntlang/ntnt/issues/714)).
+
 ## `gather`: run tasks together and get plain values
 
 ```ntnt
