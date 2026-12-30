@@ -32,6 +32,98 @@ fn native_handler(operation: fn(&[Value]) -> Result<Value>) -> Value {
 
 type StartedTask = (u64, TaskArcs, Arc<CancelToken>);
 
+thread_local! {
+    pub(super) static BEFORE_NOTIFY: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn gather_does_not_refill_on_success_after_a_failure_was_published() {
+    use crate::system_fixture::HANG_GUARD;
+    type Gate = (crossbeam::Sender<()>, crossbeam::Receiver<()>);
+    static READY: LazyLock<Gate> = LazyLock::new(crossbeam::unbounded);
+    static PUBLISHED: LazyLock<Gate> = LazyLock::new(crossbeam::unbounded);
+    static RELEASE: LazyLock<Gate> = LazyLock::new(crossbeam::unbounded);
+    static FINISHED_AFTER_FAILURE: AtomicBool = AtomicBool::new(false);
+    static RAN: AtomicBool = AtomicBool::new(false);
+
+    let success = native_handler(|_| {
+        READY.0.send(()).unwrap();
+        PUBLISHED.1.recv_timeout(HANG_GUARD).unwrap();
+        FINISHED_AFTER_FAILURE.store(true, AtomicOrdering::Release);
+        Ok(Value::Int(7))
+    });
+    let failure = native_handler(|_| {
+        READY.1.recv_timeout(HANG_GUARD).unwrap();
+        // The error is visible in the registry, but the parent's first
+        // notification must be the success. No sleeps or ordering guesses.
+        BEFORE_NOTIFY.set(Some(|| {
+            PUBLISHED.0.send(()).unwrap();
+            RELEASE.1.recv_timeout(HANG_GUARD).unwrap();
+        }));
+        Ok(Value::err(Value::String("stop".into())))
+    });
+    let waiting = native_handler(|_| {
+        RAN.store(true, AtomicOrdering::Release);
+        RELEASE.0.send(()).unwrap();
+        Ok(Value::Unit)
+    });
+    let result = concurrent_gather(&[
+        Value::array(vec![success, failure, waiting]),
+        Value::Map(HashMap::from([("limit".into(), Value::Int(2))])),
+    ]);
+    RELEASE.0.send(()).unwrap();
+    assert!(FINISHED_AFTER_FAILURE.load(AtomicOrdering::Acquire));
+    assert!(
+        matches!(result.unwrap(), Value::EnumValue { enum_name, variant, values }
+        if enum_name == "Result" && variant == "Err" && matches!(values.as_slice(), [Value::String(s)] if s == "stop"))
+    );
+    assert!(
+        !RAN.load(AtomicOrdering::Acquire),
+        "queued callback ran after failure"
+    );
+}
+
+#[test]
+fn gather_closes_registration_and_callback_entry_without_overwriting_the_first_error() {
+    let runtime = ConcurrencyRuntime::new();
+    let group = Arc::new(GatherState {
+        parent: None,
+        first_failure: OnceLock::new(),
+    });
+    let register = || {
+        runtime.register_child(
+            Arc::new(CancelToken::new()),
+            TaskKind::Ephemeral,
+            Some(Arc::clone(&group)),
+        )
+    };
+    let first = register().unwrap();
+    let second = register().unwrap();
+    let (capture, body) =
+        validate_and_capture("gather", &native_handler(|_| panic!("late callback"))).unwrap();
+    let finish = |id, result| {
+        let arcs = runtime.get_task_arcs(id).unwrap().unwrap();
+        runtime.finish_task(
+            id,
+            Ok(result),
+            &arcs.inner,
+            &arcs.completed_notify,
+            Instant::now(),
+        );
+    };
+    finish(first, Err(IntentError::runtime_error("first")));
+    // Simulate one capture in progress and one child already registered but
+    // still setting up its interpreter when the failure became visible.
+    assert!(register().is_err());
+    let stopped = run_task_body(&capture, &body, Some(&group)).0;
+    assert!(
+        matches!(&stopped, Err(IntentError::RuntimeError { message, .. }) if message == "Task cancelled")
+    );
+    finish(second, stopped);
+    assert_eq!(group.first_failure.get(), Some(&first));
+    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), 0);
+}
+
 struct RaceProbe {
     started: (
         crossbeam::Sender<StartedTask>,

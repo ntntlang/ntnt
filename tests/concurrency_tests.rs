@@ -803,30 +803,35 @@ print(gather([1, 2, 3], fn(n) {
 /// With room for only two tasks, a third at once would be refused.
 #[test]
 fn gather_starts_no_more_than_the_limit() {
-    let source = |options: &str| {
-        format!(
-            r##"
-import {{ gather, channel, send, recv }} from "std/concurrent"
+    let room_for_two = [("NTNT_MAX_TASKS", "2")];
+    assert_prints(
+        r#"
+import { gather, channel, send, recv } from "std/concurrent"
 let [left_tx, left_rx] = channel()
 let [right_tx, right_rx] = channel()
-let all = gather([1, 2, 3, 4, 5, 6], fn(n) {{
+let all = gather([1, 2, 3, 4, 5, 6], fn(n) {
     // Each pair meets, so two really do run at once.
-    if n % 2 == 1 {{ send(left_tx, true); recv(right_rx) }} else {{ send(right_tx, true); recv(left_rx) }}
+    if n % 2 == 1 { send(left_tx, true); recv(right_rx) } else { send(right_tx, true); recv(left_rx) }
     return n
-}}{options}) otherwise {{ print(contains(str(err), "Maximum concurrent task limit")); return }}
+}, map { "limit": 2 })
 print(all)
-"##
-        )
-        .replacen("import", "import { contains } from \"std/string\"\nimport", 1)
-    };
-    let room_for_two = [("NTNT_MAX_TASKS", "2")];
-    let limited = source(r#", map { "limit": 2 }"#);
-    assert_prints(&limited, &room_for_two, &["[1, 2, 3, 4, 5, 6]"]);
-    let (stdout, stderr, _) = run_ntnt_code_with_env(&source(""), &room_for_two);
-    assert!(!stdout.contains("[1"), "{stdout}");
-    assert!(
-        format!("{stdout}{stderr}").contains("Maximum concurrent task limit reached (2)"),
-        "{stdout}{stderr}"
+"#,
+        &room_for_two,
+        &["[1, 2, 3, 4, 5, 6]"],
+    );
+    // Keep both slots occupied through the third registration. The pair
+    // above might already have finished by then on a loaded runner.
+    assert_prints(
+        r#"
+import { gather, channel, recv, send } from "std/concurrent"
+import { contains } from "std/string"
+let [tx, rx] = channel()
+let result = try { gather([1, 2, 3], fn(n) { recv(rx); n }) }
+print(is_err(result) && contains(str(result), "Maximum concurrent task limit reached (2)"))
+send(tx, true)
+"#,
+        &room_for_two,
+        &["true"],
     );
 }
 
@@ -848,21 +853,68 @@ print(gather([fn() { 1 }, fn() { 2 }, fn() { 3 }], map { "limit": 1 }))
 fn gather_returns_the_first_failure_and_starts_nothing_more() {
     assert_prints(
         r##"
-import { gather, channel, send, recv, try_recv } from "std/concurrent"
+import { gather, channel, send, recv } from "std/concurrent"
 let [never_tx, never_rx] = channel()
 let [ran_tx, ran_rx] = channel()
 let result = gather([1, 2, 3], fn(n) {
-    if n == 1 { recv(never_rx) }
+    if n == 1 { recv(never_rx); return n }
     if n == 2 { return Err("second failed") }
     send(ran_tx, n)
     return n
 }, map { "limit": 2 })
 print(result)
-print(try_recv(ran_rx) == None)
 send(never_tx, true)
+ran_tx = None
+print(typeof(recv(ran_rx)) == "Unit")
 "##,
         &[],
         &["error: second failed", "true"],
+    );
+}
+
+#[test]
+fn gather_does_not_start_work_for_an_already_cancelled_parent() {
+    let source = r#"
+import { gather, spawn, await_task, channel, send, recv, try_recv, cancel_task } from "std/concurrent"
+let [start_tx, start_rx] = channel()
+let [go_tx, go_rx] = channel()
+let [ran_tx, ran_rx] = channel()
+let parent = spawn(fn() {
+    assert(send(start_tx, true))
+    // Do not let the release gate itself consume cancellation.
+    while is_none(try_recv(go_rx)) {}
+    gather([1, 2], fn(n: Int) { send(ran_tx, n); n }, map { "limit": 1 })
+})
+assert(recv(start_rx))
+assert(cancel_task(parent))
+assert(send(go_tx, true))
+print(await_task(parent))
+// Wait for any late child to drop its sender, not just an empty queue.
+ran_tx = None
+print(typeof(recv(ran_rx)))
+"#;
+    // Two slots expose a late effect. With one, the parent fills the pool:
+    // attempting admission would return a limit error instead of cancellation.
+    for limit in ["2", "1"] {
+        assert_prints(
+            source,
+            &[("NTNT_TYPE_MODE", "strict"), ("NTNT_MAX_TASKS", limit)],
+            &["error: Runtime error: Task cancelled", "Unit"],
+        );
+    }
+}
+
+#[test]
+fn gather_distinguishes_an_application_err_from_a_failure() {
+    assert_prints(
+        r#"
+import { gather } from "std/concurrent"
+let one = map { "limit": 1 }
+print(gather([fn() { Other::Err("data") }, fn() { 2 }], one))
+print(gather([fn() { Err("stop") }, fn() { print("late") }], one))
+"#,
+        &[("NTNT_TYPE_MODE", "strict")],
+        &["[Other::Err(data), 2]", "error: stop"],
     );
 }
 

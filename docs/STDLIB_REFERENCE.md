@@ -5043,7 +5043,7 @@ gather(items: Array, handler: Function, options?: Map) -> Array | Err
 
 Runs tasks at the same time and returns their values in the order given.
 
-Pass a list of functions to run each one, or a list of items and a function to run it once for each item. A function that returns Ok(x) gives x. The first failure (a crash or a returned Err) is returned at once: running tasks are cancelled and waiting ones never start. Functions all run together unless "limit" is set. Items run 8 at a time unless "limit" says otherwise. Every task counts toward NTNT_MAX_TASKS.
+Pass a list of functions to run each one, or a list of items and a function to run it once for each item. A function that returns Ok(x) gives x. The first published child failure (a crash or a returned Err) wins unless the caller observes cancellation while collecting results, which raises Task cancelled instead. Either event stops waiting tasks from starting. Cancellation cannot undo effects of running tasks. Functions all run together unless "limit" is set. Items run 8 at a time unless "limit" says otherwise. Every task counts toward NTNT_MAX_TASKS.
 
 **Parameters:**
 
