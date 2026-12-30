@@ -49,7 +49,7 @@ let pages = gather(urls, fn(url) { fetch(url) }, map { "limit": 5 }) otherwise {
 
 Results come back in the order given. A task that returns `Ok(x)` gives `x`. With a list of items, 8 run at a time unless you set a limit ([#602](https://github.com/ntntlang/ntnt/issues/602)).
 
-`gather()` returns the first failure a child reports. Once a child fails or the caller is cancelled, a success from another child cannot start the next waiting item. Running tasks are asked to stop; cancellation cannot undo earlier effects ([#714](https://github.com/ntntlang/ntnt/issues/714)).
+`gather()` returns the first failure a child reports unless the caller observes its own cancellation while collecting results. In that case it raises `Task cancelled` instead. After either event, a success from another child cannot start the next waiting item. Running tasks are asked to stop; cancellation cannot undo earlier effects ([#714](https://github.com/ntntlang/ntnt/issues/714)).
 
 `parallel()` still wraps every result in `Ok`, which its documentation now says.
 

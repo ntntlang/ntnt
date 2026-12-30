@@ -4168,9 +4168,10 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Pass a list of functions to run each one, or a list of items and a
     // function to run it once for each item. A function that returns Ok(x)
-    // gives x. The first published failure (a crash or a returned Err) stops
-    // waiting tasks from starting, as does cancellation of the caller. Running
-    // tasks are asked to stop; cancellation cannot undo their effects.
+    // gives x. The first published child failure (a crash or a returned Err)
+    // wins unless the caller observes cancellation while collecting results,
+    // which raises Task cancelled instead. Either event stops waiting tasks
+    // from starting. Cancellation cannot undo effects of running tasks.
     // Functions all run together unless "limit" is set. Items run 8 at a time
     // unless "limit" says otherwise. Every task counts toward NTNT_MAX_TASKS.
     // @param fns Array of zero-parameter functions to run

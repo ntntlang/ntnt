@@ -874,8 +874,7 @@ print(typeof(recv(ran_rx)) == "Unit")
 
 #[test]
 fn gather_does_not_start_work_for_an_already_cancelled_parent() {
-    assert_prints(
-        r#"
+    let source = r#"
 import { gather, spawn, await_task, channel, send, recv, try_recv, cancel_task } from "std/concurrent"
 let [start_tx, start_rx] = channel()
 let [go_tx, go_rx] = channel()
@@ -893,10 +892,16 @@ print(await_task(parent))
 // Wait for any late child to drop its sender, not just an empty queue.
 ran_tx = None
 print(typeof(recv(ran_rx)))
-"#,
-        &[("NTNT_TYPE_MODE", "strict")],
-        &["error: Runtime error: Task cancelled", "Unit"],
-    );
+"#;
+    // Two slots expose a late effect. With one, the parent fills the pool:
+    // attempting admission would return a limit error instead of cancellation.
+    for limit in ["2", "1"] {
+        assert_prints(
+            source,
+            &[("NTNT_TYPE_MODE", "strict"), ("NTNT_MAX_TASKS", limit)],
+            &["error: Runtime error: Task cancelled", "Unit"],
+        );
+    }
 }
 
 #[test]
