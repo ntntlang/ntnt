@@ -2023,10 +2023,10 @@ SQLite and PostgreSQL both send `Some(x)` and `Ok(x)` as `x`. An `Err` in the pa
 ```ntnt
 let owner = find_owner(id)                          // Err("lookup failed")
 query(db, "SELECT * FROM pets WHERE owner = $1", [owner])
-// Err: Parameter 1 is an Err (lookup failed). Handle the error before the query
+// Err: Parameter 1 is an Err; handle it before the query
 ```
 
-**JSONB and UUID bind parameters** (v0.4.4+): Strings are automatically coerced to the correct binary format when the target column is JSONB, JSON, or UUID. No manual casting needed:
+**JSONB and UUID bind parameters** (v0.4.4+): Strings are automatically coerced to the correct binary format when the target column is JSONB, JSON, or UUID. NTNT validates JSON text without rounding its numbers before sending it. To read a large number exactly, select the column as text. No manual casting is needed for these writes:
 ```ntnt
 // JSONB — string is parsed as JSON automatically
 let json_str = "{\"key\": \"value\"}"

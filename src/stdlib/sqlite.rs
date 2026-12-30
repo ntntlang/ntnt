@@ -16,7 +16,6 @@
 
 use crate::error::IntentError;
 use crate::interpreter::Value;
-use crate::stdlib::plain_data::query_params;
 use crate::stdlib::unit_of_work;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
@@ -119,25 +118,18 @@ impl unit_of_work::OpenTransaction for OpenedTransaction {
     }
 }
 
-/// Convert an Intent Value to a rusqlite Value
-fn value_to_sqlite(value: &Value) -> Result<rusqlite::types::Value> {
-    if value.contains_secret() {
-        return Err(IntentError::type_error(
-            "SQLite parameters cannot contain Secret values".to_string(),
-        ));
+fn value_to_sqlite(value: &Value) -> std::result::Result<rusqlite::types::Value, String> {
+    use rusqlite::types::Value as Sql;
+    match super::data::unpack(value) {
+        Ok(None) => Ok(Sql::Null),
+        Ok(Some(Value::Int(n))) => Ok(Sql::Integer(*n)),
+        Ok(Some(Value::Bool(b))) => Ok(Sql::Integer(i64::from(*b))),
+        Ok(Some(Value::Float(n))) if n.is_finite() => Ok(Sql::Real(*n)),
+        Ok(Some(Value::Float(_))) => Err("must be a finite number".into()),
+        Ok(Some(Value::String(s))) => Ok(Sql::Text(s.clone())),
+        Ok(Some(other)) => Err(format!("cannot bind {} to SQLite", other.type_name())),
+        Err(_) => Err("is an Err; handle it before the query".into()),
     }
-
-    Ok(match value {
-        Value::Int(i) => rusqlite::types::Value::Integer(*i),
-        Value::Float(f) => rusqlite::types::Value::Real(*f),
-        Value::String(s) => rusqlite::types::Value::Text(s.clone()),
-        Value::Bool(b) => rusqlite::types::Value::Integer(if *b { 1 } else { 0 }),
-        Value::Unit => rusqlite::types::Value::Null,
-        Value::EnumValue {
-            enum_name, variant, ..
-        } if enum_name == "Option" && variant == "None" => rusqlite::types::Value::Null,
-        _ => rusqlite::types::Value::Text(format!("{}", value)),
-    })
 }
 
 /// Convert a SQLite ValueRef to an Intent Value
@@ -270,14 +262,10 @@ fn sqlite_query<'a>(
     let conn_arc = get_connection(conn)?;
     let conn_guard = lock(&conn_arc)?;
 
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    let sqlite_params = match super::data::bind_parameters(params, value_to_sqlite) {
+        Ok(bound) => bound,
+        Err(message) => return Ok(Value::err(Value::String(message))),
     };
-    let sqlite_params: Vec<rusqlite::types::Value> = params
-        .into_iter()
-        .map(value_to_sqlite)
-        .collect::<Result<_>>()?;
 
     let mut stmt = conn_guard
         .prepare(sql)
@@ -319,14 +307,10 @@ fn sqlite_query_one<'a>(
     let conn_arc = get_connection(conn)?;
     let conn_guard = lock(&conn_arc)?;
 
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    let sqlite_params = match super::data::bind_parameters(params, value_to_sqlite) {
+        Ok(bound) => bound,
+        Err(message) => return Ok(Value::err(Value::String(message))),
     };
-    let sqlite_params: Vec<rusqlite::types::Value> = params
-        .into_iter()
-        .map(value_to_sqlite)
-        .collect::<Result<_>>()?;
 
     let mut stmt = conn_guard
         .prepare(sql)
@@ -358,14 +342,10 @@ fn sqlite_execute<'a>(
     let conn_arc = get_connection(conn)?;
     let conn_guard = lock(&conn_arc)?;
 
-    let params = match query_params(params) {
-        Ok(params) => params,
-        Err(problem) => return Ok(Value::err(Value::String(problem))),
+    let sqlite_params = match super::data::bind_parameters(params, value_to_sqlite) {
+        Ok(bound) => bound,
+        Err(message) => return Ok(Value::err(Value::String(message))),
     };
-    let sqlite_params: Vec<rusqlite::types::Value> = params
-        .into_iter()
-        .map(value_to_sqlite)
-        .collect::<Result<_>>()?;
 
     match conn_guard.execute(sql, rusqlite::params_from_iter(sqlite_params.iter())) {
         Ok(count) => Ok(Value::ok(Value::Int(count as i64))),
@@ -519,7 +499,7 @@ pub fn init() -> HashMap<String, Value> {
     // to prevent SQL injection.
     // @param conn A connection handle obtained from connect()
     // @param sql SQL query string with optional `?` placeholders
-    // @param params Array of parameter values to bind, or unit for no parameters
+    // @param params Array of strings, integers, finite floats, booleans or nulls, or unit for no parameters. Some and Ok bind the enclosed value; None and unit bind NULL. Err and non-scalar values return an error before execution.
     // @returns Result containing an Array of row Maps on success, or an error string on failure
     // @see_also query_one, execute, connect
     // @since v0.2.0
@@ -557,7 +537,7 @@ pub fn init() -> HashMap<String, Value> {
     // Useful for lookups by primary key or unique constraint.
     // @param conn A connection handle obtained from connect()
     // @param sql SQL query string with optional `?` placeholders
-    // @param params Array of parameter values to bind, or unit for no parameters
+    // @param params Array of strings, integers, finite floats, booleans or nulls, or unit for no parameters. Some and Ok bind the enclosed value; None and unit bind NULL. Err and non-scalar values return an error before execution.
     // @returns Result containing a row Map if found, None if no match, or an error string on failure
     // @see_also query, execute, connect
     // @since v0.2.0
@@ -599,7 +579,7 @@ pub fn init() -> HashMap<String, Value> {
     // SQL injection.
     // @param conn A connection handle obtained from connect()
     // @param sql SQL statement string with optional `?` placeholders
-    // @param params Array of parameter values to bind, or unit for no parameters
+    // @param params Array of strings, integers, finite floats, booleans or nulls, or unit for no parameters. Some and Ok bind the enclosed value; None and unit bind NULL. Err and non-scalar values return an error before execution.
     // @returns Result containing the number of affected rows (Int) on success, or an error string on failure
     // @see_also query, query_one, connect
     // @since v0.2.0
