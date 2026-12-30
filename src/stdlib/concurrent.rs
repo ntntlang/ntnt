@@ -1030,6 +1030,8 @@ pub struct ConcurrencyRuntime {
     id_counter: AtomicU64,
     /// Reserved slots, including forgotten children until they finish.
     pub(crate) active_tasks: AtomicU64,
+    #[cfg(test)]
+    test_task_limit: Option<u64>,
     /// Running/unconsumed entries plus bounded compact history; coherent accounting.
     tasks: Mutex<TaskRegistry>,
     retention: RetentionPolicy,
@@ -1043,10 +1045,21 @@ pub struct ConcurrencyRuntime {
 }
 
 impl ConcurrencyRuntime {
+    // Private unit-test registries must not inherit a caller's process limit.
+    #[cfg(test)]
     fn new() -> Self {
+        Self {
+            test_task_limit: Some(DEFAULT_MAX_TASKS),
+            ..Self::for_process()
+        }
+    }
+
+    fn for_process() -> Self {
         ConcurrencyRuntime {
             id_counter: AtomicU64::new(1),
             active_tasks: AtomicU64::new(0),
+            #[cfg(test)]
+            test_task_limit: None,
             tasks: Mutex::new(TaskRegistry::default()),
             retention: RetentionPolicy::default(),
             channels: Mutex::new(HashMap::new()),
@@ -1289,6 +1302,9 @@ impl ConcurrencyRuntime {
     // Before capturing a closure this is only a fast rejection. Registration
     // checks again with the registry locked, after competing captures may finish.
     fn check_task_limit(&self) -> Result<()> {
+        #[cfg(test)]
+        let limit = self.test_task_limit.unwrap_or_else(max_tasks);
+        #[cfg(not(test))]
         let limit = max_tasks();
         if self.active_tasks.load(AtomicOrdering::Acquire) >= limit {
             return Err(IntentError::runtime_error(format!(
@@ -1649,7 +1665,7 @@ impl ConcurrencyRuntime {
 }
 
 /// The single global concurrency runtime.
-pub static RUNTIME: LazyLock<ConcurrencyRuntime> = LazyLock::new(ConcurrencyRuntime::new);
+pub static RUNTIME: LazyLock<ConcurrencyRuntime> = LazyLock::new(ConcurrencyRuntime::for_process);
 
 /// Read the reaper interval from NTNT_TASK_REAP_INTERVAL env var (seconds), default 300s (5 min).
 fn reap_interval() -> Duration {
@@ -1684,12 +1700,14 @@ pub(crate) fn task_stack_size() -> usize {
 /// overflowing the thread stack and aborting the whole process.
 const TASK_STACK_SIZE: usize = 16 * 1024 * 1024;
 
+const DEFAULT_MAX_TASKS: u64 = 1024;
+
 /// Process-wide task limit, including delayed tasks and job workers.
 fn max_tasks() -> u64 {
     std::env::var("NTNT_MAX_TASKS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(1024)
+        .unwrap_or(DEFAULT_MAX_TASKS)
 }
 
 /// Starts a dedicated reaper thread that periodically cleans up expired tasks.

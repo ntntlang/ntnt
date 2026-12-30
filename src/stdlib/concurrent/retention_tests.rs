@@ -50,14 +50,9 @@ fn await_cannot_revive_an_inactive_expired_result_before_reaper_tick() {
 
 #[test]
 fn only_one_registration_can_take_the_last_task_slot() {
-    let runtime = ConcurrencyRuntime::new();
-    let limit = max_tasks();
-    // Leave one slot without creating a pool of idle threads. Neither task
-    // can finish until both attempts have returned, regardless of scheduling.
-    assert!(limit > 0);
-    runtime
-        .active_tasks
-        .store(limit - 1, AtomicOrdering::Release);
+    let mut runtime = ConcurrencyRuntime::new();
+    runtime.test_task_limit = Some(1);
+    // Neither task can finish until both registration attempts have returned.
     let ready = std::sync::Barrier::new(2);
     let register = |kind| {
         ready.wait();
@@ -72,9 +67,12 @@ fn only_one_registration_can_take_the_last_task_slot() {
         (Ok(id), Err(err)) | (Err(err), Ok(id)) => (id, err),
         other => panic!("expected exactly one registration, got {other:?}"),
     };
-    let full = format!("Maximum concurrent task limit reached ({limit})");
-    assert!(err.to_string().contains(&full), "{err}");
-    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), limit);
+    assert!(
+        err.to_string()
+            .contains("Maximum concurrent task limit reached (1)"),
+        "{err}"
+    );
+    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), 1);
     assert!(runtime.register_task(Arc::new(CancelToken::new())).is_err());
     assert!(runtime
         .register_task_kind(Arc::new(CancelToken::new()), TaskKind::Ephemeral)
@@ -92,12 +90,9 @@ fn only_one_registration_can_take_the_last_task_slot() {
     );
     let worker = runtime.register_task(Arc::new(CancelToken::new())).unwrap();
     let guard = TaskStartGuard::new(&runtime, worker);
-    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), limit);
+    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), 1);
     drop(guard);
-    assert_eq!(
-        runtime.active_tasks.load(AtomicOrdering::Acquire),
-        limit - 1
-    );
+    assert_eq!(runtime.active_tasks.load(AtomicOrdering::Acquire), 0);
 }
 
 #[test]
