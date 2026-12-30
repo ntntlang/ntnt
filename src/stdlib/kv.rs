@@ -4227,7 +4227,27 @@ mod tests {
         assert_eq!(value_to_json(&saved), value_to_json(&nested_lists(127)));
         assert_eq!(store.ttl("saved").unwrap(), Some(60));
         assert!(store.get("new").unwrap().is_none());
-        for error in [replace.unwrap_err(), insert.unwrap_err()] {
+
+        // A rejected set_nx must not even run the expired-row cleanup.
+        store.set("expired", &Value::Int(42), Some(-1)).unwrap();
+        let expired_row = || -> (String, String, i64) {
+            store
+                .conn
+                .query_row(
+                    "SELECT value, type, expires_at FROM _kv WHERE key = 'expired'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        let before = expired_row();
+        let expired = store.set_nx("expired", &too_deep, None);
+        assert_eq!(expired_row(), before);
+        for error in [
+            replace.unwrap_err(),
+            insert.unwrap_err(),
+            expired.unwrap_err(),
+        ] {
             assert!(error.to_string().contains("nesting"), "{error}");
         }
     }
@@ -4236,7 +4256,14 @@ mod tests {
     fn redis_rejects_unreadable_writes_before_sending_a_command() {
         use crate::stdlib::redis_test_server::{self, Event, Plan};
         let server = redis_test_server::start(vec![Plan::Serve], None);
-        let mut store = RedisKV::new(&format!("redis://127.0.0.1:{}/0", server.port)).unwrap();
+        let mut store = RedisKV::with_timeouts(
+            &format!("redis://127.0.0.1:{}/0", server.port),
+            KvTimeouts {
+                operation: Some(redis_test_server::HANG_GUARD),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         // Redis wraps the value in one more JSON object than SQLite.
         let limit = Value::ok(nested_lists(126));
         let raw = serialize_value_envelope("KV", &limit).unwrap();
