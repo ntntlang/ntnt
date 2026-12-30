@@ -222,9 +222,78 @@ pub fn update_session_tokens(id: &str, tokens: &TokenResponse) {
     let _ = update_session_record_tokens(id, tokens, now);
 }
 
-/// Update session custom data (for RBAC/claims)
-pub fn update_session_data(id: &str, data_json: &str) -> std::result::Result<(), String> {
-    update_session_record_data(id, data_json)
+// Display JSON can turn errors into text and secrets into placeholders. A
+// replacement must instead succeed in full before any backend sees it.
+pub(super) fn update_session_data(id: &str, data: &Value) -> std::result::Result<(), String> {
+    let json = session_json(data, crate::stdlib::kv::JSON_DEPTH)
+        .map_err(|reason| format!("[auth] set_session(): {reason}"))?;
+    update_session_record_data(id, &json.to_string())
+}
+
+fn session_json(
+    value: &Value,
+    remaining: usize,
+) -> std::result::Result<serde_json::Value, &'static str> {
+    use serde_json::Value as Json;
+
+    let Some(value) =
+        crate::stdlib::data::unpack(value).map_err(|_| "an Err is not session data")?
+    else {
+        return Ok(Json::Null);
+    };
+    let descend = || {
+        remaining
+            .checked_sub(1)
+            .ok_or("session data exceeds the JSON nesting limit")
+    };
+    match value {
+        Value::Bool(v) => Ok(Json::Bool(*v)),
+        Value::Int(v) => Ok(Json::from(*v)),
+        Value::Float(v) => serde_json::Number::from_f64(*v)
+            .map(Json::Number)
+            .ok_or("session numbers must be finite"),
+        Value::String(v) => Ok(Json::String(v.clone())),
+        Value::Array(items) => {
+            let next = descend()?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(session_json(item, next)?);
+            }
+            Ok(Json::Array(out))
+        }
+        Value::Map(fields) | Value::Struct { fields, .. } => {
+            let next = descend()?;
+            let mut out = serde_json::Map::new();
+            for (key, item) in fields {
+                out.insert(key.clone(), session_json(item, next)?);
+            }
+            // Check the stored shape, including IDs inside Some or Ok.
+            if [
+                "_kv_store_id",
+                "_pg_connection_id",
+                "_sqlite_connection_id",
+                "_template_id",
+                "_cache_id",
+            ]
+            .iter()
+            .any(|key| out.get(*key).is_some_and(Json::is_i64))
+                || out.get("_batch_id").is_some_and(Json::is_string)
+            {
+                return Err("a runtime handle is not session data");
+            }
+            // The session reader interprets this key specially only in first position.
+            if out
+                .keys()
+                .next()
+                .is_some_and(|k| k == "$serde_json::private::RawValue")
+            {
+                return Err("a session map begins with a reserved JSON key");
+            }
+            Ok(Json::Object(out))
+        }
+        Value::Secret(_) => Err("a secret is not session data"),
+        _ => Err("expected only JSON data in the session map"),
+    }
 }
 
 /// Delete session by ID

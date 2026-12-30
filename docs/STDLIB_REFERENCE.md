@@ -2094,7 +2094,7 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 | [`session_data`](#session_data) | Get custom data stored in the current session. |
 | [`sessions_cleanup`](#sessions_cleanup) | Clean up expired sessions, auth challenges, OAuth states, and exchange tokens from the session store. |
 | [`set_local_password`](#set_local_password) | Verify the current local credential, rotate the user's password, and clear setup-required local account state. |
-| [`set_session`](#set_session) | Store custom data in the current session. |
+| [`set_session`](#set_session) | Replace the current session's custom data. |
 | [`sign_in_session`](#sign_in_session) | Persist a request-aware session and attach the auth cookie to an existing response. |
 | [`sign_in_url`](#sign_in_url) | Build a sign-in URL that carries the page to return to afterwards. |
 | [`sign_out_session`](#sign_out_session) | Revoke the current session and attach a clearing auth cookie to a response. |
@@ -3605,9 +3605,9 @@ sign_in_session(redirect("/admin"), req, map { "subject_id": user["subject_id"],
 set_session(req: Request, data: Map) -> Result<Unit, String>
 ```
 
-Store custom data in the current session.
+Replace the current session's custom data.
 
-Use this to store user roles, permissions, preferences, or other application-specific data that should persist across requests. Data is stored as JSON in the session.
+Pass an empty map to clear the data. Some(x) and Ok(x) store x; None stores JSON null. If any field cannot be stored, including a nested Err, secret, function, handle or non-finite number, returns Err and keeps the previous data.
 
 **Parameters:**
 
