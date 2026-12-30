@@ -6625,7 +6625,10 @@ mod tests {
             ),
         ]));
         let result = set(&[req.clone(), saved]).unwrap();
-        assert!(matches!(result, Value::EnumValue { variant, .. } if variant == "Ok"));
+        assert!(
+            matches!(result, Value::EnumValue { enum_name, variant, values }
+            if enum_name == "Result" && variant == "Ok" && matches!(values.as_slice(), [Value::Unit]))
+        );
         let before = data();
         assert_eq!(before, r#"{"items":[7,null],"theme":"light"}"#);
         for invalid in [
