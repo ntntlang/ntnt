@@ -3248,6 +3248,11 @@ cancel_schedule(sched)  // Sets flag AND removes from registry
 Schedule ticks run in separate threads with `catch_unwind` — panics don't kill the schedule.
 Overlap prevention: a new tick won't start until the previous one finishes.
 
+The first uncaught contract violation on each schedule writes a warning to
+stderr with the schedule ID and the source line when known. The warning omits
+the expression and captured values. Later ticks still run. Use a channel if
+the caller needs an outcome for every tick.
+
 ### Cancellation Yield Points
 
 These functions check the cooperative cancellation flag:

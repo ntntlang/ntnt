@@ -2132,7 +2132,13 @@ fn collect_free_vars_expr(
             function,
             arguments,
         } => {
-            collect_free_vars_expr(function, referenced, bound);
+            // The interpreter evaluates old(expr) without looking up a binding
+            // named old. Its argument still has the usual capture dependencies.
+            if !matches!(function.as_ref(), Expression::Identifier(name)
+                if name == "old" && arguments.len() == 1)
+            {
+                collect_free_vars_expr(function, referenced, bound);
+            }
             for arg in arguments {
                 collect_free_vars_expr(arg, referenced, bound);
             }
@@ -3579,6 +3585,7 @@ fn concurrent_schedule(interval: &Value, handler: &Value) -> Result<Value> {
                 *cell.borrow_mut() = Some(Arc::clone(&cancelled));
             });
 
+            let reported_contract = Arc::new(AtomicBool::new(false));
             loop {
                 // Cancellation-aware interval sleep — instant wakeup via CancelToken::wait_timeout
                 #[cfg(test)]
@@ -3597,6 +3604,7 @@ fn concurrent_schedule(interval: &Value, handler: &Value) -> Result<Value> {
 
                 let tick_captured = captured.clone();
                 let tick_body = body.clone();
+                let reported = Arc::clone(&reported_contract);
                 let tick_running_clone = Arc::clone(&tick_running);
                 let tick_cancelled = Arc::clone(&cancelled);
 
@@ -3610,7 +3618,24 @@ fn concurrent_schedule(interval: &Value, handler: &Value) -> Result<Value> {
                             *cell.borrow_mut() = Some(tick_cancelled);
                         });
                         let _result = catch_unwind(AssertUnwindSafe(|| {
-                            let _ = run_in_fresh_interpreter(&tick_captured, &tick_body);
+                            if let Err(IntentError::ContractViolation { line, .. }) =
+                                run_in_fresh_interpreter(&tick_captured, &tick_body)
+                            {
+                                // A bad contract can fire every millisecond. Report once
+                                // per schedule without exposing the expression or values.
+                                if !reported.swap(true, AtomicOrdering::Relaxed) {
+                                    use std::io::Write;
+                                    let location = if line == 0 {
+                                        String::new()
+                                    } else {
+                                        format!(" at line {line}")
+                                    };
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "[WARN] schedule {schedule_id}: contract violation{location}"
+                                    );
+                                }
+                            }
                         }));
                         CURRENT_CANCEL_TOKEN.with(|cell| {
                             *cell.borrow_mut() = None;
@@ -4247,7 +4272,9 @@ pub fn init() -> HashMap<String, Value> {
     // Interval can be milliseconds (Int) or a string ("5s", "1m"). Zero intervals are rejected.
     // Each tick spawns a thread with catch_unwind; overlap prevention ensures a new tick
     // won't start until the previous one finishes. Panics in tick execution are caught
-    // and logged — they don't kill the schedule.
+    // and logged — they don't kill the schedule. The first uncaught contract
+    // violation per schedule warns on stderr with its schedule ID and the
+    // source line when known. Later ticks still run.
     // @param interval Interval in milliseconds (Int) or as a string
     // @param handler A zero-parameter function to run on each tick
     // @returns Schedule handle for use with cancel_schedule
