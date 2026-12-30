@@ -297,6 +297,54 @@ print("went on")"#
 }
 
 #[test]
+fn csv_keeps_whitespace_inside_quotes_at_each_field_boundary() {
+    prints(
+        r#"
+import { parse_csv } from "std/csv"
+let rows = parse_csv("  \" a \" , b ,\"\tc\t\"\r\n\r\n\"\r\n\"\n\" say \"\"hi\"\", yes \"\r\"  \"")
+print(len(rows))
+print(rows[0][0] == " a " && rows[0][1] == "b" && rows[0][2] == "\tc\t")
+print(rows[1][0] == "\r\n")
+print(rows[2][0] == " say \"hi\", yes ")
+print(rows[3][0] == "  ")
+"#,
+        &["4", "true", "true", "true", "true"],
+    );
+}
+
+#[test]
+fn csv_quotes_padded_values_and_keeps_distinct_header_keys() {
+    prints(
+        r#"
+import { parse_csv, parse_with_headers, stringify, stringify_with_headers } from "std/csv"
+let text = stringify([[Some(" x"), Ok("y "), "a b"], ["  "], ["\nend\r\n"]])
+print(text == "\" x\",\"y \",a b\n\"  \"\n\"\nend\r\n\"")
+let rows = parse_csv(text)
+print(rows[0][0] == " x" && rows[0][1] == "y " && rows[1][0] == "  " && rows[2][0] == "\nend\r\n")
+let headed = stringify_with_headers([map { "x": "first", " x ": " last " }], ["x", " x "])
+print(headed == "x,\" x \"\nfirst,\" last \"")
+let record = parse_with_headers(headed)[0]
+print(record["x"] == "first" && record[" x "] == " last ")
+"#,
+        &["true"; 4],
+    );
+}
+
+#[test]
+fn a_single_empty_csv_header_is_not_a_blank_line() {
+    prints(
+        r#"
+import { parse_with_headers, stringify_with_headers } from "std/csv"
+let text = stringify_with_headers([map { "": "value" }], [""])
+print(text == "\"\"\nvalue")
+let rows = parse_with_headers(text)
+print(len(rows) == 1 && rows[0][""] == "value")
+"#,
+        &["true", "true"],
+    );
+}
+
+#[test]
 fn a_row_with_one_empty_field_survives_csv() {
     prints(
         r#"

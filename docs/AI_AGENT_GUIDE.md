@@ -4279,7 +4279,9 @@ let csv_str = stringify_with_headers(maps, ["name", "age"])
 
 `Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. An
 `Err`, a function or a handle is refused, and the error names its row and column.
-Parsing skips blank lines, so a row with one empty field is written as `""`.
+Parsing trims unquoted fields but keeps spaces, tabs and line breaks inside
+quotes. The writers quote leading or trailing whitespace, including in headers.
+Parsing skips blank lines, so a single empty field or header is written as `""`.
 
 ---
 

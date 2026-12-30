@@ -6394,7 +6394,7 @@ parse_csv(csv: String) -> Array<Array<String>>
 
 Parses a CSV string into an array of rows, where each row is an array of strings.
 
-Handles quoted fields with commas and escaped double-quotes. Empty rows are automatically skipped, except a line of "". Supports both LF and CRLF line endings.
+Keeps whitespace, commas, line breaks and escaped double-quotes inside quotes. Trims unquoted fields. Skips blank lines but keeps a line of "" as one empty field.
 
 **Parameters:**
 
@@ -6426,7 +6426,7 @@ parse_with_headers(csv: String) -> Array<Map<String, String>>
 
 Parses CSV into an array of maps using the first row as column headers.
 
-The first row defines the map keys. Each subsequent row becomes a map with those keys mapped to the corresponding field values.
+The first row defines the map keys. Each subsequent row becomes a map with those keys mapped to the corresponding field values. Quoted headers and values keep their whitespace; unquoted ones are trimmed.
 
 **Parameters:**
 
@@ -6458,7 +6458,7 @@ stringify(rows: Array<Array<Any>>) -> String
 
 Converts an array of rows to a CSV string.
 
-Values are converted to strings. Fields containing commas, quotes, or newlines are automatically quoted with escaped double-quotes. Some(x) and Ok(x) are written as x, None leaves the field empty, and an Err, a function or a handle is refused. A row with one empty field is written as "".
+Quotes fields with leading or trailing whitespace, commas, quotes or line breaks. Embedded double-quotes are doubled. Some(x) and Ok(x) are written as x, None leaves the field empty, and an Err, a function or a handle is refused. A row with one empty field is written as "".
 
 **Parameters:**
 
@@ -6490,7 +6490,7 @@ stringify_with_headers(rows: Array<Map>, headers: Array<String>) -> String
 
 Converts an array of maps to a CSV string with a header row.
 
-The headers array defines both the column order and the header row. Each map row is serialized by looking up the header keys. Values are written as `stringify` writes them.
+The headers array defines both the column order and the header row. Each map row is serialized by looking up the header keys. Values are written as `stringify` writes them. The same quoting rules apply to headers.
 
 **Parameters:**
 

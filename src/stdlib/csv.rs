@@ -16,8 +16,8 @@ pub fn init() -> HashMap<String, Value> {
     // @signature parse_csv(csv: String) -> Array<Array<String>>
     // Parses a CSV string into an array of rows, where each row is an array of strings.
     //
-    // Handles quoted fields with commas and escaped double-quotes. Empty rows
-    // are automatically skipped, except a line of "". Supports both LF and CRLF line endings.
+    // Keeps whitespace, commas, line breaks and escaped double-quotes inside quotes.
+    // Trims unquoted fields. Skips blank lines but keeps a line of "" as one empty field.
     // @param csv The CSV string to parse
     // @returns Array of rows, each row an array of field strings
     // @see_also parse_with_headers, stringify
@@ -69,7 +69,8 @@ pub fn init() -> HashMap<String, Value> {
     // Parses CSV into an array of maps using the first row as column headers.
     //
     // The first row defines the map keys. Each subsequent row becomes a map
-    // with those keys mapped to the corresponding field values.
+    // with those keys mapped to the corresponding field values. Quoted headers
+    // and values keep their whitespace; unquoted ones are trimmed.
     // @param csv The CSV string with a header row
     // @returns Array of maps, one per data row
     // @see_also parse_csv, stringify_with_headers
@@ -134,8 +135,8 @@ pub fn init() -> HashMap<String, Value> {
     // @signature stringify(rows: Array<Array<Any>>) -> String
     // Converts an array of rows to a CSV string.
     //
-    // Values are converted to strings. Fields containing commas, quotes,
-    // or newlines are automatically quoted with escaped double-quotes. Some(x)
+    // Quotes fields with leading or trailing whitespace, commas, quotes or
+    // line breaks. Embedded double-quotes are doubled. Some(x)
     // and Ok(x) are written as x, None leaves the field empty, and an Err, a
     // function or a handle is refused. A row with one empty field is written as "".
     // @param rows Array of arrays, each inner array is a row
@@ -192,13 +193,13 @@ pub fn init() -> HashMap<String, Value> {
                         }
                     };
 
-                    let cells = row
+                    let cells: Vec<_> = row
                         .iter()
                         .enumerate()
                         .map(|(column, value)| cell(value, i + 1, &(column + 1).to_string()))
                         .collect::<crate::error::Result<_>>()?;
 
-                    result.push_str(&line(cells, delimiter));
+                    result.push_str(&line(&cells, delimiter));
                 }
 
                 Ok(Value::String(result))
@@ -213,7 +214,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // The headers array defines both the column order and the header row.
     // Each map row is serialized by looking up the header keys. Values are
-    // written as `stringify` writes them.
+    // written as `stringify` writes them. The same quoting rules apply to headers.
     // @param rows Array of maps, one per data row
     // @param headers Array of column names (also used as map keys)
     // @returns CSV string with header row followed by data rows
@@ -271,15 +272,7 @@ pub fn init() -> HashMap<String, Value> {
                     ','
                 };
 
-                let mut result = String::new();
-
-                // Write header row
-                let header_line = headers
-                    .iter()
-                    .map(|h| escape_csv_field(h, delimiter))
-                    .collect::<Vec<_>>()
-                    .join(&delimiter.to_string());
-                result.push_str(&header_line);
+                let mut result = line(&headers, delimiter);
 
                 // Write data rows
                 for (i, row_value) in rows.iter().enumerate() {
@@ -294,12 +287,12 @@ pub fn init() -> HashMap<String, Value> {
                         }
                     };
 
-                    let cells = headers
+                    let cells: Vec<_> = headers
                         .iter()
                         .map(|h| cell(row.get(h).unwrap_or(&Value::Unit), i + 1, h))
                         .collect::<crate::error::Result<_>>()?;
 
-                    result.push_str(&line(cells, delimiter));
+                    result.push_str(&line(&cells, delimiter));
                 }
 
                 Ok(Value::String(result))
@@ -313,68 +306,51 @@ pub fn init() -> HashMap<String, Value> {
 /// Parse CSV string into rows of fields, handling quoted fields
 fn parse_csv_string(input: &str, delimiter: char) -> Result<Vec<Vec<String>>, IntentError> {
     let mut rows = Vec::new();
-    let mut current_row = Vec::new();
-    let mut current_field = String::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
     let mut in_quotes = false;
-    // A blank line is skipped, but a line of "" is a row with one empty field.
-    let mut quoted = false;
+    // Unquoted padding can become internal whitespace. Remember the last
+    // byte to keep instead of trimming after the quotes are gone.
+    // None is a blank line; Some(0) is a quoted empty field.
+    let mut keep = None;
     let mut chars = input.chars().peekable();
 
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                // Check for escaped quote (double quote)
-                if chars.peek() == Some(&'"') {
+    loop {
+        match chars.next() {
+            Some('"') => {
+                if in_quotes && chars.peek() == Some(&'"') {
                     chars.next();
-                    current_field.push('"');
+                    field.push('"');
                 } else {
-                    // End of quoted field
-                    in_quotes = false;
+                    in_quotes = !in_quotes;
                 }
-            } else {
-                current_field.push(ch);
             }
-        } else if ch == '"' {
-            // Start of quoted field
-            in_quotes = true;
-            quoted = true;
-        } else if ch == delimiter {
-            // End of field
-            current_row.push(current_field.trim().to_string());
-            current_field = String::new();
-        } else if ch == '\n' {
-            // End of row
-            current_row.push(current_field.trim().to_string());
-            // Only add non-empty rows
-            if quoted || !current_row.iter().all(|f| f.is_empty()) || current_row.len() > 1 {
-                rows.push(current_row);
+            Some(c) if in_quotes => field.push(c),
+            Some(c) if c != delimiter && c != '\n' && c != '\r' => {
+                if c.is_whitespace() {
+                    if !field.is_empty() {
+                        field.push(c);
+                    }
+                    continue;
+                }
+                field.push(c);
             }
-            quoted = false;
-            current_row = Vec::new();
-            current_field = String::new();
-        } else if ch == '\r' {
-            // Handle \r\n line endings
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+            boundary => {
+                let more = boundary == Some(delimiter);
+                if more || keep.is_some() || !row.is_empty() {
+                    field.truncate(keep.take().unwrap_or(0));
+                    row.push(std::mem::take(&mut field));
+                    if !more {
+                        rows.push(std::mem::take(&mut row));
+                    }
+                }
+                if boundary.is_none() {
+                    break;
+                }
+                continue;
             }
-            current_row.push(current_field.trim().to_string());
-            if quoted || !current_row.iter().all(|f| f.is_empty()) || current_row.len() > 1 {
-                rows.push(current_row);
-            }
-            quoted = false;
-            current_row = Vec::new();
-            current_field = String::new();
-        } else {
-            current_field.push(ch);
         }
-    }
-
-    // Don't forget the last field/row
-    if quoted || !current_field.is_empty() || !current_row.is_empty() {
-        current_row.push(current_field.trim().to_string());
-        if quoted || !current_row.iter().all(|f| f.is_empty()) || current_row.len() > 1 {
-            rows.push(current_row);
-        }
+        keep = Some(field.len());
     }
 
     Ok(rows)
@@ -382,7 +358,8 @@ fn parse_csv_string(input: &str, delimiter: char) -> Result<Vec<Vec<String>>, In
 
 /// Escape a CSV field if it contains special characters
 fn escape_csv_field(field: &str, delimiter: char) -> String {
-    if field.contains(delimiter)
+    if field.trim() != field
+        || field.contains(delimiter)
         || field.contains('"')
         || field.contains('\n')
         || field.contains('\r')
@@ -403,7 +380,7 @@ fn cell(value: &Value, row: usize, column: &str) -> crate::error::Result<String>
 }
 
 /// One line. A single empty field is quoted, because a blank line is no row.
-fn line(cells: Vec<String>, delimiter: char) -> String {
+fn line(cells: &[String], delimiter: char) -> String {
     if cells.len() == 1 && cells[0].is_empty() {
         return "\"\"".to_string();
     }
