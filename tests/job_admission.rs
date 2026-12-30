@@ -250,7 +250,16 @@ fn testing_batch_checks_the_payload_without_a_store_wrapper() {
     let src = r#"
 import { drain_jobs } from "std/jobs"
 unwrap(configure_queue(map { "mode": "testing" }))
-job Capture on mail { perform(n: Any) { print(typeof(n)) } }
+job Capture on mail {
+    perform(n: Any) {
+        if typeof(n) == "Map" {
+            print(n["!"])
+            print(n["$serde_json::private::RawValue"])
+        } else {
+            print(typeof(n))
+        }
+    }
+}
 let nested = [7]
 for i in 1..126 { nested = [nested] }
 let valid = map { "n": nested }
@@ -268,7 +277,14 @@ print(unwrap(drain_jobs()))
     let output = success(run(tmp.path(), "jobs.db", src));
     assert_eq!(
         output.lines().collect::<Vec<_>>(),
-        ["true", "true", "Array", "Map", "2"]
+        [
+            "true",
+            "true",
+            "Array",
+            "$serde_json::private::RawValue",
+            "7",
+            "2"
+        ]
     );
 }
 
