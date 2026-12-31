@@ -321,70 +321,44 @@ impl Value {
         }
     }
 
-    /// Determine if a value is truthy for conditionals
-    ///
-    /// Falsy values: false, Unit, None, empty strings, empty arrays, empty maps,
-    /// Err, and Ok(false): a check that failed or said no must not read as yes
-    /// Truthy values: everything else (including 0 and 0.0 to avoid subtle bugs)
+    /// A failed check counts as no, even where no interpreter is available to log it.
     pub fn is_truthy(&self) -> bool {
-        match self {
-            Value::Bool(b) => *b,
-            Value::Unit => false,
-            // Numbers are ALWAYS truthy (including 0) - avoids "if count {}" bugs
-            Value::Int(_) => true,
-            Value::Float(_) => true,
-            // Empty collections are falsy
-            Value::String(s) => !s.is_empty(),
-            Value::Secret(_) => true,
-            Value::Array(a) => !a.is_empty(),
-            Value::Map(m) => !m.is_empty(),
-            Value::EnumValue {
-                enum_name,
-                variant,
-                values,
-            } => match (enum_name.as_str(), variant.as_str(), values.first()) {
-                // None is falsy, Some(x) is truthy
-                ("Option", "None", _) | ("Result", "Err", _) => false,
-                ("Result", "Ok", Some(inner @ (Value::Bool(_) | Value::EnumValue { .. })))
-                    if inner.is_bool_or_result() =>
-                {
-                    inner.is_truthy()
-                }
-                _ => true,
-            },
-            // Everything else is truthy
-            _ => true,
-        }
+        self.condition_answer().unwrap_or(false)
     }
 
-    /// The error that makes this value count as no, if one does. Text is
-    /// returned as it is; anything else only by its type, since it can be
-    /// large or hold a secret.
-    fn condition_error(&self) -> Option<&str> {
-        let Value::EnumValue {
+    /// Some and Ok pass through a Boolean answer or a failure, even when nested.
+    /// Other payloads indicate presence or success: Some("") and Ok(None) are true.
+    fn condition_answer(&self) -> std::result::Result<bool, &str> {
+        let mut value = self;
+        let mut wrapped = false;
+        while let Value::EnumValue {
             enum_name,
             variant,
             values,
-        } = self
-        else {
-            return None;
-        };
-        match (enum_name.as_str(), variant.as_str(), values.first()) {
-            ("Result", "Err", Some(Value::String(error))) => Some(error),
-            ("Result", "Err", other) => Some(other.map_or("Err", Value::type_name)),
-            ("Result", "Ok", Some(inner)) => inner.condition_error(),
-            _ => None,
+        } = value
+        {
+            match (enum_name.as_str(), variant.as_str(), values.first()) {
+                ("Option", "Some", Some(inner)) | ("Result", "Ok", Some(inner)) => {
+                    wrapped = true;
+                    value = inner;
+                }
+                ("Option", "None", _) => return Ok(wrapped),
+                ("Result", "Err", Some(Value::String(error))) => return Err(error),
+                // Never format a complex error: it may be large or contain a secret.
+                ("Result", "Err", other) => return Err(other.map_or("Err", Value::type_name)),
+                _ => return Ok(true),
+            }
         }
-    }
-
-    /// The answers `Ok(...)` passes on to a condition. `Ok` around anything
-    /// else means the call succeeded.
-    fn is_bool_or_result(&self) -> bool {
-        match self {
-            Value::Bool(_) => true,
-            Value::EnumValue { enum_name, .. } => enum_name == "Result",
-            _ => false,
-        }
+        Ok(match value {
+            Value::Bool(b) => *b,
+            _ if wrapped => true,
+            Value::Unit => false,
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Map(m) => !m.is_empty(),
+            // Numbers, including 0, are truthy.
+            _ => true,
+        })
     }
 
     pub fn type_name(&self) -> &str {
@@ -7775,15 +7749,15 @@ impl Interpreter {
     /// Read a value as yes or no. An error counts as no, and is logged here
     /// because the condition is the last place that sees it.
     pub(crate) fn reads_as_yes(&self, value: &Value) -> bool {
-        if let Some(error) = value.condition_error() {
+        value.condition_answer().unwrap_or_else(|error| {
             let origin = Environment::source_origin(&self.environment);
             let file = match &origin {
                 Some(origin) => origin.to_string_lossy(),
                 None => self.current_file.as_deref().unwrap_or_default().into(),
             };
             crate::config::warn_failed_condition(&file, self.current_line, error);
-        }
-        value.is_truthy()
+            false
+        })
     }
 
     /// Read a condition or a logical operand, applying the type mode to
@@ -7795,6 +7769,8 @@ impl Interpreter {
         let message = || {
             let hint = if value.type_name() == "Result" {
                 "Unwrap it first (e.g., `let ok = check() otherwise { return ... }`)."
+            } else if value.type_name() == "Option" {
+                "Use `(value != None)` for presence, or `(value ?? false)` for an optional Boolean's answer."
             } else {
                 "Use explicit comparison (e.g., value != None, len(arr) > 0)."
             };

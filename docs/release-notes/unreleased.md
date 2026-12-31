@@ -2,6 +2,12 @@
 
 Changes since [0.6.12](v0.6.12.md).
 
+## Optional Booleans in conditions
+
+`Some(false)` now counts as no, including in template conditions, contracts, `assert` and collection predicates. Nested `Some` and `Ok` pass through a Boolean or a failure: `Some(Ok(false))`, `Ok(Some(false))` and `Some(Err(...))` all count as no. Other payloads still mean a value is present or a call succeeded: `Some("")` and `Ok(None)` count as yes ([#694](https://github.com/ntntlang/ntnt/issues/694)).
+
+**Upgrading:** If your code used `if answer` to ask whether someone answered at all, use `if is_some(answer)` instead. To ask whether they answered yes, use `if (answer ?? false)`. Keep the parentheses in compound checks like `if (answer ?? false) && allowed`. Strict mode still requires a plain Boolean in `if` statements, `while` and logical operators.
+
 ## Values that arrive as they were sent
 
 `Some(x)`, `Ok(x)` and plain numbers could be lost or changed on the way out of an app, with no error. These bugs are not new: the ones we could run on older releases go back to 0.4 or earlier.

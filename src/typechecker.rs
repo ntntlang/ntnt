@@ -712,6 +712,8 @@ fn condition_type_hint(cond_type: &Type) -> String {
         Type::Int => "Use an explicit comparison, e.g. != 0".to_string(),
         Type::Float => "Use an explicit comparison, e.g. != 0.0".to_string(),
         Type::String => "Use len(s) > 0 or s != \"\"".to_string(),
+        Type::Optional(inner) if matches!(inner.as_ref(), Type::Bool) =>
+            "For an optional Boolean, use `(x ?? false)` for the answer or `(x != None)` for presence. Unwrap any enclosing Result first.".to_string(),
         Type::Optional(_) => "Use != None or match on Some/None".to_string(),
         Type::Array(_) => "Use len(arr) > 0 for non-empty check".to_string(),
         Type::Generic { name, .. } if name == "Result" => {
@@ -7159,6 +7161,27 @@ mod tests {
                 "import {{ validate_csrf }} from \"std/auth\"\nfn save(req: Request) -> Map {{\n{check}\nreturn map {{ \"status\": 200 }}\n}}"
             ));
             assert!(warnings.is_empty(), "{check}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn optional_bool_hints_distinguish_the_answer_from_presence() {
+        for branch in ["if choice { print(1) }", "while choice { break }"] {
+            let warnings = check_warnings(&format!("let choice = Some(false)\n{branch}"));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|d| d.hint.as_deref().is_some_and(
+                        |hint| hint.contains("(x ?? false)") && hint.contains("(x != None)")
+                    )),
+                "{branch}: {warnings:?}"
+            );
+        }
+        for test in ["(choice ?? false)", "(choice != None)", "is_some(choice)"] {
+            let warnings = check_warnings(&format!(
+                "let choice = Some(false)\nif {test} {{ print(1) }}"
+            ));
+            assert!(warnings.is_empty(), "{test}: {warnings:?}");
         }
     }
 

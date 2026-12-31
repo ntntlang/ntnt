@@ -292,11 +292,11 @@ example = '{{> card map { "title": item.name, "desc": item.summary } }}'
 description = "Values that evaluate to true/false in conditionals"
 
 [truthy_falsy.truthy]
-values = ["true", "Some(x)", "non-empty string", "non-empty array", "non-empty map", "ALL numbers (including 0)"]
-note = "0 is truthy to avoid subtle bugs like `if count { }` failing when count is legitimately 0"
+values = ["true", "Some(true)", "non-empty string", "non-empty array", "non-empty map", "ALL numbers (including 0)"]
+note = 'Nested `Some` and `Ok` pass through a Boolean or `Err`. Other wrapped values, including `Some("")` and `Ok(None)`, count as true. Use `is_some(x)` to test presence.'
 
 [truthy_falsy.falsy]
-values = ["false", "None", "\"\" (empty string)", "[] (empty array)", "map {} (empty map)", "Err(...)", "Ok(false)"]
+values = ["false", "None", "\"\" (empty string)", "[] (empty array)", "map {} (empty map)", "Err(...)", "Ok(false)", "Some(false)"]
 
 # =============================================================================
 # CONTRACTS
