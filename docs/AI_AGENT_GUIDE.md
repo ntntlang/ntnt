@@ -3050,6 +3050,15 @@ which uses one level for the type tag. Count the outermost map or list, but
 not `Some` or `Ok`. Both writes reject deeper values before changing the key
 or its expiry.
 
+### Integer counters
+
+`incr`, `decr`, `incr_by` and `decr_by` start a missing key at zero. Each
+operation atomically returns the new `Int` and keeps any existing expiry.
+Use `set(cache, "visits", 42)`, not `set(cache, "visits", "42")`. A non-integer
+value or signed 64-bit overflow returns `Err` without changing the key or its
+expiry. `decr_by` must also be able to negate its amount. Redis counters
+require Redis 6.0 or newer (`SET KEEPTTL`) or Valkey.
+
 ### KV Typed Helpers
 
 Typed helpers use defaults for missing or unparseable values. A transport timeout raises an error instead of returning the default:

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Redis and Valkey counters:** `std/kv` keeps signed 64-bit integers exact and preserves expiry. Numeric text is no longer treated as a counter. Non-integers and overflow return `Err` without a write (#721).
 - **Lint:** Warn about Option and Result comparisons that cannot match. The auth and WebSocket examples now honor `AUTH_COOKIE_SECURE=true` (#689).
 - **OAuth and email:** Provider settings, SMTP configuration and message overrides use wrapped values instead of silently dropping them. Invalid settings report an error (#700).
 - **Optional Booleans:** `Some(false)` counts as no in conditions. Use `is_some(answer)` to check presence, including a negative answer (#694).
