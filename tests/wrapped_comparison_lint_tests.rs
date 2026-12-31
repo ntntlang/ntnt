@@ -197,9 +197,11 @@ print(row != None)
 print(None == "worker")
 print(get_env("MODE") == None)
 let None = "worker"
-print(None == "worker")"#
+print(None == "worker")
+print(get_env("MODE") == None)
+print(None != get_env("MODE"))"#
         ),
-        [3, 4, 5, 7, 8, 9, 10]
+        [3, 4, 5, 7, 8, 9, 10, 17, 18]
     );
 }
 
@@ -220,6 +222,18 @@ fn check(store) { return has(store, "mode") == true }"#
         ),
         [4, 6, 7, 8, 9, 10]
     );
+}
+
+#[test]
+fn only_a_while_condition_loads_exports_into_the_surrounding_scope() {
+    let condition = r#"let mode = []
+while libs("support") == None { break }
+print(Option::Some("worker") == mode)"#;
+    let body = r#"let mode = []
+while false { libs("support") }
+print(Option::Some("worker") == mode)"#;
+    assert!(sites(condition).is_empty());
+    assert_eq!(sites(body), [3]);
 }
 
 #[test]

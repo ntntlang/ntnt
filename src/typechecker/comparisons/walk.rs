@@ -17,11 +17,15 @@ impl Comparisons {
         self.boundary = boundary;
     }
 
-    fn repeated(&mut self, visit: impl FnOnce(&mut Self)) {
+    fn repeated(&mut self, condition: Option<&Expr>, visit: impl FnOnce(&mut Self)) {
         self.loops.push(LoopReads {
             boundary: self.scopes.len(),
             names: Default::default(),
         });
+        // A while condition is repeated but runs before the body scope exists.
+        if let Some(test) = condition {
+            self.value(test);
+        }
         self.scoped(false, visit);
         self.loops.pop();
     }
@@ -154,11 +158,12 @@ impl Comparisons {
                         self.block(block);
                     }
                 }
-                Stmt::While { condition, body } => self.repeated(|pass| {
-                    pass.value(condition);
-                    pass.block(body);
-                }),
-                Stmt::Loop { body } => self.repeated(|pass| pass.statements(&body.statements)),
+                Stmt::While { condition, body } => {
+                    self.repeated(Some(condition), |pass| pass.statements(&body.statements))
+                }
+                Stmt::Loop { body } => {
+                    self.repeated(None, |pass| pass.statements(&body.statements))
+                }
                 Stmt::ForIn {
                     variable,
                     pattern,
@@ -166,7 +171,7 @@ impl Comparisons {
                     body,
                 } => {
                     self.value(iterable);
-                    self.repeated(|pass| {
+                    self.repeated(None, |pass| {
                         if let Some(p) = pattern {
                             pass.bind_pattern(p);
                         } else {
@@ -311,7 +316,7 @@ impl Comparisons {
                     empty_body,
                 } => {
                     self.value(iterable);
-                    self.repeated(|pass| {
+                    self.repeated(None, |pass| {
                         pass.shadow(var);
                         pass.template(body);
                     });
@@ -543,6 +548,7 @@ impl Comparisons {
             } => {
                 let args: Vec<_> = arguments.iter().map(|arg| self.value(arg)).collect();
                 let constructor = match (enum_name.as_str(), variant.as_str()) {
+                    ("Option", "None") if args.is_empty() => return Fact::new(Shape::Absent),
                     ("Option", "Some") => Function::Returns(Kind::Option),
                     ("Result", "Ok") => Function::Ok,
                     ("Result", "Err") => Function::Returns(Kind::Result),

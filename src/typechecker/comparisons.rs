@@ -30,6 +30,7 @@ enum Shape {
     #[default]
     Unknown,
     Opaque,
+    Absent,
     Scalar(Kind),
     Array(Option<Kind>),
     Map,
@@ -59,6 +60,7 @@ impl Fact {
 
     fn kind(&self) -> Option<Kind> {
         match self.shape {
+            Shape::Absent => Some(Kind::Option),
             Shape::Scalar(k) => Some(k),
             Shape::Array(_) => Some(Kind::Plain("Array")),
             Shape::Map => Some(Kind::Plain("Map")),
@@ -134,7 +136,7 @@ impl TypeContext {
         ] {
             pass.bind(name, Fact::new(Shape::Function(function)));
         }
-        pass.bind("None", Fact::new(Shape::Scalar(Kind::Option)));
+        pass.bind("None", Fact::new(Shape::Absent));
         pass.statements(&program.statements);
         // Don't reissue the generic mismatch for one of these sites, even if
         // a later write invalidated the type visible at function definition.
@@ -264,7 +266,15 @@ impl Comparisons {
     }
 
     fn unknown_exports(&mut self) {
-        let scope = self.scopes.last_mut().unwrap();
+        let depth = self.scopes.len() - 1;
+        for active in &self.loops {
+            for (&(index, _), &id) in &active.names {
+                if index == depth {
+                    self.changed[id] = true;
+                }
+            }
+        }
+        let scope = &mut self.scopes[depth];
         for (_, id) in scope.captures.drain() {
             self.changed[id] = true;
         }
@@ -340,11 +350,17 @@ impl Comparisons {
                 operator,
                 right,
             } => {
-                // Explicit presence checks are intentional in either order.
-                if [left, right]
-                    .iter()
-                    .any(|e| matches!(e.as_ref(), Expr::Identifier(name) if name == "None"))
-                {
+                // Only an actual absence sentinel is a presence check. A
+                // user can bind `None` to a plain value or even a constructor.
+                let sentinel = |expr: &Expr, fact: &Fact| {
+                    matches!(fact.shape, Shape::Absent)
+                        && match expr {
+                            Expr::Identifier(name) => name == "None",
+                            Expr::EnumVariant { .. } => true,
+                            _ => false,
+                        }
+                };
+                if sentinel(left, a) || sentinel(right, b) {
                     return;
                 }
                 self.equalities.insert(std::ptr::from_ref(site) as usize);
