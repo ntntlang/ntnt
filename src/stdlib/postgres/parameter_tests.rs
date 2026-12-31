@@ -311,6 +311,107 @@ fn nulls_and_numbers_survive_a_parameter_round_trip() {
     }
 }
 
+fn assert_read_error(result: Result<Value>, column: &str, ty: &str) {
+    let Value::EnumValue {
+        enum_name,
+        variant,
+        values,
+    } = result.unwrap()
+    else {
+        panic!("expected a query Result");
+    };
+    assert_eq!(enum_name, "Result");
+    assert_eq!(variant, "Err", "unreadable {column} ({ty})");
+    let [Value::String(message)] = values.as_slice() else {
+        panic!("expected a string error");
+    };
+    assert!(
+        message.contains(&format!("{column:?}")) && message.contains(&format!("{ty:?}")),
+        "{message}"
+    );
+    assert!(!message.contains("private-709") && !message.contains("SELECT"));
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn unreadable_columns_fail_the_query_not_just_one_field() {
+    if in_parent() {
+        return;
+    }
+    let db = connect_test_db();
+    let mixed = "SELECT cells FROM (VALUES (1, ARRAY[1, NULL, 3]),
+                 (2, ARRAY[[4, 5], [6, 7]])) t(n, cells) ORDER BY n";
+    // The pool uses the statement cache; an explicit transaction bypasses it.
+    for transaction in [false, true] {
+        if transaction {
+            ok(pg_begin(&db.0));
+        }
+        assert_read_error(pg_query(&db.0, mixed, &[]), "cells", "int4[]");
+        for (sql, column, ty) in [
+            ("SELECT ARRAY[[1, 2], [3, 4]] AS matrix", "matrix", "int4[]"),
+            ("SELECT 'private-709'::bytea AS payload", "payload", "bytea"),
+            ("SELECT 'infinity'::date AS deadline", "deadline", "date"),
+        ] {
+            assert_read_error(pg_query_one(&db.0, sql, &[]), column, ty);
+        }
+        // A decode error must not replay a write or abort its transaction.
+        if transaction {
+            ok(pg_execute(&db.0, "CREATE TEMP TABLE seen (n int)", &[]));
+            assert_read_error(
+                pg_query_one(
+                    &db.0,
+                    "INSERT INTO seen VALUES (1) RETURNING point(n,n) AS coords",
+                    &[],
+                ),
+                "coords",
+                "point",
+            );
+            assert_eq!(
+                ok(pg_query(&db.0, "SELECT n FROM seen", &[])).to_string(),
+                "[{ n: 1 }]"
+            );
+            ok(pg_rollback(&db.0));
+        }
+        assert_eq!(
+            ok(pg_query(&db.0, "SELECT 1 AS n", &[])).to_string(),
+            "[{ n: 1 }]"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn sql_null_is_not_an_unsupported_value_or_a_void_result() {
+    if in_parent() {
+        return;
+    }
+    let db = connect_test_db();
+    let sql = "SELECT NULL::point AS missing, NULL::integer[] AS absent_list,
+               ARRAY[1,NULL,3] AS items, ''::void AS nothing_returned";
+    let Value::Array(rows) = ok(pg_query(&db.0, sql, &[])) else {
+        panic!("expected rows")
+    };
+    let Value::Map(row) = &rows[0] else {
+        panic!("expected a row")
+    };
+    for key in ["missing", "absent_list"] {
+        assert!(
+            matches!(&row[key], Value::EnumValue { enum_name, variant, values }
+            if enum_name == "Option" && variant == "None" && values.is_empty()),
+            "{key}"
+        );
+    }
+    assert!(matches!(row["nothing_returned"], Value::Unit));
+    assert_eq!(row["items"].to_string(), "[1, none, 3]");
+    let empty = ok(pg_query_one(
+        &db.0,
+        "SELECT point(7, 8) AS p WHERE false",
+        &[],
+    ));
+    assert!(matches!(empty, Value::EnumValue { enum_name, variant, .. }
+        if enum_name == "Option" && variant == "None"));
+}
+
 #[test]
 #[ignore = "requires NTNT_POSTGRES_TEST_URL"]
 fn numeric_is_not_limited_to_the_drivers_decimal_range() {

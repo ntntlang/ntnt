@@ -2060,6 +2060,10 @@ let row = unwrap(query_one(db,
     ["2026-07-29T12:54:21.123456Z"]))
 ```
 
+**Reading PostgreSQL results:** If NTNT cannot decode a column, `query` and `query_one` return `Err` with its name and PostgreSQL type, not its value. You get no partial rows. For example, `SELECT ARRAY[[1,2],[3,4]] AS cells` fails to decode `cells` (`int4[]`); select `cells::text` if you want PostgreSQL's text representation instead. A supported list such as `ARRAY[1,NULL,3]` keeps its `None` element. A PostgreSQL `void` result remains `()`.
+
+Decoding happens **after** PostgreSQL runs the statement. A write with `RETURNING` may already have committed. Do not retry it blindly. Use an explicit transaction and roll back on `Err` if you need the returned data to accept the write.
+
 **NULL handling:** SQL NULL values are returned as `None` (not `Unit`) in query results. Use `None` when inserting NULL values:
 ```ntnt
 // Reading NULL from database

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-No changes recorded since 0.6.13.
+- PostgreSQL `query` and `query_one` now return `Err` instead of silently substituting `()` for an unreadable column. SQL `NULL` returns `None` even for unsupported types. [Upgrade notes](docs/release-notes/unreleased.md) · [#709](https://github.com/ntntlang/ntnt/issues/709)
 
 ## 0.6.13
 
