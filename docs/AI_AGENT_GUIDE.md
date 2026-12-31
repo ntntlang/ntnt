@@ -3173,7 +3173,9 @@ cancel_task(task)  // Task exits at next recv/recv_timeout/sleep_ms/fetch call
 
 Changes a task makes to those copies (for example `counter = counter + 1` inside a helper) stay inside the task; send results back with the return value or a channel. If anything reachable from the task can't be copied (secrets, process or TCP handles, closures stored in maps), `spawn()` fails before the task starts and names the path, e.g. `task -> outer -> call_a -> handlers`. The same rule applies to `spawn`, `after`, `schedule`, `parallel` and `race`.
 
-Task capture follows the argument of `old(x)` without copying an unrelated binding named `old`. For an indexed entry value, write `old(xs[0])`, not `old(xs)[0]`: the latter can read a body-local `xs` ([#322](https://github.com/ntntlang/ntnt/issues/322)). Capture analysis is conservative around early returns: a local declared after control flow or a potentially returning initializer may still require a serializable outer binding with the same name, even when a particular call shadows it.
+Task capture follows the argument of `old(x)` without copying an unrelated binding named `old`. Copying a value into a task does not guarantee that `old()` can snapshot it. For example, `old(xs)[0]` can read a body-local `xs`, and a map snapshot becomes `Unit` ([#322](https://github.com/ntntlang/ntnt/issues/322)).
+
+Capture analysis is conservative around early returns: a local declared after control flow or a potentially returning initializer may still require a serializable outer binding with the same name, even when a particular call shadows it.
 
 Struct invariants are enforced inside tasks. A rule that reads only the struct's own fields (`invariant value >= 0`) works as it does outside a task. A rule that calls a helper or reads a constant isn't supported in tasks yet: building that struct in a task fails with a clear error (it is never skipped), so build it outside the task.
 
