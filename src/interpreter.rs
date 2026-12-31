@@ -1811,6 +1811,9 @@ pub struct Interpreter {
     http_worker_phase: Option<HttpWorkerPhase>,
     setup_replay: SetupReplay,
     failed_listeners: FailedListeners,
+    /// This setup runs the source the main worker started with, so its failed
+    /// listeners come in the same order.
+    replays_same_source: bool,
     /// The ports of the listeners reached so far in setup that is running again.
     replayed_listeners: Vec<u16>,
     /// Lib modules for file-based routing (stored for hot-reload)
@@ -2151,6 +2154,7 @@ impl Interpreter {
             http_worker_phase: None,
             setup_replay: SetupReplay::Off,
             failed_listeners: Vec::new(),
+            replays_same_source: false,
             replayed_listeners: Vec::new(),
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
@@ -2695,7 +2699,7 @@ impl Interpreter {
     fn replay_listener(&mut self, port: u16) -> IntentError {
         if self.setup_replay == SetupReplay::Pending {
             let earlier = &self.replayed_listeners;
-            let failed = if self.execution_mode == ExecutionMode::Worker {
+            let failed = if self.replays_same_source {
                 self.failed_listeners.get(earlier.len())
             } else {
                 // An edit may have added or removed a listener, so go by port.
@@ -3700,19 +3704,7 @@ impl Interpreter {
         self.execution_mode = ExecutionMode::HotReload;
 
         let outcome = self.replay_http_setup(&parsed_source);
-        // Setup came to nothing but a listener that failed at startup, because
-        // the edit removed the one the app went on to. The next start would
-        // serve from what is left, so end setup there.
-        let only_failed = match &outcome {
-            Ok(reached) => !reached && !self.replayed_listeners.is_empty(),
-            Err(error) => {
-                let error = error.to_string();
-                self.failed_listeners
-                    .iter()
-                    .any(|(_, failed)| failed.to_string() == error)
-            }
-        };
-        if only_failed && !self.failed_listeners.is_empty() {
+        if self.found_only_failed_listeners(&outcome) {
             self.ws_endpoints = previous_ws_endpoints;
             self.execution_mode = ExecutionMode::Normal;
             let failed_listeners = std::mem::take(&mut self.failed_listeners);
@@ -7067,6 +7059,22 @@ impl Interpreter {
             return Ok(true);
         }
         outcome.map(|_| false)
+    }
+
+    /// Whether setup came to nothing but a listener that failed at startup,
+    /// because an edit removed the one the app went on to. The next start would
+    /// serve from what is left, so setup should run again and end there.
+    fn found_only_failed_listeners(&self, outcome: &Result<bool>) -> bool {
+        !self.failed_listeners.is_empty()
+            && match outcome {
+                Ok(reached) => !reached && !self.replayed_listeners.is_empty(),
+                Err(error) => {
+                    let error = error.to_string();
+                    self.failed_listeners
+                        .iter()
+                        .any(|(_, failed)| failed.to_string() == error)
+                }
+            }
     }
 
     fn eval_file_source(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<Value> {
@@ -12196,15 +12204,25 @@ impl Interpreter {
         };
 
         // Create a new interpreter in Worker mode
-        let mut interpreter = Interpreter::new();
-        interpreter.set_execution_mode(ExecutionMode::Worker);
-        interpreter.http_worker_phase = Some(HttpWorkerPhase::Setup);
-        interpreter.failed_listeners = generation.failed_listeners.clone();
-        interpreter.server_state.hot_reload = false; // Workers don't hot-reload
-        interpreter.set_current_file(source_file);
-
-        // Evaluate the source to register routes, middleware, etc.
-        if let Err(e) = interpreter.replay_http_setup(&ast) {
+        let same_source = startup.is_some() || generation.source.get().is_some();
+        let start = |failed_listeners: FailedListeners| {
+            let mut interpreter = Interpreter::new();
+            interpreter.set_execution_mode(ExecutionMode::Worker);
+            interpreter.http_worker_phase = Some(HttpWorkerPhase::Setup);
+            interpreter.failed_listeners = failed_listeners;
+            interpreter.replays_same_source = same_source;
+            interpreter.server_state.hot_reload = false; // Workers don't hot-reload
+            interpreter.set_current_file(source_file);
+            // Evaluate the source to register routes, middleware, etc.
+            let outcome = interpreter.replay_http_setup(&ast);
+            (interpreter, outcome)
+        };
+        let (mut interpreter, mut outcome) = start(generation.failed_listeners.clone());
+        // A development worker that restarts loads what is on disk now.
+        if !same_source && interpreter.found_only_failed_listeners(&outcome) {
+            (interpreter, outcome) = start(Vec::new());
+        }
+        if let Err(e) = outcome {
             eprintln!("[worker {}] Eval error: {}", worker_id, e);
             return WorkerExit::StartupFailed(format!("eval error in '{source_file}': {e}"));
         }

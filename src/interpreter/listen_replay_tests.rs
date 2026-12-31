@@ -160,6 +160,28 @@ fn reload_follows_a_port_that_worked_the_second_time() {
     }
 }
 
+/// A development worker that crashed starts again from the file as it is now.
+#[test]
+fn a_restarted_development_worker_follows_the_edited_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.tnt");
+    let generation = Generation {
+        failed_listeners: vec![(1, IntentError::runtime_error("port 1 is taken"))],
+        ..Default::default()
+    };
+    // Port 1 failed and the app went on to port 2. An edit keeps one of them.
+    for listener in ["listen(2)", "listen(1)", "let only = try { listen(1) }"] {
+        std::fs::write(&path, format!("{PRELUDE}{listener}\nnew_server()\n")).unwrap();
+        let (tx, rx) = flume::unbounded();
+        let reply = tests::enqueue_worker_get(&tx, "/before");
+        drop(tx);
+        let path = path.to_str().unwrap();
+        let exit = Interpreter::run_worker(1, rx, None, path, &mut None, &generation);
+        assert_eq!(exit, WorkerExit::Shutdown, "{listener}");
+        assert_eq!(reply.blocking_recv().unwrap().status, 200, "{listener}");
+    }
+}
+
 /// An app can wait for its port for as long as it likes. Setup that runs again
 /// must not wait again: a day of it would hang this test.
 #[test]
@@ -177,6 +199,7 @@ fn replay_does_not_repeat_the_wait_for_a_busy_port() {
         let mut interpreter = Interpreter::new();
         interpreter.set_execution_mode(mode);
         interpreter.failed_listeners = vec![(0, IntentError::runtime_error("taken")); 3];
+        interpreter.replays_same_source = mode == ExecutionMode::Worker;
         assert!(interpreter
             .replay_http_setup(&source.parse().unwrap())
             .unwrap());
