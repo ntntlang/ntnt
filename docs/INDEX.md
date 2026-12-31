@@ -38,7 +38,7 @@ Source files:
 
 | Document | Description |
 |----------|-------------|
-| [Roadmap](../ROADMAP.md) | Implementation phases and progress |
+| [1.0 milestone](https://github.com/ntntlang/ntnt/milestone/6) | What we want to finish before 1.0 |
 | [v0.6.13 Release Notes](release-notes/v0.6.13.md) | Safer data writes, exact Redis counters and concurrent tasks with `gather()` |
 | [v0.6.12 Release Notes](release-notes/v0.6.12.md) | Steadier servers under load, safer sign-in and faster pages |
 | [v0.6.11 Release Notes](release-notes/v0.6.11.md) | Fresh job stores, outcome reconciliation and optional Redis and Valkey wait limits |
@@ -82,5 +82,6 @@ Source files:
 ## See Also
 
 - [Agent Documentation Index](AGENT_DOCS_INDEX.md) - Documentation specifically for AI agents
-- [Design Documents](../design-docs/) - Planning and design ideas (may not reflect current state)
+- [Intent-Driven Development](INTENT_DRIVEN_DEVELOPMENT.md) - The ideas behind `.intent` files
+- [Intent Assertion Language](INTENT_ASSERTION_LANGUAGE.md) - The draft language specification. The [IAL Reference](IAL_REFERENCE.md) covers what works today
 - [Examples](../examples/README.md) - Code examples and demos

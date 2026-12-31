@@ -4,6 +4,8 @@
 **Status:** Draft Specification  
 **Last Updated:** January 2026
 
+> This is a draft specification, and not all of it has been built. The [IAL Reference](IAL_REFERENCE.md) covers what works today.
+
 ## Abstract
 
 The Intent Assertion Language (IAL) is a natural language specification format that deterministically translates human-readable behavioral descriptions into executable tests. IAL bridges the gap between project management (what should happen) and engineering (how to verify it happened), enabling non-technical stakeholders to write specifications that directly become test suites.
@@ -28,17 +30,16 @@ The Intent Assertion Language (IAL) is a natural language specification format t
 10. [Components (Reusable Intent Blocks)](#10-components-reusable-intent-blocks)
 11. [Implementation Notes](#11-implementation-notes)
 12. [Examples](#12-examples)
-13. [Roadmap Coverage](#13-roadmap-coverage)
-14. [**Domain Extensions**](#14-domain-extensions)
-    - [14.1 Temporal (Real-time, Games, Animation)](#141-temporal-extension)
-    - [14.2 State Machines (Complex Workflows)](#142-state-machine-extension)
-    - [14.3 Streaming (Continuous Data)](#143-streaming-extension)
-    - [14.4 Spatial (3D, Games, AR/VR)](#144-spatial-extension)
-    - [14.5 Probabilistic (AI/ML)](#145-probabilistic-extension)
-    - [14.6 Mobile (iOS, Android)](#146-mobile-extension)
-    - [14.7 Hardware (IoT, Sensors)](#147-hardware-extension)
-    - [14.8 Extension Compatibility Matrix](#148-extension-compatibility-matrix)
-    - [14.9 Creating Custom Extensions](#149-creating-custom-extensions)
+13. [**Domain Extensions**](#13-domain-extensions)
+    - [13.1 Temporal (Real-time, Games, Animation)](#131-temporal-extension)
+    - [13.2 State Machines (Complex Workflows)](#132-state-machine-extension)
+    - [13.3 Streaming (Continuous Data)](#133-streaming-extension)
+    - [13.4 Spatial (3D, Games, AR/VR)](#134-spatial-extension)
+    - [13.5 Probabilistic (AI/ML)](#135-probabilistic-extension)
+    - [13.6 Mobile (iOS, Android)](#136-mobile-extension)
+    - [13.7 Hardware (IoT, Sensors)](#137-hardware-extension)
+    - [13.8 Extension Compatibility Matrix](#138-extension-compatibility-matrix)
+    - [13.9 Creating Custom Extensions](#139-creating-custom-extensions)
 
 - [Appendix A: Grammar BNF](#appendix-a-grammar-bnf)
 - [Appendix B: Standard Term Index](#appendix-b-standard-term-index)
@@ -1460,53 +1461,7 @@ Feature: Query Users
 
 ---
 
-## 13. Roadmap Coverage
-
-This section maps IAL to the NTNT roadmap to ensure comprehensive coverage.
-
-### 13.1 Currently Implemented (Phase 6)
-
-| Roadmap Item              | IAL Coverage                  | Status |
-| ------------------------- | ----------------------------- | ------ |
-| `status: 200`             | `returns status 200`          | ✅     |
-| `body contains "X"`       | `they see "X"`                | ✅     |
-| `body not contains "X"`   | `they don't see "X"`          | ✅     |
-| `body matches r"..."`     | `output matches /pattern/`    | ✅     |
-| `header "X" contains "Y"` | `header "X" contains "Y"`     | ✅     |
-| `@implements` annotations | Supported via `id: feature.X` | ✅     |
-
-### 13.2 Planned (Phase 6 Remaining)
-
-| Roadmap Item            | IAL Term                  | Status       |
-| ----------------------- | ------------------------- | ------------ |
-| `response_time < 500ms` | `responds in under 500ms` | 📋 Specified |
-| `json path "X" is "Y"`  | `"X" is "Y"`              | 📋 Specified |
-| CLI exit codes          | `exits with code N`       | 📋 Specified |
-| Database assertions     | `row exists where...`     | 📋 Specified |
-
-### 13.3 Future (Phase 6.9+)
-
-| Roadmap Item        | IAL Term                        | Status       |
-| ------------------- | ------------------------------- | ------------ |
-| Idempotency testing | `when repeated N times...`      | 📋 Specified |
-| Thread safety       | `when called simultaneously...` | 📋 Specified |
-| Query count limits  | `makes at most N queries`       | 📋 Specified |
-| Email verification  | `email is sent to "X"`          | 📋 Specified |
-| Event verification  | `event "X" is emitted`          | 📋 Specified |
-| Log verification    | `"X" is logged`                 | 📋 Specified |
-
-### 13.4 Browser/Visual Testing (Phase 6.10)
-
-| Roadmap Item      | IAL Term                     | Status    |
-| ----------------- | ---------------------------- | --------- |
-| DOM assertions    | `element "X" is visible`     | 🔮 Future |
-| Visual regression | `page looks like "baseline"` | 🔮 Future |
-| LLM visual verify | `page looks correct`         | 🔮 Future |
-| Accessibility     | `page is accessible`         | 🔮 Future |
-
----
-
-## 14. Domain Extensions
+## 13. Domain Extensions
 
 IAL Core handles request/response patterns (HTTP, CLI, database queries). For specialized domains that operate differently, IAL provides **extensions**—additional standard glossaries and constructs that plug into the core system.
 
@@ -1529,13 +1484,13 @@ Extensions follow all IAL principles:
 
 ---
 
-### 14.1 Temporal Extension
+### 13.1 Temporal Extension
 
 **Use for:** Games, animations, real-time systems, time-sensitive workflows
 
 The temporal extension adds assertions about **when** things happen, not just **what** happens.
 
-#### 14.1.1 Temporal Triggers
+#### 13.1.1 Temporal Triggers
 
 | Term                              | Means                                              |
 | --------------------------------- | -------------------------------------------------- |
@@ -1544,7 +1499,7 @@ The temporal extension adds assertions about **when** things happen, not just **
 | `at frame {n}`                    | Trigger at specific frame (games)                  |
 | `when {condition} becomes true`   | Trigger on state change                            |
 
-#### 14.1.2 Temporal Outcomes
+#### 13.1.2 Temporal Outcomes
 
 | Term                                        | Technical Translation                            |
 | ------------------------------------------- | ------------------------------------------------ |
@@ -1557,7 +1512,7 @@ The temporal extension adds assertions about **when** things happen, not just **
 | `exactly {n} times during {duration}`       | Event occurs exactly N times                     |
 | `at most {n} times per {duration}`          | Rate limiting check                              |
 
-#### 14.1.3 Frame-Based Assertions (Games)
+#### 13.1.3 Frame-Based Assertions (Games)
 
 | Term                              | Technical Translation            |
 | --------------------------------- | -------------------------------- |
@@ -1567,7 +1522,7 @@ The temporal extension adds assertions about **when** things happen, not just **
 | `frame rate stays above {fps}`    | Performance assertion            |
 | `frame time stays below {ms}`     | Performance assertion            |
 
-#### 14.1.4 Temporal Examples
+#### 13.1.4 Temporal Examples
 
 ```intent
 @use "ial/temporal"
@@ -1609,13 +1564,13 @@ Feature: Animation Timing
 
 ---
 
-### 14.2 State Machine Extension
+### 13.2 State Machine Extension
 
 **Use for:** Complex workflows, game states, order lifecycles, UI flows
 
 The state machine extension adds formal state transition modeling.
 
-#### 14.2.1 State Machine Definition
+#### 13.2.1 State Machine Definition
 
 ```intent
 @use "ial/statemachine"
@@ -1671,7 +1626,7 @@ StateMachine: Order Lifecycle
     - shipped orders cannot be cancelled
 ```
 
-#### 14.2.2 State Machine Assertions
+#### 13.2.2 State Machine Assertions
 
 | Term                                       | Technical Translation           |
 | ------------------------------------------ | ------------------------------- |
@@ -1682,7 +1637,7 @@ StateMachine: Order Lifecycle
 | `transition from {a} to {b} is valid`      | Validates against state machine |
 | `all transitions follow statemachine.{id}` | Full compliance check           |
 
-#### 14.2.3 State Machine Examples
+#### 13.2.3 State Machine Examples
 
 ```intent
 @use "ial/statemachine"
@@ -1749,13 +1704,13 @@ Feature: Game States
 
 ---
 
-### 14.3 Streaming Extension
+### 13.3 Streaming Extension
 
 **Use for:** Kafka, WebSocket streams, real-time feeds, event sourcing
 
 The streaming extension handles continuous data flows rather than discrete request/response.
 
-#### 14.3.1 Stream Triggers
+#### 13.3.1 Stream Triggers
 
 | Term                         | Means                     |
 | ---------------------------- | ------------------------- |
@@ -1763,7 +1718,7 @@ The streaming extension handles continuous data flows rather than discrete reque
 | `publishing to {stream}`     | Sends to stream           |
 | `{stream} receives {message}` | Message arrives on stream |
 
-#### 14.3.2 Stream Outcomes
+#### 13.3.2 Stream Outcomes
 
 | Term                                   | Technical Translation            |
 | -------------------------------------- | -------------------------------- |
@@ -1782,7 +1737,7 @@ The streaming extension handles continuous data flows rather than discrete reque
 | `exactly once delivery`               | No duplicates, no drops          |
 | `at least once delivery`              | May duplicate, no drops          |
 
-#### 14.3.3 Stream Examples
+#### 13.3.3 Stream Examples
 
 ```intent
 @use "ial/streaming"
@@ -1844,13 +1799,13 @@ Feature: Kafka Consumer
 
 ---
 
-### 14.4 Spatial Extension
+### 13.4 Spatial Extension
 
 **Use for:** Games, 3D applications, AR/VR, maps, physics simulations
 
 The spatial extension adds assertions about position, distance, collision, and visibility.
 
-#### 14.4.1 Position Assertions
+#### 13.4.1 Position Assertions
 
 | Term                              | Technical Translation                |
 | --------------------------------- | ------------------------------------ |
@@ -1862,7 +1817,7 @@ The spatial extension adds assertions about position, distance, collision, and v
 | `{object} is inside {region}`     | Named region check                   |
 | `{object} is outside {region}`    | Not in region                        |
 
-#### 14.4.2 Distance & Relationship Assertions
+#### 13.4.2 Distance & Relationship Assertions
 
 | Term                               | Technical Translation           |
 | ---------------------------------- | ------------------------------- |
@@ -1878,7 +1833,7 @@ The spatial extension adds assertions about position, distance, collision, and v
 | `{a} is facing {b}`                | Rotation/direction check        |
 | `{a} is facing direction {angle}`  | Absolute rotation               |
 
-#### 14.4.3 Collision & Physics Assertions
+#### 13.4.3 Collision & Physics Assertions
 
 | Term                                    | Technical Translation      |
 | --------------------------------------- | -------------------------- |
@@ -1894,7 +1849,7 @@ The spatial extension adds assertions about position, distance, collision, and v
 | `{object} is falling`                   | Negative Y velocity        |
 | `{object} is rising`                    | Positive Y velocity        |
 
-#### 14.4.4 Visibility & Rendering Assertions
+#### 13.4.4 Visibility & Rendering Assertions
 
 | Term                              | Technical Translation   |
 | --------------------------------- | ----------------------- |
@@ -1907,7 +1862,7 @@ The spatial extension adds assertions about position, distance, collision, and v
 | `{object} is off screen`          | Outside screen bounds   |
 | `{object} is in layer {layer}`    | Render layer check      |
 
-#### 14.4.5 Spatial Examples
+#### 13.4.5 Spatial Examples
 
 ```intent
 @use "ial/spatial"
@@ -1984,13 +1939,13 @@ Feature: Camera System
 
 ---
 
-### 14.5 Probabilistic Extension
+### 13.5 Probabilistic Extension
 
 **Use for:** AI/ML models, randomized systems, statistical testing, A/B tests
 
 The probabilistic extension handles non-deterministic outcomes with statistical assertions.
 
-#### 14.5.1 Statistical Outcomes
+#### 13.5.1 Statistical Outcomes
 
 | Term                                                       | Technical Translation                |
 | ---------------------------------------------------------- | ------------------------------------ |
@@ -2002,7 +1957,7 @@ The probabilistic extension handles non-deterministic outcomes with statistical 
 | `distribution matches {distribution}`                      | Statistical distribution test        |
 | `results are uniformly distributed`                        | Uniform distribution check           |
 
-#### 14.5.2 ML Model Assertions
+#### 13.5.2 ML Model Assertions
 
 | Term                                                      | Technical Translation     |
 | --------------------------------------------------------- | ------------------------- |
@@ -2017,7 +1972,7 @@ The probabilistic extension handles non-deterministic outcomes with statistical 
 | `model latency < {time}`                                  | Inference speed           |
 | `model size < {size}`                                     | Memory/storage constraint |
 
-#### 14.5.3 Fairness & Bias Assertions
+#### 13.5.3 Fairness & Bias Assertions
 
 | Term                                              | Technical Translation                   |
 | ------------------------------------------------- | --------------------------------------- |
@@ -2026,7 +1981,7 @@ The probabilistic extension handles non-deterministic outcomes with statistical 
 | `false positive rate is similar across groups`    | Equalized odds                          |
 | `no demographic has accuracy below {percent}%`    | Minimum group performance               |
 
-#### 14.5.4 Probabilistic Examples
+#### 13.5.4 Probabilistic Examples
 
 ```intent
 @use "ial/probabilistic"
@@ -2113,13 +2068,13 @@ Feature: Recommendation Engine
 
 ---
 
-### 14.6 Mobile Extension
+### 13.6 Mobile Extension
 
 **Use for:** iOS, Android, React Native, Flutter applications
 
 The mobile extension adds gestures, device features, and lifecycle management.
 
-#### 14.6.1 Gesture Triggers
+#### 13.6.1 Gesture Triggers
 
 | Term                                 | Means                              |
 | ------------------------------------ | ---------------------------------- |
@@ -2133,7 +2088,7 @@ The mobile extension adds gestures, device features, and lifecycle management.
 | `user drags $element to $location`   | Drag and drop                      |
 | `user pulls to refresh`              | Pull-to-refresh gesture            |
 
-#### 14.6.2 Device State Triggers
+#### 13.6.2 Device State Triggers
 
 | Term                             | Means                     |
 | -------------------------------- | ------------------------- |
@@ -2146,7 +2101,7 @@ The mobile extension adds gestures, device features, and lifecycle management.
 | `device battery is low`          | Battery < 20%             |
 | `device storage is low`          | Storage warning           |
 
-#### 14.6.3 Mobile Outcomes
+#### 13.6.3 Mobile Outcomes
 
 | Term                                        | Technical Translation      |
 | ------------------------------------------- | -------------------------- |
@@ -2162,7 +2117,7 @@ The mobile extension adds gestures, device features, and lifecycle management.
 | `permission is requested for {permission}`  | Permission dialog          |
 | `permission {permission} is granted/denied` | Permission result          |
 
-#### 14.6.4 Mobile Layout Assertions
+#### 13.6.4 Mobile Layout Assertions
 
 | Term                               | Technical Translation         |
 | ---------------------------------- | ----------------------------- |
@@ -2173,7 +2128,7 @@ The mobile extension adds gestures, device features, and lifecycle management.
 | `safe areas are respected`         | Notch/home indicator handling |
 | `keyboard does not cover {element}` | Keyboard avoidance           |
 
-#### 14.6.5 Mobile Examples
+#### 13.6.5 Mobile Examples
 
 ```intent
 @use "ial/mobile"
@@ -2265,13 +2220,13 @@ Feature: Permissions
 
 ---
 
-### 14.7 Hardware Extension
+### 13.7 Hardware Extension
 
 **Use for:** IoT devices, sensors, embedded systems, robotics
 
 The hardware extension adds assertions for physical devices and sensors.
 
-#### 14.7.1 Sensor Triggers
+#### 13.7.1 Sensor Triggers
 
 | Term                                         | Means                 |
 | -------------------------------------------- | --------------------- |
@@ -2281,7 +2236,7 @@ The hardware extension adds assertions for physical devices and sensors.
 | `button {name} is released`                  | Button release        |
 | `switch {name} is on/off`                    | Toggle state          |
 
-#### 14.7.2 Actuator Outcomes
+#### 13.7.2 Actuator Outcomes
 
 | Term                             | Technical Translation |
 | -------------------------------- | --------------------- |
@@ -2294,7 +2249,7 @@ The hardware extension adds assertions for physical devices and sensors.
 | `display shows {text}`           | LCD/display output    |
 | `buzzer sounds at {frequency}`   | Audio output          |
 
-#### 14.7.3 Communication Outcomes
+#### 13.7.3 Communication Outcomes
 
 | Term                                | Technical Translation             |
 | ----------------------------------- | --------------------------------- |
@@ -2304,7 +2259,7 @@ The hardware extension adds assertions for physical devices and sensors.
 | `device advertises via BLE`         | Bluetooth advertising             |
 | `device responds to ping`           | Network reachability              |
 
-#### 14.7.4 Hardware Examples
+#### 13.7.4 Hardware Examples
 
 ```intent
 @use "ial/hardware"
@@ -2386,7 +2341,7 @@ Feature: Robotic Arm
 
 ---
 
-### 14.8 Extension Compatibility Matrix
+### 13.8 Extension Compatibility Matrix
 
 | Extension         | Combines Well With         | Common Use Cases                 |
 | ----------------- | -------------------------- | -------------------------------- |
@@ -2400,7 +2355,7 @@ Feature: Robotic Arm
 
 ---
 
-### 14.9 Creating Custom Extensions
+### 13.9 Creating Custom Extensions
 
 If the built-in extensions don't cover your domain, you can create custom extensions:
 
@@ -2538,7 +2493,6 @@ Quick reference for all built-in standard terms:
 - Glossary-based natural language approach
 - Standard glossary with 50+ built-in terms
 - Progressive disclosure (PM view / Dev view)
-- Full roadmap coverage mapping
 - HTTP, CLI, Database, Event, File System domains
 - Behavioral properties (idempotency, thread safety, resource constraints)
 - **Components (Reusable Intent Blocks)** for DRY, cascading verification
@@ -2553,9 +2507,9 @@ Quick reference for all built-in standard terms:
 ## Appendix D: References
 
 - [Intent-Driven Development Guide](./INTENT_DRIVEN_DEVELOPMENT.md)
-- [NTNT Language Specification](../LANGUAGE_SPEC.md)
+- [Syntax Reference](./SYNTAX_REFERENCE.md)
+- [IAL Reference](./IAL_REFERENCE.md)
 - [AI Agent Guide](./AI_AGENT_GUIDE.md)
-- [NTNT Roadmap](../ROADMAP.md)
 
 ---
 

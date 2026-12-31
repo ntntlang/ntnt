@@ -283,8 +283,7 @@ Import paths, function signatures, and examples in `AI_AGENT_GUIDE.md` and `@ntn
 8. **Tests**: Unit tests in source + integration tests in `tests/`
 9. **Docs**: Update `docs/AI_AGENT_GUIDE.md`, run `ntnt docs --generate`
 10. **Lint paths**: If new statement type, ensure `check_stmt_for_issues()` and `collect_used_names()` handle it (or `unwrap_located()` to see through `Located`)
-11. **Roadmap**: Update `ROADMAP.md` checkboxes
-12. **Pre-push**: Run the full Pre-Push Checklist
+11. **Pre-push**: Run the full Pre-Push Checklist
 
 ---
 
@@ -354,9 +353,9 @@ Agent file auto-sync is disabled (`AGENT_FILES` is empty in `src/main.rs`). `CLA
 
 `ntnt docs --generate` regenerates `STDLIB_REFERENCE.md`, `SYNTAX_REFERENCE.md`, `IAL_REFERENCE.md`, and `RUNTIME_REFERENCE.md` from source.
 
-## Roadmap
+## Planning
 
-`ROADMAP.md` tracks all phases. Completed phases archived in `ROADMAP_COMPLETE.md`.
+Work for 1.0 is in the [1.0 milestone](https://github.com/ntntlang/ntnt/milestone/6). Propose larger changes in a GitHub issue. Don't add plans or design notes to this repository.
 
 ## VS Code Extension
 

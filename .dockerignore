@@ -23,8 +23,5 @@ Dockerfile
 *.md
 !README.md
 
-# Plans and notes
-plans/
-
 # Test files
 tests/

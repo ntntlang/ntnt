@@ -554,7 +554,7 @@ without changing NTNT's timestamp or formatting API.
 
 ## Key Design Decisions
 
-- **Tree-walking interpreter** — Simple, debuggable execution model. No bytecode (yet — on roadmap).
+- **Tree-walking interpreter** — Simple, debuggable execution model. No bytecode yet.
 - **Single interpreter thread** — Uses `Rc<RefCell<>>` (not `Arc<Mutex<>>`). Thread safety via the bridge pattern: async handlers queue work for the single interpreter thread.
 - **Two-handle channels** — `TxChannel`/`RxChannel` as separate value types (like Rust's `mpsc`). When Tx drops, Rx disconnects automatically. No sentinel injection.
 - **KV-backed jobs** — Jobs use `std/kv` rather than a dedicated queue system, making them work with either SQLite (zero-dep) or Redis (production scale).
@@ -563,5 +563,4 @@ without changing NTNT's timestamp or formatting API.
 
 ---
 
-_See [ROADMAP.md](ROADMAP.md) for implementation phases and planned features._
 _See [docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md) for the comprehensive language and syntax reference._

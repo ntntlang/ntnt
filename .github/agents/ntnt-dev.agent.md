@@ -55,7 +55,6 @@ ntnt/
 │   └── SYNTAX_REFERENCE.md # Language syntax reference
 ├── CLAUDE.md               # Claude Code instructions (includes full coding guide)
 ├── ARCHITECTURE.md         # System architecture
-├── ROADMAP.md              # Implementation roadmap
 └── Cargo.toml              # Rust dependencies
 ```
 
@@ -386,7 +385,6 @@ cargo run -- run examples/my_feature.tnt
 | `src/ial/standard.rs` | Built-in vocabulary definitions |
 | `src/stdlib/mod.rs` | Stdlib module registry |
 | `LANGUAGE_SPEC.md` | Authoritative syntax reference |
-| `ROADMAP.md` | Feature implementation plan |
 
 ## Intent Assertion Language (IAL) Architecture
 
@@ -505,7 +503,6 @@ ntnt> :env                    # Show current bindings
 ## Reference Documents
 
 - **ARCHITECTURE.md**: System design and component overview
-- **ROADMAP.md**: Implementation plan
 - **docs/AI_AGENT_GUIDE.md**: Canonical NTNT coding guide (source for CLAUDE.md and copilot-instructions.md)
 - **docs/STDLIB_REFERENCE.md**: Auto-generated from `// @ntnt` source blocks
 - **build.rs**: Doc extraction and coverage validation
