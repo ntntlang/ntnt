@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{FromSql, Json, Kind, ToSql, Type};
 
 pub(crate) mod blocking;
 mod connect;
@@ -236,181 +236,132 @@ fn temporal_microseconds<T: chrono::Timelike>(value: T) -> Option<T> {
     value.with_nanosecond(nanos / 1_000 * 1_000)
 }
 
-/// Convert a tokio-postgres row to an Intent Map
-fn row_to_value(row: &tokio_postgres::Row) -> Value {
-    let mut map = HashMap::new();
+type DecodeResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-    for (idx, column) in row.columns().iter().enumerate() {
-        let name = column.name().to_string();
-        let value = postgres_value_to_intent(row, idx, column.type_());
-        map.insert(name, value);
+// The driver checks accepts() before it checks the null bit. Accept every
+// type here so even NULL::point is None; reject unsupported non-null values
+// in from_sql rather than treating a decode failure as an empty field.
+struct PgField(Value);
+
+impl<'a> FromSql<'a> for PgField {
+    fn accepts(_: &Type) -> bool {
+        true
     }
 
-    Value::Map(map)
-}
-
-/// Construct an Option::None value (represents SQL NULL)
-fn sql_none() -> Value {
-    Value::none()
-}
-
-/// NULL in a list belongs to that element, not to the whole column.
-fn read_list<T: tokio_postgres::types::FromSqlOwned>(
-    row: &tokio_postgres::Row,
-    idx: usize,
-    convert: impl Fn(T) -> Value,
-) -> Value {
-    match row.try_get::<_, Option<Vec<Option<T>>>>(idx) {
-        Ok(Some(items)) => Value::Array(
-            items
-                .into_iter()
-                .map(|v| v.map_or_else(sql_none, &convert))
-                .collect(),
-        ),
-        Ok(None) => sql_none(),
-        // As for scalar columns, leave unsupported shapes (e.g. multidimensional arrays) to #709.
-        Err(_) => Value::Unit,
+    fn from_sql_null(_: &Type) -> DecodeResult<Self> {
+        Ok(Self(Value::none()))
     }
-}
 
-/// Convert a PostgreSQL value to an Intent Value based on type
-fn postgres_value_to_intent(
-    row: &tokio_postgres::Row,
-    idx: usize,
-    pg_type: &tokio_postgres::types::Type,
-) -> Value {
-    use tokio_postgres::types::Type;
-
-    match *pg_type {
-        // Boolean
-        Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
-            Ok(Some(v)) => Value::Bool(v),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Integers
-        Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
-            Ok(Some(v)) => Value::Int(v as i64),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-        Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
-            Ok(Some(v)) => Value::Int(v as i64),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-        Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
-            Ok(Some(v)) => Value::Int(v),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Floats
-        Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
-            Ok(Some(v)) => Value::Float(v as f64),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-        Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
-            Ok(Some(v)) => Value::Float(v),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        Type::NUMERIC => match row.try_get::<_, Option<Numeric>>(idx) {
-            Ok(Some(n)) => n.0,
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Strings
-        Type::VARCHAR | Type::TEXT | Type::BPCHAR | Type::NAME => {
-            match row.try_get::<_, Option<String>>(idx) {
-                Ok(Some(v)) => Value::String(v),
-                Ok(None) => sql_none(),
-                Err(_) => Value::Unit,
-            }
-        }
-
-        // JSON/JSONB
-        Type::JSON | Type::JSONB => match row.try_get::<_, Option<serde_json::Value>>(idx) {
-            Ok(Some(v)) => json_to_intent_value(&v),
-            Ok(None) => sql_none(),
-            // PostgreSQL can hold numbers beyond the JSON reader's range.
-            // Recover the whole document from the same row, without a query.
-            Err(_) => match row
-                .try_get::<_, tokio_postgres::types::Json<&serde_json::value::RawValue>>(idx)
-            {
-                Ok(raw) => Value::String(raw.0.get().to_owned()),
-                Err(_) => Value::Unit,
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> DecodeResult<Self> {
+        let value = match *ty {
+            Type::BOOL => Value::Bool(bool::from_sql(ty, raw)?),
+            Type::INT2 => Value::Int(i16::from_sql(ty, raw)?.into()),
+            Type::INT4 => Value::Int(i32::from_sql(ty, raw)?.into()),
+            Type::INT8 => Value::Int(i64::from_sql(ty, raw)?),
+            Type::FLOAT4 => Value::Float(f32::from_sql(ty, raw)?.into()),
+            Type::FLOAT8 => Value::Float(f64::from_sql(ty, raw)?),
+            Type::NUMERIC => Numeric::from_sql(ty, raw)?.0,
+            Type::JSON | Type::JSONB => match serde_json::Value::from_sql(ty, raw) {
+                Ok(v) => json_to_intent_value(&v),
+                // PostgreSQL can hold numbers beyond the JSON reader's range.
+                // Recover the whole document from this field, without a query.
+                Err(_) => {
+                    let Json(doc) = Json::<&serde_json::value::RawValue>::from_sql(ty, raw)?;
+                    Value::String(doc.get().to_owned())
+                }
             },
-        },
-
-        // Date
-        Type::DATE => match row.try_get::<_, Option<NaiveDate>>(idx) {
-            Ok(Some(v)) => Value::String(v.format("%Y-%m-%d").to_string()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Time
-        Type::TIME => match row.try_get::<_, Option<NaiveTime>>(idx) {
-            Ok(Some(v)) => Value::String(v.format("%H:%M:%S").to_string()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Timestamp without timezone
-        Type::TIMESTAMP => match row.try_get::<_, Option<NaiveDateTime>>(idx) {
-            Ok(Some(v)) => Value::String(v.format("%Y-%m-%dT%H:%M:%S").to_string()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // Timestamp with timezone
-        Type::TIMESTAMPTZ => match row.try_get::<_, Option<DateTime<Utc>>>(idx) {
-            Ok(Some(v)) => Value::String(v.to_rfc3339()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        // UUID
-        Type::UUID => match row.try_get::<_, Option<uuid::Uuid>>(idx) {
-            Ok(Some(v)) => Value::String(v.to_string()),
-            Ok(None) => sql_none(),
-            Err(_) => Value::Unit,
-        },
-
-        Type::INT2_ARRAY => read_list(row, idx, |n: i16| Value::Int(n.into())),
-        Type::INT4_ARRAY => read_list(row, idx, |n: i32| Value::Int(n.into())),
-        Type::INT8_ARRAY => read_list(row, idx, Value::Int),
-        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY | Type::NAME_ARRAY => {
-            read_list(row, idx, Value::String)
-        }
-        Type::FLOAT4_ARRAY => read_list(row, idx, |n: f32| Value::Float(n.into())),
-        Type::FLOAT8_ARRAY => read_list(row, idx, Value::Float),
-        Type::NUMERIC_ARRAY => read_list(row, idx, |n: Numeric| n.0),
-        Type::BOOL_ARRAY => read_list(row, idx, Value::Bool),
-        Type::UUID_ARRAY => read_list(row, idx, |id: uuid::Uuid| Value::String(id.to_string())),
-
-        // Fallback for unknown types
-        _ => {
-            // Try common types in order of likelihood
-            if let Ok(Some(v)) = row.try_get::<_, Option<String>>(idx) {
-                return Value::String(v);
+            Type::DATE => {
+                Value::String(NaiveDate::from_sql(ty, raw)?.format("%Y-%m-%d").to_string())
             }
-            if let Ok(Some(v)) = row.try_get::<_, Option<i64>>(idx) {
-                return Value::Int(v);
+            Type::TIME => {
+                Value::String(NaiveTime::from_sql(ty, raw)?.format("%H:%M:%S").to_string())
             }
-            if let Ok(Some(v)) = row.try_get::<_, Option<f64>>(idx) {
-                return Value::Float(v);
+            Type::TIMESTAMP => Value::String(
+                NaiveDateTime::from_sql(ty, raw)?
+                    .format("%Y-%m-%dT%H:%M:%S")
+                    .to_string(),
+            ),
+            Type::TIMESTAMPTZ => Value::String(DateTime::<Utc>::from_sql(ty, raw)?.to_rfc3339()),
+            Type::UUID => Value::String(uuid::Uuid::from_sql(ty, raw)?.to_string()),
+            Type::INT2_ARRAY => read_list(ty, raw, |n: i16| Value::Int(n.into()))?,
+            Type::INT4_ARRAY => read_list(ty, raw, |n: i32| Value::Int(n.into()))?,
+            Type::INT8_ARRAY => read_list(ty, raw, Value::Int)?,
+            Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY | Type::NAME_ARRAY => {
+                read_list(ty, raw, Value::String)?
             }
-            if let Ok(Some(v)) = row.try_get::<_, Option<bool>>(idx) {
-                return Value::Bool(v);
+            Type::FLOAT4_ARRAY => read_list(ty, raw, |n: f32| Value::Float(n.into()))?,
+            Type::FLOAT8_ARRAY => read_list(ty, raw, Value::Float)?,
+            Type::NUMERIC_ARRAY => read_list(ty, raw, |n: Numeric| n.0)?,
+            Type::BOOL_ARRAY => read_list(ty, raw, Value::Bool)?,
+            Type::UUID_ARRAY => read_list(ty, raw, |id: uuid::Uuid| Value::String(id.to_string()))?,
+            // Functions such as pg_advisory_xact_lock have no result payload.
+            Type::VOID => Value::Unit,
+            // The driver recognizes extensions such as citext by name alone.
+            // A composite with the same name can contain valid UTF-8 framing.
+            _ if matches!(ty.kind(), Kind::Simple) && <String as FromSql>::accepts(ty) => {
+                Value::String(String::from_sql(ty, raw)?)
             }
-            Value::Unit
-        }
+            _ => return Err("unsupported PostgreSQL type".into()),
+        };
+        Ok(Self(value))
+    }
+}
+
+fn read_list<'a, T: FromSql<'a>>(
+    ty: &Type,
+    raw: &'a [u8],
+    convert: impl Fn(T) -> Value,
+) -> DecodeResult<Value> {
+    let items = Vec::<Option<T>>::from_sql(ty, raw)?;
+    Ok(Value::Array(
+        items
+            .into_iter()
+            .map(|v| v.map_or_else(Value::none, &convert))
+            .collect(),
+    ))
+}
+
+fn row_to_value(row: &tokio_postgres::Row) -> std::result::Result<Value, String> {
+    let mut map = HashMap::with_capacity(row.len());
+    for (idx, column) in row.columns().iter().enumerate() {
+        let PgField(value) = row.try_get(idx).map_err(|_| {
+            // A driver error can contain field data. Only report metadata.
+            let ty = column.type_();
+            // The driver also classifies int2vector and oidvector as arrays.
+            let name = match ty.kind() {
+                Kind::Array(element) if !matches!(*ty, Type::INT2_VECTOR | Type::OID_VECTOR) => {
+                    format!("{element}[]")
+                }
+                _ => ty.to_string(),
+            };
+            // The driver can cache a name across a type rename. Keep the OID
+            // from this result instead of querying the catalog on failure.
+            format!(
+                "Cannot decode PostgreSQL column {:?} (driver type {name:?}, OID {}). The statement has already run.",
+                column.name(), ty.oid()
+            )
+        })?;
+        map.insert(column.name().to_owned(), value);
+    }
+    Ok(Value::Map(map))
+}
+
+fn query_rows(rows: &[tokio_postgres::Row]) -> Value {
+    match rows
+        .iter()
+        .map(row_to_value)
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(values) => Value::ok(Value::array(values)),
+        Err(message) => Value::err(Value::String(message)),
+    }
+}
+
+fn query_row(row: Option<tokio_postgres::Row>) -> Value {
+    match row.as_ref().map(row_to_value).transpose() {
+        Ok(Some(value)) => Value::ok(Value::some(value)),
+        Ok(None) => Value::ok(Value::none()),
+        Err(message) => Value::err(Value::String(message)),
     }
 }
 
@@ -755,10 +706,7 @@ async fn pg_query_direct(
         Err(error) => Err(error),
     };
     match result {
-        Ok(rows) => {
-            let result: Vec<Value> = rows.iter().map(row_to_value).collect();
-            Ok(Value::ok(Value::array(result)))
-        }
+        Ok(rows) => Ok(query_rows(&rows)),
         Err(e) => Ok(Value::err(Value::String(format_pg_error(
             "Query failed",
             &e,
@@ -781,10 +729,7 @@ async fn pg_query_cached(
         }
     };
     match client.query(&stmt, param_refs).await {
-        Ok(rows) => {
-            let result: Vec<Value> = rows.iter().map(row_to_value).collect();
-            Ok(Value::ok(Value::array(result)))
-        }
+        Ok(rows) => Ok(query_rows(&rows)),
         Err(e) if is_cached_plan_stale_error(&e) => {
             client.statement_cache.remove(sql, &[]);
             pg_query_direct(client, sql, param_refs).await
@@ -806,8 +751,7 @@ async fn pg_query_one_direct(
         Err(error) => Err(error),
     };
     match result {
-        Ok(Some(row)) => Ok(Value::ok(Value::some(row_to_value(&row)))),
-        Ok(None) => Ok(Value::ok(sql_none())),
+        Ok(row) => Ok(query_row(row)),
         Err(e) => Ok(Value::err(Value::String(format_pg_error(
             "Query failed",
             &e,
@@ -830,8 +774,7 @@ async fn pg_query_one_cached(
         }
     };
     match client.query_opt(&stmt, param_refs).await {
-        Ok(Some(row)) => Ok(Value::ok(Value::some(row_to_value(&row)))),
-        Ok(None) => Ok(Value::ok(sql_none())),
+        Ok(row) => Ok(query_row(row)),
         Err(e) if is_cached_plan_stale_error(&e) => {
             client.statement_cache.remove(sql, &[]);
             pg_query_one_direct(client, sql, param_refs).await
@@ -1306,6 +1249,7 @@ pub fn init() -> HashMap<String, Value> {
     // @tags #database
     // @example query(db, "SELECT * FROM users WHERE active = $1", [true]) => Result::Ok([...]) ~ "Query with parameters"
     // @gotcha SQL NULL column values are returned as None, not Unit
+    // @gotcha An unreadable column returns Err naming the column and type, not partial results. The statement already ran; do not blindly retry writes.
     // @error TypeError ~ "query() requires (connection, sql_string, params_array)" fix: "Provide (Connection, String, Array) arguments"
     module.insert(
         "query".to_string(),
@@ -1343,6 +1287,7 @@ pub fn init() -> HashMap<String, Value> {
     // @example query_one(db, "SELECT * FROM users WHERE id = $1", [1]) => Result::Ok({...}) ~ "Fetch one row by ID"
     // @example query_one(db, "SELECT * FROM users WHERE id = $1", [999]) => Result::Ok(None) ~ "No matching row"
     // @gotcha SQL NULL column values are returned as None, not Unit
+    // @gotcha An unreadable column returns Err naming the column and type, not partial results. The statement already ran; do not blindly retry writes.
     // @gotcha After `otherwise`, the value is a Map (row found) or None (no match). Use `is_none(user)` or `user == None` to check for no match — both work.
     // @error TypeError ~ "query_one() requires (connection, sql_string, params_array)" fix: "Provide (Connection, String, Array) arguments"
     module.insert(
