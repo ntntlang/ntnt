@@ -4347,7 +4347,9 @@ pub fn init() -> HashMap<String, Value> {
     // optional uniqueness reservation together. A duplicate returns the original
     // ID without extending its window, even after completed history expires.
     // Use positive integer seconds for unique. The payload holds JSON data:
-    // Some(x) and Ok(x) arrive as x, and an Err, a function or a handle is refused.
+    // Some(x) and Ok(x) arrive as x. Jobs reject Err, functions and opaque
+    // values such as TCP sockets. Do not pass a KV handle: the queue can
+    // store its map fields, including the store URL.
     // On unconfirmed admission inspect the job and its effects before retrying.
     // A persistent parent failing after an unconfirmed publication preserves
     // the candidate ID for job_reconciliation instead of automatically retrying.

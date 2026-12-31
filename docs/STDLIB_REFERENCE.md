@@ -6462,7 +6462,7 @@ stringify(rows: Array<Array<Any>>) -> String
 
 Converts an array of rows to a CSV string.
 
-Quotes fields with leading or trailing whitespace, commas, quotes or line breaks. Embedded double-quotes are doubled. Some(x) and Ok(x) are written as x, None leaves the field empty, and an Err, a function or a handle is refused. A row with one empty field is written as "".
+Quotes fields with leading or trailing whitespace, commas, quotes or line breaks. Embedded double-quotes are doubled. Some(x) and Ok(x) are written as x, None leaves the field empty, and an Err, a function or a TCP socket is refused. Do not export handles: map fields can appear in the file. A row with one empty field is written as "".
 
 **Parameters:**
 
@@ -10013,7 +10013,7 @@ enqueue(batch_handle: Map, job_name: String, args: Map) -> Result<Unit, String>
 
 Enqueue a background job for processing, or buffer a job into an open batch.
 
-Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique. The payload holds JSON data: Some(x) and Ok(x) arrive as x, and an Err, a function or a handle is refused. On unconfirmed admission inspect the job and its effects before retrying. A persistent parent failing after an unconfirmed publication preserves the candidate ID for job_reconciliation instead of automatically retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total) in memory, returning Ok(Unit), not a job ID. Seal also checks the size of the encoded records before publishing anything.
+Two-arg form on persistent queues: commit the job, ready entry and optional uniqueness reservation together. A duplicate returns the original ID without extending its window, even after completed history expires. Use positive integer seconds for unique. The payload holds JSON data: Some(x) and Ok(x) arrive as x. Jobs reject Err, functions and opaque values such as TCP sockets. Do not pass a KV handle: the queue can store its map fields, including the store URL. On unconfirmed admission inspect the job and its effects before retrying. A persistent parent failing after an unconfirmed publication preserves the candidate ID for job_reconciliation instead of automatically retrying. Testing mode captures each call with a fresh ID and no uniqueness reservation. Three-arg form buffers up to 256 JSON maps (1 MiB of JSON in total) in memory, returning Ok(Unit), not a job ID. Seal also checks the size of the encoded records before publishing anything.
 
 **Parameters:**
 
@@ -11145,7 +11145,7 @@ set(kv: KVStore, key: String, value: Any, opts?: Map) -> Result<Unit, String>
 
 Set a key-value pair in the KV store.
 
-Values are automatically serialized. Maps and arrays are stored as JSON. `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes the key. An `Err`, a function or a handle is refused. Maps and lists can nest up to 127 levels on SQLite or 126 on Redis/Valkey. A deeper value is refused without changing the key or its expiry.
+Values are automatically serialized. Maps and arrays are stored as JSON. `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes the key. KV rejects `Err`, functions and opaque values such as TCP sockets. Do not store handles: KV handles can be saved as maps. Maps and lists can nest up to 127 levels on SQLite or 126 on Redis/Valkey. A deeper value is refused without changing the key or its expiry.
 
 **Parameters:**
 

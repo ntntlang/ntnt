@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+No changes recorded since 0.6.13.
+
+## 0.6.13
+
+See the [versioned announcement and upgrade guidance](docs/release-notes/v0.6.13.md).
+
 - **Redis and Valkey counters:** `std/kv` keeps signed 64-bit integers exact and preserves expiry. Numeric text is no longer treated as a counter. Non-integers and overflow return `Err` without a write (#721).
 - **Lint:** Warn about Option and Result comparisons that cannot match. The auth and WebSocket examples now honor `AUTH_COOKIE_SECURE=true` (#689).
 - **OAuth and email:** Provider settings, SMTP configuration and message overrides use wrapped values instead of silently dropping them. Invalid settings report an error (#700).
@@ -13,9 +19,9 @@
 - **Job batches:** `enqueue_batch` now rejects a payload nested too deeply for its queue before any job in the call is queued or captured (#726).
 - **CSV:** Keep whitespace inside quoted fields and headers, and quote it on export so column names and values survive a round trip (#722).
 - **Unique jobs:** Sealing a batch no longer rounds a Float to a neighboring value and lets the same job in twice (#719).
-- **`gather()`** in `std/concurrent` [runs tasks together and returns plain values](docs/release-notes/unreleased.md#gather-run-tasks-together-and-get-plain-values) in order. It takes a list of functions, or a list of items with a function and an optional `limit`. `parallel()` still wraps each result in `Ok` (#602).
-- **`return` in a task** [now works](docs/release-notes/unreleased.md#return-in-a-task) for `spawn`, `parallel`, `race` and `after`, and a named function's contract is checked there.
-- **Values that arrive as they were sent:** Job payloads, `std/kv`, SQLite, PostgreSQL, CSV and JSON now [use what `Some` and `Ok` hold](docs/release-notes/unreleased.md#values-that-arrive-as-they-were-sent). Some of these used to lose the value or write internal text. All but JSON refuse an `Err`; JSON keeps its text and logs a warning (#601, #692, #693).
+- **`gather()`** in `std/concurrent` [runs tasks together and returns plain values](docs/release-notes/v0.6.13.md#gather-run-tasks-together-and-get-plain-values) in order. It takes a list of functions, or a list of items with a function and an optional `limit`. `parallel()` still wraps each result in `Ok` (#602).
+- **`return` in a task** [now works](docs/release-notes/v0.6.13.md#return-in-a-task) for `spawn`, `parallel`, `race` and `after`, and a named function's contract is checked there.
+- **Values that arrive as they were sent:** Job payloads, `std/kv`, SQLite, PostgreSQL, CSV and JSON now [use what `Some` and `Ok` hold](docs/release-notes/v0.6.13.md#values-that-arrive-as-they-were-sent). Some of these used to lose the value or write internal text. All but JSON refuse an `Err`; JSON keeps its text and logs a warning (#601, #692, #693).
 - **PostgreSQL numbers and Bools:** Parameters are sent as the type the query asks for. `2.5` for a `BIGINT` is an error instead of a wrong number, and `NUMERIC` works without a cast (#701).
 - **PostgreSQL results:** Read large `NUMERIC` values without a crash. Keep nulls in one-dimensional lists, including `REAL[]`, `NUMERIC[]` and `UUID[]`.
 - **`std/kv`:** `set(store, key, None)` deletes the key, as documented. `set` and `set_nx` reject maps and lists nested too deeply to read back (#724).
