@@ -1811,10 +1811,8 @@ pub struct Interpreter {
     http_worker_phase: Option<HttpWorkerPhase>,
     setup_replay: SetupReplay,
     failed_listeners: FailedListeners,
-    /// Listeners reached so far in the setup that is running again.
-    replayed_listeners: usize,
-    /// The port the main worker last tried to listen on.
-    listener_port: Option<u16>,
+    /// The ports of the listeners reached so far in setup that is running again.
+    replayed_listeners: Vec<u16>,
     /// Lib modules for file-based routing (stored for hot-reload)
     lib_modules: ModuleCache,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
@@ -2153,8 +2151,7 @@ impl Interpreter {
             http_worker_phase: None,
             setup_replay: SetupReplay::Off,
             failed_listeners: Vec::new(),
-            replayed_listeners: 0,
-            listener_port: None,
+            replayed_listeners: Vec::new(),
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
             lib_module_files: HashMap::new(),
@@ -2687,7 +2684,6 @@ impl Interpreter {
             return Err(self.replay_listener(port));
         }
         self.record_listen_source();
-        self.listener_port = Some(port);
         self.run_async_http_server(port, options)
             .inspect_err(|error| self.failed_listeners.push((port, error.clone())))
     }
@@ -2698,15 +2694,18 @@ impl Interpreter {
     /// `replay_http_setup`. A normal return would let setup go on.
     fn replay_listener(&mut self, port: u16) -> IntentError {
         if self.setup_replay == SetupReplay::Pending {
+            let earlier = &self.replayed_listeners;
             let failed = if self.execution_mode == ExecutionMode::Worker {
-                self.failed_listeners.get(self.replayed_listeners)
+                self.failed_listeners.get(earlier.len())
             } else {
                 // An edit may have added or removed a listener, so go by port.
+                let tries = earlier.iter().filter(|earlier| **earlier == port).count();
                 self.failed_listeners
                     .iter()
-                    .find(|(failed, _)| *failed == port && self.listener_port != Some(port))
+                    .filter(|(failed, _)| *failed == port)
+                    .nth(tries)
             };
-            self.replayed_listeners += 1;
+            self.replayed_listeners.push(port);
             if let Some((_, error)) = failed {
                 return error.clone();
             }
@@ -3698,7 +3697,28 @@ impl Interpreter {
         // Set hot-reload mode so listen() knows to skip re-binding
         self.execution_mode = ExecutionMode::HotReload;
 
-        let result = match self.replay_http_setup(&parsed_source) {
+        let outcome = self.replay_http_setup(&parsed_source);
+        // Setup came to nothing but a listener that failed at startup, because
+        // the edit removed the one the app went on to. The next start would
+        // serve from what is left, so end setup there.
+        let only_failed = match &outcome {
+            Ok(reached) => !reached && !self.replayed_listeners.is_empty(),
+            Err(error) => {
+                let error = error.to_string();
+                self.failed_listeners
+                    .iter()
+                    .any(|(_, failed)| failed.to_string() == error)
+            }
+        };
+        if only_failed && !self.failed_listeners.is_empty() {
+            self.ws_endpoints = previous_ws_endpoints;
+            self.execution_mode = ExecutionMode::Normal;
+            let failed_listeners = std::mem::take(&mut self.failed_listeners);
+            let reloaded = self.check_and_reload_main_source();
+            self.failed_listeners = failed_listeners;
+            return reloaded;
+        }
+        let result = match outcome {
             Ok(_) => {
                 drop(previous_ws_endpoints);
                 self.main_source_reload_incomplete = false;
@@ -7026,9 +7046,11 @@ impl Interpreter {
         Ok(result)
     }
 
-    fn replay_http_setup(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<()> {
+    /// Run setup again. `true` when it ended at a listener, rather than by
+    /// reaching the end of the source.
+    fn replay_http_setup(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<bool> {
         self.setup_replay = SetupReplay::Pending;
-        self.replayed_listeners = 0;
+        self.replayed_listeners.clear();
         let outcome = if self.execution_mode == ExecutionMode::Worker {
             self.eval_source(source)
         } else {
@@ -7038,9 +7060,9 @@ impl Interpreter {
         // Ordinary failures before the block finishes must still fail setup.
         if std::mem::replace(&mut self.setup_replay, SetupReplay::Off) == SetupReplay::Complete {
             self.error_trace.clear();
-            return Ok(());
+            return Ok(true);
         }
-        outcome.map(|_| ())
+        outcome.map(|_| false)
     }
 
     fn eval_file_source(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<Value> {

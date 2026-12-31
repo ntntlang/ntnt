@@ -32,4 +32,12 @@ When setup runs again, for another worker or a reload during development:
 - It stops at the listener that is serving. Code after `listen()` no longer runs there. Register routes before `listen()`: one registered after it was never available in the main worker.
 - A listener that failed in the main worker fails there too, so an app that falls back to another port gets the same routes in every worker.
 
+## Task cleanup
+
+Previously, if both `app/report` and `report` existed when you ran `ntnt run app/main.tnt`, a task calling `remove("report")` twice could delete both. Now the second call returns `Err`. The same rule applies to `remove_dir` and `remove_dir_all`, even on the first call if only the working-directory entry exists.
+
+Tasks also reject empty removal paths and partially qualified Windows paths such as `C:report` or `\report`. If the script directory contains the replacement character (U+FFFD), a task rejects relative removals because that spelling could come from a lossy conversion. This includes a literal U+FFFD in the directory name. Pass a fully qualified absolute path to name the target explicitly.
+
+**Write destinations haven't changed.** `write_bytes`, `write_file_atomic` and `write_file_exclusive` still use the working directory for relative paths. If cleanup relied on the fallback, [use one absolute path](../AI_AGENT_GUIDE.md#file-paths-in-tasks) for the whole operation. No files move on upgrade. Rolling back restores the fallback.
+
 See the [0.6.13 release notes](v0.6.13.md).

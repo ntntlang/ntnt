@@ -4496,6 +4496,25 @@ copy("a.txt", "b.txt")?
 let size = file_size("data.db")?
 ```
 
+### File paths in tasks
+
+A task running `remove`, `remove_dir` or `remove_dir_all` uses its script directory for relative paths. If the target is missing, the call returns `Err` even when a file with that name exists in the working directory. Don't use `exists` to predict the target: it still has a compatibility fallback.
+
+`write_bytes`, `write_file_atomic` and `write_file_exclusive` still start in the process working directory. Use the same absolute path for writing, reading, changing permissions, syncing and deleting. For example, in a trusted working directory on Unix, resolve the parent, not the final entry:
+
+```ntnt
+import { resolve_missing } from "std/path"
+import { write_file_exclusive, read_bytes, remove, sync_dir } from "std/fs"
+let dir = unwrap(resolve_missing("."))
+let scratch = dir + "/scratch.bin"
+unwrap(write_file_exclusive(scratch, [1, 2]))
+assert(unwrap(read_bytes(scratch))[0] == 1)
+unwrap(remove(scratch))
+unwrap(sync_dir(dir))
+```
+
+`resolve_missing(".")` returns an error if the directory can't be represented as UTF-8. Use a trusted absolute directory from configuration instead if the launch directory isn't where the file belongs.
+
 ### Assemble and upload a large file
 
 Start with a fresh destination. Each append returns the number of bytes added.
@@ -4521,9 +4540,7 @@ let response = fetch("https://example.com/object", map {
 
 The range starts at a zero-based byte offset (default 0) and returns up to
 `length` bytes. Omitting the options map reads the whole file. The other
-operations stream the file. Relative paths start from the script's folder, also in a
-task. The exceptions are `write_bytes`, `write_file_exclusive` and `write_file_atomic`,
-which start from the working directory everywhere, so give them absolute paths.
+operations stream the file. Relative paths in this example start from the script's folder, also in a task.
 In a task, whole-file reads and two-argument `copy` still use a file found only in
 the working directory, with a warning.
 Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
@@ -5067,7 +5084,7 @@ This is intentional — explicit imports make dependencies clear and prevent hid
 
 **File paths:** `./` and `../` imports resolve relative to the file containing the import, including imports inside functions, callbacks, jobs, and concurrent tasks. Running from another working directory or invoking a helper from another module does not change that base. Imports remain lazy: an import inside a function or branch runs only when execution reaches it.
 
-Bare file paths such as `"lib/helper.tnt"` remain relative to the process working directory; absolute paths and `std/*` imports are unchanged. These import rules do not change the paths of `template()` and filesystem functions: a relative one starts from the entry script's folder, also in `spawn`, `after`, `schedule`, `parallel` and `race`.
+Bare imports such as `"lib/helper.tnt"` remain relative to the process working directory; absolute paths and `std/*` imports are unchanged. Filesystem calls have [their own path rules](#file-paths-in-tasks).
 
 **Compatibility (#296):** older runtimes used the caller's file for deferred imports in ordinary functions, and CWD inside concurrent tasks. Code relying on that behavior must use an intentional path before upgrading. A deliberate CWD lookup like `"./lib/helper.tnt"` can use `"lib/helper.tnt"`; caller-relative imports and `../` paths need an explicit migration rather than an automatic rewrite.
 
@@ -5512,7 +5529,7 @@ without following the terminal link; unavailable times use 0 as in `file_stat`.
 `symlink(target, path, kind?)` never replaces an entry; kind is file (default) or dir,
 with Windows privilege failures returned honestly. Trusted ancestors remain required.
 
-For trusted-parent publication: exclusive unique temporary file with sync enabled,
+For trusted-parent publication, use absolute paths throughout: exclusive unique temporary file with sync enabled,
 then same-filesystem `rename`, then `sync_dir(parent)` (both parents if moving).
 After a rename succeeds, a directory-sync failure means publication occurred but
 its durability is uncertain. Exclusive write errors report `write_failed:

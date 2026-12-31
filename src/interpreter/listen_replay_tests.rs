@@ -106,16 +106,18 @@ fn reload_after_a_failed_listener_follows_the_edited_source() {
     interpreter.set_main_source_file(path.to_str().unwrap());
     interpreter.server_state.hot_reload = true;
     interpreter.failed_listeners = vec![(1, IntentError::runtime_error("port 1 is taken"))];
-    interpreter.listener_port = Some(2);
     let fallback = "if is_err(first) { get(\"/argument\", page) }\n";
     for (source, expected) in [
         (
             format!("let first = try {{ listen(1) }}\n{fallback}listen(2)\n"),
             true,
         ),
-        // Only the listener that serves is left, on its own or a new port.
+        // Only one listener is left: the one that serves, one on a new port,
+        // or the one that failed when the app started.
         ("listen(2)\n".to_string(), false),
         ("listen(3)\n".to_string(), false),
+        ("listen(1)\n".to_string(), false),
+        ("let only = try { listen(1) }\n".to_string(), false),
         // A new listener in front of it is where the next start would serve.
         (
             format!("let first = try {{ listen(4) }}\n{fallback}"),
@@ -128,6 +130,33 @@ fn reload_after_a_failed_listener_follows_the_edited_source() {
         let found = |route| interpreter.server_state.find_route("GET", route).is_some();
         assert!(found("/before"), "{source}");
         assert_eq!(found("/argument"), expected, "{source}");
+    }
+}
+
+/// The first try had no routes to serve, so the app registered one and tried
+/// the same port again. A reload must not stop at the first try.
+#[test]
+fn reload_follows_a_port_that_worked_the_second_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.tnt");
+    let mut interpreter = Interpreter::new();
+    interpreter.set_main_source_file(path.to_str().unwrap());
+    interpreter.server_state.hot_reload = true;
+    interpreter.failed_listeners = vec![(8080, IntentError::runtime_error("no routes"))];
+    let retry = "let first = try { listen(8080) }\n";
+    for first in [retry, ""] {
+        let source = format!("{first}get(\"/health\", fn(req) {{ text(\"ok\") }})\nlisten(8080)\n");
+        std::fs::write(&path, source).unwrap();
+        interpreter.main_source_mtime = Some(std::time::UNIX_EPOCH);
+        assert!(interpreter.check_and_reload_main_source(), "{first}");
+        let route = interpreter.server_state.find_route("GET", "/health");
+        assert!(route.is_some(), "{first}");
+    }
+    // An error of the app's own is still a failed reload.
+    for first in ["", retry] {
+        std::fs::write(&path, format!("{first}assert(false)\nlisten(8080)\n")).unwrap();
+        interpreter.main_source_mtime = Some(std::time::UNIX_EPOCH);
+        assert!(!interpreter.check_and_reload_main_source(), "{first}");
     }
 }
 
