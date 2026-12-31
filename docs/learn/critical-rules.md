@@ -74,7 +74,9 @@ let data = parse_json(req) otherwise { status(400, "Bad JSON") }                
 
 ### 9. Closures: `fn(x) { x * 2 }` — pipe-style `|x| x * 2` doesn't exist
 
-### 10. `0` is truthy — Falsy: `false`, `""`, `None`, `[]`, `map {}`
+### 10. `0` is truthy — `Some(false)` is present but false
+
+`false`, `""`, `None`, `[]`, `map {}`, `Err(...)`, `Ok(false)` and `Some(false)` count as no. For an optional Boolean, use `answer ?? false` for the answer and `is_some(answer)` for presence.
 
 ### 11. Template strings: `"""..{{expr}}.."""` — double braces for interpolation
 

@@ -193,13 +193,13 @@ Values that evaluate to true/false in conditionals
 ### Truthy
 
 - `true`
-- `Some(x)`
+- `Some(true)`
 - `non-empty string`
 - `non-empty array`
 - `non-empty map`
 - `ALL numbers (including 0)`
 
-**Note:** 0 is truthy to avoid subtle bugs like `if count { }` failing when count is legitimately 0
+**Note:** Nested `Some` and `Ok` pass through a Boolean or `Err`. Other wrapped values, including `Some("")` and `Ok(None)`, count as true. Use `is_some(x)` to test presence.
 
 ### Falsy
 
@@ -210,6 +210,7 @@ Values that evaluate to true/false in conditionals
 - `map {} (empty map)`
 - `Err(...)`
 - `Ok(false)`
+- `Some(false)`
 
 ---
 

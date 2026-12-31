@@ -57,7 +57,7 @@ fn a_wrong_password_is_refused_without_unwrapping_the_check() {
 }
 
 #[test]
-fn every_condition_reads_a_result_the_same_way() {
+fn conditions_agree_on_wrapped_answers() {
     let (out, err, ok) = run(
         "warn",
         r##"
@@ -72,21 +72,69 @@ fn both(value) { return if true && value { "yes" } else { "no" } }
 fn not(value) { return if !value { "no" } else { "yes" } }
 fn kept(value) { return if len(filter([1], fn(n) { value })) == 1 { "yes" } else { "no" } }
 fn page(value) { return """{{#if value}}yes{{#else}}no{{/if}}""" }
+let negative = [Ok(false), Ok(Ok(false)), Err("broken"), Ok(Err("broken")), None,
+                Some(false), Some(Some(false)), Ok(Some(false)), Some(Ok(false)), Some(Err("no"))]
+let positive = [Ok(true), Ok(0), Ok(""), Ok(None), Some(true), Some(0), Some(""),
+                Some(None), Some(Ok(true))]
 for read in [yes, guarded, looped, either, both, not, kept, page] {
-    let answers = [Ok(true), Ok(false), Ok(Ok(false)), Err("broken"), Ok(Err("broken")), Ok(0), Ok(""), Ok(None), Some(false), None]
-    let mut line = []
-    for answer in answers { line = push(line, read(answer)) }
-    print(join(line, " "))
+    for answer in negative { assert(read(answer) == "no") }
+    for answer in positive { assert(read(answer) == "yes") }
 }
-"##
-        .replace("fn yes", "import { join } from \"std/string\"\nfn yes")
-        .as_str(),
+print("checked")
+"##,
     );
     assert!(ok, "{err}");
-    // Only a refused or failed Result changed: Ok around any other value
-    // still means the call succeeded.
-    let expected = "yes no no no no yes yes yes yes no\n";
-    assert_eq!(out, expected.repeat(8), "{err}");
+    assert_eq!(out, "checked\n");
+}
+
+#[test]
+fn optional_condition_hint_does_not_recommend_presence_alone() {
+    let source = "if Some(false) { print(1) } else { print(0) }";
+    for mode in ["warn", "strict"] {
+        let (out, err, ok) = run(mode, source);
+        assert_eq!(ok, mode == "warn", "{err}");
+        assert_eq!(out, if ok { "0\n" } else { "" });
+        assert!(err.contains("?? false") && err.contains("!= None"), "{err}");
+    }
+}
+
+#[test]
+fn a_custom_some_is_not_an_optional_boolean() {
+    let (out, err, ok) = run(
+        "warn",
+        r#"
+enum Verdict { Some(Bool), Other }
+let answer = Verdict::Some(false)
+assert(!is_some(answer))
+assert(answer)
+print("custom")
+"#,
+    );
+    assert!(ok, "{err}");
+    assert_eq!(out, "custom\n");
+}
+
+#[test]
+fn a_negative_answer_is_present_but_fails_a_check() {
+    let source = r#"
+fn needs(x) requires x { return true }
+fn gives(x) ensures result { return x }
+for flag in [false, true] {
+    let answer = Some(flag)
+    assert(is_some(answer))
+    assert(answer != None)
+    assert((answer ?? true) == flag)
+    assert(is_ok(try { assert(answer) }) == flag)
+    assert(is_ok(try { needs(answer) }) == flag)
+    assert(is_ok(try { gives(answer) }) == flag)
+}
+print("checked")
+"#;
+    for mode in ["strict", "warn", "forgiving"] {
+        let (out, err, ok) = run(mode, source);
+        assert!(ok, "{mode}: {err}");
+        assert_eq!(out, "checked\n", "{mode}: {err}");
+    }
 }
 
 #[test]
