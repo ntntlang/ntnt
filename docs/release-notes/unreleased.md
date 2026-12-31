@@ -8,4 +8,10 @@ If you used `SELECT *` and ignored those fields, select only the columns you nee
 
 **Do not retry a write just because its `RETURNING` column failed to decode.** PostgreSQL already ran the statement. Use an explicit transaction and roll it back on error if the write depends on reading the result. Going back to 0.6.13 restores the silent placeholder; it does not undo writes.
 
+## PostgreSQL versions
+
+Use PostgreSQL 17 or 18 for new deployments. CI no longer tests PostgreSQL 16. If you run 16, `ntnt db` still accepts it while you upgrade, and NTNT adds no version check to application connections.
+
+Upgrading NTNT does not upgrade PostgreSQL. Use `pg_upgrade` or restore a verified backup into a fresh cluster. Do not just change the image tag on an existing data volume. See the [Docker volume guidance](../DEPLOYMENT_GUIDE.md#postgresql-recommended-for-production) for PostgreSQL 18.
+
 See the [0.6.13 release notes](v0.6.13.md).

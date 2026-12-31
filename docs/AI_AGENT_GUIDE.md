@@ -1836,10 +1836,10 @@ unsupported. SQLite adoption compares stored CREATE text exactly, so write
 baselines from the database's own `sqlite_master.sql`. Approve a saved plan only
 when its outcome is `pass` and it has a `plan_digest`.
 Plans are not executable or authorizing; unsupported SQL/metadata stays blocked.
-On PostgreSQL, replay commits each migration on scratch, in a transaction set up
-like the target's, so a plan sees what `migrate` will: an enum value one migration
-adds with `ALTER TYPE ... ADD VALUE` can be used by the next on PostgreSQL 16, and
-a migration that adds and uses one fails at plan with `DB_ENUM_VALUE_UNCOMMITTED`.
+On PostgreSQL 17 and 18, replay commits each migration on scratch just as
+`migrate` does on the target. When you extend an existing enum with
+`ALTER TYPE ... ADD VALUE`, use the new value in a later migration. Using it
+in the same migration fails at plan with `DB_ENUM_VALUE_UNCOMMITTED`.
 Afterwards replay drops what the scratch role owns and restores `public`; never put
 anything you need in scratch. A second plan on the same scratch waits for the first, up to
 `migrator_wait_seconds`, then fails with `DB_SCRATCH_BUSY`: rerun it. A plan

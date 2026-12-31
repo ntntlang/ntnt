@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- NTNT now targets PostgreSQL 17 and 18. CI no longer runs on 16, but `ntnt db` still accepts it during upgrades. [Upgrade guidance](docs/release-notes/unreleased.md#postgresql-versions)
 - PostgreSQL `query` and `query_one` now return `Err` instead of silently substituting `()` for an unreadable column. SQL `NULL` returns `None` even for unsupported types. [Upgrade notes](docs/release-notes/unreleased.md) · [#709](https://github.com/ntntlang/ntnt/issues/709)
 
 ## 0.6.13

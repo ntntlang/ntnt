@@ -629,7 +629,7 @@ Each migration runs with normal row-level security; deferred constraints are che
 
 ### How replay commits and cleans up scratch
 
-Replay owns a dedicated physical connection, not a pool handle. Since 0.6.5 it **commits each migration on scratch**, as `migrate` commits each one on the target: every transactional migration runs in a `READ COMMITTED` transaction with the target's settings (the same `SET LOCAL`s; only `synchronous_commit` is off on scratch), and commits. Catalogs are inspected at each execution boundary; already-adopted history is inspected at its checkpoint. A history therefore replays exactly as the target runs it. A value `ALTER TYPE ... ADD VALUE` adds in one migration can be used by the next one on every supported major, PostgreSQL 16 included, and a migration that adds a value and uses it fails at plan, on 17 and 18 too, with the `DB_ENUM_VALUE_UNCOMMITTED` (SQLSTATE 55P04) that `migrate` would hit on the target. (0.6.4 and earlier replayed the whole history in one rollback-only transaction, where PostgreSQL 16 rejected the first case and 17 and 18 accepted the second.) The authorized per-migration executor reuses that exact captured-SQL primitive.
+Replay owns a dedicated physical connection, not a pool handle. Since 0.6.5 it **commits each migration on scratch**, as `migrate` commits each one on the target: every transactional migration runs in a `READ COMMITTED` transaction with the target's settings (the same `SET LOCAL`s; only `synchronous_commit` is off on scratch), and commits. Catalogs are inspected at each execution boundary; already-adopted history is inspected at its checkpoint. A history therefore replays exactly as the target runs it. A value `ALTER TYPE ... ADD VALUE` adds in one migration can be used by the next one on both supported majors. A migration that adds a value to an existing enum and uses it fails at plan with the `DB_ENUM_VALUE_UNCOMMITTED` (SQLSTATE 55P04) that `migrate` would hit on the target. (0.6.4 and earlier replayed the whole history in one rollback-only transaction, where PostgreSQL 16 rejected the first case and 17 and 18 accepted the second.) The authorized per-migration executor reuses that exact captured-SQL primitive.
 
 Use a dedicated database and role for **reusable scratch**. Do not change the role’s objects or grants from another session. Cleanup by the session that ran the replay and recovery by a later session are different operations.
 
@@ -652,7 +652,7 @@ On either engine, an authored comment-only migration is a checksummed no-op: its
 
 PostgreSQL migrations are complete SQL scripts. Scratch replay and authorized execution both send each captured script, unchanged, in its own transaction, which commits (above). That includes `DO` blocks, functions, triggers, policies, grants, seed `INSERT`s, `SET CONSTRAINTS` and other transactional SQL a real application history contains. PostgreSQL itself determines the resulting catalog.
 
-PostgreSQL cannot use an enum value in the transaction that added it with `ALTER TYPE ... ADD VALUE` (SQLSTATE 55P04). Such a migration fails at plan, in replay, as it would in `migrate`, with `DB_ENUM_VALUE_UNCOMMITTED`, which names the migration, the statement when PostgreSQL reports where it failed, and the migration's `ADD VALUE` statements: put `ALTER TYPE ... ADD VALUE` in its own migration and use the value in a later one. Since replay commits each migration as `migrate` does, that fixes `plan` and `migrate` alike, on PostgreSQL 16 too.
+If the enum already exists when the migration starts, put `ALTER TYPE ... ADD VALUE` in one migration and use the new value in a later one. Using it in the same transaction raises SQLSTATE 55P04. Replay catches this at `plan` with `DB_ENUM_VALUE_UNCOMMITTED`, naming the migration, its `ADD VALUE` statements and, when PostgreSQL provides a location, the failing statement. Splitting the migration fixes both `plan` and `migrate` because both commit each migration separately. PostgreSQL 17 and 18 allow immediate use when you create the enum and add the value in the same top-level transaction.
 
 Before anything runs, the script is tokenized (quoted and dollar-quoted text stays intact) and each top-level statement is checked. These statements are rejected with `DB_REPLAY_UNSUPPORTED`, because they would end or split the migration transaction, change who the session acts as, or act outside the database:
 
@@ -860,7 +860,7 @@ An index of the planned name that exists without a `running` row is not treated 
 
 ## Inspection coverage and drift
 
-The PostgreSQL adapter declares capabilities **per operation and observed engine version** for PostgreSQL 16–18. SQLite declares its own coverage below; other engines/versions are rejected. It reads only fixed catalog queries and a structurally validated ledger, in a dedicated `REPEATABLE READ READ ONLY` target transaction. It never prepares/executes application queries, invokes a user's check/routine, reads live application rows, or initializes target state.
+The PostgreSQL adapter declares capabilities **per operation and observed engine version** for PostgreSQL 17 and 18. The adapter still accepts PostgreSQL 16 during upgrades, but it is no longer a supported or tested target. SQLite declares its own coverage below; other engines/versions are rejected. It reads only fixed catalog queries and a structurally validated ledger, in a dedicated `REPEATABLE READ READ ONLY` target transaction. It never prepares/executes application queries, invokes a user's check/routine, reads live application rows, or initializes target state.
 
 Supported catalog fingerprints include:
 
@@ -1570,7 +1570,7 @@ The plan records the choice under `plan.execution.limits`: `runtime: "operator-v
 
 ## Native regression tests
 
-Ordinary `cargo nextest run --locked` runs portable inventory, parser, redaction, timeout and CLI tests, the real-file SQLite lifecycle/rebuild/failure tests, and SQLite shared conformance. These are not ignored and run on Linux, macOS and Windows CI. Real PostgreSQL tests are explicitly ignored unless selected, and **mandatory CI lanes execute them on PostgreSQL 16, 17 and 18**, with fixture-only control databases and separate randomly named target/scratch roles/databases for each test.
+Ordinary `cargo nextest run --locked` runs portable inventory, parser, redaction, timeout and CLI tests, the real-file SQLite lifecycle/rebuild/failure tests, and SQLite shared conformance. These are not ignored and run on Linux, macOS and Windows CI. Real PostgreSQL tests are explicitly ignored unless selected, and **mandatory CI lanes execute them on PostgreSQL 17 and 18**, with fixture-only control databases and separate randomly named target/scratch roles/databases for each test.
 
 For a disposable local PostgreSQL instance (never production), set `NTNT_DB_TEST_ADMIN` to its administrative connection secret and `NTNT_DB_TEST_HOST` to its host or Unix-socket directory, then run:
 
