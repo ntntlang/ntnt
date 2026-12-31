@@ -2,6 +2,8 @@
 
 > **The missing contract layer between human requirements and AI-generated code—where plain English becomes executable tests.**
 
+> This is the original design from January 2026. Some of what it describes, such as `ntnt intent watch`, `diff`, `history` and `changelog`, hasn't been built. The [IAL Reference](IAL_REFERENCE.md) covers what works today.
+
 ## Design Document
 
 **Status:** Implemented (Core Features)
@@ -1417,53 +1419,6 @@ Constraint: Fast Load Time
 
 ---
 
-## Implementation Roadmap
-
-### Phase 1: Core POC (2-3 weeks)
-
-| Milestone | Description                   | Days    |
-| --------- | ----------------------------- | ------- |
-| M1        | Intent file parser            | 2-3     |
-| M2        | HTTP test runner              | 3-4     |
-| **M3**    | **POC Validation (go/no-go)** | **1-2** |
-| M4        | Expanded assertions           | 2-3     |
-| M5        | Output polish                 | 1-2     |
-| M6        | Code annotations              | 2-3     |
-
-**Critical checkpoint: M3**
-
-After M3 (~1 week), answer:
-
-- Does writing intent-first feel natural?
-- Does the feedback loop help?
-- Is this worth building out?
-
-If yes → Continue. If no → Pivot before investing more.
-
-### Phase 2: Full Features (4-6 weeks)
-
-| Milestone | Description             | Days |
-| --------- | ----------------------- | ---- |
-| M7        | `ntnt intent init`      | 2-3  |
-| M8        | `ntnt intent watch`     | 1-2  |
-| M9        | Data validation         | 2-3  |
-| M10       | `ntnt intent diff`      | 1-2  |
-| M11       | Browser automation      | 5-7  |
-| M12       | LLM visual verification | 3-5  |
-
-### Phase 3: Polish (2-4 weeks)
-
-- Intent history and changelog
-- IDE integration (LSP)
-- Performance optimization
-- Documentation
-
-**Total for full vision: 3-4 months**
-
-But the POC in 1-2 weeks tells you if it's worth it.
-
----
-
 ## Future Possibilities
 
 ### Intent Composability
@@ -1526,8 +1481,6 @@ idd check --lang go ./...
 ```
 
 The `.intent` file format is the constant—implementation language can vary.
-
-_See [FUTURE_VISION.md](FUTURE_VISION.md) for the full multi-language roadmap._
 
 ---
 

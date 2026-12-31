@@ -218,8 +218,7 @@ For compiler/runtime Rust work, use the **`/ntnt-core-dev`** skill (`.claude/ski
 2. `docs/AI_AGENT_GUIDE.md` for user-facing syntax or patterns
 3. `ntnt docs --generate` to regenerate `STDLIB_REFERENCE.md` and sync agent files (`.github/copilot-instructions.md`)
 4. `ARCHITECTURE.md` for structural changes
-6. `ROADMAP.md` to update feature status
-7. Add integration tests and example files
+5. Add integration tests and example files
 
 Do not wait for the user to ask — update docs as part of every implementation task.
 

@@ -314,7 +314,7 @@ Everything's built in. No package manager needed.
 | [IAL Reference](docs/IAL_REFERENCE.md) | Intent Assertion Language primitives |
 | [Deployment Guide](docs/DEPLOYMENT_GUIDE.md) | Docker, production config, hot-reload, environment setup |
 | [Architecture](ARCHITECTURE.md) | System internals and design decisions |
-| [IDD Design Document](design-docs/INTENT_DRIVEN_DEVELOPMENT.md) | Intent-Driven Development philosophy and workflow |
+| [IDD Design Document](docs/INTENT_DRIVEN_DEVELOPMENT.md) | Intent-Driven Development philosophy and workflow |
 | [Whitepaper](whitepaper.md) | Technical motivation and language design philosophy |
 | **Website** | [ntnt-lang.org](https://ntnt-lang.org) — learn, docs, benchmarks |
 
@@ -336,7 +336,7 @@ NTNT is open source under the MIT and Apache 2.0 licenses. The best way to contr
 
 - [Good first issues](https://github.com/ntntlang/ntnt/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) — small bugs with a short reproduction
 - [Contributing Guide](CONTRIBUTING.md) — how to get started
-- [Roadmap](ROADMAP.md) — what's coming next
+- [1.0 milestone](https://github.com/ntntlang/ntnt/milestone/6) — what we want to finish before 1.0
 - [Issues](https://github.com/ntntlang/ntnt/issues) — bugs, feature requests, discussions
 
 ---
