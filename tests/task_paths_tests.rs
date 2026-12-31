@@ -186,11 +186,18 @@ fn empty_task_path_does_not_remove_the_script_directory() {
         r#"
 import { spawn, await_task } from "std/concurrent"
 import { remove_dir_all } from "std/fs"
-print(unwrap(await_task(spawn(fn() { is_err(remove_dir_all("")) }))))
+print(unwrap(await_task(spawn(fn() {
+    let outcome = remove_dir_all("")
+    assert(is_err(outcome))
+    return str(outcome)
+}))))
 "#,
     );
     let (lines, stderr) = run(root.path(), "app/main.tnt");
-    assert_eq!(lines, ["true"], "{stderr}");
+    assert!(
+        lines[0].contains(r#"remove_dir_all(""): empty path"#),
+        "{lines:?} {stderr}"
+    );
     assert!(main.is_file());
 }
 
@@ -216,12 +223,23 @@ fn task_removal_does_not_use_a_lossy_script_directory() {
         r#"
 import { spawn, await_task } from "std/concurrent"
 import { remove } from "std/fs"
-print(unwrap(await_task(spawn(fn() { is_err(remove("file")) }))))
+print(unwrap(await_task(spawn(fn() {
+    let outcome = remove("file")
+    assert(is_err(outcome))
+    return str(outcome)
+}))))
 "#,
     );
     std::os::unix::fs::symlink(&real, root.path().join("app")).unwrap();
     let (lines, stderr) = run(root.path(), "app/main.tnt");
-    assert_eq!(lines, ["true"], "{stderr}");
+    for detail in [
+        r#"remove("file")"#,
+        "script directory",
+        "app-\u{fffd}",
+        "U+FFFD",
+    ] {
+        assert!(lines[0].contains(detail), "{lines:?} {stderr}");
+    }
     assert_eq!(std::fs::read(other).unwrap(), b"unrelated");
 }
 

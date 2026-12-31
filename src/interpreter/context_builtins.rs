@@ -343,25 +343,26 @@ pub(crate) fn magic_link_flow(interp: &mut Interpreter, args: &[Value]) -> Resul
     crate::stdlib::auth::run_magic_link_flow(args, &mut invoke)
 }
 
-fn valid_task_removal(script: Option<&str>, path: &str) -> bool {
+fn task_removal_error(script: Option<&str>, path: &str) -> Option<String> {
     use std::path::{Component, Path};
     let target = Path::new(path);
     if target.is_absolute() {
-        return true;
+        return None;
     }
     // Joining an empty name selects the directory itself. A partial Windows
     // root or drive prefix can discard the script directory instead.
-    if path.is_empty()
-        || target.has_root()
-        || matches!(target.components().next(), Some(Component::Prefix(_)))
-    {
-        return false;
+    if path.is_empty() {
+        return Some("empty path".into());
+    }
+    if target.has_root() || matches!(target.components().next(), Some(Component::Prefix(_))) {
+        return Some("partially qualified Windows path".into());
     }
     // The captured script is display text. A replacement character could
     // stand for different native bytes, so don't guess which folder to delete in.
-    !script
-        .and_then(|s| Path::new(s).parent())
-        .is_some_and(|dir| dir.to_string_lossy().contains(char::REPLACEMENT_CHARACTER))
+    let dir = Path::new(script?).parent()?;
+    dir.to_string_lossy()
+        .contains(char::REPLACEMENT_CHARACTER)
+        .then(|| format!("script directory {dir:?} contains U+FFFD and may be lossy"))
 }
 
 #[cfg(all(test, windows))]
@@ -369,10 +370,14 @@ fn valid_task_removal(script: Option<&str>, path: &str) -> bool {
 fn task_removal_rejects_partial_windows_paths() {
     let script = Some(r"C:\app\main.tnt");
     for path in [r"C:file", r"D:file", r"\file", "/file"] {
-        assert!(!valid_task_removal(script, path), "{path}");
+        assert_eq!(
+            task_removal_error(script, path).as_deref(),
+            Some("partially qualified Windows path"),
+            "{path}"
+        );
     }
     for path in [r"dir\file", r"D:\dir\file", r"\\host\share\file"] {
-        assert!(valid_task_removal(script, path), "{path}");
+        assert!(task_removal_error(script, path).is_none(), "{path}");
     }
 }
 
@@ -397,10 +402,12 @@ fn path_call(
     let mut resolved = args.to_vec();
     for &i in path_args {
         if let Some(Value::String(path)) = args.get(i) {
-            if task_removal && !valid_task_removal(interp.resource_script(), path) {
-                return Ok(Value::err(Value::String(format!(
-                    "invalid_argument: {name}() needs an unambiguous path; pass a fully qualified absolute path"
-                ))));
+            if task_removal {
+                if let Some(reason) = task_removal_error(interp.resource_script(), path) {
+                    return Ok(Value::err(Value::String(format!(
+                        "invalid_argument: {name}({path:?}): {reason}; pass a fully qualified absolute path"
+                    ))));
+                }
             }
             let script = if from_script {
                 interp.resource_script().map(str::to_owned)
