@@ -141,6 +141,115 @@ print(result)
 }
 
 #[test]
+fn writes_use_the_active_script_even_when_the_working_directory_has_a_match() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    let cwd = root.path().join("cwd");
+    let sentinels = [
+        "bytes",
+        "atomic",
+        "module",
+        "task",
+        "task-atomic",
+        "elsewhere/file",
+    ];
+    for name in sentinels {
+        write(&cwd.join(name), "unrelated");
+    }
+    write(&app.join("bytes"), "previous bytes");
+    write(&app.join("atomic"), "replace me");
+    write(
+        &app.join("lib/files.tnt"),
+        r#"
+import { write_bytes as store } from "std/fs"
+unwrap(store("module", [1]))
+export fn save(name) { is_ok(store(name, [65, 0, 255])) }
+"#,
+    );
+    write(
+        &app.join("main.tnt"),
+        r#"
+import { spawn, await_task } from "std/concurrent"
+import { write_file_atomic, read_bytes } from "std/fs"
+import "std/fs" as fs
+import { cwd } from "std/env"
+import { save } from "./lib/files.tnt"
+unwrap(fs.write_bytes("bytes", [0, 255]))
+unwrap(write_file_atomic("atomic", "new", map { "sync": false }))
+print(unwrap(read_bytes("bytes")))
+assert(save("helper"))
+let task = spawn(fn() {
+    assert(save("task"))
+    unwrap(write_file_atomic("task-atomic", [2, 3], map { "sync": false }))
+    return !save("elsewhere/file")
+})
+print(unwrap(await_task(task)))
+let explicit = cwd() + "/explicit"
+unwrap(fs.write_bytes(explicit, [9]))
+assert(unwrap(read_bytes(explicit))[0] == 9)
+unwrap(write_file_atomic(explicit, [10], map { "sync": false }))
+"#,
+    );
+    let (lines, stderr) = run(&cwd, "../app/main.tnt");
+    assert_eq!(lines, ["[0, 255]", "true"], "{stderr}");
+    for (name, expected) in [
+        ("bytes", &[0, 255][..]),
+        ("atomic", b"new"),
+        ("lib/module", &[1]),
+        ("helper", &[65, 0, 255]),
+        ("task", &[65, 0, 255]),
+        ("task-atomic", &[2, 3]),
+    ] {
+        assert_eq!(std::fs::read(app.join(name)).unwrap(), expected, "{name}");
+    }
+    assert_eq!(std::fs::read(cwd.join("explicit")).unwrap(), [10]);
+    assert!(!app.join("explicit").try_exists().unwrap());
+    for name in sentinels {
+        assert_eq!(
+            std::fs::read(cwd.join(name)).unwrap(),
+            b"unrelated",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn exclusive_creates_only_beside_the_script_or_reports_unsupported() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("cwd");
+    let app = root.path().join("app");
+    write(&cwd.join("once"), "unrelated");
+    write(
+        &app.join("main.tnt"),
+        r#"
+import { write_file_exclusive as create } from "std/fs"
+import { spawn, await_task } from "std/concurrent"
+let first = spawn(fn() { is_ok(create("once", [0, 255], map { "sync": false })) })
+print(unwrap(await_task(first)))
+print(create("once", "replacement"))
+print(is_ok(create("main-only", "exclusive")))
+"#,
+    );
+    let (lines, stderr) = run(&cwd, "../app/main.tnt");
+    assert_eq!(lines.len(), 3, "{stderr}");
+    assert!(!cwd.join("main-only").try_exists().unwrap());
+    if cfg!(unix) {
+        assert_eq!(lines[2], "true");
+        assert_eq!(std::fs::read(app.join("main-only")).unwrap(), b"exclusive");
+        assert_eq!(lines[0], "true", "{stderr}");
+        assert!(lines[1].contains("already_exists:"), "{lines:?}");
+        assert_eq!(std::fs::read(app.join("once")).unwrap(), [0, 255]);
+    } else {
+        assert_eq!(lines[0], "false");
+        assert!(lines[1].contains("unsupported:"), "{lines:?}");
+        assert_eq!(lines[2], "false");
+        assert!(!app.join("main-only").try_exists().unwrap());
+        assert!(!app.join("once").try_exists().unwrap());
+    }
+    assert_eq!(std::fs::read(cwd.join("once")).unwrap(), b"unrelated");
+}
+
+#[test]
 fn nothing_changes_when_run_from_the_app_folder() {
     let dir = tempfile::tempdir().unwrap();
     app(dir.path());

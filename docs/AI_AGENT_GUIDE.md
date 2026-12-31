@@ -4521,13 +4521,22 @@ let response = fetch("https://example.com/object", map {
 
 The range starts at a zero-based byte offset (default 0) and returns up to
 `length` bytes. Omitting the options map reads the whole file. The other
-operations stream the file. Relative paths start from the script's folder, also in a
-task. The exceptions are `write_bytes`, `write_file_exclusive` and `write_file_atomic`,
-which start from the working directory everywhere, so give them absolute paths.
+operations stream the file. Relative paths for these operations start from the
+script's folder, also in a task.
+
+`write_bytes`, `write_file_atomic` and `write_file_exclusive` resolve relative
+paths beside the active script. A task inherits the spawning script. While an
+imported module initializes, its own file is active; a helper called later uses
+the caller's active script, not the helper's declaration. The three writers and
+`remove`, `remove_dir` and `remove_dir_all` never switch to the launch directory
+because a file or parent exists only there. To select that directory explicitly,
+import `cwd` from `std/env` and use `cwd() + "/out.bin"`.
+
 In a task, whole-file reads and two-argument `copy` still use a file found only in
-the working directory, with a warning.
-Imports keep their own rules. Keep files unchanged while hashing. Hashing has a
-one-hour caller deadline and supports task cancellation. A blocked OS call can
+the working directory, with a warning. Imports keep their own rules.
+
+Keep files unchanged while hashing. Hashing has a one-hour caller deadline
+and supports task cancellation. A blocked OS call can
 outlive the caller and occupies one of 32 reader slots until it returns.
 
 Keep the file unchanged while `fetch` sends it. NTNT sets `Content-Length`.
@@ -5067,7 +5076,7 @@ This is intentional — explicit imports make dependencies clear and prevent hid
 
 **File paths:** `./` and `../` imports resolve relative to the file containing the import, including imports inside functions, callbacks, jobs, and concurrent tasks. Running from another working directory or invoking a helper from another module does not change that base. Imports remain lazy: an import inside a function or branch runs only when execution reaches it.
 
-Bare file paths such as `"lib/helper.tnt"` remain relative to the process working directory; absolute paths and `std/*` imports are unchanged. These import rules do not change the paths of `template()` and filesystem functions: a relative one starts from the entry script's folder, also in `spawn`, `after`, `schedule`, `parallel` and `race`.
+Bare imports such as `"lib/helper.tnt"` remain relative to the process working directory; absolute paths and `std/*` imports are unchanged. Import resolution does not change the base for `template()` or file writes. Calling an imported helper does not switch the active script to the helper's source file.
 
 **Compatibility (#296):** older runtimes used the caller's file for deferred imports in ordinary functions, and CWD inside concurrent tasks. Code relying on that behavior must use an intentional path before upgrading. A deliberate CWD lookup like `"./lib/helper.tnt"` can use `"lib/helper.tnt"`; caller-relative imports and `../` paths need an explicit migration rather than an automatic rewrite.
 

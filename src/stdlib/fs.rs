@@ -23,7 +23,7 @@ pub fn init() -> HashMap<String, Value> {
     // Trusted ancestors and filesystem rename guarantees are required; this is not race-free path authorization.
     // Err distinguishes unpublished failure (including cleanup failure) from published durability_uncertain.
     // @since v0.5.4
-    // @param path Destination in a trusted existing parent directory.
+    // @param path Destination in a trusted existing parent directory. Relative to the active script, including in tasks.
     // @param content UTF-8 text or checked integer bytes in 0..255.
     // @param options Optional mode 0..511 and sync Bool (default true); non-Unix requires sync:false without mode.
     // @example write_file_atomic("example.bin", [0, 255], map { "sync": false }) ~ "Publish bytes with portable atomic visibility"
@@ -34,12 +34,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 2,
             max_arity: 3,
             requires: None,
-            func: |args| {
-                Ok(match owned::write_atomic(args) {
-                    Ok(v) => Value::ok(v),
-                    Err(e) => Value::err(Value::String(e)),
-                })
-            },
+            func: |args| Ok(write_file_atomic(None, args)),
         },
     );
 
@@ -576,7 +571,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Deletes the file at the given path. Fails if the path does not exist or
     // points to a directory. Use remove_dir or remove_dir_all for directories.
-    // @param path The filesystem path to the file to remove.
+    // @param path File to remove. Relative to the active script; tasks never fall back to the working directory.
     // @returns Result<Unit, String> Ok on success, or Err with error message.
     // @see_also remove_dir, remove_dir_all, exists
     // @since v0.1.0
@@ -610,7 +605,7 @@ pub fn init() -> HashMap<String, Value> {
     // Deletes the directory at the given path. The directory must be empty;
     // if it contains any entries the operation will fail. Use remove_dir_all
     // to recursively remove a directory and its contents.
-    // @param path The filesystem path to the empty directory to remove.
+    // @param path Empty directory to remove. Relative to the active script; tasks never fall back to the working directory.
     // @returns Result<Unit, String> Ok on success, or Err with error message.
     // @see_also remove_dir_all, remove, mkdir
     // @since v0.1.0
@@ -644,7 +639,7 @@ pub fn init() -> HashMap<String, Value> {
     // Deletes the directory at the given path along with every file and
     // subdirectory it contains. Use with caution as this operation is
     // irreversible.
-    // @param path The filesystem path to the directory to remove recursively.
+    // @param path Tree to remove. Relative to the active script; tasks never fall back to the working directory.
     // @returns Result<Unit, String> Ok on success, or Err with error message.
     // @see_also remove_dir, remove, mkdir_all
     // @since v0.1.0
@@ -847,7 +842,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Errors use invalid_argument:, already_exists:, unsupported: or io: classes.
     // Unix-only operations return unsupported before mutation on other platforms.
-    // @param path Filesystem path with trusted ancestors; NUL is rejected.
+    // @param path Relative to the active script, including in tasks. Trusted ancestors required; NUL is rejected.
     // @param content Integer bytes 0..255, maximum 16 MiB; validated before opening.
     // @since v0.5.4
     // @example write_bytes("local-data", [0, 255]) ~ "Inspect Result before continuing"
@@ -858,12 +853,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 2,
             max_arity: 2,
             requires: None,
-            func: |args| {
-                Ok(match system_write_bytes(args) {
-                    Ok(v) => Value::ok(v),
-                    Err(e) => Value::err(Value::String(e)),
-                })
-            },
+            func: |args| Ok(write_bytes(None, args)),
         },
     );
     // @ntnt write_file_exclusive
@@ -873,7 +863,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Errors use invalid_argument:, already_exists:, unsupported: or io: classes.
     // Unix-only operations return unsupported before mutation on other platforms.
-    // @param path Filesystem path with trusted ancestors; NUL is rejected.
+    // @param path Relative to the active script, including in tasks. Trusted ancestors required; NUL is rejected.
     // @param content Exact UTF-8 String or checked integer bytes; maximum 16 MiB.
     // @param options Optional mode (0..511, default 384) and sync (Bool, default true).
     // @since v0.5.4
@@ -885,12 +875,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 2,
             max_arity: 3,
             requires: None,
-            func: |args| {
-                Ok(match system_write_file_exclusive(args) {
-                    Ok(v) => Value::ok(v),
-                    Err(e) => Value::err(Value::String(e)),
-                })
-            },
+            func: |args| Ok(write_file_exclusive(None, args)),
         },
     );
     // @ntnt mkdir_private
@@ -1258,14 +1243,38 @@ fn system_bytes(
         _ => Err("invalid_argument: expected bytes (maximum 16 MiB)".into()),
     }
 }
-fn system_write_bytes(args: &[Value]) -> SystemResult {
-    let path = system_path(args)?;
+
+fn write_destination(script: Option<&str>, path: &str) -> String {
+    crate::interpreter::Interpreter::resolve_file_path(script, path.as_ref())
+}
+
+fn write_result(result: SystemResult) -> Value {
+    match result {
+        Ok(v) => Value::ok(v),
+        Err(e) => Value::err(Value::String(e)),
+    }
+}
+
+pub(crate) fn write_file_atomic(script: Option<&str>, args: &[Value]) -> Value {
+    write_result(owned::write_atomic(script, args))
+}
+
+pub(crate) fn write_bytes(script: Option<&str>, args: &[Value]) -> Value {
+    write_result(system_write_bytes(script, args))
+}
+
+pub(crate) fn write_file_exclusive(script: Option<&str>, args: &[Value]) -> Value {
+    write_result(system_write_file_exclusive(script, args))
+}
+
+fn system_write_bytes(script: Option<&str>, args: &[Value]) -> SystemResult {
+    let path = write_destination(script, system_path(args)?);
     let bytes = system_bytes(&args[1], false)?;
     fs::write(path, bytes).map_err(system_io)?;
     Ok(Value::Unit)
 }
-fn system_write_file_exclusive(args: &[Value]) -> SystemResult {
-    let path = system_path(args)?;
+fn system_write_file_exclusive(script: Option<&str>, args: &[Value]) -> SystemResult {
+    let path = write_destination(script, system_path(args)?);
     let mut mode = 384;
     let mut sync = true;
     if let Some(options) = args.get(2) {

@@ -33,8 +33,9 @@ fn unpublished(error: impl std::fmt::Display, temp: tempfile::NamedTempFile) -> 
     }
     message
 }
-pub(super) fn write_atomic(args: &[Value]) -> R<Value> {
-    let destination = Path::new(text(&args[0])?);
+pub(super) fn write_atomic(script: Option<&str>, args: &[Value]) -> R<Value> {
+    let path = super::write_destination(script, text(&args[0])?);
+    let destination = Path::new(&path);
     // Complete validation precedes any filesystem mutation.
     let content = match &args[1] {
         Value::String(s) => s.as_bytes().into(),

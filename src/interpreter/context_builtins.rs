@@ -449,6 +449,8 @@ fn with_store(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
 /// Replace module exports that need interpreter context with context
 /// functions, keeping each native's arity and capability metadata.
 pub(crate) fn install_module_overrides(modules: &mut HashMap<String, HashMap<String, Value>>) {
+    use crate::stdlib::fs;
+
     let mut wrap = |module: &str, name: &str, func: ContextFn| {
         let Some(exports) = modules.get_mut(module) else {
             return;
@@ -475,6 +477,17 @@ pub(crate) fn install_module_overrides(modules: &mut HashMap<String, HashMap<Str
     for (name, func) in FS_WRAPPERS {
         wrap("std/fs", name, *func);
     }
+    // Pass the script, not a cloned argument list: dense byte arrays can be large.
+    // A file in the working directory must never redirect one of these writes.
+    wrap("std/fs", "write_bytes", |interp, args| {
+        Ok(fs::write_bytes(interp.resource_script(), args))
+    });
+    wrap("std/fs", "write_file_atomic", |interp, args| {
+        Ok(fs::write_file_atomic(interp.resource_script(), args))
+    });
+    wrap("std/fs", "write_file_exclusive", |interp, args| {
+        Ok(fs::write_file_exclusive(interp.resource_script(), args))
+    });
     wrap("std/crypto", "sha256_file", sha256_file);
     wrap("std/http", "fetch", fetch);
     wrap("std/kv", "with_store", with_store);

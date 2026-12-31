@@ -22,4 +22,21 @@ A template slot no longer prints the contents of an `Err`. Handle the result bef
 
 The `number` filter formats integers without rounding them through floating point. Decimal precision outside 0–65535 now produces a template error rather than a formatting panic.
 
+## Relative file writes and removals
+
+If you run `ntnt run app/main.tnt`, `write_bytes("out.bin", bytes)` now writes `app/out.bin`, where `read_bytes("out.bin")` looks. Previously it wrote `out.bin` in the launch directory. The same change applies to `write_file_atomic` and `write_file_exclusive`. A task uses the spawning script's folder, even if a file or parent directory exists only in the launch directory.
+
+Before upgrading, check both locations. An existing file beside the script may now be overwritten or cause exclusive creation to fail. NTNT does not move or merge existing files. Absolute paths are unchanged. To keep the old destination, pass the same explicit path to readers and writers:
+
+```ntnt
+import { cwd } from "std/env"
+import { read_bytes, write_bytes } from "std/fs"
+
+let output = cwd() + "/out.bin"
+unwrap(write_bytes(output, [0, 255]))
+print(unwrap(read_bytes(output)))
+```
+
+In tasks, `remove`, `remove_dir` and `remove_dir_all` no longer fall back to a same-named entry in the launch directory. Repeating a successful removal now returns `Err` if the target is still absent. Legacy task reads can still fall back with a warning; use an absolute path when reading and removing the same working-directory file.
+
 See the [0.6.13 release notes](v0.6.13.md).
