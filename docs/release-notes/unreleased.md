@@ -2,6 +2,15 @@
 
 Changes since [0.6.12](v0.6.12.md).
 
+## OAuth and email settings
+
+Provider and mail maps now use the value inside `Some` and `Ok`. For example, `"use_pkce": Some(true)` enables PKCE on a supported provider, and `"transport": Some("log")` selects log delivery instead of falling back to SMTP. `NTNT_EMAIL_MODE` still overrides the transport. `None` leaves out an optional field. An `Err` or a wrong type fails validation instead of selecting a default ([#700](https://github.com/ntntlang/ntnt/issues/700)).
+
+**Upgrading:**
+
+- Keep credentials out of public authorization parameters. Built-in providers accept wrapped `prompt` and `access_type`; other public extension parameters need plain strings. Put all custom provider options in `oauth(name, config)`. Custom `extra_params` now reach the browser. Remove unused arguments and duplicate protocol fields. Literal provider maps in `enable_auth` are linted; computed values and constructor options are checked at runtime.
+- Supply both SMTP credentials or neither. Check settings before enabling delivery: wrapped credentials, addresses and message overrides now take effect. A bad address, a missing list entry or an invalid override rejects that message. In a batch, other messages can still succeed.
+
 ## Optional Booleans in conditions
 
 `Some(false)` now counts as no, including in template conditions, contracts, `assert` and collection predicates. Nested `Some` and `Ok` pass through a Boolean or a failure: `Some(Ok(false))`, `Ok(Some(false))` and `Some(Err(...))` all count as no. Other payloads still mean a value is present or a call succeeded: `Some("")` and `Ok(None)` count as yes ([#694](https://github.com/ntntlang/ntnt/issues/694)).
