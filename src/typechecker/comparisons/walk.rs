@@ -64,6 +64,8 @@ impl Comparisons {
                 pass.line = line;
             }
             pass.statements(&body.statements);
+            // run_callee writes the return value into the captured scope.
+            pass.shadow("result");
         });
     }
 
@@ -186,7 +188,15 @@ impl Comparisons {
                     }
                     self.function(perform_params, perform_contract.as_ref(), perform_body);
                     if let Some((params, body)) = on_failure {
-                        self.function(params, None, body);
+                        self.scoped(true, |pass| {
+                            // The worker also binds these when the parameters have other names.
+                            pass.shadow("attempt");
+                            pass.shadow("error");
+                            for param in params {
+                                pass.shadow(&param.name);
+                            }
+                            pass.statements(&body.statements);
+                        });
                     }
                 }
                 Stmt::Server {
@@ -204,35 +214,24 @@ impl Comparisons {
                     self.routes(routes, groups);
                     self.value(port);
                 }
-                Stmt::Struct { name, fields, .. } => {
-                    self.fields.insert(
-                        name.clone(),
-                        fields.iter().map(|f| f.name.clone()).collect(),
-                    );
-                }
                 Stmt::Impl {
                     methods,
-                    type_name,
                     invariants,
                     ..
                 } => {
-                    if !invariants.is_empty() {
-                        self.scoped(true, |pass| {
-                            pass.shadow("self");
-                            if let Some(fields) = pass.fields.get(type_name).cloned() {
-                                for name in fields {
-                                    pass.shadow(&name);
-                                }
-                            }
-                            for expr in invariants {
-                                pass.value(expr);
-                            }
-                        });
-                    }
+                    // Invariants inherit the construction site's bindings, not
+                    // the impl's. Still visit writes that can affect outer names.
+                    self.scoped(true, |pass| {
+                        pass.unknown_exports();
+                        for expr in invariants {
+                            pass.value(expr);
+                        }
+                    });
                     self.statements(methods);
                 }
                 Stmt::Module { body, .. } => self.statements(body),
-                Stmt::TypeAlias { .. }
+                Stmt::Struct { .. }
+                | Stmt::TypeAlias { .. }
                 | Stmt::Trait { .. }
                 | Stmt::Use { .. }
                 | Stmt::Break
@@ -325,13 +324,14 @@ impl Comparisons {
     fn array(&mut self, elements: &[Expr]) -> Fact {
         use Kind::*;
         let mut common = None;
-        let mut guards = Vec::new();
+        let mut guards = std::collections::BTreeSet::new();
+        let mut opaque = false;
         for (i, element) in elements.iter().enumerate() {
             let item = self.value(element);
-            let next = match item.shape {
-                Shape::Scalar(ResultOption) => Some(Result),
-                Shape::Scalar(k) => Some(k),
-                _ => None,
+            opaque |= matches!(item.shape, Shape::Opaque);
+            let next = match item.kind() {
+                Some(ResultOption) => Some(Result),
+                other => other,
             };
             if i == 0 {
                 common = next;
@@ -345,8 +345,9 @@ impl Comparisons {
                 guards.extend(item.guards);
             }
         }
-        guards.sort_unstable();
-        guards.dedup();
+        if opaque {
+            return Fact::new(Shape::Opaque);
+        }
         Fact {
             shape: Shape::Array(common),
             guards,
@@ -361,6 +362,11 @@ impl Comparisons {
         else {
             return Fact::default();
         };
+        // Binary operators reject opaque Secrets, even nested in containers.
+        if matches!(fun, Function::Secret) || args.iter().any(|a| matches!(a.shape, Shape::Opaque))
+        {
+            return Fact::new(Shape::Opaque);
+        }
         let kind = match (fun, args) {
             (Function::Returns(kind), _) => kind,
             (Function::Ok, [arg])
@@ -407,11 +413,14 @@ impl Comparisons {
             Expr::Unit => {}
             Expr::Array(elements) => return self.array(elements),
             Expr::MapLiteral(pairs) => {
+                let mut shape = Shape::Map;
                 for (key, value) in pairs {
                     self.value(key);
-                    self.value(value);
+                    if matches!(self.value(value).shape, Shape::Opaque) {
+                        shape = Shape::Opaque;
+                    }
                 }
-                return Fact::new(Shape::Map);
+                return Fact::new(shape);
             }
             Expr::Binary {
                 left,
@@ -422,6 +431,13 @@ impl Comparisons {
                 let b = self.value(right);
                 if matches!(operator, BinaryOp::Eq | BinaryOp::Ne) {
                     self.compare(expr, &a, &b);
+                } else if matches!(
+                    operator,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                ) && a.kind() == Some(Kind::Plain("Int"))
+                    && b.kind() == a.kind()
+                {
+                    return Fact::plain("Int");
                 }
             }
             Expr::Unary { operator, operand } => {
@@ -436,6 +452,22 @@ impl Comparisons {
                 function,
                 arguments,
             } => {
+                // These calls run before ordinary function lookup, even if
+                // an import happens to use the same local name.
+                if let (Expr::Identifier(name), [arg]) = (function.as_ref(), arguments.as_slice()) {
+                    match name.as_str() {
+                        "libs" | "jobs" => {
+                            self.value(arg);
+                            self.unknown_exports();
+                            return Fact::default();
+                        }
+                        "old" => {
+                            self.value(arg);
+                            return Fact::default();
+                        }
+                        _ => {}
+                    }
+                }
                 let target = self.value(function);
                 let args: Vec<_> = arguments.iter().map(|a| self.value(a)).collect();
                 return self.apply(expr, target, &args);
@@ -546,9 +578,9 @@ impl Comparisons {
                 }
             }
             Expr::Assign { target, value } => {
-                self.value(value);
+                let rhs = self.value(value);
                 self.value(target);
-                self.assign(target);
+                self.assign(target, &rhs);
             }
             Expr::Await(inner) => {
                 self.value(inner);

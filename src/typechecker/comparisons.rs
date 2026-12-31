@@ -3,7 +3,7 @@
 //! evaluation order: inference may skip an export or revisit a function body.
 use super::{get_module_signatures, std_module_export_names, Type, TypeContext};
 use crate::ast::{BinaryOp, Expression as Expr, ImportItem, Program};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod walk;
 
@@ -21,6 +21,7 @@ enum Function {
     WithoutDefault(usize),
     Includes,
     Unwrap,
+    Secret,
     Ok,
 }
 
@@ -28,6 +29,7 @@ enum Function {
 enum Shape {
     #[default]
     Unknown,
+    Opaque,
     Scalar(Kind),
     Array(Option<Kind>),
     Map,
@@ -40,14 +42,14 @@ struct Fact {
     shape: Shape,
     // An immediate copy is a snapshot. A copy made inside a callback still
     // depends on what its captured names mean when the callback runs.
-    guards: Vec<usize>,
+    guards: BTreeSet<usize>,
 }
 
 impl Fact {
     fn new(shape: Shape) -> Self {
         Self {
             shape,
-            guards: vec![],
+            guards: BTreeSet::new(),
         }
     }
 
@@ -55,7 +57,19 @@ impl Fact {
         Self::new(Shape::Scalar(Kind::Plain(name)))
     }
 
+    fn kind(&self) -> Option<Kind> {
+        match self.shape {
+            Shape::Scalar(k) => Some(k),
+            Shape::Array(_) => Some(Kind::Plain("Array")),
+            Shape::Map => Some(Kind::Plain("Map")),
+            _ => None,
+        }
+    }
+
     fn unwrap(mut self) -> Self {
+        if matches!(self.shape, Shape::Opaque) {
+            return self;
+        }
         if matches!(self.shape, Shape::Scalar(Kind::ResultOption)) {
             self.shape = Shape::Scalar(Kind::Option);
             self
@@ -83,7 +97,7 @@ struct Finding {
     line: usize,
     message: String,
     hint: &'static str,
-    guards: Vec<usize>,
+    guards: BTreeSet<usize>,
 }
 
 #[derive(Default)]
@@ -96,7 +110,7 @@ struct Comparisons {
     pending: Vec<Finding>,
     equalities: HashSet<usize>,
     line: usize,
-    fields: HashMap<String, Vec<String>>,
+
     returns: HashMap<String, HashMap<String, Kind>>,
     in_string: bool,
 }
@@ -120,6 +134,7 @@ impl TypeContext {
         ] {
             pass.bind(name, Fact::new(Shape::Function(function)));
         }
+        pass.bind("None", Fact::new(Shape::Scalar(Kind::Option)));
         pass.statements(&program.statements);
         // Don't reissue the generic mismatch for one of these sites, even if
         // a later write invalidated the type visible at function definition.
@@ -177,7 +192,8 @@ impl Comparisons {
         Fact::default()
     }
 
-    fn assign(&mut self, mut target: &Expr) {
+    fn assign(&mut self, mut target: &Expr, rhs: &Fact) {
+        let whole = matches!(target, Expr::Identifier(_));
         while let Expr::FieldAccess { object, .. } | Expr::Index { object, .. } = target {
             target = object;
         }
@@ -185,6 +201,22 @@ impl Comparisons {
             return;
         };
         for (index, scope) in self.scopes.iter_mut().enumerate().rev() {
+            // A counter update does not turn an Int into a wrapper. Don't
+            // discard a valid comparison on each iteration of the loop.
+            if whole && index >= self.boundary && rhs.guards.is_empty() {
+                if let (
+                    Some(Fact {
+                        shape: Shape::Scalar(before),
+                        ..
+                    }),
+                    Shape::Scalar(after),
+                ) = (scope.values.get(name), &rhs.shape)
+                {
+                    if before == after {
+                        break;
+                    }
+                }
+            }
             if let Some(id) = scope.captures.remove(name) {
                 self.changed[id] = true;
             }
@@ -211,7 +243,10 @@ impl Comparisons {
         Shape::Function(match (source, name) {
             ("std/collections", "includes" | "has_value") => Includes,
             ("std/collections", "first" | "last") => WithoutDefault(1),
-            ("std/collections", "get_key") => WithoutDefault(2),
+            ("std/collections", "get_key" | "get_index") => WithoutDefault(2),
+            ("std/path", "basename" | "dirname" | "extension" | "stem") => Returns(Kind::Option),
+            ("std/secrets", "get_secret" | "require_secret") => Function::Secret,
+            ("std/kv", "has") => Returns(Kind::Result),
             ("std/http/server", "get_cookie") => Returns(Kind::Option),
             ("std/kv", "get") => Returns(Kind::ResultOption),
             ("std/fs", "read_file" | "file_size")
@@ -226,6 +261,15 @@ impl Comparisons {
                 None => return Shape::Unknown,
             },
         })
+    }
+
+    fn unknown_exports(&mut self) {
+        let scope = self.scopes.last_mut().unwrap();
+        for (_, id) in scope.captures.drain() {
+            self.changed[id] = true;
+        }
+        scope.values.clear();
+        scope.unknown_exports = true;
     }
 
     fn import(&mut self, source: &str, items: &[ImportItem], alias: Option<&str>, wildcard: bool) {
@@ -247,12 +291,7 @@ impl Comparisons {
         if wildcard && items.is_empty() && alias.is_none() {
             let names = std_module_export_names(source);
             if names.is_empty() {
-                let scope = self.scopes.last_mut().unwrap();
-                for (_, id) in scope.captures.drain() {
-                    self.changed[id] = true;
-                }
-                scope.values.clear();
-                scope.unknown_exports = true;
+                self.unknown_exports();
             }
             for name in names {
                 self.bind(&name, Fact::new(self.export(source, &name)));
@@ -274,11 +313,7 @@ impl Comparisons {
         if self.in_string {
             return;
         }
-        let scalar = |value: &Fact| match value.shape {
-            Shape::Scalar(kind) => Some(kind),
-            _ => None,
-        };
-        let (wrapped, plain, first) = match (scalar(a), scalar(b)) {
+        let (wrapped, plain, first) = match (a.kind(), b.kind()) {
             (Some(Kind::Plain(_)), Some(Kind::Plain(_))) => return,
             (Some(w), Some(Kind::Plain(p))) => (w, p, true),
             (Some(Kind::Plain(p)), Some(w)) => (w, p, false),
@@ -305,6 +340,13 @@ impl Comparisons {
                 operator,
                 right,
             } => {
+                // Explicit presence checks are intentional in either order.
+                if [left, right]
+                    .iter()
+                    .any(|e| matches!(e.as_ref(), Expr::Identifier(name) if name == "None"))
+                {
+                    return;
+                }
                 self.equalities.insert(std::ptr::from_ref(site) as usize);
                 let action = if *operator == BinaryOp::Eq {
                     "'==' is always false here"
@@ -341,4 +383,24 @@ impl Comparisons {
             guards: a.guards.iter().chain(&b.guards).copied().collect(),
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_method_calls_share_one_captured_binding() {
+    let source = "fn f() { let a = 1
+let b = a.int()
+let c = b.int()
+return c.int() == 1 }";
+    let tokens = crate::lexer::Lexer::new(source).collect();
+    let program = crate::parser::Parser::new(tokens).parse().unwrap();
+    let mut pass = Comparisons::default();
+    pass.scopes.push(Scope::default());
+    pass.bind(
+        "int",
+        Fact::new(Shape::Function(Function::Returns(Kind::Result))),
+    );
+    pass.statements(&program.statements);
+    assert_eq!(pass.pending.len(), 1);
+    assert_eq!(pass.pending[0].guards.len(), 1);
 }

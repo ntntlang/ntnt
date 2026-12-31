@@ -177,3 +177,96 @@ export fn nested() {
         assert!(lint(source, false).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn absent_values_and_containers_are_not_each_others_payloads() {
+    assert_eq!(
+        sites(
+            r#"import { includes } from "std/collections"
+let absent = None
+print(absent == "worker")
+print(includes([None, Some("worker")], "worker"))
+print(parse_json("[]") == [])
+let row = map { "id": 1 }
+print(row != Ok(row))
+print(includes([Some([])], []))
+print(includes([row], Some(row)))
+print(includes([[]], Ok([])))
+print(includes([[], Some([])], Some([])))
+print(row != None)
+print(None == "worker")
+print(get_env("MODE") == None)
+let None = "worker"
+print(None == "worker")"#
+        ),
+        [3, 4, 5, 7, 8, 9, 10]
+    );
+}
+
+#[test]
+fn optional_accessors_with_and_without_a_fallback() {
+    assert_eq!(
+        sites(
+            r#"import { get_index } from "std/collections"
+import { basename, extension, stem, dirname } from "std/path"
+import { has } from "std/kv"
+print(get_index([42], 0) == 42)
+print(get_index([42], 0, 0) == 42)
+print(extension("a.tnt") == "tnt")
+print(basename("a.tnt") == "a.tnt")
+print(stem("a.tnt") == "a")
+print(dirname("src/a.tnt") == "src")
+fn check(store) { return has(store, "mode") == true }"#
+        ),
+        [4, 6, 7, 8, 9, 10]
+    );
+}
+
+#[test]
+fn changing_a_counter_does_not_make_it_a_result() {
+    let source = r#"let mut n = 0
+while n < 2 {
+    print(int("1") == n)
+    n = n + 1
+}"#;
+    let issues = lint(source, false);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].0, 3);
+    assert!(issues[0].1.contains("Result"));
+}
+
+#[test]
+fn late_or_special_bindings_are_not_declaration_site_values() {
+    for code in [
+        r#"import { get_env as old } from "std/env"
+print(old("MODE") == "MODE")
+let mode = Some("worker")
+fn check() { return mode == "worker" }
+libs("support")
+print(mode == "worker")"#,
+        r#"let mode = Some("worker")
+struct Counter { value: Int }
+impl Counter { invariant mode == "worker" }
+fn make(mode) { return Counter { value: 1 } }"#,
+        r#"let attempt = Some(1)
+let error = Some("fail")
+job Probe on test { perform() { print(1) }
+    on_failure(msg, count) { print(attempt == 1)
+print(error == "fail") }
+}"#,
+        r#"import { get_secret, require_secret } from "std/secrets"
+let token = get_secret("REVIEW_TEST_DUMMY")
+print(token == "opaque")
+print(Some(require_secret("REVIEW_TEST_DUMMY")) == "opaque")"#,
+        r#"let mut check = fn() { return false }
+fn install() {
+    let result = Some(1)
+    check = fn() { return result == 1 }
+    return 1
+}
+install()
+print(check())"#,
+    ] {
+        assert!(sites(code).is_empty(), "{code}");
+    }
+}
