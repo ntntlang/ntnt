@@ -375,7 +375,7 @@ impl Comparisons {
         let kind = match (fun, args) {
             (Function::Returns(kind), _) => kind,
             (Function::Ok, [arg])
-                if matches!(arg.shape, Shape::Scalar(Kind::Option)) && arg.guards.is_empty() =>
+                if arg.scalar_kind() == Some(Kind::Option) && arg.guards.is_empty() =>
             {
                 Kind::ResultOption
             }

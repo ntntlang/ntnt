@@ -58,13 +58,19 @@ impl Fact {
         Self::new(Shape::Scalar(Kind::Plain(name)))
     }
 
-    fn kind(&self) -> Option<Kind> {
+    fn scalar_kind(&self) -> Option<Kind> {
         match self.shape {
             Shape::Absent => Some(Kind::Option),
-            Shape::Scalar(k) => Some(k),
+            Shape::Scalar(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        match self.shape {
             Shape::Array(_) => Some(Kind::Plain("Array")),
             Shape::Map => Some(Kind::Plain("Map")),
-            _ => None,
+            _ => self.scalar_kind(),
         }
     }
 
@@ -203,18 +209,15 @@ impl Comparisons {
             return;
         };
         for (index, scope) in self.scopes.iter_mut().enumerate().rev() {
-            // A counter update does not turn an Int into a wrapper. Don't
-            // discard a valid comparison on each iteration of the loop.
+            // Keep the common scalar kind across all paths, not the more
+            // specific absence fact. An array replacement can change its items.
             if whole && index >= self.boundary && rhs.guards.is_empty() {
-                if let (
-                    Some(Fact {
-                        shape: Shape::Scalar(before),
-                        ..
-                    }),
-                    Shape::Scalar(after),
-                ) = (scope.values.get(name), &rhs.shape)
+                if let (Some(before), Some(kind)) = (scope.values.get_mut(name), rhs.scalar_kind())
                 {
-                    if before == after {
+                    if before.scalar_kind() == Some(kind) {
+                        if !matches!(rhs.shape, Shape::Absent) {
+                            before.shape = Shape::Scalar(kind);
+                        }
                         break;
                     }
                 }

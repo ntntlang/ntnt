@@ -206,6 +206,24 @@ print(None != get_env("MODE"))"#
 }
 
 #[test]
+fn absence_retains_its_option_kind_through_ok_and_reassignment() {
+    let code = r#"let a = unwrap(Ok(None))
+print(a == "worker")
+let mut mode = None
+mode = Some("worker")
+print(mode == "worker")
+mode = None
+print(mode != "worker")
+print(mode == None)
+print(unwrap(Ok(Some("worker"))) == "worker")
+let mut items = ["worker"]
+items = [Some("worker")]
+import { includes } from "std/collections"
+print(includes(items, Some("worker")))"#;
+    assert_eq!(sites(code), [2, 5, 7, 9]);
+}
+
+#[test]
 fn optional_accessors_with_and_without_a_fallback() {
     assert_eq!(
         sites(
