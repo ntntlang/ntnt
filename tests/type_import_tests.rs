@@ -1,0 +1,170 @@
+//! Importing structs, enums and type aliases from another file (#744).
+use std::path::Path;
+use std::process::Command;
+
+fn ntnt(dir: &Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(args)
+        .current_dir(dir)
+        .env_remove("NTNT_LINT_MODE")
+        .env_remove("NTNT_STRICT")
+        .env("NTNT_TYPE_MODE", "strict")
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    (
+        output.status.success(),
+        String::from_utf8(text).expect("UTF-8 output"),
+    )
+}
+
+/// The three ways a file can export a declaration.
+fn shapes() -> [(&'static str, String); 3] {
+    let plain = r#"
+struct User { name: String, age: Int }
+impl User { invariant age >= 0 }
+enum Shape { Dot, Circle(Int) }
+type UserId = Int
+fn new_user(name: String) -> User { return User { name: name, age: 1 } }
+let limit = 5
+"#;
+    let mut exported = plain.to_string();
+    for word in ["struct", "enum", "type", "fn", "let"] {
+        exported = exported.replace(&format!("\n{word} "), &format!("\nexport {word} "));
+    }
+    let list = format!("{plain}export {{ User, Shape, UserId, new_user, limit }}\n");
+    [
+        ("export", exported),
+        ("list", list),
+        ("implicit", plain.to_string()),
+    ]
+}
+
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in files {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn imported_types_run_and_pass_lint() {
+    let main = r#"
+import { User, Shape, UserId, new_user } from "./types.tnt"
+fn greet(user: User) -> String { return "hi " + user.name }
+fn next(id: UserId) -> UserId { return id + 1 }
+fn size(shape: Shape) -> Int {
+    return match shape {
+        Shape::Dot => 0,
+        Shape::Circle(radius) => radius,
+    }
+}
+print(greet(User { name: "Ada", age: 36 }))
+print(greet(new_user("Grace")))
+print([next(1), size(Shape::Dot), size(Shape::Circle(4))])
+print(is_err(try { User { name: "Bad", age: 0 - 1 } }))
+"#;
+    for (shape, types) in shapes() {
+        let dir = project(&[("types.tnt", &types), ("main.tnt", main)]);
+        let (ok, output) = ntnt(dir.path(), &["run", "main.tnt"]);
+        assert!(ok, "{shape}: {output}");
+        assert!(
+            output.contains("hi Ada\nhi Grace\n[2, 0, 4]\ntrue"),
+            "{shape}: {output}"
+        );
+        let (ok, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
+        assert!(ok, "{shape}: {output}");
+        for problem in ["Unused import", "not exported", "type_check"] {
+            assert!(!output.contains(problem), "{shape}: {output}");
+        }
+    }
+}
+
+#[test]
+fn lint_checks_the_fields_of_an_imported_struct() {
+    let main = r#"
+import { User, UserId } from "./types.tnt"
+fn age(user: User) -> Int { return user.name }
+fn label(id: UserId) -> String { return id }
+let user = User { name: 5, age: 1 }
+"#;
+    for (shape, types) in shapes() {
+        let dir = project(&[("types.tnt", &types), ("main.tnt", main)]);
+        let (ok, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
+        assert!(!ok, "{shape}: {output}");
+        for problem in [
+            "'age': expected Int but body returns String",
+            "'label': expected String but body returns Int",
+            "'name'",
+        ] {
+            assert!(output.contains(problem), "{shape}: {problem}: {output}");
+        }
+    }
+}
+
+#[test]
+fn an_import_that_fails_is_reported_by_run_and_lint() {
+    for (import, expected) in [
+        (
+            "import { Usr } from \"./types.tnt\"",
+            "'Usr' is not exported",
+        ),
+        ("import { Usr } from \"./types.tnt\"", "Did you mean: User?"),
+        (
+            "import { User as Person } from \"./types.tnt\"",
+            "'User' is a type, so it can't be renamed to 'Person'",
+        ),
+    ] {
+        for (shape, types) in shapes() {
+            let dir = project(&[("types.tnt", &types), ("main.tnt", import)]);
+            for command in ["run", "lint"] {
+                let (ok, output) = ntnt(dir.path(), &[command, "main.tnt"]);
+                assert!(!ok, "{command} {shape} {import}: {output}");
+                assert!(
+                    output.contains(expected),
+                    "{command} {shape} {import}: {output}"
+                );
+            }
+        }
+    }
+}
+
+/// Everything a file can export without `export`, and names lint can't be sure
+/// about, must not be called missing.
+#[test]
+fn lint_does_not_report_an_import_that_works() {
+    let (_, types) = &shapes()[2];
+    let middle = r#"
+import { User, new_user as make } from "./types.tnt"
+import { parse_json } from "std/json"
+import "./types.tnt" as people
+export { User }
+let [first, second] = [1, 2]
+let { letter } = map { "letter": "z" }
+enum Color { Red, Rgb(Int) }
+impl User { fn shout(self) { return self.name + "!" } }
+"#;
+    let everything = "import * from \"./types.tnt\"\n";
+    let main = r#"
+import { User, make, people, first, second, letter, Red, Rgb, Color, shout } from "./middle.tnt"
+import { limit } from "./everything.tnt"
+import { UserId as id_type_or_value } from "./values.tnt"
+let user: User = make("Ada")
+print([user.name, letter, shout(user)])
+print([people.limit, first, second, limit, id_type_or_value])
+print([Red, Rgb(1), Color::Red])
+"#;
+    let dir = project(&[
+        ("types.tnt", types),
+        ("middle.tnt", middle),
+        ("everything.tnt", everything),
+        ("values.tnt", "type UserId = Int\nlet UserId = 7\n"),
+        ("main.tnt", main),
+    ]);
+    let (ok, output) = ntnt(dir.path(), &["run", "main.tnt"]);
+    assert!(ok, "{output}");
+    let (_, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
+    assert!(!output.contains("not exported"), "{output}");
+    assert!(!output.contains("renamed"), "{output}");
+}

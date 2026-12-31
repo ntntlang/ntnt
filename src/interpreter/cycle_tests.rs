@@ -672,10 +672,13 @@ fn route_captures_are_individual_edges_not_external_roots() {
     let library = Environment::shared(Environment::new());
     let modules = ModuleCache::from([(
         "helpers".into(),
-        CachedModule::new(Exports::from([
-            ("a".into(), callback(&library)),
-            ("b".into(), callback(&library)),
-        ])),
+        CachedModule::new(
+            Exports::from([
+                ("a".into(), callback(&library)),
+                ("b".into(), callback(&library)),
+            ]),
+            Default::default(),
+        ),
     )]);
     page.borrow_mut().bind_libraries(&modules);
     // A library may retain a callback supplied by the page. Neither side is

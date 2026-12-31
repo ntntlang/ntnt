@@ -89,6 +89,72 @@ struct FileExports {
     enums: HashMap<String, Vec<EnumVariantSig>>,
     type_aliases: HashMap<String, Type>,
     struct_type_params: HashMap<String, Vec<String>>,
+    /// Every function, variable and enum variant the file may export. `None`
+    /// when that can't be known from its source.
+    values: Option<HashSet<String>>,
+}
+
+impl FileExports {
+    fn has_type(&self, name: &str) -> bool {
+        self.structs.contains_key(name)
+            || self.enums.contains_key(name)
+            || self.type_aliases.contains_key(name)
+    }
+}
+
+/// Add the values that `statements` define at the top level of a file. A file
+/// exports all of them, with or without `export`. Returns false if an import
+/// brings in names that aren't written here.
+fn collect_exported_values(statements: &[Statement], names: &mut HashSet<String>) -> bool {
+    statements.iter().all(|statement| match statement {
+        Statement::Located { stmt, .. }
+        | Statement::Export {
+            statement: Some(stmt),
+            ..
+        } => collect_exported_values(std::slice::from_ref(stmt), names),
+        Statement::Function { name, .. } | Statement::Job { name, .. } => {
+            names.insert(name.clone());
+            true
+        }
+        Statement::Let { name, pattern, .. } => {
+            match pattern {
+                Some(pattern) => {
+                    let mut bound = Vec::new();
+                    crate::interpreter::pattern_binding_names(pattern, &mut bound);
+                    names.extend(bound);
+                }
+                None => {
+                    names.insert(name.clone());
+                }
+            }
+            true
+        }
+        Statement::Enum { variants, .. } => {
+            names.extend(variants.iter().map(|variant| variant.name.clone()));
+            true
+        }
+        Statement::Impl { methods, .. } => collect_exported_values(methods, names),
+        Statement::Import {
+            items,
+            source,
+            alias,
+            wildcard,
+            ..
+        } => {
+            names.extend(
+                items
+                    .iter()
+                    .map(|item| item.alias.as_ref().unwrap_or(&item.name).clone()),
+            );
+            if items.is_empty() {
+                let module = source.rsplit('/').next().unwrap_or(source);
+                names.insert(alias.as_deref().unwrap_or(module).to_string());
+            }
+            !wildcard
+        }
+        Statement::Module { .. } | Statement::Use { .. } | Statement::Intent { .. } => false,
+        _ => true,
+    })
 }
 
 const PROCESS_HANDLE_TYPE_NAME: &str = "std/process::Process";
@@ -1876,6 +1942,22 @@ impl TypeContext {
                 }
             }
             Statement::Located { stmt, .. } => self.collect_declaration(stmt),
+            // Exported functions and variables aren't checked yet (#749, #716).
+            Statement::Export {
+                statement: Some(stmt),
+                ..
+            } => {
+                let mut declaration = stmt.as_ref();
+                while let Statement::Located { stmt, .. } = declaration {
+                    declaration = stmt;
+                }
+                if matches!(
+                    declaration,
+                    Statement::Struct { .. } | Statement::Enum { .. } | Statement::TypeAlias { .. }
+                ) {
+                    self.collect_declaration(declaration);
+                }
+            }
             Statement::Import {
                 items,
                 source,
@@ -4461,6 +4543,9 @@ impl TypeContext {
             temp_ctx.collect_declaration(stmt);
         }
 
+        let mut values = HashSet::new();
+        let values = collect_exported_values(&ast.statements, &mut values).then_some(values);
+
         // Cache Pass 1 exports immediately to break circular imports
         let pass1_exports = FileExports {
             functions: temp_ctx.functions.clone(),
@@ -4468,6 +4553,7 @@ impl TypeContext {
             enums: temp_ctx.enums.clone(),
             type_aliases: temp_ctx.type_aliases.clone(),
             struct_type_params: temp_ctx.struct_type_params.clone(),
+            values: values.clone(),
         };
         temp_ctx
             .module_cache
@@ -4486,6 +4572,7 @@ impl TypeContext {
             enums: temp_ctx.enums,
             type_aliases: temp_ctx.type_aliases,
             struct_type_params: temp_ctx.struct_type_params,
+            values,
         };
 
         // Update cache with Pass 2 results
@@ -4500,6 +4587,42 @@ impl TypeContext {
         self.detected_cycles = temp_ctx.detected_cycles;
 
         exports
+    }
+
+    /// Report an import that fails when it runs.
+    fn check_imported_name(
+        &mut self,
+        name: &str,
+        local_name: &str,
+        source: &str,
+        exports: &FileExports,
+    ) {
+        let Some(values) = &exports.values else {
+            return;
+        };
+        if values.contains(name) {
+            return;
+        }
+        let (message, hint) = if !exports.has_type(name) {
+            let known: Vec<String> = values
+                .iter()
+                .chain(exports.structs.keys())
+                .chain(exports.enums.keys())
+                .chain(exports.type_aliases.keys())
+                .cloned()
+                .collect();
+            (
+                format!("'{name}' is not exported from '{source}'"),
+                crate::error::find_suggestion(name, &known)
+                    .map(|suggestion| format!("Did you mean: {suggestion}?")),
+            )
+        } else if local_name != name {
+            (crate::error::renamed_type_import(name, local_name), None)
+        } else {
+            return;
+        };
+        let line = self.find_line_near(name);
+        self.error(message, line, hint);
     }
 
     fn register_import(
@@ -4571,6 +4694,7 @@ impl TypeContext {
             let exports = self.extract_file_exports(&file_path);
             for item in items {
                 let local_name = item.alias.as_ref().unwrap_or(&item.name);
+                self.check_imported_name(&item.name, local_name, source, &exports);
                 if let Some(sig) = exports.functions.get(&item.name) {
                     self.builtin_sigs.insert(local_name.clone(), sig.clone());
                 } else if let Some(fields) = exports.structs.get(&item.name) {
