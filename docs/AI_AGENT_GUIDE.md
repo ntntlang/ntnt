@@ -5106,7 +5106,7 @@ has_key(m, "b")   // false
 
 ⚠️ **`0` is truthy** — unlike JS/Python. All numbers (including 0) are truthy. Falsy values include `false`, `""`, `None`, `[]`, `map {}`, `Err(...)`, `Ok(false)` and `Some(false)`. Check zero explicitly: `if value == 0 { ... }`.
 
-An optional Boolean can be **present but false**. Use `if answer ?? false { ... }` to check for yes, and `if is_some(answer) { ... }` to check whether anyone answered. Both work in strict mode. A template's `{{#if answer}}` tests the answer, not presence.
+An optional Boolean can be **present but false**. Use `if (answer ?? false) { ... }` to check for yes, and `if is_some(answer) { ... }` to check whether anyone answered. Both work in strict mode. Keep the parentheses when combining checks: `if (answer ?? false) && allowed { ... }`. A template's `{{#if answer}}` tests the answer, not presence.
 
 Nested `Some` and `Ok` pass through a Boolean or an `Err`: `Ok(Some(false))` and `Some(Err("failed"))` count as no. Other wrapped values, including `Some("")` and `Ok(None)`, still count as yes.
 

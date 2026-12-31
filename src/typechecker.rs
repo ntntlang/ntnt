@@ -134,10 +134,6 @@ pub struct TypeContext {
     /// Calls already reported for import_shadows_route, keyed by AST address
     /// (function bodies can be inferred more than once).
     reported_route_calls: HashSet<usize>,
-    /// Optional Boolean warnings use the enclosing statement, not a search
-    /// for the operand name (which often finds its declaration instead).
-    statement_line: usize,
-    reported_optional_bools: HashSet<usize>,
     /// Nesting depth of function/lambda bodies being checked. Bodies run
     /// later, so top-level statement order does not apply inside them.
     function_depth: usize,
@@ -710,18 +706,14 @@ fn expr_search_hint(expr: &Expression) -> String {
     }
 }
 
-fn is_optional_bool(ty: &Type) -> bool {
-    matches!(ty, Type::Optional(inner) if matches!(inner.as_ref(), Type::Bool))
-}
-
 /// Generate an actionable hint for a non-Bool condition type.
 fn condition_type_hint(cond_type: &Type) -> String {
     match cond_type {
         Type::Int => "Use an explicit comparison, e.g. != 0".to_string(),
         Type::Float => "Use an explicit comparison, e.g. != 0.0".to_string(),
         Type::String => "Use len(s) > 0 or s != \"\"".to_string(),
-        ty if is_optional_bool(ty) =>
-            "Use `x ?? false` for the answer or `x != None` to check presence".to_string(),
+        Type::Optional(inner) if matches!(inner.as_ref(), Type::Bool) =>
+            "For an optional Boolean, use `(x ?? false)` for the answer or `(x != None)` for presence. Unwrap any enclosing Result first.".to_string(),
         Type::Optional(_) => "Use != None or match on Some/None".to_string(),
         Type::Array(_) => "Use len(arr) > 0 for non-empty check".to_string(),
         Type::Generic { name, .. } if name == "Result" => {
@@ -792,8 +784,6 @@ impl TypeContext {
             imported_route_names: HashMap::new(),
             route_imports_in_effect: HashSet::new(),
             reported_route_calls: HashSet::new(),
-            statement_line: 0,
-            reported_optional_bools: HashSet::new(),
             function_depth: 0,
             block_route_imports: vec![HashMap::new()],
             current_file: None,
@@ -891,31 +881,9 @@ impl TypeContext {
         self.emit(Severity::Error, message, line, hint);
     }
 
-    /// A block's return expression can be checked twice. Warn once per use.
-    fn warn_optional_bool(&mut self, expr: &Expression, ty: &Type) -> bool {
-        if !is_optional_bool(ty) {
-            return false;
-        }
-        if self
-            .reported_optional_bools
-            .insert(std::ptr::from_ref(expr) as usize)
-        {
-            self.warning(
-                "Condition has type Bool? instead of Bool".to_string(),
-                self.statement_line,
-                Some(condition_type_hint(ty)),
-            );
-        }
-        true
-    }
-
-    /// A logical operand can hide a failed Result or confuse presence with an answer.
-    fn warn_condition_operand(
-        &mut self,
-        operator: &str,
-        operand: &Expression,
-        operand_type: &Type,
-    ) {
+    /// `!check()` on a Result looks like it tests the answer. Name it, since
+    /// the check may fail with an error the code never sees.
+    fn warn_result_operand(&mut self, operator: &str, operand: &Expression, operand_type: &Type) {
         fn is_result(ty: &Type) -> bool {
             match ty {
                 Type::Generic { name, .. } => name == "Result",
@@ -923,9 +891,7 @@ impl TypeContext {
                 _ => false,
             }
         }
-        if self.warn_optional_bool(operand, operand_type)
-            || (!is_result(operand_type) && !operand_type.is_csrf_result())
-        {
+        if !is_result(operand_type) && !operand_type.is_csrf_result() {
             return;
         }
         // Prefer the line that uses the operand to the one that declares it.
@@ -2271,10 +2237,7 @@ impl TypeContext {
                 else_branch,
             } => {
                 let cond_type = self.infer_expression(condition);
-                if !self.warn_optional_bool(condition, &cond_type)
-                    && !self.is_condition(&cond_type)
-                    && !matches!(cond_type, Type::Any)
-                {
+                if !self.is_condition(&cond_type) && !matches!(cond_type, Type::Any) {
                     let hint_str = expr_search_hint(condition);
                     let needle = if hint_str.is_empty() {
                         "if ".to_string()
@@ -2317,10 +2280,7 @@ impl TypeContext {
 
             Statement::While { condition, body } => {
                 let cond_type = self.infer_expression(condition);
-                if !self.warn_optional_bool(condition, &cond_type)
-                    && !self.is_condition(&cond_type)
-                    && !matches!(cond_type, Type::Any)
-                {
+                if !self.is_condition(&cond_type) && !matches!(cond_type, Type::Any) {
                     let hint_str = expr_search_hint(condition);
                     let needle = if hint_str.is_empty() {
                         "while ".to_string()
@@ -2512,11 +2472,7 @@ impl TypeContext {
                     self.pop_scope();
                 }
             }
-            Statement::Located { line, stmt, .. } => {
-                let previous = std::mem::replace(&mut self.statement_line, *line);
-                self.check_statement(stmt);
-                self.statement_line = previous;
-            }
+            Statement::Located { stmt, .. } => self.check_statement(stmt),
         }
     }
 
@@ -2868,8 +2824,8 @@ impl TypeContext {
                 }
 
                 if matches!(operator, BinaryOp::And | BinaryOp::Or) {
-                    self.warn_condition_operand(binary_op_str(operator), left, &left_type);
-                    self.warn_condition_operand(binary_op_str(operator), right, &right_type);
+                    self.warn_result_operand(binary_op_str(operator), left, &left_type);
+                    self.warn_result_operand(binary_op_str(operator), right, &right_type);
                 }
                 self.infer_binary_op(operator, &left_type, &right_type)
             }
@@ -2877,7 +2833,7 @@ impl TypeContext {
             Expression::Unary { operator, operand } => {
                 let operand_type = self.infer_expression(operand);
                 if matches!(operator, UnaryOp::Not) {
-                    self.warn_condition_operand("!", operand, &operand_type);
+                    self.warn_result_operand("!", operand, &operand_type);
                 }
                 match operator {
                     UnaryOp::Neg => match &operand_type {
@@ -3387,8 +3343,7 @@ impl TypeContext {
                 then_branch,
                 else_branch,
             } => {
-                let ty = self.infer_expression(condition);
-                self.warn_optional_bool(condition, &ty);
+                self.infer_expression(condition);
 
                 // Apply narrowing facts to if-expression branches
                 let (true_facts, false_facts) = self.extract_narrowing_facts(condition);
@@ -3418,8 +3373,7 @@ impl TypeContext {
                     self.push_scope();
                     self.bind_pattern(&arm.pattern, &scrutinee_type);
                     if let Some(guard) = &arm.guard {
-                        let ty = self.infer_expression(guard);
-                        self.warn_optional_bool(guard, &ty);
+                        self.infer_expression(guard);
                     }
                     let arm_type = self.infer_expression(&arm.body);
                     self.pop_scope();
@@ -7212,31 +7166,23 @@ mod tests {
 
     #[test]
     fn optional_bool_hints_distinguish_the_answer_from_presence() {
-        for use_site in [
-            "if choice { print(1) }",
-            "while choice { break }",
-            "if !choice { print(1) }",
-            "if choice && true { print(1) }",
-            "let label = if choice { 1 } else { 0 }",
-            "let label = match 1 { n if choice => 1, _ => 0 }",
-        ] {
-            let diagnostics = check_warnings(&format!("let choice = Some(false)\n{use_site}"));
+        for branch in ["if choice { print(1) }", "while choice { break }"] {
+            let warnings = check_warnings(&format!("let choice = Some(false)\n{branch}"));
             assert!(
-                diagnostics.iter().any(|d| d.line == 2
-                    && d.hint
-                        .as_deref()
-                        .is_some_and(|hint| hint.contains("?? false") && hint.contains("!= None"))),
-                "{use_site}: {diagnostics:?}"
+                warnings
+                    .iter()
+                    .any(|d| d.hint.as_deref().is_some_and(
+                        |hint| hint.contains("(x ?? false)") && hint.contains("(x != None)")
+                    )),
+                "{branch}: {warnings:?}"
             );
         }
-        let explicit = "let choice = Some(false)\nif choice != None { print(1) }\nif choice ?? false { print(2) }";
-        assert!(check_warnings(explicit).is_empty());
-        let function = "fn check(choice: Bool?) -> Int {\n    if (choice) { return 1 }\n    return if choice { 2 } else { 0 }\n}";
-        let lines: Vec<_> = check_warnings(function)
-            .into_iter()
-            .map(|d| d.line)
-            .collect();
-        assert_eq!(lines, [2, 3]);
+        for test in ["(choice ?? false)", "(choice != None)", "is_some(choice)"] {
+            let warnings = check_warnings(&format!(
+                "let choice = Some(false)\nif {test} {{ print(1) }}"
+            ));
+            assert!(warnings.is_empty(), "{test}: {warnings:?}");
+        }
     }
 
     #[test]

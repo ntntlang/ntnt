@@ -7770,7 +7770,7 @@ impl Interpreter {
             let hint = if value.type_name() == "Result" {
                 "Unwrap it first (e.g., `let ok = check() otherwise { return ... }`)."
             } else if value.type_name() == "Option" {
-                "Use `value != None` for presence, or `value ?? false` for an optional Boolean's answer."
+                "Use `(value != None)` for presence, or `(value ?? false)` for an optional Boolean's answer."
             } else {
                 "Use explicit comparison (e.g., value != None, len(arr) > 0)."
             };

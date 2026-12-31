@@ -94,8 +94,18 @@ fn optional_condition_hint_does_not_recommend_presence_alone() {
         let (out, err, ok) = run(mode, source);
         assert_eq!(ok, mode == "warn", "{err}");
         assert_eq!(out, if ok { "0\n" } else { "" });
-        assert!(err.contains("?? false") && err.contains("!= None"), "{err}");
+        assert!(
+            err.contains("(value ?? false)") && err.contains("(value != None)"),
+            "{err}"
+        );
     }
+    // A bare `value ?? false && allowed` would skip `allowed` for Some(true).
+    let (out, err, ok) = run(
+        "strict",
+        "let value = Some(true)\nprint((value ?? false) && false)\nprint(!(value != None))",
+    );
+    assert!(ok, "{err}");
+    assert_eq!(out, "false\nfalse\n");
 }
 
 #[test]
