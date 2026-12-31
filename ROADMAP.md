@@ -30,7 +30,7 @@ This release is about failures that go unnoticed.
 
 - [ ] Test how common operations handle optional values and errors on every build ([#700](https://github.com/ntntlang/ntnt/issues/700))
 - [ ] Enforce contracts the same way in ordinary calls, handlers, tasks and jobs ([#322](https://github.com/ntntlang/ntnt/issues/322), [#273](https://github.com/ntntlang/ntnt/issues/273))
-- [ ] Check the fields of structs imported from another file. Lint only checks structs defined in the same file today
+- [ ] Import structs, enums and types from another file, and check their fields in lint ([#744](https://github.com/ntntlang/ntnt/issues/744))
 - [ ] Let an application settle a job with an unknown outcome and safely run it again ([#209](https://github.com/ntntlang/ntnt/issues/209))
 - [ ] Put a time limit on the remaining Redis connection waits ([#410](https://github.com/ntntlang/ntnt/issues/410))
 
