@@ -3041,8 +3041,10 @@ fn ensure_cache(url) {
 
 `set` and `set_nx` store text, numbers, Bools, maps and lists. `Some(x)` and
 `Ok(x)` are stored as `x`, at any depth. `set(store, key, None)` deletes the key.
-An `Err`, a function or a handle is refused, and so is NaN or infinity inside a
-map or list, because JSON has neither. The error names the key:
+KV refuses `Err`, functions and opaque values such as TCP sockets. NaN and
+infinity inside a map or list are invalid JSON. Never store a handle: a KV
+handle is itself a map, so its fields can be saved as data, including the
+store URL. For a rejected field, the error can identify the path:
 `KV key "cart:7" can't store "total": it is an Err (...)`.
 
 Maps and lists can nest up to 127 levels on SQLite or 126 on Redis/Valkey,
@@ -3057,7 +3059,9 @@ operation atomically returns the new `Int` and keeps any existing expiry.
 Use `set(cache, "visits", 42)`, not `set(cache, "visits", "42")`. A non-integer
 value or signed 64-bit overflow returns `Err` without changing the key or its
 expiry. `decr_by` must also be able to negate its amount. Redis counters
-require Redis 6.0 or newer (`SET KEEPTTL`) or Valkey.
+require Redis 6.0 or newer (`SET KEEPTTL`) or Valkey. On legacy stores, check
+for a leftover `:__type` hint before reusing a key for text. The public writers
+protect numeric strings that fit a signed 64-bit integer, not larger identifiers.
 
 ### KV Typed Helpers
 
@@ -3615,9 +3619,12 @@ Job options cannot shadow queue fields such as `id`, `status`, `payload`,
 integer seconds for `unique` or omit it. For ordinary unique jobs, pass JSON
 data (finite numbers, strings, booleans, null, maps and arrays).
 
-In every job payload, `Some(x)` and `Ok(x)` arrive as `x`. An `Err`, a function,
-a handle, NaN or infinity anywhere in it is refused, and the error names the key:
-`A job can't store "order.total": it is an Err (...)`.
+In job payloads, `Some(x)` and `Ok(x)` arrive as `x`. Jobs refuse `Err`,
+functions, NaN, infinity and opaque values such as TCP sockets. A field error
+can name the path, as in `A job can't store "order.total": it is an Err (...)`.
+Some checks, such as the one for TCP sockets, run first and omit the path.
+Pass an application ID, not a handle. A KV handle is a map: its fields can
+reach the queue, including the store URL. Open the store in the worker.
 
 ### Running Workers
 
@@ -4333,7 +4340,8 @@ let csv_str = stringify_with_headers(maps, ["name", "age"])
 ```
 
 `Some(x)` and `Ok(x)` are written as `x`, and `None` leaves the field empty. An
-`Err`, a function or a handle is refused, and the error names its row and column.
+`Err`, a function or a TCP socket is refused with its row and column. Don't
+export handles: a map-backed handle can expose its fields as text.
 Parsing trims unquoted fields but keeps spaces, tabs and line breaks inside
 quotes. The writers quote leading or trailing whitespace, including in headers.
 Parsing skips blank lines, so a single empty field or header is written as `""`.

@@ -138,7 +138,8 @@ pub fn init() -> HashMap<String, Value> {
     // Quotes fields with leading or trailing whitespace, commas, quotes or
     // line breaks. Embedded double-quotes are doubled. Some(x)
     // and Ok(x) are written as x, None leaves the field empty, and an Err, a
-    // function or a handle is refused. A row with one empty field is written as "".
+    // function or a TCP socket is refused. Do not export handles: map fields
+    // can appear in the file. A row with one empty field is written as "".
     // @param rows Array of arrays, each inner array is a row
     // @returns CSV-formatted string
     // @see_also stringify_with_headers, parse_csv

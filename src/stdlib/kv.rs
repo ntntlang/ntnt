@@ -2154,7 +2154,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     //
     // Values are automatically serialized. Maps and arrays are stored as JSON.
     // `Some(x)` and `Ok(x)` are stored as `x`. Setting a value to None deletes
-    // the key. An `Err`, a function or a handle is refused. Maps and lists can
+    // the key. KV rejects `Err`, functions and opaque values such as TCP sockets.
+    // Do not store handles: KV handles can be saved as maps. Maps and lists can
     // nest up to 127 levels on SQLite or 126 on Redis/Valkey. A deeper value
     // is refused without changing the key or its expiry.
     // @param kv The KV store handle from open()
