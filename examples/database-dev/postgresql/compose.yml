@@ -15,7 +15,7 @@ services:
     environment:
       POSTGRES_PASSWORD: dev-only-superuser
       # The cluster lives in the named volume below. A subdirectory works with
-      # the 16 and 17 image layouts and with 18 (which also adds an unused
+      # the 17 image layout and with 18 (which also adds an unused
       # anonymous volume at /var/lib/postgresql; `down -v` removes it).
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:

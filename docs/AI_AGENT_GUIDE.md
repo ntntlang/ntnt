@@ -1838,7 +1838,7 @@ when its outcome is `pass` and it has a `plan_digest`.
 Plans are not executable or authorizing; unsupported SQL/metadata stays blocked.
 On PostgreSQL, replay commits each migration on scratch, in a transaction set up
 like the target's, so a plan sees what `migrate` will: an enum value one migration
-adds with `ALTER TYPE ... ADD VALUE` can be used by the next on PostgreSQL 16, and
+adds with `ALTER TYPE ... ADD VALUE` can be used by the next on PostgreSQL 17 and 18, and
 a migration that adds and uses one fails at plan with `DB_ENUM_VALUE_UNCOMMITTED`.
 Afterwards replay drops what the scratch role owns and restores `public`; never put
 anything you need in scratch. A second plan on the same scratch waits for the first, up to

@@ -34,7 +34,7 @@ docker compose down -v && rm -f review-*.json
 docker compose up -d --wait
 ```
 
-Set `NTNT_DB_DEV_IMAGE` to use another PostgreSQL 16–18 image.
+Set `NTNT_DB_DEV_IMAGE` to use another PostgreSQL 17 or 18 image. Use a fresh volume when switching major versions.
 
 ## SQLite
 

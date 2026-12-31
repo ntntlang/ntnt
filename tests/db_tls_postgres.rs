@@ -1,7 +1,7 @@
 //! `ntnt db`, and the runtime `std/db/postgres` pools and auth store, over TLS
 //! against a disposable TLS-enabled PostgreSQL started by
 //! `scripts/ci/postgres-tls-fixture.sh`. Ignored by default; mandatory in the
-//! CI db-catalog lane on PostgreSQL 16/17/18.
+//! CI db-catalog lane on PostgreSQL 17 and 18.
 //!
 //! The fixture's server certificate is issued by a throwaway CA for IP
 //! 127.0.0.1 only, so `host=127.0.0.1` matches and any other host name does not.

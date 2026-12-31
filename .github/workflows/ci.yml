@@ -215,7 +215,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres:16
+        image: mirror.gcr.io/library/postgres:17
         env:
           POSTGRES_DB: ntnt_auth_test
           POSTGRES_USER: postgres
@@ -300,7 +300,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ['16', '17', '18']
+        postgres: ['17', '18']
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:${{ matrix.postgres }}
@@ -347,7 +347,7 @@ jobs:
         shell: bash
         run: docker ps -aq --filter "label=ntnt.test.native-replay=$NTNT_DB_TEST_REPLAY_JOB" | xargs -r docker rm -fv
       # These auth cases own separate databases/roles and run on every server
-      # version in this matrix, not only the PostgreSQL 16 + Redis backend job.
+      # version in this matrix, not only the PostgreSQL + Redis backend job.
       - name: Run auth runtime bootstrap and migration contracts
         run: |
           cargo test --locked --test auth_postgres_runtime_tests -- --ignored --test-threads=1 --nocapture

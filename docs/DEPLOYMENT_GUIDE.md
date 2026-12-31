@@ -272,10 +272,12 @@ services:
 
 ### PostgreSQL (Recommended for Production)
 
+Use PostgreSQL 17 or 18. The examples use 17 with a fresh data volume. For an existing cluster, use `pg_upgrade` or restore a verified backup into a new cluster. Never point a new major version at the old data directory. PostgreSQL 18's official Docker image also changes the default volume mount to `/var/lib/postgresql`.
+
 ```yaml
 services:
   db:
-    image: postgres:16
+    image: postgres:17
     restart: unless-stopped
     environment:
       POSTGRES_DB: myapp
@@ -458,7 +460,7 @@ services:
 
   # PostgreSQL
   db:
-    image: postgres:16
+    image: postgres:17
     restart: unless-stopped
     environment:
       POSTGRES_DB: myapp
@@ -699,7 +701,7 @@ When migrating from SQLite to PostgreSQL, the dev workflow changes: you need a r
 ```yaml
 services:
   db:
-    image: postgres:16
+    image: postgres:17
     environment:
       POSTGRES_DB: app
       POSTGRES_USER: app
