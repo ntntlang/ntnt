@@ -68,6 +68,50 @@ fn assert_health(addr: std::net::SocketAddr) {
     assert!(body.contains("ready"), "{response}");
 }
 
+/// Every worker must take the same path past a listener that failed. This
+/// server only reports ready once each worker has loaded what the main one did,
+/// and here that includes a file imported after the failure.
+#[test]
+fn workers_follow_a_failed_listener_to_the_one_that_serves() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let source = format!(
+        r#"
+import {{ text }} from "std/http/server"
+fn start(port) {{ listen(port, map {{ "host": "127.0.0.1", "readiness": "json", "realtime": map {{}} }}) }}
+get("/early", fn(req) {{ text("early") }})
+let first = try {{ start({port}) }}
+if is_err(first) {{
+    import {{ reply }} from "./fallback.tnt"
+    get("/health", fn(req) {{ text(reply()) }})
+    print("FALLBACK")
+}}
+start(0)
+"#
+    );
+    let mut server = fixture::Fixture::start_with_command(
+        &source,
+        &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "3")],
+        |file| {
+            std::fs::write(
+                file.with_file_name("fallback.tnt"),
+                "export fn reply() { return \"ready\" }\n",
+            )
+            .unwrap();
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ntnt"));
+            command.arg("run").arg(file);
+            command
+        },
+    );
+    let addr = server.ready();
+    let stdout = server.stdout();
+    let before = stdout.split_once("NTNT_READY ").unwrap().0;
+    assert_eq!(before.matches("FALLBACK").count(), 3, "{stdout}");
+    for _ in 0..3 {
+        assert_health(addr);
+    }
+}
+
 #[test]
 fn explicit_realtime_options_wait_even_with_only_request_time_buses() {
     let source = app(

@@ -1481,7 +1481,9 @@ pub fn init() -> HashMap<String, Value> {
                             "sleep() requires non-negative milliseconds".to_string(),
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(*ms as u64));
+                    if !crate::stdlib::concurrent::sleeps_skipped() {
+                        std::thread::sleep(Duration::from_millis(*ms as u64));
+                    }
                     Ok(Value::Unit)
                 }
                 _ => Err(IntentError::type_error(

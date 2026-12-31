@@ -45,7 +45,7 @@ impl std::fmt::Display for TypeContext {
 }
 
 /// Main error type for Intent language operations
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum IntentError {
     #[error("Lexer error at line {line}, column {column}: {message}")]
     LexerError {

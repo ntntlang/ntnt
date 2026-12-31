@@ -22,6 +22,16 @@ A template slot no longer prints the contents of an `Err`. Handle the result bef
 
 The `number` filter formats integers without rounding them through floating point. Decimal precision outside 0–65535 now produces a template error rather than a formatting panic.
 
+## HTTP workers and reloads
+
+A route registered while NTNT works out the arguments of `listen()`, such as `listen(port())` where `port()` calls `get()`, now exists in every HTTP worker. Before, only the main worker had it, so the same address could answer 200 or 404.
+
+When setup runs again, for another worker or a reload during development:
+
+- It evaluates the arguments of `listen()`. If they fail, setup fails, as it does for code before `listen()`. Do work that only the main worker can do, such as opening a socket, somewhere else.
+- It stops at the listener that is serving. Code after `listen()` no longer runs there. Register routes before `listen()`. The main worker had a route registered after it only once a development reload had run.
+- A listener that failed in the main worker fails there too, so an app that falls back to another port gets the same routes in every worker. After such a failure, `sleep` and `sleep_ms` return at once, so an app that waited for a busy port does not wait again.
+
 ## Task cleanup
 
 Previously, if both `app/report` and `report` existed when you ran `ntnt run app/main.tnt`, a task calling `remove("report")` twice could delete both. Now the second call returns `Err`. The same rule applies to `remove_dir` and `remove_dir_all`, even on the first call if only the working-directory entry exists.

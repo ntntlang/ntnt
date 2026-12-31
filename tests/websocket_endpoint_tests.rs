@@ -614,7 +614,13 @@ const STALE_WORKER_APP: &str = r#"
 import { text, ws_endpoint, websocket, ws_send } from "std/http/server"
 import { exists } from "std/fs"
 import { sleep_ms } from "std/concurrent"
-let mut primary = true
+// Only worker 0, when it starts, evaluates what on_shutdown() is given.
+let mut primary = false
+fn mark_primary() {
+    primary = true
+    return fn() { }
+}
+on_shutdown(mark_primary())
 fn on_message(conn, message, state) {
     print("MESSAGE v1 " + state["schema"])
     ws_send(conn, "v1:" + state["schema"])
@@ -631,7 +637,6 @@ get("/hold", fn(req) {
     return text(name)
 })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-primary = false
 "#;
 
 #[tokio::test]
@@ -651,13 +656,13 @@ async fn stale_development_worker_never_mixes_old_and_new_code() {
     ];
     marker(&server, "HOLD v1-primary").await;
     marker(&server, "HOLD v1-secondary").await;
-    // listen returns during replay, so the reloaded primary must keep its role.
+    // A reload does not evaluate on_shutdown() again, so give the primary its role.
     edit(
         &app,
         STALE_WORKER_APP
             .replace("v1", "v2")
             .replace("\"old\"", "\"new\"")
-            .replace("\nprimary = false\n", "\n"),
+            .replace("let mut primary = false", "let mut primary = true"),
     );
     release(&server, "release-v1-primary");
     assert_eq!(get_body(addr, "/version").await, "v2");

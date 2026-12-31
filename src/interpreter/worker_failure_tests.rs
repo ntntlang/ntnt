@@ -327,7 +327,13 @@ import { text, status, ws_endpoint, websocket, ws_send } from "std/http/server"
 import { sleep_ms } from "std/concurrent"
 import { exists } from "std/fs"
 print("LOADED v1")
-let mut primary = true
+// Only worker 0, when it starts, evaluates what on_shutdown() is given.
+let mut primary = false
+fn mark_primary() {
+    primary = true
+    return fn() { }
+}
+on_shutdown(mark_primary())
 fn on_message(conn, message, state) {
     print("MESSAGE v1 " + state["schema"])
     ws_send(conn, "v1:" + state["schema"])
@@ -353,8 +359,6 @@ get("/crash", fn(req) {
     test_worker_panic()
 })
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-// listen() serves until shutdown on worker 0 and returns in the others.
-primary = false
 "#;
 
 #[tokio::test]
@@ -391,13 +395,13 @@ async fn worker_restarted_after_reload_takes_no_websocket_work() {
     .await;
     let release =
         |name: &str| std::fs::write(server.dir.path().join(format!("release-{name}")), "").unwrap();
-    // A hot reload re-runs the file and listen() returns there too, so the
-    // reloaded worker 0 must keep `primary`.
+    // A hot reload doesn't evaluate on_shutdown() again, so the reloaded
+    // worker 0 has to be told that it is the primary.
     write(
         &RESTART_APP
             .replace("v1", "v2")
             .replace("\"old\"", "\"new\"")
-            .replace("\nprimary = false\n", "\n"),
+            .replace("let mut primary = false", "let mut primary = true"),
         2,
     );
     release("v1-primary");
@@ -480,7 +484,13 @@ if exists(RESTART_BLOCK) {
     print("RESTART_WAIT")
     wait_until_removed(RESTART_BLOCK)
 }
-let mut primary = true
+// Only worker 0, when it starts, evaluates what on_shutdown() is given.
+let mut primary = false
+fn mark_primary() {
+    primary = true
+    return fn() { }
+}
+on_shutdown(mark_primary())
 fn slow(conn, message, state) {
     print("CALLBACK_BEGIN")
     wait_until_removed(CALLBACK_BLOCK)
@@ -499,10 +509,8 @@ get("/crash", fn(req) {
     // This builtin exists only in the Rust unit-test binary.
     test_worker_panic()
 })
+if !primary { print("SECONDARY_SETUP") }
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-// listen() serves until shutdown on worker 0 and returns in the others.
-primary = false
-print("SECONDARY_SETUP")
 "#;
 
 #[tokio::test]
@@ -612,7 +620,13 @@ if exists(RESTART_BLOCK) {
     print("RESTART_WAIT")
     wait_until_removed(RESTART_BLOCK)
 }
-let mut primary = true
+// Only worker 0, when it starts, evaluates what on_shutdown() is given.
+let mut primary = false
+fn mark_primary() {
+    primary = true
+    return fn() { }
+}
+on_shutdown(mark_primary())
 fn gated(conn, message, state) {
     let id = message["data"]
     print("CALLBACK_BEGIN " + id)
@@ -645,10 +659,8 @@ get("/crash", fn(req) {
     // This builtin exists only in the Rust unit-test binary.
     test_worker_panic()
 })
+if !primary { print("SECONDARY_SETUP") }
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-// listen() serves until shutdown on worker 0 and returns in the others.
-primary = false
-print("SECONDARY_SETUP")
 "#;
 
 /// Ids of the callbacks that have begun, in order.
@@ -865,8 +877,8 @@ get("/crash", fn(req) {
     }
     test_worker_panic()
 })
+if !primary { print("SECOND_WORKER_LOADED") }
 listen(0, map { "readiness": "json", "host": "127.0.0.1" })
-print("SECOND_WORKER_LOADED")
 "#;
 
 #[tokio::test]
