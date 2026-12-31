@@ -141,6 +141,91 @@ print(result)
 }
 
 #[test]
+fn task_removal_keeps_explicit_paths_and_existing_write_destinations() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    let cwd = root.path().join("cwd");
+    write(&cwd.join("only-here"), "keep");
+    write(&app.join("bytes"), "unrelated");
+    write(&app.join("atomic"), "unrelated");
+    write(
+        &app.join("main.tnt"),
+        r#"
+import { spawn, await_task } from "std/concurrent"
+import { remove, write_bytes, write_file_atomic, read_bytes } from "std/fs"
+import { resolve_missing } from "std/path"
+let explicit = unwrap(resolve_missing(".")) + "/scratch"
+unwrap(write_bytes("bytes", [0, 255]))
+let result = spawn(fn() {
+    unwrap(write_file_atomic("atomic", [1, 2], map { "sync": false }))
+    unwrap(write_bytes(explicit, [3]))
+    assert(unwrap(read_bytes(explicit))[0] == 3)
+    unwrap(remove(explicit))
+    return is_err(remove("only-here"))
+})
+print(unwrap(await_task(result)))
+"#,
+    );
+    let (lines, stderr) = run(&cwd, "../app/main.tnt");
+    assert_eq!(lines, ["true"], "{stderr}");
+    assert!(!cwd.join("scratch").try_exists().unwrap());
+    assert_eq!(std::fs::read(cwd.join("only-here")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(cwd.join("bytes")).unwrap(), [0, 255]);
+    assert_eq!(std::fs::read(cwd.join("atomic")).unwrap(), [1, 2]);
+    for name in ["bytes", "atomic"] {
+        assert_eq!(std::fs::read(app.join(name)).unwrap(), b"unrelated");
+    }
+}
+
+#[test]
+fn empty_task_path_does_not_remove_the_script_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let main = root.path().join("app/main.tnt");
+    write(
+        &main,
+        r#"
+import { spawn, await_task } from "std/concurrent"
+import { remove_dir_all } from "std/fs"
+print(unwrap(await_task(spawn(fn() { is_err(remove_dir_all("")) }))))
+"#,
+    );
+    let (lines, stderr) = run(root.path(), "app/main.tnt");
+    assert_eq!(lines, ["true"], "{stderr}");
+    assert!(main.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn task_removal_does_not_use_a_lossy_script_directory() {
+    use std::os::unix::ffi::OsStringExt;
+    let root = tempfile::tempdir().unwrap();
+    let real = root
+        .path()
+        .join(std::ffi::OsString::from_vec(b"app-\xff".to_vec()));
+    if let Err(e) = std::fs::create_dir(&real) {
+        if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EILSEQ) {
+            assert!(!real.exists());
+            return;
+        }
+        panic!("cannot create fixture: {e}");
+    }
+    let other = root.path().join("app-\u{fffd}/file");
+    write(&other, "unrelated");
+    write(
+        &real.join("main.tnt"),
+        r#"
+import { spawn, await_task } from "std/concurrent"
+import { remove } from "std/fs"
+print(unwrap(await_task(spawn(fn() { is_err(remove("file")) }))))
+"#,
+    );
+    std::os::unix::fs::symlink(&real, root.path().join("app")).unwrap();
+    let (lines, stderr) = run(root.path(), "app/main.tnt");
+    assert_eq!(lines, ["true"], "{stderr}");
+    assert_eq!(std::fs::read(other).unwrap(), b"unrelated");
+}
+
+#[test]
 fn nothing_changes_when_run_from_the_app_folder() {
     let dir = tempfile::tempdir().unwrap();
     app(dir.path());
