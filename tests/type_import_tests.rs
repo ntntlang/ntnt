@@ -149,9 +149,10 @@ impl User { fn shout(self) { return self.name + "!" } }
     let main = r#"
 import { User, make, people, first, second, letter, Red, Rgb, Color, shout } from "./middle.tnt"
 import { limit } from "./everything.tnt"
+import { greet } from "./libraries.tnt"
 import { UserId as id_type_or_value } from "./values.tnt"
 let user: User = make("Ada")
-print([user.name, letter, shout(user)])
+print([user.name, letter, shout(user), greet()])
 print([people.limit, first, second, limit, id_type_or_value])
 print([Red, Rgb(1), Color::Red])
 "#;
@@ -159,9 +160,16 @@ print([Red, Rgb(1), Color::Red])
         ("types.tnt", types),
         ("middle.tnt", middle),
         ("everything.tnt", everything),
+        ("libraries.tnt", "libs(\"./lib\")\n"),
         ("values.tnt", "type UserId = Int\nlet UserId = 7\n"),
         ("main.tnt", main),
     ]);
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    std::fs::write(
+        dir.path().join("lib/greeting.tnt"),
+        "fn greet() { return \"hi\" }\n",
+    )
+    .unwrap();
     let (ok, output) = ntnt(dir.path(), &["run", "main.tnt"]);
     assert!(ok, "{output}");
     let (_, output) = ntnt(dir.path(), &["lint", "main.tnt"]);

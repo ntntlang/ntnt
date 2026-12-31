@@ -4543,8 +4543,11 @@ impl TypeContext {
             temp_ctx.collect_declaration(stmt);
         }
 
+        // libs() adds the names of every file in a directory.
         let mut values = HashSet::new();
-        let values = collect_exported_values(&ast.statements, &mut values).then_some(values);
+        let values = (!source_code.contains("libs(")
+            && collect_exported_values(&ast.statements, &mut values))
+        .then_some(values);
 
         // Cache Pass 1 exports immediately to break circular imports
         let pass1_exports = FileExports {
