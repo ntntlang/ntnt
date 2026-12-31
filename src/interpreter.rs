@@ -11542,6 +11542,9 @@ impl Interpreter {
                 handler_file, line
             ));
 
+            if !error.show_source() {
+                return message;
+            }
             if let Ok(source) = std::fs::read_to_string(handler_file) {
                 let lines: Vec<&str> = source.lines().collect();
                 let idx = line.saturating_sub(1);

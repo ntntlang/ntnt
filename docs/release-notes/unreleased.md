@@ -10,7 +10,7 @@ Provider and mail maps now use the value inside `Some` and `Ok`. For example, `"
 
 - Keep credentials out of public authorization parameters. Built-in providers accept wrapped `prompt` and `access_type`; other public extension parameters need plain strings. Put all custom provider options in `oauth(name, config)`. Custom `extra_params` now reach the browser. Remove unused arguments and duplicate protocol fields. Literal provider maps in `enable_auth` are linted; computed values and constructor options are checked at runtime.
 - Supply both SMTP credentials or neither. Check settings before enabling delivery: wrapped credentials, addresses and message overrides now take effect. `configure_email()` rejects a malformed default sender before replacing your current settings. If transport setup fails at send time, handle `Err` on the single send or the batch itself. A bad recipient, missing list entry or invalid override rejects only that message.
-- `ntnt run` keeps the location but skips the source excerpt for OAuth provider and email configuration validation errors. Other errors can still show source. Keep credentials out of code.
+- The CLI and development error pages keep the location but skip the source excerpt for OAuth provider and email configuration validation errors. Other errors can still show source. Keep credentials out of code.
 - Rust embedders: `IntentError::TypeError` and `RuntimeError` now carry `omit_source`. Use the error constructors and match with `..`; check `show_source()` before displaying source.
 
 ## Optional Booleans in conditions

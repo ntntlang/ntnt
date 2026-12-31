@@ -380,6 +380,35 @@ fn statuses(reported: &[Reported]) -> Vec<(&str, u16)> {
 }
 
 #[test]
+fn development_error_pages_respect_provider_source_privacy() {
+    let source = r#"import { oauth } from "std/auth"
+fn provider(req) {
+    let p = oauth("google", "client", "PRIVATE_FIXTURE", map { "use_pkce": Some("false") })
+    return text("unreachable")
+}
+fn ordinary(req) {
+    let n = 1 / 0
+    return text("unreachable")
+}
+get("/provider", provider)
+get("/ordinary", ordinary)
+listen(0, map { "fixture": true, "readiness": "json" })"#;
+    let mut server = fixture::Fixture::start(source, &["run"], &[("NTNT_ENV", "development")]);
+    let addr = server.ready();
+    let ordinary = send(addr, "GET", "/ordinary", &[]);
+    assert_eq!(ordinary.status, 500);
+    assert!(ordinary.body.contains("Source excerpt:") && ordinary.body.contains("let n = 1 / 0"));
+    let reply = send(addr, "GET", "/provider", &[]);
+    assert_eq!(reply.status, 500);
+    assert!(
+        reply.body.contains("use_pkce")
+            && reply.body.contains("Location:")
+            && reply.body.contains("fixture.tnt:3")
+    );
+    assert!(!reply.body.contains("PRIVATE_FIXTURE") && !reply.body.contains("Source excerpt:"));
+}
+
+#[test]
 fn wrapped_provider_options_reach_the_sign_in_redirect() {
     let source = r#"
 import { oauth, enable_auth } from "std/auth"
