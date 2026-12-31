@@ -5,6 +5,11 @@
 #[path = "support/bounded_output.rs"]
 mod bounded_output;
 use bounded_output::BoundedOutput;
+#[allow(dead_code)]
+#[path = "support/process_gate.rs"]
+mod process_gate;
+#[path = "support/system_fixture.rs"]
+mod system_fixture;
 
 use std::fs;
 use std::io::Write;
@@ -1163,6 +1168,86 @@ print(typeof(recv(output)))
 }
 
 #[test]
+fn schedule_reports_a_contract_violation_once_and_keeps_ticking() {
+    // By the third acknowledgement, the first two invocations have finished
+    // checking their postconditions. Only the two failing schedules warn.
+    let source = r#"
+import { schedule, cancel_schedule, channel, send, recv } from "std/concurrent"
+import { exists } from "std/fs"
+fn exercise(fail: Bool) -> Bool {
+    let [commands, input] = channel()
+    let [events, output] = channel()
+    let expected = "private-entry-value"
+    fn checked() -> String
+        ensures result == old(expected)
+    {
+        let expected = "private-body-value"
+        let tick = recv(input)
+        if typeof(tick) == "Int" {
+            assert(send(events, tick))
+            if fail && tick != 3 { return expected }
+        }
+        return "private-entry-value"
+    }
+    let timer = schedule(1, checked)
+    print(timer)
+    for n in 1..4 {
+        assert(send(commands, n))
+        assert(recv(output) == n)
+    }
+    assert(cancel_schedule(timer))
+    commands = None
+    events = None
+    return typeof(recv(output)) == "Unit"
+}
+assert(exercise(false))
+assert(exercise(true))
+assert(exercise(true))
+while !exists("release") {}
+"#;
+    // The writer is asynchronous. Keep the CLI alive until both complete
+    // lines have arrived instead of racing process exit.
+    let mut child = system_fixture::Fixture::start_with_command(source, &[], |file| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ntnt"));
+        cmd.arg("run").arg(file).current_dir(file.parent().unwrap());
+        cmd
+    });
+    process_gate::until("schedule warnings", || {
+        assert!(
+            child.child.try_wait().unwrap().is_none(),
+            "{}",
+            child.stderr()
+        );
+        (child.stderr().matches('\n').count() >= 2).then_some(())
+    });
+    fs::write(child.dir.path().join("release"), "").unwrap();
+    assert!(child.wait().success(), "{}", child.stderr());
+    let (out, err) = (child.stdout(), child.stderr());
+    let ids: Vec<u64> = out
+        .lines()
+        .map(|s| {
+            s.strip_prefix("Schedule(")
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids.len(), 3, "{out}");
+    let line = source
+        .lines()
+        .position(|s| s.trim_start().starts_with("ensures "))
+        .unwrap()
+        + 1;
+    let expected = ids[1..]
+        .iter()
+        .map(|id| format!("[WARN] schedule {id}: contract violation at line {line}"))
+        .collect::<Vec<_>>();
+    assert_eq!(err.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn test_schedule_runs_multiple_ticks() {
     check_schedule("send(events, tick)", ["1", "2"]);
 }
@@ -2133,6 +2218,30 @@ print(await_task(spawn(fn() { helper(1) })))
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(stdout.trim(), "2\n2");
+}
+
+#[test]
+fn task_contract_captures_the_entry_value_not_a_binding_named_old() {
+    assert_prints(
+        r#"
+import { spawn, await_task, parallel } from "std/concurrent"
+let old = map { "unrelated": fn() { 9 } }
+let expected = 40
+let result = 1
+fn checked() -> Int requires result == 1 ensures result == old(expected) + expected {
+    let expected = 2
+    return 42
+}
+print(checked())
+print(unwrap(await_task(spawn(fn() { checked() }))))
+print(unwrap(await_task(spawn(checked))))
+let wrapped = parallel([fn() { return Ok(7) }])
+print(unwrap(unwrap(wrapped[0])))
+print(is_err(try { spawn(fn() { old }) }))
+"#,
+        &[("NTNT_TYPE_MODE", "strict")],
+        &["42", "42", "42", "7", "true"],
+    );
 }
 
 #[test]

@@ -56,3 +56,5 @@ Results come back in the order given. A task that returns `Ok(x)` gives `x`. Wit
 ### `return` in a task
 
 `return` now works in a function given to `spawn`, `parallel`, `race` or `after`. It used to fail with "Task returned a non-serializable value (Return)", so a task had to end with a bare value. A named function's `requires` and `ensures` are checked in a task too; they were skipped.
+
+Task capture follows the argument of `old(x)` without copying an unrelated variable named `old`. This does not change which expressions the interpreter snapshots. A recurring `schedule` now queues a best-effort stderr warning the first time a contract violation escapes its callback. The warning identifies the schedule and, when available, the source line. Later ticks don't wait for the log reader ([#714](https://github.com/ntntlang/ntnt/issues/714)).
