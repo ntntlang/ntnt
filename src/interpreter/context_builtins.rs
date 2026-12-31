@@ -352,11 +352,14 @@ fn path_call(
     path_args: &[usize],
     args: &[Value],
 ) -> Result<Value> {
-    // These never used the working directory in a task, so they have no old
-    // behavior to keep.
+    // A successful removal must not redirect the next call to an unrelated
+    // working-directory entry. The newer read/copy APIs never used that fallback.
     let from_script = matches!(
         (name, args.len()),
-        ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3)
+        ("remove" | "remove_dir" | "remove_dir_all", _)
+            | ("sha256_file", 1)
+            | ("read_bytes", 2)
+            | ("copy", 3)
     );
     let mut resolved = args.to_vec();
     for &i in path_args {

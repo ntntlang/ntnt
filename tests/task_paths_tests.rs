@@ -107,6 +107,40 @@ fn a_task_reads_the_same_files_as_the_code_around_it() {
 }
 
 #[test]
+fn task_removal_never_retargets_the_working_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    let cwd = root.path().join("cwd");
+    for dir in [&app, &cwd] {
+        write(&dir.join("file"), "keep");
+        write(&dir.join("tree/child"), "keep");
+        std::fs::create_dir(dir.join("empty")).unwrap();
+    }
+    write(
+        &app.join("main.tnt"),
+        r#"
+import { spawn, await_task } from "std/concurrent"
+import { remove, remove_dir, remove_dir_all } from "std/fs"
+let result = unwrap(await_task(spawn(fn() {
+    unwrap(remove("file"))
+    unwrap(remove_dir("empty"))
+    unwrap(remove_dir_all("tree"))
+    return [is_err(remove("file")), is_err(remove_dir("empty")), is_err(remove_dir_all("tree"))]
+})))
+print(result)
+"#,
+    );
+    let (lines, stderr) = run(&cwd, "../app/main.tnt");
+    assert_eq!(lines, ["[true, true, true]"], "{stderr}");
+    for name in ["file", "empty", "tree"] {
+        assert!(!app.join(name).try_exists().unwrap());
+    }
+    assert_eq!(std::fs::read(cwd.join("file")).unwrap(), b"keep");
+    assert!(cwd.join("empty").is_dir());
+    assert_eq!(std::fs::read(cwd.join("tree/child")).unwrap(), b"keep");
+}
+
+#[test]
 fn nothing_changes_when_run_from_the_app_folder() {
     let dir = tempfile::tempdir().unwrap();
     app(dir.path());
