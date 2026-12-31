@@ -343,6 +343,44 @@ pub(crate) fn magic_link_flow(interp: &mut Interpreter, args: &[Value]) -> Resul
     crate::stdlib::auth::run_magic_link_flow(args, &mut invoke)
 }
 
+fn task_removal_error(script: Option<&str>, path: &str) -> Option<String> {
+    use std::path::{Component, Path};
+    let target = Path::new(path);
+    if target.is_absolute() {
+        return None;
+    }
+    // Joining an empty name selects the directory itself. A partial Windows
+    // root or drive prefix can discard the script directory instead.
+    if path.is_empty() {
+        return Some("empty path".into());
+    }
+    if target.has_root() || matches!(target.components().next(), Some(Component::Prefix(_))) {
+        return Some("partially qualified Windows path".into());
+    }
+    // The captured script is display text. A replacement character could
+    // stand for different native bytes, so don't guess which folder to delete in.
+    let dir = Path::new(script?).parent()?;
+    dir.to_string_lossy()
+        .contains(char::REPLACEMENT_CHARACTER)
+        .then(|| format!("script directory {dir:?} contains U+FFFD and may be lossy"))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn task_removal_rejects_partial_windows_paths() {
+    let script = Some(r"C:\app\main.tnt");
+    for path in [r"C:file", r"D:file", r"\file", "/file"] {
+        assert_eq!(
+            task_removal_error(script, path).as_deref(),
+            Some("partially qualified Windows path"),
+            "{path}"
+        );
+    }
+    for path in [r"dir\file", r"D:\dir\file", r"\\host\share\file"] {
+        assert!(task_removal_error(script, path).is_none(), "{path}");
+    }
+}
+
 /// Resolve the listed string path arguments relative to the calling script,
 /// then call the plain implementation.
 fn path_call(
@@ -352,15 +390,25 @@ fn path_call(
     path_args: &[usize],
     args: &[Value],
 ) -> Result<Value> {
-    // These never used the working directory in a task, so they have no old
-    // behavior to keep.
-    let from_script = matches!(
-        (name, args.len()),
-        ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3)
-    );
+    // A successful removal must not redirect the next call to an unrelated
+    // working-directory entry. The newer read/copy APIs never used that fallback.
+    let task_removal =
+        interp.task_interpreter && matches!(name, "remove" | "remove_dir" | "remove_dir_all");
+    let from_script = task_removal
+        || matches!(
+            (name, args.len()),
+            ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3)
+        );
     let mut resolved = args.to_vec();
     for &i in path_args {
         if let Some(Value::String(path)) = args.get(i) {
+            if task_removal {
+                if let Some(reason) = task_removal_error(interp.resource_script(), path) {
+                    return Ok(Value::err(Value::String(format!(
+                        "invalid_argument: {name}({path:?}): {reason}; pass a fully qualified absolute path"
+                    ))));
+                }
+            }
             let script = if from_script {
                 interp.resource_script().map(str::to_owned)
             } else {

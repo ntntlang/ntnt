@@ -22,4 +22,12 @@ A template slot no longer prints the contents of an `Err`. Handle the result bef
 
 The `number` filter formats integers without rounding them through floating point. Decimal precision outside 0–65535 now produces a template error rather than a formatting panic.
 
+## Task cleanup
+
+Previously, if both `app/report` and `report` existed when you ran `ntnt run app/main.tnt`, a task calling `remove("report")` twice could delete both. Now the second call returns `Err`. The same rule applies to `remove_dir` and `remove_dir_all`, even on the first call if only the working-directory entry exists.
+
+Tasks also reject empty removal paths and partially qualified Windows paths such as `C:report` or `\report`. If the script directory contains the replacement character (U+FFFD), a task rejects relative removals because that spelling could come from a lossy conversion. This includes a literal U+FFFD in the directory name. Pass a fully qualified absolute path to name the target explicitly.
+
+**Write destinations haven't changed.** `write_bytes`, `write_file_atomic` and `write_file_exclusive` still use the working directory for relative paths. If cleanup relied on the fallback, [use one absolute path](../AI_AGENT_GUIDE.md#file-paths-in-tasks) for the whole operation. No files move on upgrade. Rolling back restores the fallback.
+
 See the [0.6.13 release notes](v0.6.13.md).

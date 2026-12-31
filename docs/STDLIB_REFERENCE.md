@@ -8007,7 +8007,7 @@ Deletes the file at the given path. Fails if the path does not exist or points t
 
 **Parameters:**
 
-- `path` — The filesystem path to the file to remove.
+- `path` — The filesystem path to the file to remove. In a task, relative paths use the script directory without a working-directory fallback. Use an absolute path to select another directory.
 
 **Returns:** Result<Unit, String> Ok on success, or Err with error message.
 
@@ -8039,7 +8039,7 @@ Deletes the directory at the given path. The directory must be empty; if it cont
 
 **Parameters:**
 
-- `path` — The filesystem path to the empty directory to remove.
+- `path` — The filesystem path to the empty directory to remove. In a task, relative paths use the script directory without a working-directory fallback. Use an absolute path to select another directory.
 
 **Returns:** Result<Unit, String> Ok on success, or Err with error message.
 
@@ -8071,7 +8071,7 @@ Deletes the directory at the given path along with every file and subdirectory i
 
 **Parameters:**
 
-- `path` — The filesystem path to the directory to remove recursively.
+- `path` — The filesystem path to the directory to remove recursively. In a task, relative paths use the script directory without a working-directory fallback. Use an absolute path to select another directory.
 
 **Returns:** Result<Unit, String> Ok on success, or Err with error message.
 
@@ -8296,7 +8296,7 @@ Errors use invalid_argument:, already_exists:, unsupported: or io: classes. Unix
 
 **Parameters:**
 
-- `path` — Filesystem path with trusted ancestors; NUL is rejected.
+- `path` — Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the working directory, including in tasks.
 - `content` — Integer bytes 0..255, maximum 16 MiB; validated before opening.
 
 **Examples:**
@@ -8352,7 +8352,7 @@ Atomically replace a file using an owned same-parent temporary inode and rename.
 
 **Parameters:**
 
-- `path` — Destination in a trusted existing parent directory.
+- `path` — Destination in a trusted existing parent directory. Relative paths start in the working directory, including in tasks.
 - `content` — UTF-8 text or checked integer bytes in 0..255.
 - `options` — Optional mode 0..511 and sync Bool (default true); non-Unix requires sync:false without mode.
 
@@ -8378,7 +8378,7 @@ Errors use invalid_argument:, already_exists:, unsupported: or io: classes. Unix
 
 **Parameters:**
 
-- `path` — Filesystem path with trusted ancestors; NUL is rejected.
+- `path` — Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the working directory, including in tasks.
 - `content` — Exact UTF-8 String or checked integer bytes; maximum 16 MiB.
 - `options` — Optional mode (0..511, default 384) and sync (Bool, default true).
 

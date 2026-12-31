@@ -23,7 +23,7 @@ pub fn init() -> HashMap<String, Value> {
     // Trusted ancestors and filesystem rename guarantees are required; this is not race-free path authorization.
     // Err distinguishes unpublished failure (including cleanup failure) from published durability_uncertain.
     // @since v0.5.4
-    // @param path Destination in a trusted existing parent directory.
+    // @param path Destination in a trusted existing parent directory. Relative paths start in the working directory, including in tasks.
     // @param content UTF-8 text or checked integer bytes in 0..255.
     // @param options Optional mode 0..511 and sync Bool (default true); non-Unix requires sync:false without mode.
     // @example write_file_atomic("example.bin", [0, 255], map { "sync": false }) ~ "Publish bytes with portable atomic visibility"
@@ -576,7 +576,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Deletes the file at the given path. Fails if the path does not exist or
     // points to a directory. Use remove_dir or remove_dir_all for directories.
-    // @param path The filesystem path to the file to remove.
+    // @param path The filesystem path to the file to remove. In a task, relative paths use the script directory without a working-directory fallback. Use an absolute path to select another directory.
     // @returns Result<Unit, String> Ok on success, or Err with error message.
     // @see_also remove_dir, remove_dir_all, exists
     // @since v0.1.0
@@ -610,7 +610,7 @@ pub fn init() -> HashMap<String, Value> {
     // Deletes the directory at the given path. The directory must be empty;
     // if it contains any entries the operation will fail. Use remove_dir_all
     // to recursively remove a directory and its contents.
-    // @param path The filesystem path to the empty directory to remove.
+    // @param path The filesystem path to the empty directory to remove. In a task, relative paths use the script directory without a working-directory fallback. Use an absolute path to select another directory.
     // @returns Result<Unit, String> Ok on success, or Err with error message.
     // @see_also remove_dir_all, remove, mkdir
     // @since v0.1.0
@@ -644,7 +644,7 @@ pub fn init() -> HashMap<String, Value> {
     // Deletes the directory at the given path along with every file and
     // subdirectory it contains. Use with caution as this operation is
     // irreversible.
-    // @param path The filesystem path to the directory to remove recursively.
+    // @param path The filesystem path to the directory to remove recursively. In a task, relative paths use the script directory without a working-directory fallback. Use an absolute path to select another directory.
     // @returns Result<Unit, String> Ok on success, or Err with error message.
     // @see_also remove_dir, remove, mkdir_all
     // @since v0.1.0
@@ -847,7 +847,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Errors use invalid_argument:, already_exists:, unsupported: or io: classes.
     // Unix-only operations return unsupported before mutation on other platforms.
-    // @param path Filesystem path with trusted ancestors; NUL is rejected.
+    // @param path Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the working directory, including in tasks.
     // @param content Integer bytes 0..255, maximum 16 MiB; validated before opening.
     // @since v0.5.4
     // @example write_bytes("local-data", [0, 255]) ~ "Inspect Result before continuing"
@@ -873,7 +873,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Errors use invalid_argument:, already_exists:, unsupported: or io: classes.
     // Unix-only operations return unsupported before mutation on other platforms.
-    // @param path Filesystem path with trusted ancestors; NUL is rejected.
+    // @param path Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the working directory, including in tasks.
     // @param content Exact UTF-8 String or checked integer bytes; maximum 16 MiB.
     // @param options Optional mode (0..511, default 384) and sync (Bool, default true).
     // @since v0.5.4
