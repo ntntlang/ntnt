@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::types::Type;
 
+mod comparisons;
+
 /// Severity of a type diagnostic
 #[derive(Debug, Clone, PartialEq)]
 pub enum Severity {
@@ -134,6 +136,8 @@ pub struct TypeContext {
     /// Calls already reported for import_shadows_route, keyed by AST address
     /// (function bodies can be inferred more than once).
     reported_route_calls: HashSet<usize>,
+    /// Equality expressions already handled by the source-order lint pass.
+    wrapped_equalities: HashSet<usize>,
     /// Nesting depth of function/lambda bodies being checked. Bodies run
     /// later, so top-level statement order does not apply inside them.
     function_depth: usize,
@@ -248,7 +252,9 @@ pub fn check_program_with_lint_mode(
         lint_mode,
         crate::config::LintMode::Warn | crate::config::LintMode::Strict
     );
-    let mut diagnostics = check_program_with_options(ast, source, strict, file_path);
+    let mut ctx = TypeContext::new(source);
+    ctx.check_comparisons(ast);
+    let mut diagnostics = check_with_context(ast, ctx, strict, file_path);
 
     // In strict mode, promote annotation warnings to errors using structured kind
     if matches!(lint_mode, crate::config::LintMode::Strict) {
@@ -280,7 +286,15 @@ fn check_program_with_options(
     strict_lint: bool,
     file_path: Option<&str>,
 ) -> Vec<TypeDiagnostic> {
-    let mut ctx = TypeContext::new(source);
+    check_with_context(ast, TypeContext::new(source), strict_lint, file_path)
+}
+
+fn check_with_context(
+    ast: &Program,
+    mut ctx: TypeContext,
+    strict_lint: bool,
+    file_path: Option<&str>,
+) -> Vec<TypeDiagnostic> {
     ctx.strict_lint = strict_lint;
     ctx.current_file = file_path.map(|s| s.to_string());
     ctx.register_builtins();
@@ -784,6 +798,7 @@ impl TypeContext {
             imported_route_names: HashMap::new(),
             route_imports_in_effect: HashSet::new(),
             reported_route_calls: HashSet::new(),
+            wrapped_equalities: HashSet::new(),
             function_depth: 0,
             block_route_imports: vec![HashMap::new()],
             current_file: None,
@@ -2800,7 +2815,10 @@ impl TypeContext {
                         || matches!(&right_type, Type::Optional(_));
 
                     // For ==/!=, allow comparing with Optional (None checks are valid)
-                    if !(is_eq_ne && either_optional) {
+                    let already_checked = self
+                        .wrapped_equalities
+                        .contains(&(std::ptr::from_ref(expr) as usize));
+                    if !(is_eq_ne && (either_optional || already_checked)) {
                         let op_str = binary_op_str(operator);
                         let search_hint = expr_search_hint(left);
                         let needle = if search_hint.is_empty() {
