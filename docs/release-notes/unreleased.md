@@ -18,6 +18,8 @@ Upgrading NTNT does not upgrade PostgreSQL. Use `pg_upgrade` or restore a verifi
 
 `{{value}}` and `{{{value}}}` now leave `None` blank instead of printing `none`. If the old text mattered, write `{{value | default("none")}}`. The `json` filter still emits `null` for `None`. `Some` and `Ok` pass their contents to filters and loops, so `Some(false)` displays `false`, `Ok(0)` displays `0`, and `Some([1, 2])` iterates twice. A missing collection (`None`) uses `{{#empty}}`.
 
-A template no longer prints the contents of an `Err`. Handle the result before passing it to a page. Strict mode stops rendering; warn mode logs the failure and inserts a comment on the first occurrence; forgiving mode leaves the slot blank. Raw output and the `safe` filter do not bypass this check. This change does not affect `print`, ordinary string interpolation, or `std/json`.
+A template slot no longer prints the contents of an `Err`. Handle the result before passing it to a page. Strict mode stops rendering; warn mode logs the failure and inserts a comment once per failing slot per evaluation or request; forgiving mode leaves the slot blank. Raw output and the `safe` filter do not bypass this check. The check applies to values, not text you already formatted. `print`, ordinary string interpolation and `std/json` are unchanged.
+
+The `number` filter formats integers without rounding them through floating point. Decimal precision outside 0–65535 now produces a template error rather than a formatting panic.
 
 See the [0.6.13 release notes](v0.6.13.md).

@@ -9740,6 +9740,7 @@ impl Interpreter {
         length: usize,
         values: I,
         body: &[TemplatePart],
+        slot: fmt::Arguments<'_>,
         result: &mut String,
     ) -> Result<()>
     where
@@ -9752,7 +9753,7 @@ impl Interpreter {
         let mut render_result = Ok(());
         for (index, value) in values.into_iter().enumerate() {
             Self::bind_template_loop_scope(&loop_env, var, value, index, length);
-            match self.eval_template_parts(body) {
+            match self.eval_template_parts_at(body, slot) {
                 Ok(rendered) => Self::append_template_string(result, rendered),
                 Err(e) => {
                     render_result = Err(e);
@@ -9832,7 +9833,12 @@ impl Interpreter {
         }
     }
 
-    // Keep absence distinct from an empty string until a filter or loop consumes it.
+    fn template_absent(value: &Value) -> bool {
+        matches!(value, Value::EnumValue { enum_name, variant, values }
+            if enum_name == "Option" && variant == "None" && values.is_empty())
+    }
+
+    // Move out of success wrappers, but keep None distinct from a literal ().
     fn template_value(mut value: Value) -> Value {
         while let Value::EnumValue {
             enum_name,
@@ -9842,7 +9848,6 @@ impl Interpreter {
         {
             match (enum_name.as_str(), variant.as_str(), values.len()) {
                 ("Option", "Some", 1) | ("Result", "Ok", 1) => value = values.swap_remove(0),
-                ("Option", "None", 0) => return Value::Unit,
                 _ => break,
             }
         }
@@ -9861,7 +9866,8 @@ impl Interpreter {
             .without_source()),
             Value::Secret(_) => Err(IntentError::type_error(
                 "Secret values cannot be rendered in templates",
-            )),
+            )
+            .without_source()),
             Value::Array(items) => {
                 if let Some(values) = items.dense_values() {
                     values.iter().try_for_each(Self::check_template_output)?;
@@ -9884,6 +9890,7 @@ impl Interpreter {
         expr: &Expression,
         filters: &[TemplateFilter],
         raw: bool,
+        slot: fmt::Arguments<'_>,
         result: &mut String,
     ) -> Result<()> {
         let context = match (raw, filters.is_empty()) {
@@ -9899,7 +9906,7 @@ impl Interpreter {
                 if !matches!(e, IntentError::UndefinedVariable { .. }) {
                     Self::handle_template_error(e, context, result)?;
                 }
-                Value::Unit
+                Value::none()
             }
             Err(e) => return Self::handle_template_error(e, context, result),
         };
@@ -9912,20 +9919,21 @@ impl Interpreter {
             if matches!(value, Value::Array(_) | Value::Map(_))
                 && matches!(
                     filter.name.as_str(),
-                    "length" | "first" | "last" | "reverse" | "slice"
+                    "length" | "first" | "last" | "reverse" | "slice" | "safe" | "raw" | "default"
                 )
             {
                 if value.contains_secret() {
                     return Self::handle_template_error(
                         IntentError::type_error(
                             "Secret values cannot be passed through template filters",
-                        ),
+                        )
+                        .without_source(),
                         context,
                         result,
                     );
                 }
             } else if let Err(e) = Self::check_template_output(&value) {
-                return Self::handle_template_error(e, context, result);
+                return Self::handle_template_error(e, &format!("{context} at {slot}"), result);
             }
             skip_escape |= matches!(filter.name.as_str(), "safe" | "raw");
             value = match self.apply_template_filter(value, filter) {
@@ -9937,9 +9945,9 @@ impl Interpreter {
             };
         }
         if let Err(e) = Self::check_template_output(&value) {
-            return Self::handle_template_error(e, context, result);
+            return Self::handle_template_error(e, &format!("{context} at {slot}"), result);
         }
-        if !matches!(value, Value::Unit) {
+        if !Self::template_absent(&value) {
             let text = value.to_string();
             if skip_escape {
                 result.push_str(&text);
@@ -9952,22 +9960,34 @@ impl Interpreter {
 
     /// Evaluate template string parts
     fn eval_template_parts(&mut self, parts: &[TemplatePart]) -> Result<Value> {
+        let line = self.current_line;
+        self.eval_template_parts_at(parts, format_args!("statement {line}, slot"))
+    }
+
+    // A structural position identifies a slot without logging its expression or
+    // payload. Reuse the same position across iterations; format only on error.
+    fn eval_template_parts_at(
+        &mut self,
+        parts: &[TemplatePart],
+        parent: fmt::Arguments<'_>,
+    ) -> Result<Value> {
         let mut result = String::new();
 
-        'parts: for part in parts {
+        'parts: for (index, part) in parts.iter().enumerate() {
+            let slot = format_args!("{parent}.{}", index + 1);
             match part {
                 TemplatePart::Literal(s) => result.push_str(s),
                 TemplatePart::Expr(expr) => {
-                    self.render_template_expression(expr, &[], false, &mut result)?
+                    self.render_template_expression(expr, &[], false, slot, &mut result)?
                 }
                 TemplatePart::RawExpr(expr) => {
-                    self.render_template_expression(expr, &[], true, &mut result)?
+                    self.render_template_expression(expr, &[], true, slot, &mut result)?
                 }
                 TemplatePart::FilteredExpr { expr, filters } => {
-                    self.render_template_expression(expr, filters, false, &mut result)?
+                    self.render_template_expression(expr, filters, false, slot, &mut result)?
                 }
                 TemplatePart::RawFilteredExpr { expr, filters } => {
-                    self.render_template_expression(expr, filters, true, &mut result)?
+                    self.render_template_expression(expr, filters, true, slot, &mut result)?
                 }
                 TemplatePart::ForLoop {
                     var,
@@ -9979,14 +9999,19 @@ impl Interpreter {
                         Ok(v) => Self::template_value(v),
                         Err(e) => {
                             Self::handle_template_error(e, "for-loop iterable", &mut result)?;
-                            Value::Unit
+                            Value::none()
                         }
                     };
-                    if iterable_value.contains_secret() {
+                    // A failed iterable is not a collection: never inspect its payload.
+                    if !matches!(&iterable_value, Value::EnumValue { enum_name, variant, .. }
+                        if enum_name == "Result" && variant == "Err")
+                        && iterable_value.contains_secret()
+                    {
                         Self::handle_template_error(
                             IntentError::type_error(
                                 "Secret values cannot be iterated in templates",
-                            ),
+                            )
+                            .without_source(),
                             "for-loop iterable",
                             &mut result,
                         )?;
@@ -9999,6 +10024,7 @@ impl Interpreter {
                                 items.len(),
                                 items,
                                 body,
+                                slot,
                                 &mut result,
                             )?;
                             continue 'parts;
@@ -10013,11 +10039,13 @@ impl Interpreter {
                                 length,
                                 pairs,
                                 body,
+                                slot,
                                 &mut result,
                             )?;
                             continue 'parts;
                         }
-                        Value::Unit | Value::Array(_) | Value::Map(_) => {}
+                        Value::Array(_) | Value::Map(_) => {}
+                        v if Self::template_absent(&v) => {}
                         other => {
                             let error = Self::check_template_output(&other).err().unwrap_or_else(|| {
                                 IntentError::runtime_error(format!(
@@ -10027,7 +10055,7 @@ impl Interpreter {
                             });
                             Self::handle_template_error(
                                 error,
-                                "for-loop non-iterable",
+                                &format!("for-loop non-iterable at {slot}"),
                                 &mut result,
                             )?;
                         }
@@ -10035,7 +10063,7 @@ impl Interpreter {
                     if !empty_body.is_empty() {
                         Self::append_template_string(
                             &mut result,
-                            self.eval_template_parts(empty_body)?,
+                            self.eval_template_parts_at(empty_body, format_args!("{slot}.empty"))?,
                         );
                     }
                 }
@@ -10049,21 +10077,25 @@ impl Interpreter {
                         self.eval_template_condition(condition, "if condition", &mut result)?;
 
                     if condition_truthy {
-                        let then_result = self.eval_template_parts(then_parts)?;
+                        let then_result = self.eval_template_parts_at(then_parts, slot)?;
                         if let Value::String(s) = then_result {
                             result.push_str(&s);
                         }
                     } else {
                         // Check elif chains
                         let mut handled = false;
-                        for (elif_condition, elif_body) in elif_chains {
+                        for (branch, (elif_condition, elif_body)) in elif_chains.iter().enumerate()
+                        {
                             let elif_truthy = self.eval_template_condition(
                                 elif_condition,
                                 "elif condition",
                                 &mut result,
                             )?;
                             if elif_truthy {
-                                let elif_result = self.eval_template_parts(elif_body)?;
+                                let elif_result = self.eval_template_parts_at(
+                                    elif_body,
+                                    format_args!("{slot}.elif{branch}"),
+                                )?;
                                 if let Value::String(s) = elif_result {
                                     result.push_str(&s);
                                 }
@@ -10074,7 +10106,8 @@ impl Interpreter {
 
                         // Fall through to else if no elif matched
                         if !handled && !else_parts.is_empty() {
-                            let else_result = self.eval_template_parts(else_parts)?;
+                            let else_result = self
+                                .eval_template_parts_at(else_parts, format_args!("{slot}.else"))?;
                             if let Value::String(s) = else_result {
                                 result.push_str(&s);
                             }
@@ -10113,18 +10146,16 @@ impl Interpreter {
 
                     // Render the partial template with data
                     let partial_parts = self.get_cached_template_parts_for_path(partial_path)?;
-                    let rendered = match data_map {
-                        Some(data) => {
-                            self.render_template_parts_with_data(partial_parts.as_slice(), &data)?
-                        }
-                        None => {
-                            let mut scope = Environment::with_parent(Rc::clone(&self.environment));
-                            scope.isolated = true;
-                            self.with_template_environment(Environment::shared(scope), |interp| {
-                                interp.eval_template_parts(partial_parts.as_slice())
-                            })?
-                        }
-                    };
+                    let mut scope = Environment::with_parent(Rc::clone(&self.environment));
+                    if let Some(data) = data_map {
+                        scope.values = data;
+                    } else {
+                        scope.isolated = true;
+                    }
+                    let rendered = self
+                        .with_template_environment(Environment::shared(scope), |interp| {
+                            interp.eval_template_parts_at(partial_parts.as_slice(), slot)
+                        })?;
                     if let Value::String(s) = rendered {
                         result.push_str(&s);
                     }
@@ -10143,9 +10174,11 @@ impl Interpreter {
             args.push(self.eval_expression(arg_expr)?);
         }
 
+        let absent = Self::template_absent(&value);
         match filter.name.as_str() {
             "default"
-                if matches!(value, Value::Unit)
+                if absent
+                    || matches!(value, Value::Unit)
                     || matches!(&value, Value::String(s) if s.is_empty()) =>
             {
                 Ok(args
@@ -10158,12 +10191,11 @@ impl Interpreter {
                 let json_value = crate::stdlib::json::intent_value_to_json(&value);
                 Ok(Value::String(json_value.to_string()))
             }
-            "uppercase" | "upper" | "lowercase" | "lower" | "capitalize" | "trim" | "truncate"
-            | "replace" | "escape" | "length" | "first" | "last" | "reverse" | "join" | "slice"
-            | "number" | "url_encode"
-                if matches!(value, Value::Unit) =>
+            "uppercase" | "upper" | "lowercase" | "lower" | "capitalize" | "trim" | "escape"
+            | "length" | "first" | "last" | "reverse" | "join" | "slice" | "url_encode"
+                if absent =>
             {
-                Ok(Value::Unit)
+                Ok(value)
             }
             // String filters
             "uppercase" | "upper" => {
@@ -10187,7 +10219,6 @@ impl Interpreter {
                 Ok(Value::String(s.trim().to_string()))
             }
             "truncate" => {
-                let s = value.to_string();
                 let max_len = match args.first() {
                     Some(Value::Int(n)) => *n as usize,
                     _ => {
@@ -10196,6 +10227,10 @@ impl Interpreter {
                         ))
                     }
                 };
+                if absent {
+                    return Ok(value);
+                }
+                let s = value.to_string();
                 let char_len = s.chars().count();
                 if char_len <= max_len {
                     Ok(Value::String(s))
@@ -10205,7 +10240,6 @@ impl Interpreter {
                 }
             }
             "replace" => {
-                let s = value.to_string();
                 let (from, to) = match (args.first(), args.get(1)) {
                     (Some(Value::String(f)), Some(Value::String(t))) => (f.as_str(), t.as_str()),
                     _ => {
@@ -10214,7 +10248,10 @@ impl Interpreter {
                         ))
                     }
                 };
-                Ok(Value::String(s.replace(from, to)))
+                if absent {
+                    return Ok(value);
+                }
+                Ok(Value::String(value.to_string().replace(from, to)))
             }
 
             // Safety filters
@@ -10282,7 +10319,7 @@ impl Interpreter {
                             .into_iter()
                             .map(Self::template_value)
                             .map(|item| match item {
-                                Value::Unit => String::new(),
+                                v if Self::template_absent(&v) => String::new(),
                                 v => v.to_string(),
                             })
                             .collect();
@@ -10324,17 +10361,26 @@ impl Interpreter {
 
             // Formatting filters
             "number" => {
+                // Rust's formatter panics for precision above u16::MAX.
                 let decimals = match args.first() {
-                    Some(Value::Int(n)) => *n as usize,
+                    Some(Value::Int(n)) => usize::from(u16::try_from(*n).map_err(|_| {
+                        IntentError::runtime_error(
+                            "number filter precision must be between 0 and 65535",
+                        )
+                    })?),
                     _ => 2,
                 };
                 match value {
-                    Value::Int(n) => Ok(Value::String(format!(
-                        "{:.prec$}",
-                        n as f64,
-                        prec = decimals
-                    ))),
-                    Value::Float(f) => Ok(Value::String(format!("{:.prec$}", f, prec = decimals))),
+                    _ if absent => Ok(value),
+                    Value::Int(n) => {
+                        let mut text = n.to_string();
+                        if decimals > 0 {
+                            text.push('.');
+                            text.extend(std::iter::repeat_n('0', decimals));
+                        }
+                        Ok(Value::String(text))
+                    }
+                    Value::Float(f) => Ok(Value::String(format!("{f:.decimals$}"))),
                     _ => Ok(Value::String(value.to_string())),
                 }
             }
@@ -11534,6 +11580,8 @@ impl Interpreter {
                 if request.reply_tx.is_closed() {
                     return;
                 }
+                // Workers call handlers directly, bypassing call_function_by_name.
+                crate::config::clear_type_warnings();
                 if let Some(routes) = routes {
                     if prepared.as_ref().is_some_and(|p| {
                         p.refresh == crate::stdlib::http_bridge::RouteRefresh::AtDispatch
