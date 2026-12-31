@@ -3092,7 +3092,7 @@ let result = send_email(map {
   `NTNT_EMAIL_MODE=log` forces log mode over any config.
 - Options: `to` (required), `subject` (required), `text` and/or `html`,
   `cc`, `bcc`, `reply_to`, per-message `from`/`from_name` overrides.
-- Mail settings and message fields accept `Some(x)` and `Ok(x)`. Use `None` to omit a field, not a recipient list entry. Supply both SMTP credentials or neither. An invalid configuration fails before replacing the old one; an invalid message returns `Err` without sending it.
+- Mail settings and message fields accept `Some(x)` and `Ok(x)`. Use `None` to omit a field, not a recipient list entry. Supply both SMTP credentials or neither. `configure_email()` checks the default sender before replacing the current settings. If configuration fails, the old settings stay in place. SMTP setup and delivery can still fail at send time. An invalid message returns `Err` without being sent.
 - `send_email_batch([...])` reuses one connection and returns
   `Ok(array of per-email results)` — one bad email doesn't stop the rest.
 

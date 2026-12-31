@@ -9,7 +9,7 @@ Provider and mail maps now use the value inside `Some` and `Ok`. For example, `"
 **Upgrading:**
 
 - Keep credentials out of public authorization parameters. Built-in providers accept wrapped `prompt` and `access_type`; other public extension parameters need plain strings. Put all custom provider options in `oauth(name, config)`. Custom `extra_params` now reach the browser. Remove unused arguments and duplicate protocol fields. Literal provider maps in `enable_auth` are linted; computed values and constructor options are checked at runtime.
-- Supply both SMTP credentials or neither. Check settings before enabling delivery: wrapped credentials, addresses and message overrides now take effect. A bad address, a missing list entry or an invalid override rejects that message. In a batch, other messages can still succeed.
+- Supply both SMTP credentials or neither. Check settings before enabling delivery: wrapped credentials, addresses and message overrides now take effect. `configure_email()` now rejects a malformed default sender before replacing your current settings. SMTP setup can still fail at send time. A bad recipient, missing list entry or invalid override rejects that message. In a batch, other messages can still succeed.
 
 ## Optional Booleans in conditions
 
