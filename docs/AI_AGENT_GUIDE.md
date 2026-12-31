@@ -2119,7 +2119,11 @@ let page = """
 - `{{expr}}` — HTML-escaped output
 - `{{{expr}}}` — Raw/unescaped output (use for HTML content like layout slots)
 
-**Optional variables:** Undefined variables render as empty string (not an error). Undefined vars in `{{#if}}` are falsy.
+**Optional values:** Both output forms display what `Some` and `Ok` hold. `None` renders blank; `false` and `0` stay visible. Use `{{name | default("Anonymous")}}` to supply text or `{{name | json}}` to render `None` as `null`. Undefined variables render blank in unfiltered output and are falsy in `{{#if}}`.
+
+**Failed results:** Handle `Err` before rendering. `default` handles absence, not failure. An `Err` reaching output (even inside a collection printed as text or JSON) triggers the template error policy instead of showing the error payload. `NTNT_TYPE_MODE=strict` stops rendering, `warn` logs a warning and inserts an HTML comment on the first occurrence, and `forgiving` leaves the slot blank.
+
+**Loops:** `{{#for item in items}}` accepts arrays and maps inside `Some` or `Ok`. `None` selects `{{#empty}}` like an empty collection. A failed iterable follows the error policy first, then uses the empty branch if rendering continues.
 
 **Comparisons in conditions:** `{{#if x == "val"}}`, `{{#if count > 0}}` — full expression support.
 

@@ -9832,6 +9832,124 @@ impl Interpreter {
         }
     }
 
+    // Keep absence distinct from an empty string until a filter or loop consumes it.
+    fn template_value(mut value: Value) -> Value {
+        while let Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } = &mut value
+        {
+            match (enum_name.as_str(), variant.as_str(), values.len()) {
+                ("Option", "Some", 1) | ("Result", "Ok", 1) => value = values.swap_remove(0),
+                ("Option", "None", 0) => return Value::Unit,
+                _ => break,
+            }
+        }
+        value
+    }
+
+    // Display and JSON both include nested Err payloads. Check only what is about
+    // to be rendered, not every field in the data supplied to a page.
+    fn check_template_output(value: &Value) -> Result<()> {
+        match value {
+            Value::EnumValue {
+                enum_name, variant, ..
+            } if enum_name == "Result" && variant == "Err" => Err(IntentError::type_error(
+                "Cannot render an Err in a template; handle the error first",
+            )
+            .without_source()),
+            Value::Secret(_) => Err(IntentError::type_error(
+                "Secret values cannot be rendered in templates",
+            )),
+            Value::Array(items) => {
+                if let Some(values) = items.dense_values() {
+                    values.iter().try_for_each(Self::check_template_output)?;
+                }
+                Ok(())
+            }
+            Value::Map(fields) | Value::Struct { fields, .. } => {
+                fields.values().try_for_each(Self::check_template_output)
+            }
+            Value::EnumValue { values, .. } => {
+                values.iter().try_for_each(Self::check_template_output)
+            }
+            Value::Return(value) => Self::check_template_output(value),
+            _ => Ok(()),
+        }
+    }
+
+    fn render_template_expression(
+        &mut self,
+        expr: &Expression,
+        filters: &[TemplateFilter],
+        raw: bool,
+        result: &mut String,
+    ) -> Result<()> {
+        let context = match (raw, filters.is_empty()) {
+            (false, true) => "expression",
+            (true, true) => "raw expression",
+            (false, false) => "filtered expression",
+            (true, false) => "raw filtered expression",
+        };
+        let mut value = match self.eval_expression(expr) {
+            Ok(value) => Self::template_value(value),
+            Err(IntentError::UndefinedVariable { .. }) if filters.is_empty() => return Ok(()),
+            Err(e) if filters.iter().any(|f| f.name == "default") => {
+                if !matches!(e, IntentError::UndefinedVariable { .. }) {
+                    Self::handle_template_error(e, context, result)?;
+                }
+                Value::Unit
+            }
+            Err(e) => return Self::handle_template_error(e, context, result),
+        };
+
+        // Check before a filter can turn an error into ordinary text, including
+        // values selected by a previous filter or supplied by default(...).
+        let mut skip_escape = raw;
+        for filter in filters {
+            // Selecting a field or counting rows doesn't print the other elements.
+            if matches!(value, Value::Array(_) | Value::Map(_))
+                && matches!(
+                    filter.name.as_str(),
+                    "length" | "first" | "last" | "reverse" | "slice"
+                )
+            {
+                if value.contains_secret() {
+                    return Self::handle_template_error(
+                        IntentError::type_error(
+                            "Secret values cannot be passed through template filters",
+                        ),
+                        context,
+                        result,
+                    );
+                }
+            } else if let Err(e) = Self::check_template_output(&value) {
+                return Self::handle_template_error(e, context, result);
+            }
+            skip_escape |= matches!(filter.name.as_str(), "safe" | "raw");
+            value = match self.apply_template_filter(value, filter) {
+                Ok(v) => Self::template_value(v),
+                Err(e) => {
+                    let kind = if raw { "raw filter" } else { "filter" };
+                    return Self::handle_template_error(e, kind, result);
+                }
+            };
+        }
+        if let Err(e) = Self::check_template_output(&value) {
+            return Self::handle_template_error(e, context, result);
+        }
+        if !matches!(value, Value::Unit) {
+            let text = value.to_string();
+            if skip_escape {
+                result.push_str(&text);
+            } else {
+                result.push_str(&html_escape_string(&text));
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluate template string parts
     fn eval_template_parts(&mut self, parts: &[TemplatePart]) -> Result<Value> {
         let mut result = String::new();
@@ -9840,174 +9958,16 @@ impl Interpreter {
             match part {
                 TemplatePart::Literal(s) => result.push_str(s),
                 TemplatePart::Expr(expr) => {
-                    // Error boundary: behaviour depends on NTNT_TYPE_MODE.
-                    //   strict    → propagate error (HTTP 500)
-                    //   warn      → [WARN] to stderr + HTML comment  (default)
-                    //   forgiving → render empty string silently
-                    match self.eval_expression(expr) {
-                        Ok(v) => {
-                            if v.contains_secret() {
-                                Self::handle_template_error(
-                                    IntentError::type_error(
-                                        "Secret values cannot be rendered in templates".to_string(),
-                                    ),
-                                    "expression",
-                                    &mut result,
-                                )?;
-                                continue 'parts;
-                            }
-                            let s = v.to_string();
-                            result.push_str(&html_escape_string(&s));
-                        }
-                        // Undefined template variables render as empty string
-                        Err(IntentError::UndefinedVariable { .. }) => {}
-                        Err(e) => Self::handle_template_error(e, "expression", &mut result)?,
-                    }
+                    self.render_template_expression(expr, &[], false, &mut result)?
                 }
                 TemplatePart::RawExpr(expr) => {
-                    // Error boundary: behaviour depends on NTNT_TYPE_MODE.
-                    match self.eval_expression(expr) {
-                        Ok(v) => {
-                            if v.contains_secret() {
-                                Self::handle_template_error(
-                                    IntentError::type_error(
-                                        "Secret values cannot be rendered in templates".to_string(),
-                                    ),
-                                    "raw expression",
-                                    &mut result,
-                                )?;
-                                continue 'parts;
-                            }
-                            result.push_str(&v.to_string());
-                        }
-                        // Undefined template variables render as empty string
-                        Err(IntentError::UndefinedVariable { .. }) => {}
-                        Err(e) => Self::handle_template_error(e, "raw expression", &mut result)?,
-                    }
+                    self.render_template_expression(expr, &[], true, &mut result)?
                 }
                 TemplatePart::FilteredExpr { expr, filters } => {
-                    // Check if there's a default filter in the chain
-                    let has_default = filters.iter().any(|f| f.name == "default");
-
-                    let mut value = match self.eval_expression(expr) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            if has_default && matches!(e, IntentError::UndefinedVariable { .. }) {
-                                Value::Unit
-                            } else if has_default {
-                                Self::handle_template_error(
-                                    e,
-                                    "filtered expression default source",
-                                    &mut result,
-                                )?;
-                                Value::Unit
-                            } else {
-                                Self::handle_template_error(e, "filtered expression", &mut result)?;
-                                continue 'parts;
-                            }
-                        }
-                    };
-                    if value.contains_secret() {
-                        Self::handle_template_error(
-                            IntentError::type_error(
-                                "Secret values cannot be passed through template filters"
-                                    .to_string(),
-                            ),
-                            "filtered expression",
-                            &mut result,
-                        )?;
-                        continue 'parts;
-                    }
-                    let mut skip_escape = false;
-                    for filter in filters {
-                        if filter.name == "safe" || filter.name == "raw" {
-                            skip_escape = true;
-                        }
-                        match self.apply_template_filter(&value, filter) {
-                            Ok(v) => value = v,
-                            Err(e) => {
-                                Self::handle_template_error(e, "filter", &mut result)?;
-                                continue 'parts;
-                            }
-                        }
-                    }
-                    // Filter arguments can introduce a Secret (for example,
-                    // `default(secret)`), so re-check the result before rendering.
-                    if value.contains_secret() {
-                        Self::handle_template_error(
-                            IntentError::type_error(
-                                "Secret values cannot be rendered in templates".to_string(),
-                            ),
-                            "filtered expression result",
-                            &mut result,
-                        )?;
-                        continue 'parts;
-                    }
-                    let s = value.to_string();
-                    if skip_escape {
-                        result.push_str(&s);
-                    } else {
-                        result.push_str(&html_escape_string(&s));
-                    }
+                    self.render_template_expression(expr, filters, false, &mut result)?
                 }
                 TemplatePart::RawFilteredExpr { expr, filters } => {
-                    let has_default = filters.iter().any(|f| f.name == "default");
-
-                    let mut value = match self.eval_expression(expr) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            if has_default && matches!(e, IntentError::UndefinedVariable { .. }) {
-                                Value::Unit
-                            } else if has_default {
-                                Self::handle_template_error(
-                                    e,
-                                    "raw filtered expression default source",
-                                    &mut result,
-                                )?;
-                                Value::Unit
-                            } else {
-                                Self::handle_template_error(
-                                    e,
-                                    "raw filtered expression",
-                                    &mut result,
-                                )?;
-                                continue 'parts;
-                            }
-                        }
-                    };
-                    if value.contains_secret() {
-                        Self::handle_template_error(
-                            IntentError::type_error(
-                                "Secret values cannot be passed through template filters"
-                                    .to_string(),
-                            ),
-                            "raw filtered expression",
-                            &mut result,
-                        )?;
-                        continue 'parts;
-                    }
-                    for filter in filters {
-                        match self.apply_template_filter(&value, filter) {
-                            Ok(v) => value = v,
-                            Err(e) => {
-                                Self::handle_template_error(e, "raw filter", &mut result)?;
-                                continue 'parts;
-                            }
-                        }
-                    }
-                    // Filter arguments can introduce a Secret (for example,
-                    // `default(secret)`), so re-check the result before rendering.
-                    if value.contains_secret() {
-                        Self::handle_template_error(
-                            IntentError::type_error(
-                                "Secret values cannot be rendered in templates".to_string(),
-                            ),
-                            "raw filtered expression result",
-                            &mut result,
-                        )?;
-                        continue 'parts;
-                    }
-                    result.push_str(&value.to_string());
+                    self.render_template_expression(expr, filters, true, &mut result)?
                 }
                 TemplatePart::ForLoop {
                     var,
@@ -10016,60 +9976,34 @@ impl Interpreter {
                     empty_body,
                 } => {
                     let iterable_value = match self.eval_expression(iterable) {
-                        Ok(v) => v,
+                        Ok(v) => Self::template_value(v),
                         Err(e) => {
                             Self::handle_template_error(e, "for-loop iterable", &mut result)?;
-                            // Render empty_body if present, otherwise skip
-                            if !empty_body.is_empty() {
-                                if let Ok(Value::String(s)) = self.eval_template_parts(empty_body) {
-                                    result.push_str(&s);
-                                }
-                            }
-                            continue;
+                            Value::Unit
                         }
                     };
                     if iterable_value.contains_secret() {
                         Self::handle_template_error(
                             IntentError::type_error(
-                                "Secret values cannot be iterated in templates".to_string(),
+                                "Secret values cannot be iterated in templates",
                             ),
                             "for-loop iterable",
                             &mut result,
                         )?;
                         continue 'parts;
                     }
-
                     match iterable_value {
-                        Value::Array(ref items) if items.is_empty() => {
-                            // Empty array - render empty_body if present
-                            if !empty_body.is_empty() {
-                                let empty_result = self.eval_template_parts(empty_body)?;
-                                if let Value::String(s) = empty_result {
-                                    result.push_str(&s);
-                                }
-                            }
-                        }
-                        Value::Array(items) => {
-                            let length = items.len();
+                        Value::Array(items) if !items.is_empty() => {
                             self.render_template_loop_values(
                                 var,
-                                length,
+                                items.len(),
                                 items,
                                 body,
                                 &mut result,
                             )?;
+                            continue 'parts;
                         }
-                        Value::Map(ref map) if map.is_empty() => {
-                            // Empty map - render empty_body if present
-                            if !empty_body.is_empty() {
-                                let empty_result = self.eval_template_parts(empty_body)?;
-                                if let Value::String(s) = empty_result {
-                                    result.push_str(&s);
-                                }
-                            }
-                        }
-                        Value::Map(map) => {
-                            // When iterating over a map, yield (key, value) pairs
+                        Value::Map(map) if !map.is_empty() => {
                             let length = map.len();
                             let pairs = map
                                 .into_iter()
@@ -10081,20 +10015,28 @@ impl Interpreter {
                                 body,
                                 &mut result,
                             )?;
+                            continue 'parts;
                         }
-                        _ => {
-                            // Non-iterable value: behaviour depends on NTNT_TYPE_MODE
-                            let err = IntentError::runtime_error(format!(
-                                "Template for loop requires a collection (Array or Map), got {}",
-                                iterable_value.type_name()
-                            ));
-                            Self::handle_template_error(err, "for-loop non-iterable", &mut result)?;
-                            if !empty_body.is_empty() {
-                                if let Ok(Value::String(s)) = self.eval_template_parts(empty_body) {
-                                    result.push_str(&s);
-                                }
-                            }
+                        Value::Unit | Value::Array(_) | Value::Map(_) => {}
+                        other => {
+                            let error = Self::check_template_output(&other).err().unwrap_or_else(|| {
+                                IntentError::runtime_error(format!(
+                                    "Template for loop requires a collection (Array or Map), got {}",
+                                    other.type_name()
+                                ))
+                            });
+                            Self::handle_template_error(
+                                error,
+                                "for-loop non-iterable",
+                                &mut result,
+                            )?;
                         }
+                    }
+                    if !empty_body.is_empty() {
+                        Self::append_template_string(
+                            &mut result,
+                            self.eval_template_parts(empty_body)?,
+                        );
                     }
                 }
                 TemplatePart::IfBlock {
@@ -10194,11 +10136,7 @@ impl Interpreter {
     }
 
     /// Apply a template filter to a value
-    fn apply_template_filter(
-        &mut self,
-        value: &Value,
-        filter: &crate::ast::TemplateFilter,
-    ) -> Result<Value> {
+    fn apply_template_filter(&mut self, value: Value, filter: &TemplateFilter) -> Result<Value> {
         // Evaluate filter arguments
         let mut args = Vec::new();
         for arg_expr in &filter.args {
@@ -10206,6 +10144,27 @@ impl Interpreter {
         }
 
         match filter.name.as_str() {
+            "default"
+                if matches!(value, Value::Unit)
+                    || matches!(&value, Value::String(s) if s.is_empty()) =>
+            {
+                Ok(args
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| Value::String(String::new())))
+            }
+            "default" | "raw" | "safe" => Ok(value),
+            "json" => {
+                let json_value = crate::stdlib::json::intent_value_to_json(&value);
+                Ok(Value::String(json_value.to_string()))
+            }
+            "uppercase" | "upper" | "lowercase" | "lower" | "capitalize" | "trim" | "truncate"
+            | "replace" | "escape" | "length" | "first" | "last" | "reverse" | "join" | "slice"
+            | "number" | "url_encode"
+                if matches!(value, Value::Unit) =>
+            {
+                Ok(Value::Unit)
+            }
             // String filters
             "uppercase" | "upper" => {
                 let s = value.to_string();
@@ -10269,27 +10228,6 @@ impl Interpreter {
                     .replace('\'', "&#x27;");
                 Ok(Value::String(escaped))
             }
-            "raw" | "safe" => {
-                // raw/safe just returns the value as-is (no auto-escaping)
-                Ok(value.clone())
-            }
-            "default" => match value {
-                Value::Unit => Ok(args
-                    .first()
-                    .cloned()
-                    .unwrap_or(Value::String(String::new()))),
-                Value::EnumValue {
-                    enum_name, variant, ..
-                } if enum_name == "Option" && variant == "None" => Ok(args
-                    .first()
-                    .cloned()
-                    .unwrap_or(Value::String(String::new()))),
-                Value::String(s) if s.is_empty() => Ok(args
-                    .first()
-                    .cloned()
-                    .unwrap_or(Value::String(String::new()))),
-                _ => Ok(value.clone()),
-            },
 
             // Collection filters
             "length" => match value {
@@ -10323,7 +10261,7 @@ impl Interpreter {
             },
             "reverse" => match value {
                 Value::Array(arr) => {
-                    let mut reversed = arr.clone();
+                    let mut reversed = arr;
                     reversed.reverse();
                     Ok(Value::Array(reversed))
                 }
@@ -10340,7 +10278,14 @@ impl Interpreter {
                 };
                 match value {
                     Value::Array(arr) => {
-                        let strings: Vec<String> = arr.iter().map(|v| v.to_string()).collect();
+                        let strings: Vec<String> = arr
+                            .into_iter()
+                            .map(Self::template_value)
+                            .map(|item| match item {
+                                Value::Unit => String::new(),
+                                v => v.to_string(),
+                            })
+                            .collect();
                         Ok(Value::String(strings.join(separator)))
                     }
                     _ => Err(IntentError::runtime_error(format!(
@@ -10378,10 +10323,6 @@ impl Interpreter {
             }
 
             // Formatting filters
-            "json" => {
-                let json_value = crate::stdlib::json::intent_value_to_json(value);
-                Ok(Value::String(json_value.to_string()))
-            }
             "number" => {
                 let decimals = match args.first() {
                     Some(Value::Int(n)) => *n as usize,
@@ -10390,7 +10331,7 @@ impl Interpreter {
                 match value {
                     Value::Int(n) => Ok(Value::String(format!(
                         "{:.prec$}",
-                        *n as f64,
+                        n as f64,
                         prec = decimals
                     ))),
                     Value::Float(f) => Ok(Value::String(format!("{:.prec$}", f, prec = decimals))),
@@ -15624,7 +15565,7 @@ c")
             args: vec![crate::ast::Expression::Integer(3)],
         };
         let result = interp
-            .apply_template_filter(&Value::String("😀😁😂😃".to_string()), &filter)
+            .apply_template_filter(Value::String("😀😁😂😃".to_string()), &filter)
             .unwrap();
         match result {
             Value::String(s) => assert_eq!(s, "😀😁😂..."),
