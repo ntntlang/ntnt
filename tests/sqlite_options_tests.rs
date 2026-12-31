@@ -64,6 +64,34 @@ fn applied(db: &Db) -> i64 {
 }
 
 #[test]
+fn sqlite_transaction_results_match_module_docs() {
+    let db = Db(ok(call("connect", &[Value::String(":memory:".into())])));
+    let conn = std::slice::from_ref(&db.0);
+    for name in ["commit", "rollback"] {
+        ok(call("begin", conn));
+        assert!(matches!(call(name, conn), Value::Bool(true)), "{name}");
+        let failure = call(name, conn);
+        assert!(
+            matches!(&failure, Value::EnumValue { enum_name, variant, values }
+                if enum_name == "Result" && variant == "Err"
+                    && matches!(values.as_slice(), [Value::String(_)])),
+            "{name} without an active transaction: {failure:?}"
+        );
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(["docs", "std/db/sqlite"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let docs = String::from_utf8(output.stdout).unwrap();
+    for name in ["commit", "rollback"] {
+        let signature = format!("{name}(conn: Connection) -> Bool | Err");
+        assert!(docs.contains(&signature), "missing {signature} in {docs}");
+    }
+}
+
+#[test]
 fn sqlite_options_interpreter_and_typechecker_accept_optional_maps() {
     let source = r#"
 import { connect, begin, commit, rollback, query_one, close } from "std/db/sqlite"

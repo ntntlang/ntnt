@@ -6916,18 +6916,18 @@ close(db)  // => true  // Close an open connection
 #### `commit`
 
 ```ntnt
-commit(conn: Connection) -> Result<Bool, String>
+commit(conn: Connection) -> Bool | Err
 ```
 
 Commit the current transaction.
 
-Commits all changes made since the last begin() call, making them permanent in the database. Returns true on success. If no transaction is active, SQLite will return an error.
+Makes the transaction's changes permanent. If no transaction is active, SQLite returns an error.
 
 **Parameters:**
 
 - `conn` — A connection handle with an active transaction
 
-**Returns:** true on success, or a Result::Err with an error string on failure
+**Returns:** Plain true (not Ok(true)) on success, or Result::Err with a message if SQLite rejects the commit.
 
 **Examples:**
 
@@ -6937,7 +6937,7 @@ commit(db)  // => true  // Commit the active transaction
 
 **Errors:**
 
-- **RuntimeError**: COMMIT failed: ... — *Fix: Ensure a transaction was started with begin() before committing*
+- **Result::Err**: COMMIT failed: ... — *Fix: Ensure a transaction was started with begin() before committing*
 - **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
 - **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
 
@@ -7112,18 +7112,18 @@ query_one(db, "SELECT * FROM users WHERE id = ?", [999])  // => Result::Ok(None)
 #### `rollback`
 
 ```ntnt
-rollback(conn: Connection) -> Result<Bool, String>
+rollback(conn: Connection) -> Bool | Err
 ```
 
 Roll back the current transaction.
 
-Discards all changes made since the last begin() call, reverting the database to the state before the transaction started. Returns true on success. Typically used in error-handling paths to undo partial changes.
+Discards the transaction's changes. If no transaction is active, SQLite returns an error.
 
 **Parameters:**
 
 - `conn` — A connection handle with an active transaction
 
-**Returns:** true on success, or a Result::Err with an error string on failure
+**Returns:** Plain true (not Ok(true)) on success, or Result::Err with a message if SQLite rejects the rollback.
 
 **Examples:**
 
@@ -7133,7 +7133,7 @@ rollback(db)  // => true  // Roll back the active transaction
 
 **Errors:**
 
-- **RuntimeError**: ROLLBACK failed: ... — *Fix: Ensure a transaction was started with begin() before rolling back*
+- **Result::Err**: ROLLBACK failed: ... — *Fix: Ensure a transaction was started with begin() before rolling back*
 - **RuntimeError**: Invalid or closed SQLite connection — *Fix: Use an open connection handle from connect()*
 - **RuntimeError**: Failed to lock connection: ... — *Fix: Ensure connection is not used concurrently in conflicting ways*
 
