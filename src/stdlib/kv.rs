@@ -364,7 +364,7 @@ fn decode_envelope(data: &str) -> Option<Value> {
     let parsed = serde_json::from_str::<serde_json::Value>(data).ok()?;
     let t = parsed.get("__ntnt_t")?.as_str()?;
     let v = parsed.get("v")?;
-    // Redis Lua can emit either key order, and cjson writes large counters
+    // Older Redis Lua writers emitted either key order and stored large counters
     // in scientific notation. Check the whole token, not just the last `v`.
     if t == "int" {
         let raw = data
@@ -1389,42 +1389,9 @@ impl RedisKV {
     /// Atomically increment an integer value. Creates key if missing; preserves existing TTL.
     pub fn incr(&mut self, key: &str, amount: i64) -> Result<i64> {
         self.conn.begin()?;
-        // Atomic GET + parse + SET in one round-trip via Lua.
-        // Handles both envelope format {"__ntnt_t":"int","v":N} and plain integer strings.
-        let lua_script = r#"
-            local key = KEYS[1]
-            local amount = tonumber(ARGV[1])
-            local current = redis.call('GET', key)
-            local n
-            if current == false then
-                n = amount
-            else
-                local ok, parsed = pcall(cjson.decode, current)
-                if ok and type(parsed) == 'table' and parsed['__ntnt_t'] == 'int' then
-                    local v = parsed['v']
-                    if type(v) ~= 'number' or v % 1 ~= 0 then
-                        return redis.error_reply('ERR value is not an integer or out of range')
-                    end
-                    n = v + amount
-                else
-                    local plain = tonumber(current)
-                    if plain == nil or plain % 1 ~= 0 then
-                        return redis.error_reply('ERR value is not an integer or out of range')
-                    end
-                    n = plain + amount
-                end
-            end
-            local ttl = redis.call('TTL', key)
-            -- Store as envelope JSON for type round-trip with get()
-            local envelope = cjson.encode({__ntnt_t = 'int', v = n})
-            redis.call('SET', key, envelope)
-            if ttl >= 0 then
-                redis.call('EXPIRE', key, math.max(ttl, 1))
-            end
-            return n
-        "#;
-
-        let new_val: i64 = redis::Script::new(lua_script)
+        static INCR: std::sync::LazyLock<redis::Script> =
+            std::sync::LazyLock::new(|| redis::Script::new(include_str!("kv/counter.lua")));
+        let new_val: i64 = INCR
             .key(key)
             .arg(amount)
             .invoke(&mut self.conn)
@@ -2661,11 +2628,11 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     //
     // If the key doesn't exist, it is created with value = 1 (effectively starting from 0).
     // Preserves any existing TTL on the key — does not reset it.
-    // Returns the new value after incrementing.
+    // Redis 6.0+ and Valkey preserve the exact expiry with SET KEEPTTL.
     // @param kv The KV store handle from open()
     // @param key The key to increment
-    // @returns Result containing the new integer value, or Err if the key holds a non-integer
-    // @error TypeError ~ "kv_incr() requires an integer value" fix: "Ensure the key was set with an integer value or hasn't been written yet"
+    // @returns The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
+    // @error Err ~ "Non-integer counter or overflow" fix: "Use an Int, not numeric text, and keep the change and result in the signed 64-bit range"
     // @see_also decr, incr_by, decr_by, expire, set
     // @example incr(kv, "page_views") => Ok(1) ~ "Increment a counter from zero"
     module.insert(
@@ -2688,8 +2655,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // Atomically decrement an integer value by 1.
     // @param kv The KV store handle from open()
     // @param key The key to decrement
-    // @returns Result containing the new integer value, or Err if the key holds a non-integer
-    // @error TypeError ~ "kv_incr() requires an integer value" fix: "Ensure the key was set with an integer value or hasn't been written yet"
+    // @returns The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
+    // @error Err ~ "Non-integer counter or overflow" fix: "Use an Int, not numeric text, and keep the change and result in the signed 64-bit range"
     // @see_also incr, incr_by, decr_by
     // @example decr(kv, "stock") => Ok(-1) ~ "Decrement a missing counter from zero"
     module.insert(
@@ -2713,8 +2680,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // @param kv The KV store handle from open()
     // @param key The key to increment
     // @param amount Integer to add
-    // @returns Result containing the new integer value, or Err if the key holds a non-integer
-    // @error TypeError ~ "kv_incr() requires an integer value" fix: "Ensure the key was set with an integer value or hasn't been written yet"
+    // @returns The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
+    // @error Err ~ "Non-integer counter or overflow" fix: "Use an Int, not numeric text, and keep the change and result in the signed 64-bit range"
     // @see_also incr, decr, decr_by
     // @example incr_by(kv, "score", 10) => Ok(10) ~ "Add 10 to a score counter"
     module.insert(
@@ -2739,8 +2706,8 @@ pub fn create_kv_module() -> HashMap<String, Value> {
     // @param kv The KV store handle from open()
     // @param key The key to decrement
     // @param amount Integer to subtract
-    // @returns Result containing the new integer value, or Err if the key holds a non-integer
-    // @error TypeError ~ "kv_incr() requires an integer value" fix: "Ensure the key was set with an integer value or hasn't been written yet"
+    // @returns The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
+    // @error Err ~ "Non-integer counter or overflow" fix: "Use an Int, not numeric text, and keep the change and result in the signed 64-bit range"
     // @see_also incr, decr, incr_by
     // @example decr_by(kv, "stock", 3) => Ok(-3) ~ "Subtract 3 from a counter"
     module.insert(
@@ -3248,6 +3215,8 @@ pub fn kv_ttl(handle: &Value, key: &str) -> Result<Option<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod redis_counters;
 
     fn get_fn(
         module: &HashMap<String, Value>,

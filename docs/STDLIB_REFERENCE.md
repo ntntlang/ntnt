@@ -10729,7 +10729,7 @@ Atomically decrement an integer value by 1.
 - `kv` — The KV store handle from open()
 - `key` — The key to decrement
 
-**Returns:** Result containing the new integer value, or Err if the key holds a non-integer
+**Returns:** The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
 
 **Examples:**
 
@@ -10739,7 +10739,7 @@ decr(kv, "stock")  // => Ok(-1)  // Decrement a missing counter from zero
 
 **Errors:**
 
-- **TypeError**: kv_incr() requires an integer value — *Fix: Ensure the key was set with an integer value or hasn't been written yet*
+- **Err**: Non-integer counter or overflow — *Fix: Use an Int, not numeric text, and keep the change and result in the signed 64-bit range*
 
 **See also:** `incr`, `incr_by`, `decr_by`
 
@@ -10759,7 +10759,7 @@ Atomically decrement an integer value by amount.
 - `key` — The key to decrement
 - `amount` — Integer to subtract
 
-**Returns:** Result containing the new integer value, or Err if the key holds a non-integer
+**Returns:** The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
 
 **Examples:**
 
@@ -10769,7 +10769,7 @@ decr_by(kv, "stock", 3)  // => Ok(-3)  // Subtract 3 from a counter
 
 **Errors:**
 
-- **TypeError**: kv_incr() requires an integer value — *Fix: Ensure the key was set with an integer value or hasn't been written yet*
+- **Err**: Non-integer counter or overflow — *Fix: Use an Int, not numeric text, and keep the change and result in the signed 64-bit range*
 
 **See also:** `incr`, `decr`, `incr_by`
 
@@ -11022,14 +11022,14 @@ incr(kv: KVStore, key: String) -> Result<Int, String>
 
 Atomically increment an integer value by 1.
 
-If the key doesn't exist, it is created with value = 1 (effectively starting from 0). Preserves any existing TTL on the key — does not reset it. Returns the new value after incrementing.
+If the key doesn't exist, it is created with value = 1 (effectively starting from 0). Preserves any existing TTL on the key — does not reset it. Redis 6.0+ and Valkey preserve the exact expiry with SET KEEPTTL.
 
 **Parameters:**
 
 - `kv` — The KV store handle from open()
 - `key` — The key to increment
 
-**Returns:** Result containing the new integer value, or Err if the key holds a non-integer
+**Returns:** The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
 
 **Examples:**
 
@@ -11039,7 +11039,7 @@ incr(kv, "page_views")  // => Ok(1)  // Increment a counter from zero
 
 **Errors:**
 
-- **TypeError**: kv_incr() requires an integer value — *Fix: Ensure the key was set with an integer value or hasn't been written yet*
+- **Err**: Non-integer counter or overflow — *Fix: Use an Int, not numeric text, and keep the change and result in the signed 64-bit range*
 
 **See also:** `decr`, `incr_by`, `decr_by`, `expire`, `set`
 
@@ -11059,7 +11059,7 @@ Atomically increment an integer value by amount.
 - `key` — The key to increment
 - `amount` — Integer to add
 
-**Returns:** Result containing the new integer value, or Err if the key holds a non-integer
+**Returns:** The exact new Int, or Err for a non-integer value or overflow. Neither error changes the key or its expiry.
 
 **Examples:**
 
@@ -11069,7 +11069,7 @@ incr_by(kv, "score", 10)  // => Ok(10)  // Add 10 to a score counter
 
 **Errors:**
 
-- **TypeError**: kv_incr() requires an integer value — *Fix: Ensure the key was set with an integer value or hasn't been written yet*
+- **Err**: Non-integer counter or overflow — *Fix: Use an Int, not numeric text, and keep the change and result in the signed 64-bit range*
 
 **See also:** `incr`, `decr`, `decr_by`
 

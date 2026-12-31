@@ -2,6 +2,12 @@
 
 Changes since [0.6.12](v0.6.12.md).
 
+## Redis and Valkey counters
+
+`incr`, `decr`, `incr_by` and `decr_by` now store the exact signed 64-bit integer they return. A rejected value or overflow leaves both the bytes and the expiry alone ([#721](https://github.com/ntntlang/ntnt/issues/721)). Successful updates keep the original expiry to the millisecond. The counter commands require Redis 6.0 or newer (`SET KEEPTTL`) or Valkey.
+
+**Upgrade:** If `get` returns text such as `"42"`, the counter helpers now return `Err` instead of converting it. Check the value and migrate intentional counters to an `Int` with writers paused, retaining any expiry. Existing tagged integers, including the old writer’s scientific notation, still work. An update cannot recover digits an older writer already rounded away.
+
 ## Comparisons that never match
 
 With `MODE=worker`, `get_env("MODE") == "worker"` still returns `false`. Use `(get_env("MODE") ?? "") == "worker"` to compare the text. `ntnt lint` now warns when a known Option or Result is compared with a plain value in `==`, `!=`, literal `match` arms and `includes()` ([#689](https://github.com/ntntlang/ntnt/issues/689)). The warning does not change equality or fail strict lint. It does not guess from an application type annotation or check inside templates or string interpolation.
