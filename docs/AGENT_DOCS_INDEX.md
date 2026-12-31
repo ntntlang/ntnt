@@ -60,4 +60,4 @@ ntnt run file.tnt     # Only after lint passes
 
 ## Related Documentation
 
-- [Design Documents](../design-docs/) - Planning docs (may not reflect current implementation)
+- [Intent-Driven Development](INTENT_DRIVEN_DEVELOPMENT.md) - The ideas behind `.intent` files

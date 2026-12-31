@@ -17,8 +17,8 @@ AI systems are rapidly evolving from coding assistants to primary software creat
 This paper is a **vision document**. NTNT, the language it motivated, has
 shipped a substantial subset of it — and that subset stands on its own. To
 keep agents and readers grounded (DD-063 Rec 8), here is the honest split as
-of v0.4.12. The authoritative, always-current status lives in
-[ROADMAP.md](ROADMAP.md) and the design docs.
+of v0.4.12. For current behavior, see the
+[documentation](docs/INDEX.md) and [release notes](https://github.com/ntntlang/ntnt/releases).
 
 **Shipped and real today:**
 

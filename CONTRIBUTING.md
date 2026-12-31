@@ -21,6 +21,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 - Open an issue with the `enhancement` label
 - Explain the use case and why it would be valuable
 - Consider how it fits with NTNT's goals (agent-native development, Intent-Driven Development)
+- For a larger change, describe the design in the issue so we can discuss it there before you write code
 
 ### Improving Documentation
 

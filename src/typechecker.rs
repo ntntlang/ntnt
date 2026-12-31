@@ -3006,8 +3006,7 @@ impl TypeContext {
             // here is deferred: the runtime returns bare elements in-bounds,
             // so an Option<T> annotation would bless unwrap()/match-Some/
             // is_some() code that crashes on valid values — any future change
-            // needs a nullable-union vs enum-Option unification DD first (see
-            // plans/dd-063-scoping-notes.md PR-5 options analysis).
+            // needs a nullable-union vs enum-Option unification design first.
             Expression::Index { object, index } => {
                 let obj_type = self.infer_expression(object);
                 let _idx_type = self.infer_expression(index);
