@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Lint:** Warn about Option and Result comparisons that cannot match. The auth and WebSocket examples now honor `AUTH_COOKIE_SECURE=true` (#689).
 - **OAuth and email:** Provider settings, SMTP configuration and message overrides use wrapped values instead of silently dropping them. Invalid settings report an error (#700).
 - **Optional Booleans:** `Some(false)` counts as no in conditions. Use `is_some(answer)` to check presence, including a negative answer (#694).
 - **Task contracts:** `old(x)` no longer captures an unrelated binding named `old`. Each schedule queues a best-effort warning on its first uncaught contract violation and continues running (#714).

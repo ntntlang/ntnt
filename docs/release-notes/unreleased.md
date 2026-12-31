@@ -2,6 +2,12 @@
 
 Changes since [0.6.12](v0.6.12.md).
 
+## Comparisons that never match
+
+With `MODE=worker`, `get_env("MODE") == "worker"` still returns `false`. Use `(get_env("MODE") ?? "") == "worker"` to compare the text. `ntnt lint` now warns when a known Option or Result is compared with a plain value in `==`, `!=`, literal `match` arms and `includes()` ([#689](https://github.com/ntntlang/ntnt/issues/689)). The warning does not change equality or fail strict lint. It does not guess from an application type annotation or check inside templates or string interpolation.
+
+The auth and WebSocket demos now set the `Secure` cookie flag when `AUTH_COOKIE_SECURE=true`. Leave it unset for local HTTP.
+
 ## OAuth and email settings
 
 Provider and mail maps now use the value inside `Some` and `Ok`. For example, `"use_pkce": Some(true)` enables PKCE on a supported provider, and `"transport": Some("log")` selects log delivery instead of falling back to SMTP. `NTNT_EMAIL_MODE` still overrides the transport. `None` leaves out an optional field. An `Err` or a wrong type fails validation instead of selecting a default ([#700](https://github.com/ntntlang/ntnt/issues/700)).
