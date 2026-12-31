@@ -65,6 +65,7 @@ pub enum IntentError {
     TypeError {
         message: String,
         context: Option<TypeContext>,
+        omit_source: bool,
         /// Source line (set by interpreter from current_line, 0 = unknown)
         line: usize,
     },
@@ -84,6 +85,7 @@ pub enum IntentError {
     RuntimeError {
         message: String,
         context: Option<TypeContext>,
+        omit_source: bool,
         /// Source line (set by interpreter from current_line, 0 = unknown)
         line: usize,
     },
@@ -134,6 +136,7 @@ impl IntentError {
         IntentError::TypeError {
             message: message.into(),
             context: None,
+            omit_source: false,
             line: 0,
         }
     }
@@ -143,6 +146,7 @@ impl IntentError {
         IntentError::TypeError {
             message: message.into(),
             context: Some(context),
+            omit_source: false,
             line: 0,
         }
     }
@@ -162,6 +166,7 @@ impl IntentError {
         IntentError::RuntimeError {
             message: message.into(),
             context: None,
+            omit_source: false,
             line: 0,
         }
     }
@@ -171,8 +176,34 @@ impl IntentError {
         IntentError::RuntimeError {
             message: message.into(),
             context: Some(context),
+            omit_source: false,
             line: 0,
         }
+    }
+
+    /// Keep the location but don't quote a statement that may contain credentials.
+    pub(crate) fn without_source(mut self) -> Self {
+        match &mut self {
+            Self::TypeError { omit_source, .. } | Self::RuntimeError { omit_source, .. } => {
+                *omit_source = true;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Whether a diagnostic may include the original lines of source.
+    pub fn show_source(&self) -> bool {
+        !matches!(
+            self,
+            Self::TypeError {
+                omit_source: true,
+                ..
+            } | Self::RuntimeError {
+                omit_source: true,
+                ..
+            }
+        )
     }
 
     /// Set the line number on a TypeError or RuntimeError (builder pattern).

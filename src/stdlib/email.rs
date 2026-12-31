@@ -297,7 +297,9 @@ fn log_email(message: &Message, message_id: &str) {
 /// I/O — so concurrent senders (spawned tasks, job workers) don't
 /// serialize behind one SMTP round-trip. SmtpTransport clones share the
 /// underlying connection pool.
-fn checkout() -> Result<(EmailConfig, Option<SmtpTransport>)> {
+fn with_transport(
+    send: impl FnOnce(&EmailConfig, Option<&SmtpTransport>) -> Result<Value>,
+) -> Result<Value> {
     let mut guard = EMAIL_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some((config, transport_slot)) = guard.as_mut() else {
         return Err(IntentError::runtime_error(
@@ -305,16 +307,28 @@ fn checkout() -> Result<(EmailConfig, Option<SmtpTransport>)> {
                 .to_string(),
         ));
     };
-    let config = config.clone();
-    let transport = if transport_mode(&config)? == "smtp" {
-        if transport_slot.is_none() {
-            *transport_slot = Some(build_transport(&config)?);
-        }
-        transport_slot.clone()
-    } else {
-        None
+    // A missing configure_email call is a programming error. After setup,
+    // transport failures belong to the caller's single or batch Result.
+    let transport = match checkout(config, transport_slot) {
+        Ok(transport) => transport,
+        Err(e) => return Ok(Value::err(Value::String(e.to_string()))),
     };
-    Ok((config, transport))
+    let config = config.clone();
+    drop(guard);
+    send(&config, transport.as_ref())
+}
+
+fn checkout(
+    config: &EmailConfig,
+    slot: &mut Option<SmtpTransport>,
+) -> Result<Option<SmtpTransport>> {
+    if transport_mode(config)? != "smtp" {
+        return Ok(None);
+    }
+    if slot.is_none() {
+        *slot = Some(build_transport(config)?);
+    }
+    Ok(slot.clone())
 }
 
 /// Send one email through the checked-out transport (None = log mode).
@@ -394,9 +408,12 @@ pub fn init() -> HashMap<String, Value> {
             max_arity: 1,
             requires: None,
             func: |args| {
-                let map = require_config_map(&args[0], "configure_email")?;
-                let config = parse_config(&map)?;
-                transport_mode(&config)?;
+                let config = super::data::with_private_settings(|| {
+                    let map = require_config_map(&args[0], "configure_email")?;
+                    let config = parse_config(&map)?;
+                    transport_mode(&config)?;
+                    Ok(config)
+                })?;
                 let mut guard = EMAIL_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some((config, None));
                 Ok(Value::Unit)
@@ -435,8 +452,7 @@ pub fn init() -> HashMap<String, Value> {
             requires: None,
             func: |args| {
                 let opts = require_config_map(&args[0], "send_email")?;
-                let (config, transport) = checkout()?;
-                dispatch(&config, transport.as_ref(), &opts)
+                with_transport(|config, transport| dispatch(config, transport, &opts))
             },
         },
     );
@@ -473,18 +489,18 @@ pub fn init() -> HashMap<String, Value> {
                         )))
                     }
                 };
-                let (config, transport) = checkout()?;
-                let mut results = Vec::with_capacity(emails.len());
-                for email in &emails {
-                    // A non-map entry is a per-email Err too — the documented
-                    // contract is that one bad email never stops the rest
-                    let result = match require_config_map(email, "send_email_batch") {
-                        Ok(opts) => dispatch(&config, transport.as_ref(), &opts)?,
-                        Err(e) => Value::err(Value::String(e.to_string())),
-                    };
-                    results.push(result);
-                }
-                Ok(Value::ok(Value::array(results)))
+                with_transport(|config, transport| {
+                    let mut results = Vec::with_capacity(emails.len());
+                    for email in &emails {
+                        // A non-map entry is also a per-message failure.
+                        let result = match require_config_map(email, "send_email_batch") {
+                            Ok(opts) => dispatch(config, transport, &opts)?,
+                            Err(e) => Value::err(Value::String(e.to_string())),
+                        };
+                        results.push(result);
+                    }
+                    Ok(Value::ok(Value::array(results)))
+                })
             },
         },
     );

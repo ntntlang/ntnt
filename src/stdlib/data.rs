@@ -55,6 +55,13 @@ pub(super) fn unpack(value: &Value) -> Result<Option<&Value>, &Value> {
     Ok((!is_nothing(inner)).then_some(inner))
 }
 
+/// Apply at the configuration boundary, including errors raised after unpacking.
+pub(super) fn with_private_settings<T>(
+    read: impl FnOnce() -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
+    read().map_err(IntentError::without_source)
+}
+
 /// Read a named setting without treating an Err as an omitted field. A failure
 /// can hold credentials, so name only the field, never its value or error text.
 pub(super) fn setting<'a>(

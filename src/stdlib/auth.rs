@@ -1152,7 +1152,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 0,  // Variadic: 2-4 args (provider, client_id, client_secret?, options?)
             max_arity: 0,
             requires: None,
-            func: |args| {
+            func: |args| super::data::with_private_settings(|| {
                 if args.is_empty() {
                     return Err(IntentError::type_error(
                         "[auth] oauth() requires at least a provider name".to_string()
@@ -1264,7 +1264,7 @@ pub fn init() -> HashMap<String, Value> {
                         "[auth] oauth() requires credentials or configuration".to_string()
                     )),
                 }
-            },
+            }),
         },
     );
 
@@ -5354,7 +5354,8 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
         .iter()
         .enumerate()
         .map(|(idx, value)| parse_auth_provider(idx, value))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+        .map_err(IntentError::without_source)?;
 
     if let Some(opts) = &options {
         for key in opts.keys() {

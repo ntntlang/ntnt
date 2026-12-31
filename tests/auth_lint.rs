@@ -324,6 +324,34 @@ print("accepted")"#
 }
 
 #[test]
+fn provider_errors_keep_the_location_without_printing_nearby_credentials() {
+    for (call, reason) in [
+        (
+            r#"oauth("google", "client", "PRIVATE_FIXTURE", map { "prompt": Err("no") })"#,
+            "extra_params",
+        ),
+        (
+            r#"oauth("github", "client", "PRIVATE_FIXTURE", map { "use_pkce": Some(true) })"#,
+            "does not support PKCE",
+        ),
+        (
+            r#"enable_auth([map { "name": "manual", "client_id": "id", "client_secret": "PRIVATE_FIXTURE", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t", "use_pkce": Err("no") }])"#,
+            "use_pkce",
+        ),
+    ] {
+        let src = format!("import {{ oauth, enable_auth }} from \"std/auth\"\n{call}\nprint(\"ADJACENT_FIXTURE\")");
+        let mut run = fixture::Fixture::start(&src, &["run"], &[("NTNT_ENV", "production")]);
+        assert!(!run.wait().success());
+        let err = run.stderr();
+        assert!(
+            err.contains("fixture.tnt:2") && err.contains(reason),
+            "{err}"
+        );
+        assert!(!err.contains("PRIVATE_FIXTURE") && !err.contains("ADJACENT_FIXTURE"));
+    }
+}
+
+#[test]
 fn oauth_rejects_options_in_unused_argument_positions() {
     let source = r#"import { oauth } from "std/auth"
 let custom = map { "client_id": "id", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t" }

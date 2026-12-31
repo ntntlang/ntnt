@@ -1,6 +1,6 @@
 //! Integration tests for std/email (DD-058 item 2)
 //!
-//! Delivery tests force log mode. The SMTP override test only configures.
+//! Delivery uses log mode. SMTP overrides exercise host validation without a server.
 
 use std::fs;
 use std::process::Command;
@@ -12,6 +12,8 @@ use bounded_output::BoundedOutput;
 fn run(code: &str, env_vars: &[(&str, &str)]) -> (String, String, i32) {
     let dir = tempfile::tempdir().expect("create email fixture");
     fs::write(dir.path().join("mail.tnt"), code).expect("write email fixture");
+    fs::write(dir.path().join("smtp.env"), "NTNT_EMAIL_MODE=smtp\n").unwrap();
+    fs::write(dir.path().join("log.env"), "NTNT_EMAIL_MODE=log\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
         .current_dir(dir.path())
         .args(["run", "mail.tnt"])
@@ -67,13 +69,48 @@ for item in results { match item { Ok(r) => print(r["transport"]), Err(e) => pri
 
 #[test]
 fn forced_smtp_requires_a_host_before_installing_the_config() {
-    let code = r#"import { configure_email } from "std/email"
-configure_email(map { "transport": Some("log"), "from": "sender@example.com" })
-print("configured")"#;
+    let code = r#"import { configure_email, send_email } from "std/email"
+import { load_env } from "std/env"
+configure_email(map { "host": "previous.invalid", "from": "sender@example.com" })
+let replacement = map { "transport": Some("log"), "from": "sender@example.com" }
+print(is_err(try { configure_email(replacement) }))
+unwrap(load_env("log.env"))
+let sent = unwrap(send_email(map { "to": "user@example.com", "subject": "check", "text": "test" }))
+print(sent["message_id"])
+configure_email(replacement)"#;
     let (out, log, status) = run(code, &[("NTNT_EMAIL_MODE", "smtp")]);
+    assert_eq!(status, 0, "{log}");
+    assert_eq!(out.lines().next(), Some("true"));
+    assert!(out.trim_end().ends_with("@previous.invalid>"), "{out}");
+}
+
+#[test]
+fn late_smtp_setup_errors_reach_single_and_batch_result_handlers() {
+    let code = r#"import { configure_email, send_email, send_email_batch } from "std/email"
+import { load_env } from "std/env"
+configure_email(map { "transport": Some("log"), "from": "sender@example.com" })
+unwrap(load_env("smtp.env"))
+let message = map { "to": "user@example.test", "subject": "check", "text": "test" }
+match send_email(message) { Ok(_) => print("unexpected"), Err(e) => print("single: " + e) }
+match send_email_batch([message]) { Ok(_) => print("unexpected"), Err(e) => print("batch: " + e) }"#;
+    let (out, log, status) = run(code, &[]);
+    assert_eq!(status, 0, "{log}");
+    assert!(!log.contains("[EMAIL:log]"));
+    let mut lines = out.lines();
+    for label in ["single: ", "batch: "] {
+        let line = lines.next().unwrap();
+        assert!(line.starts_with(label) && line.contains("host"), "{out}");
+    }
+}
+
+#[test]
+fn mail_config_error_keeps_the_location_without_printing_source() {
+    let code = r#"import { configure_email } from "std/email"
+configure_email(map { "from": "a@example.test", "transport": "log", "password": Err("PRIVATE_FIXTURE") })"#;
+    let (out, log, status) = run(code, &[("NTNT_ENV", "production")]);
     assert_ne!(status, 0);
-    assert!(!out.contains("configured") && log.contains("host"));
-    assert_eq!(run(code, &[("NTNT_EMAIL_MODE", "log")]).2, 0);
+    assert!(log.contains("mail.tnt:2") && log.contains("password"));
+    assert!(!log.contains("PRIVATE_FIXTURE") && !out.contains("PRIVATE_FIXTURE"));
 }
 
 #[test]

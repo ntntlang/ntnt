@@ -970,8 +970,10 @@ fn format_error(error: &anyhow::Error, file_path: Option<&PathBuf>) {
         }
         eprintln!("  {} {}", "=".blue().bold(), intent_err);
 
-        // Source code snippet (for errors with line numbers and a known file)
-        if let (Some(line), Some((_, path))) = (line_info, location) {
+        // A safe message can still sit next to literal credentials in the source.
+        if let (Some(line), Some((_, path))) =
+            (line_info, location.filter(|_| intent_err.show_source()))
+        {
             if let Ok(source) = fs::read_to_string(path) {
                 let lines: Vec<&str> = source.lines().collect();
                 let line_idx = line.saturating_sub(1); // 0-indexed
