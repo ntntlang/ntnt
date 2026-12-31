@@ -563,5 +563,5 @@ without changing NTNT's timestamp or formatting API.
 
 ---
 
-_See [ROADMAP.md](ROADMAP.md) for implementation phases and planned features._
+_See [ROADMAP.md](ROADMAP.md) for planned features._
 _See [docs/AI_AGENT_GUIDE.md](docs/AI_AGENT_GUIDE.md) for the comprehensive language and syntax reference._

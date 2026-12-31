@@ -356,7 +356,7 @@ Agent file auto-sync is disabled (`AGENT_FILES` is empty in `src/main.rs`). `CLA
 
 ## Roadmap
 
-`ROADMAP.md` tracks all phases. Completed phases archived in `ROADMAP_COMPLETE.md`.
+`ROADMAP.md` is a short list of what's next, what 1.0 needs and what isn't planned. Details belong in the linked issues and shipped work in the release notes. When an item ships, tick it or remove it. `ROADMAP_COMPLETE.md` is history.
 
 ## VS Code Extension
 
