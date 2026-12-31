@@ -159,10 +159,10 @@ Template string (triple-quoted) features
 
 | Feature | Syntax | Description |
 |---------|--------|-------------|
-| interpolation | `{{expr}}` | Interpolate any expression |
+| interpolation | `{{expr}}` | Render Some and Ok contents; None is blank and Err is a template error |
 | filters | `{{expr \| filter}}` | Apply filter to expression |
-| loops | `{{#for item in items}}...{{/for}}` | Loop over arrays |
-| empty_fallback | `{{#for item in items}}...{{#empty}}...{{/for}}` | Fallback content when array is empty |
+| loops | `{{#for item in items}}...{{/for}}` | Loop over arrays or maps, including those inside Some or Ok |
+| empty_fallback | `{{#for item in items}}...{{#empty}}...{{/for}}` | Fallback content for None or an empty array or map |
 | conditionals | `{{#if cond}}...{{/if}}` | Conditional rendering |
 | if_else | `{{#if cond}}...{{#else}}...{{/if}}` | If-else rendering |
 | elif | `{{#if cond}}...{{#elif cond2}}...{{#else}}...{{/if}}` | Elif chains |

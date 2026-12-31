@@ -229,7 +229,7 @@ description = "Template string (triple-quoted) features"
 
 [templates.interpolation]
 syntax = "{{expr}}"
-description = "Interpolate any expression"
+description = "Render Some and Ok contents; None is blank and Err is a template error"
 example = "{{user.name}}"
 
 [templates.filters]
@@ -240,13 +240,13 @@ available_filters = ["uppercase", "lowercase", "capitalize", "trim", "truncate(n
 
 [templates.loops]
 syntax = "{{#for item in items}}...{{/for}}"
-description = "Loop over arrays"
+description = "Loop over arrays or maps, including those inside Some or Ok"
 example = "{{#for user in users}}<li>{{user.name}}</li>{{/for}}"
 metadata_vars = ["@index (0-based)", "@length (total)", "@first (bool)", "@last (bool)", "@even (bool)", "@odd (bool)"]
 
 [templates.empty_fallback]
 syntax = "{{#for item in items}}...{{#empty}}...{{/for}}"
-description = "Fallback content when array is empty"
+description = "Fallback content for None or an empty array or map"
 example = "{{#for item in items}}<li>{{item}}</li>{{#empty}}<li>No items</li>{{/for}}"
 
 [templates.conditionals]

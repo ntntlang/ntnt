@@ -1587,6 +1587,267 @@ print(page)
     );
 }
 
+#[test]
+fn template_absence_is_blank_but_false_and_zero_are_values() {
+    let code = r#"
+let absent = None
+let content = Some(Ok("<ok>"))
+print("""<p>{{absent}}|{{{absent}}}|{{Ok(None)}}|{{Some(false)}}|{{Ok(0)}}|{{content}}|{{{content}}}</p>""")
+"#;
+    for mode in ["strict", "warn", "forgiving"] {
+        let (out, err, status) = run_ntnt_code_with_env(code, &[("NTNT_TYPE_MODE", mode)]);
+        assert_eq!(status, 0, "{mode}: {err}");
+        assert_eq!(out.trim(), "<p>|||false|0|&lt;ok&gt;|<ok></p>", "{mode}");
+        assert!(!err.contains("[WARN]"), "{mode}: {err}");
+    }
+}
+
+fn assert_template_failure(slot: &str) {
+    let code = r#"let problem = Err("private-detail")
+print("""beforeSLOTafter""")"#
+        .replace("SLOT", slot);
+    for mode in ["strict", "warn", "forgiving"] {
+        let (out, err, status) = run_ntnt_code_with_env(
+            &code,
+            &[("NTNT_TYPE_MODE", mode), ("NTNT_ENV", "production")],
+        );
+        let report = format!("{mode} {slot}: stdout={out} stderr={err}");
+        assert!(
+            !format!("{out}{err}")
+                .to_lowercase()
+                .contains("private-detail"),
+            "{report}"
+        );
+        match mode {
+            "strict" => {
+                assert_ne!(status, 0, "{report}");
+                assert!(err.contains("Err") && !out.contains("before"), "{report}");
+            }
+            "warn" => {
+                assert_eq!(status, 0, "{report}");
+                assert!(err.contains("[WARN]") && err.contains("Err"), "{report}");
+                assert_eq!(out.trim(), "before<!-- template error -->after", "{report}");
+            }
+            _ => {
+                assert_eq!(status, 0, "{report}");
+                assert!(!err.contains("[WARN]"), "{report}");
+                assert_eq!(out.trim(), "beforeafter", "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn template_errors_follow_type_mode_without_printing_the_payload() {
+    for slot in ["{{problem}}", "{{{Some(Ok(problem))}}}", "{{[problem]}}"] {
+        assert_template_failure(slot);
+    }
+}
+
+#[test]
+fn template_filters_keep_absence_until_default_or_json() {
+    let code = r#"
+let absent = Ok(None)
+let items = Some([Some("<one>"), None])
+print("""{{absent | upper}}|{{absent | default("<alt>")}}|{{{absent | json}}}|{{absent | upper | default("n/a")}}|{{items | first | upper}}|{{{items | last}}}|{{items | json | safe}}|{{Ok(false) | default("x")}}|{{Some(0) | default(1)}}""")
+"#;
+    let (out, err, status) = run_ntnt_code_with_env(code, &[("NTNT_TYPE_MODE", "strict")]);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        r#"|&lt;alt&gt;|null|n/a|&lt;ONE&gt;||["<one>",null]|false|0"#
+    );
+}
+
+#[test]
+fn template_filters_do_not_turn_errors_into_text() {
+    for slot in [
+        "{{problem | upper}}",
+        "{{{problem | safe}}}",
+        "{{problem | default(0)}}",
+        "{{None | default(problem) | upper}}",
+        "{{[problem] | first}}",
+        "{{[problem] | join}}",
+        "{{{[problem] | json}}}",
+    ] {
+        assert_template_failure(slot);
+    }
+}
+
+#[test]
+fn template_loops_accept_wrapped_collections_and_treat_none_as_empty() {
+    let code = r#"
+let rows = Some([Some(false), Ok(0), None])
+let pairs = Ok(map { "key": "<text>" })
+let empty = Ok(Some([]))
+print("""{{#for row in rows}}{{@index}}:{{row}};{{/for}}|{{#for p in pairs}}{{p[0]}}={{p[1]}}{{/for}}|{{#for x in None}}bad{{#empty}}none{{/for}}|{{#for x in empty}}bad{{#empty}}empty{{/for}}""")
+"#;
+    for mode in ["strict", "warn", "forgiving"] {
+        let (out, err, status) = run_ntnt_code_with_env(code, &[("NTNT_TYPE_MODE", mode)]);
+        assert_eq!(status, 0, "{mode}: {err}");
+        assert_eq!(
+            out.trim(),
+            "0:false;1:0;2:;|key=&lt;text&gt;|none|empty",
+            "{mode}"
+        );
+        assert!(!err.contains("[WARN]"), "{mode}: {err}");
+    }
+}
+
+#[test]
+fn template_loop_errors_do_not_look_like_absence_in_strict_or_warn_mode() {
+    assert_template_failure("{{#for x in Some(problem)}}bad{{/for}}");
+}
+
+#[test]
+fn template_filters_only_format_the_selected_values() {
+    let code = r#"
+let rows = ["visible", Err("not selected")]
+let cells = [Some("a"), None, Ok(0)]
+print("""{{rows | default([]) | first}}|{{rows | safe | first}}|{{rows | raw | length}}|{{cells | join("/")}}""")
+"#;
+    let (out, err, status) = run_ntnt_code_with_env(code, &[("NTNT_TYPE_MODE", "strict")]);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out.trim(), "visible|visible|2|a//0");
+}
+
+#[test]
+fn absent_template_value_does_not_hide_a_misspelled_filter() {
+    let code = r#"print("""{{None | uppper}}""")"#;
+    let (_, err, status) = run_ntnt_code_with_env(code, &[("NTNT_TYPE_MODE", "strict")]);
+    assert_ne!(status, 0);
+    assert!(err.contains("Unknown template filter: uppper"), "{err}");
+}
+
+#[test]
+fn template_unit_is_not_an_absent_option() {
+    let code = r#"
+let u = ()
+print("""{{u}}|{{{Ok(u)}}}|{{[None, u] | join("/")}}""")
+print("""{{#for x in u}}bad{{#empty}}empty{{/for}}""")
+"#;
+    let (out, err, status) = run_ntnt_code_with_env(code, &[("NTNT_TYPE_MODE", "strict")]);
+    assert_eq!(out.trim(), "()|()|/()");
+    assert_ne!(status, 0);
+    assert!(
+        err.contains("requires a collection") && err.contains("Unit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn template_numbers_preserve_integer_digits() {
+    let code = r#"
+let n = Ok(9007199254740993)
+print("""{{n | number(0)}}|{{n | number(2)}}|{{Some(-2) | number}}|{{Ok(1.25) | number(3)}}""")
+"#;
+    let (out, err, status) = run_ntnt_code_with_env(code, &[("NTNT_TYPE_MODE", "strict")]);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "9007199254740993|9007199254740993.00|-2.00|1.250"
+    );
+}
+
+#[test]
+fn template_filter_arguments_are_validated_before_formatting_or_skipping() {
+    for (expr, message) in [
+        ("Some(1) | number(-1)", "precision"),
+        ("Ok(1.25) | number(65536)", "precision"),
+        ("None | number(-1)", "precision"),
+        (r#"None | truncate("bad")"#, "requires an integer"),
+        (r#"None | replace("a")"#, "requires two string"),
+    ] {
+        let code = r#"print("""before{{EXPR}}after""")"#.replace("EXPR", expr);
+        let (_, err, status) = run_ntnt_code_with_env(&code, &[("NTNT_TYPE_MODE", "strict")]);
+        assert_eq!(status, 1, "{expr}: {err}");
+        assert!(err.contains(message), "{expr}: {err}");
+    }
+}
+
+#[test]
+fn template_failed_loop_uses_empty_without_inspecting_the_payload() {
+    let code = r#"
+import { require_secret } from "std/secrets"
+let token = require_secret("NTNT_TEMPLATE_SECRET")
+print("""{{#for x in Err(["private-detail", token])}}bad{{#empty}}empty{{/for}}""")
+"#;
+    for mode in ["strict", "warn", "forgiving"] {
+        let (out, err, status) = run_ntnt_code_with_env(
+            code,
+            &[
+                ("NTNT_TYPE_MODE", mode),
+                ("NTNT_ENV", "development"),
+                ("NTNT_TEMPLATE_SECRET", "stub-secret"),
+            ],
+        );
+        for text in [&out, &err] {
+            assert!(
+                !text.contains("private-detail") && !text.contains("stub-secret"),
+                "{text}"
+            );
+        }
+        if mode == "strict" {
+            assert_eq!(status, 1, "{err}");
+            assert!(err.contains("Err"), "{err}");
+        } else {
+            assert_eq!(status, 0, "{err}");
+            assert!(out.trim().ends_with("empty"), "{mode}: {out}");
+        }
+    }
+}
+
+#[test]
+fn template_warns_once_per_failed_slot_not_once_per_message() {
+    let code = r#"
+let a = Err("private-detail")
+let b = Err("private-detail")
+print("""{{a}}|{{b}}|{{#for x in [1,2]}}{{a}}{{/for}}""")
+"#;
+    let (out, err, status) = run_ntnt_code_with_env(
+        code,
+        &[("NTNT_TYPE_MODE", "warn"), ("NTNT_ENV", "production")],
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out.matches("<!-- template error -->").count(), 3, "{out}");
+    assert_eq!(err.matches("[WARN]").count(), 3, "{err}");
+    assert!(
+        err.contains("slot.1 ") && err.contains("slot.3 ") && err.contains("slot.5.1 "),
+        "{err}"
+    );
+    assert!(!err.contains("private-detail"));
+}
+
+#[test]
+fn template_warning_is_not_silenced_by_an_earlier_http_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.tnt");
+    fs::write(
+        &file,
+        r#"
+import { html } from "std/http/server"
+get("/", fn(req) { return html("""{{Err("private-detail")}}""") })
+listen(0, map { "fixture": true, "readiness": "json" })
+"#,
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(["test", "--port", "0", "--get", "/", "--get", "/"])
+        .arg(file)
+        .env("NTNT_TYPE_MODE", "warn")
+        .env("NTNT_ENV", "production")
+        .env_remove("NTNT_LISTEN_PORT")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&result.stdout);
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{out} {err}");
+    assert_eq!(out.matches("[RESPONSE] 200").count(), 2, "{out}");
+    assert_eq!(out.matches("<!-- template error -->").count(), 2, "{out}");
+    assert_eq!(err.matches("[WARN] Template").count(), 2, "{err}");
+    assert!(!err.contains("private-detail") && !out.contains("private-detail"));
+}
+
 /// DD-061 PR1: Non-undefined template condition errors must honor TypeMode.
 #[test]
 fn test_template_if_condition_errors_honor_type_mode() {
