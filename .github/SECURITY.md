@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-NTNT is currently experimental software. Security updates are provided for the latest version only.
+NTNT is pre-1.0 software. Security fixes go into the next release, so only the latest release is supported.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| < 0.2   | :x:                |
+| Version        | Supported          |
+| -------------- | ------------------ |
+| Latest release | :white_check_mark: |
+| Older releases | :x:                |
 
 ## Dependency monitoring
 

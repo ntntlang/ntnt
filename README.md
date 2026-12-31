@@ -332,8 +332,9 @@ cp -r editors/vscode/intent-lang ~/.vscode/extensions/
 
 ## Get Involved
 
-NTNT is open source under the MIT license. The best way to contribute is to use it, break it, and file issues.
+NTNT is open source under the MIT and Apache 2.0 licenses. The best way to contribute is to use it, break it, and file issues.
 
+- [Good first issues](https://github.com/ntntlang/ntnt/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) — small bugs with a short reproduction
 - [Contributing Guide](CONTRIBUTING.md) — how to get started
 - [Roadmap](ROADMAP.md) — what's coming next
 - [Issues](https://github.com/ntntlang/ntnt/issues) — bugs, feature requests, discussions
