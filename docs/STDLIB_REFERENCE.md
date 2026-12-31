@@ -3133,19 +3133,23 @@ magic_link_flow(req, map { "request_path": "/admin/email-login", "consume_path":
 #### `oauth`
 
 ```ntnt
-oauth(provider: String, client_id: String, client_secret: String, options?: Map) -> Provider
+oauth(provider: String, client_id: String, client_secret?: String, options?: Map) -> Provider
+oauth(provider: String, config: Map) -> Provider
 ```
 
 Create an OAuth provider configuration.
 
 Supports built-in providers (google, github, facebook, microsoft, discord, twitter, linkedin, apple) with sensible defaults, or custom providers with full configuration. Supports OIDC (ID tokens, nonce validation) and PKCE.
 
+Provider map fields accept Some(x) and Ok(x). None omits a field. An Err, a wrong type or a missing scope entry fails validation. Extra authorization parameters are public: never put credentials or protocol fields there.
+
 **Parameters:**
 
 - `provider` — Provider name (e.g., "google", "github") or custom name
-- `client_id` — OAuth client ID (or config map for custom providers)
-- `client_secret` — OAuth client secret (omit for PKCE public clients)
-- `options` — Optional map: scopes, use_pkce, access_type, prompt
+- `client_id` — OAuth client ID for a built-in provider
+- `client_secret` — Client secret. Pass an empty string before options for a public client.
+- `options` — Built-in settings: scopes, use_pkce, access_type, prompt. Other public extensions require plain strings.
+- `config` — Custom provider map with client_id, authorize_url, token_url and any public extra_params. No further arguments.
 
 **Returns:** Provider configuration to pass to enable_auth()
 
@@ -7161,7 +7165,7 @@ configure_email(config: Map<String, Any>) -> Unit
 
 Configure the SMTP transport. Call once at startup, before send_email().
 
-Config keys: "host" (required for smtp), "port" (default 587), "username", "password", "from" (required), "from_name", "tls" ("starttls" | "implicit" | "none"; defaults from the port — 465 is implicit, others STARTTLS), and "transport" ("smtp" | "log"). The log transport prints emails to stderr and reports them as sent — use it in development and tests. The NTNT_EMAIL_MODE env var ("log" or "smtp") overrides the configured transport. SMTP TLS uses host CA roots (or SSL_CERT_FILE / SSL_CERT_DIR), never bundled roots. No usable host roots is a transport setup error before TCP contact. Trust is cached at first TLS use; restart NTNT after updating host trust. Log transport and explicit tls:"none" do not require a CA store.
+Config keys: "host" (required for smtp), "port" (default 587), "username", "password", "from" (required), "from_name", "tls" ("starttls" | "implicit" | "none"; defaults from the port — 465 is implicit, others STARTTLS), and "transport" ("smtp" | "log"). The log transport prints emails to stderr and reports them as sent — use it in development and tests. The NTNT_EMAIL_MODE env var ("log" or "smtp") overrides the configured transport. Map fields accept Some(x) and Ok(x); None omits a field. An Err or a wrong type rejects configuration. Supply both username and password or neither. SMTP TLS uses host CA roots (or SSL_CERT_FILE / SSL_CERT_DIR), never bundled roots. No usable host roots is a transport setup error before TCP contact. Trust is cached at first TLS use; restart NTNT after updating host trust. Log transport and explicit tls:"none" do not require a CA store.
 
 **Parameters:**
 
@@ -7194,7 +7198,7 @@ send_email(opts: Map<String, Any>) -> Result<Map<String, String>, String>
 
 Send a single email through the configured transport.
 
-Options: "to" (string or array, required), "subject" (required), "text" and/or "html" (at least one required — both sends a multipart message with a plain-text fallback), "cc", "bcc", "reply_to", and per-message "from" / "from_name" overrides. Returns Ok(map { "message_id", "transport" }) or Err(message). Invalid options and SMTP failures are Err values (use `otherwise` or match), not runtime errors.
+Options: "to" (string or array, required), "subject" (required), "text" and/or "html" (at least one required — both sends a multipart message with a plain-text fallback), "cc", "bcc", "reply_to", and per-message "from" / "from_name" overrides. Returns Ok(map { "message_id", "transport" }) or Err(message). Invalid options and SMTP failures are Err values (use `otherwise` or match), not runtime errors. Fields and recipient entries accept Some(x) and Ok(x). None omits an optional field, not a list entry. An Err or invalid override fails only this message.
 
 **Parameters:**
 

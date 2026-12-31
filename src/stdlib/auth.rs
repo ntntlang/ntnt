@@ -1122,16 +1122,22 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt oauth
     // @module std/auth
     // @module_description Full OAuth 2.0 and OIDC authentication with JWT support
-    // @signature oauth(provider: String, client_id: String, client_secret: String, options?: Map) -> Provider
+    // @signature oauth(provider: String, client_id: String, client_secret?: String, options?: Map) -> Provider
+    // @signature oauth(provider: String, config: Map) -> Provider
     // Create an OAuth provider configuration.
     //
     // Supports built-in providers (google, github, facebook, microsoft, discord,
     // twitter, linkedin, apple) with sensible defaults, or custom providers
     // with full configuration. Supports OIDC (ID tokens, nonce validation) and PKCE.
+    //
+    // Provider map fields accept Some(x) and Ok(x). None omits a field. An Err,
+    // a wrong type or a missing scope entry fails validation. Extra authorization
+    // parameters are public: never put credentials or protocol fields there.
     // @param provider Provider name (e.g., "google", "github") or custom name
-    // @param client_id OAuth client ID (or config map for custom providers)
-    // @param client_secret OAuth client secret (omit for PKCE public clients)
-    // @param options Optional map: scopes, use_pkce, access_type, prompt
+    // @param client_id OAuth client ID for a built-in provider
+    // @param client_secret Client secret. Pass an empty string before options for a public client.
+    // @param options Built-in settings: scopes, use_pkce, access_type, prompt. Other public extensions require plain strings.
+    // @param config Custom provider map with client_id, authorize_url, token_url and any public extra_params. No further arguments.
     // @returns Provider configuration to pass to enable_auth()
     // @see_also enable_auth, get_user, oauth_pkce
     // @since v0.3.11
@@ -1146,7 +1152,7 @@ pub fn init() -> HashMap<String, Value> {
             arity: 0,  // Variadic: 2-4 args (provider, client_id, client_secret?, options?)
             max_arity: 0,
             requires: None,
-            func: |args| {
+            func: |args| super::data::with_private_settings(|| {
                 if args.is_empty() {
                     return Err(IntentError::type_error(
                         "[auth] oauth() requires at least a provider name".to_string()
@@ -1163,7 +1169,9 @@ pub fn init() -> HashMap<String, Value> {
                 // Check second argument type to determine signature
                 match args.get(1) {
                     Some(Value::String(client_id)) => {
-                        // Signature: oauth(provider, client_id, client_secret, options?)
+                        if args.len() > 4 {
+                            return Err(IntentError::type_error("[auth] oauth() accepts at most four arguments"));
+                        }
                         let client_secret = match args.get(2) {
                             Some(Value::String(s)) => s.clone(),
                             Some(_) => return Err(IntentError::type_error(
@@ -1172,12 +1180,13 @@ pub fn init() -> HashMap<String, Value> {
                             None => String::new(), // Allow empty for PKCE public clients
                         };
 
+                        let empty = HashMap::new();
                         let options = match args.get(3) {
-                            Some(Value::Map(m)) => Some(m.clone()),
+                            Some(Value::Map(m)) => m,
                             Some(_) => return Err(IntentError::type_error(
                                 "[auth] oauth() options must be a map".to_string()
                             )),
-                            None => None,
+                            None => &empty,
                         };
 
                         // Look up built-in provider
@@ -1211,11 +1220,7 @@ pub fn init() -> HashMap<String, Value> {
                             };
 
                         // Check if PKCE is explicitly requested or required
-                        let use_pkce = options
-                            .as_ref()
-                            .and_then(|o| o.get("use_pkce"))
-                            .and_then(|v| match v { Value::Bool(b) => Some(*b), _ => None })
-                            .unwrap_or(provider_name == "twitter"); // Twitter requires PKCE
+                        let use_pkce = providers::flag(options, "use_pkce", provider_name == "twitter")?;
 
                         if use_pkce && !supports_pkce {
                             return Err(IntentError::runtime_error(format!(
@@ -1224,34 +1229,8 @@ pub fn init() -> HashMap<String, Value> {
                             )));
                         }
 
-                        // Override scopes if provided in options
-                        let scopes = options
-                            .as_ref()
-                            .and_then(|o| o.get("scopes"))
-                            .and_then(|v| match v {
-                                Value::Array(arr) => Some(
-                                    arr.iter()
-                                        .filter_map(|v| match v {
-                                            Value::String(s) => Some(s.clone()),
-                                            _ => None,
-                                        })
-                                        .collect()
-                                ),
-                                _ => None,
-                            })
-                            .unwrap_or(default_scopes);
-
-                        // Extract extra params from options
-                        let mut extra_params = HashMap::new();
-                        if let Some(opts) = &options {
-                            for (key, value) in opts {
-                                if key != "scopes" && key != "use_pkce" {
-                                    if let Value::String(v) = value {
-                                        extra_params.insert(key.clone(), v.clone());
-                                    }
-                                }
-                            }
-                        }
+                        let scopes = providers::scopes(options)?.unwrap_or(default_scopes);
+                        let extra_params = providers::public_params(options, true)?;
 
                         let config = ProviderConfig {
                             name: provider_name,
@@ -1271,76 +1250,10 @@ pub fn init() -> HashMap<String, Value> {
                         Ok(provider_to_value(&config))
                     }
                     Some(Value::Map(config_map)) => {
-                        // Signature: oauth(name, config_map) - custom provider
-                        let get_str = |key: &str| -> Option<String> {
-                            config_map.get(key).and_then(|v| {
-                                if let Value::String(s) = v { Some(s.clone()) } else { None }
-                            })
-                        };
-
-                        let get_bool = |key: &str, default: bool| -> bool {
-                            config_map.get(key).and_then(|v| {
-                                if let Value::Bool(b) = v { Some(*b) } else { None }
-                            }).unwrap_or(default)
-                        };
-
-                        let client_id = get_str("client_id").ok_or_else(|| {
-                            IntentError::type_error(format!(
-                                "[auth] Custom provider \"{}\" missing required field \"client_id\"",
-                                provider_name
-                            ))
-                        })?;
-
-                        let client_secret = get_str("client_secret").unwrap_or_default();
-
-                        let authorize_url = get_str("authorize_url").ok_or_else(|| {
-                            IntentError::type_error(format!(
-                                "[auth] Custom provider \"{}\" missing required field \"authorize_url\"",
-                                provider_name
-                            ))
-                        })?;
-
-                        let token_url = get_str("token_url").ok_or_else(|| {
-                            IntentError::type_error(format!(
-                                "[auth] Custom provider \"{}\" missing required field \"token_url\"",
-                                provider_name
-                            ))
-                        })?;
-
-                        let userinfo_url = get_str("userinfo_url").unwrap_or_default();
-                        let issuer = get_str("issuer");
-                        let jwks_uri = get_str("jwks_uri");
-
-                        let scopes = config_map
-                            .get("scopes")
-                            .and_then(|v| match v {
-                                Value::Array(arr) => Some(
-                                    arr.iter()
-                                        .filter_map(|v| match v {
-                                            Value::String(s) => Some(s.clone()),
-                                            _ => None,
-                                        })
-                                        .collect()
-                                ),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| vec!["openid".to_string(), "email".to_string(), "profile".to_string()]);
-
-                        let supports_oidc = get_bool("supports_oidc", issuer.is_some());
-                        let config = ProviderConfig {
-                            name: provider_name,
-                            client_id,
-                            client_secret,
-                            authorize_url,
-                            token_url,
-                            userinfo_url,
-                            issuer,
-                            jwks_uri,
-                            scopes,
-                            extra_params: HashMap::new(),
-                            use_pkce: get_bool("use_pkce", false),
-                            supports_oidc,
-                        };
+                        if args.len() != 2 {
+                            return Err(IntentError::type_error("[auth] oauth(name, config) takes all settings in the config map"));
+                        }
+                        let config = value_map_to_provider(config_map, providers::Source::Custom(&provider_name))?;
 
                         Ok(provider_to_value(&config))
                     }
@@ -1351,7 +1264,7 @@ pub fn init() -> HashMap<String, Value> {
                         "[auth] oauth() requires credentials or configuration".to_string()
                     )),
                 }
-            },
+            }),
         },
     );
 
@@ -5372,7 +5285,7 @@ pub(crate) fn parse_auth_provider(idx: usize, value: &Value) -> Result<ProviderC
             "[auth] Provider at index {idx} must be a map (use oauth() to create)"
         )));
     };
-    value_map_to_provider(map).map_err(|e| {
+    value_map_to_provider(map, providers::Source::Server).map_err(|e| {
         IntentError::type_error(format!("[auth] Invalid provider at index {idx}: {e}"))
     })
 }
@@ -5441,7 +5354,8 @@ pub fn parse_enable_auth_args(args: &[Value]) -> Result<AuthConfig> {
         .iter()
         .enumerate()
         .map(|(idx, value)| parse_auth_provider(idx, value))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+        .map_err(IntentError::without_source)?;
 
     if let Some(opts) = &options {
         for key in opts.keys() {

@@ -2799,6 +2799,8 @@ fn admin_api(req) {
 
 ### Basic OAuth Setup
 
+Provider map fields accept `Some(x)` and `Ok(x)`. `None` leaves a field out; an `Err` or a wrong type stops setup instead of selecting a default. For example, `"use_pkce": Some(true)` requests PKCE. Pass all custom settings in `oauth(name, config)`. Built-in `prompt` and `access_type` and custom `extra_params` appear in the browser URL. Never put credentials there.
+
 With Redis or Valkey configured, `std/auth` uses that store alone for sessions, OAuth state, exchange records and staged challenges. An unavailable store is not a reason to switch to memory. A failed write may already have committed. Wait for the service to recover and start a fresh sign-in rather than resubmitting a one-time operation.
 
 If the store cannot confirm sign-in, built-in OAuth routes return HTTP 503 without a new cookie or redirect. `oauth_start`, `oauth_exchange` and `create_session_from_oauth` report a storage `Err`; response-building sign-in and challenge helpers raise an error. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
@@ -3090,6 +3092,7 @@ let result = send_email(map {
   `NTNT_EMAIL_MODE=log` forces log mode over any config.
 - Options: `to` (required), `subject` (required), `text` and/or `html`,
   `cc`, `bcc`, `reply_to`, per-message `from`/`from_name` overrides.
+- Mail settings and message fields accept `Some(x)` and `Ok(x)`. Use `None` to omit a field, not a recipient list entry. Supply both SMTP credentials or neither. `configure_email()` checks the default sender before replacing the current settings. If configuration fails, the old settings stay in place. SMTP setup and delivery can still fail at send time. An invalid message returns `Err` without being sent.
 - `send_email_batch([...])` reuses one connection and returns
   `Ok(array of per-email results)` — one bad email doesn't stop the rest.
 

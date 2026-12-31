@@ -225,6 +225,145 @@ print(user(fn() { return 123 }))"#,
 }
 
 #[test]
+fn provider_options_check_only_known_literals() {
+    let script = |extra: &str| {
+        format!(
+            r#"import {{ enable_auth }} from "std/auth"
+fn configure(flag, names, extras) {{
+  enable_auth([map {{ "name": "app", "client_id": "client", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t", {extra} }}])
+}}"#
+        )
+    };
+    for options in [
+        r#""use_pkce": flag, "scopes": names, "extra_params": extras"#,
+        r#""use_pkce": Some(true), "supports_oidc": Ok(flag), "scopes": ["email", flag], "extra_params": map { "prompt": flag }"#,
+        r#""use_pkce": "bad", "use_pkce": flag, "scopes": [flag]"#,
+        r#""extra_params": map { "client_id": None }"#,
+        r#""extra_params": map { "state": "replaced", flag: "login" }"#,
+        r#""extra_params": map { 7: true, "7": "login" }"#,
+    ] {
+        assert!(lint(&script(options), true).is_empty());
+    }
+    for (options, field) in [
+        (
+            r#""use_pkce": "PRIVATE_VALUE", "scopes": names"#,
+            "use_pkce",
+        ),
+        (r#""scopes": [flag, 2], "supports_oidc": flag"#, "scopes"),
+        (r#""extra_params": map { "prompt": true }"#, "extra_params"),
+        (
+            r#""extra_params": map { flag: "login", "state": "bad" }"#,
+            "extra_params",
+        ),
+        (
+            r#""extra_params": map { "7": "login", 7: true }"#,
+            "extra_params",
+        ),
+        (r#"flag: names, "use_pkce": "bad""#, "use_pkce"),
+    ] {
+        let issues = lint(&script(options), false);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(
+            issues[0]["message"].as_str().unwrap().contains(field),
+            "{issues:?}"
+        );
+        assert!(!issues[0].to_string().contains("PRIVATE_VALUE"));
+    }
+}
+
+#[test]
+fn provider_defaults_survive_absence_but_not_invalid_values() {
+    let program = r#"import { oauth } from "std/auth"
+let twitter = oauth("twitter", "id", "fixture", map { "use_pkce": Ok(None), "scopes": None })
+print(twitter["use_pkce"])
+print(twitter["scopes"])
+let own = oauth("own", map { "client_id": "id", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t", "issuer": Some("https://idp.invalid"), "supports_oidc": Some(false) })
+print(own["supports_oidc"])
+print(own["scopes"])"#;
+    let mut run = fixture::Fixture::start(program, &["run"], &[]);
+    assert!(run.wait().success(), "{}", run.stderr());
+    assert_eq!(
+        run.stdout().lines().collect::<Vec<_>>(),
+        [
+            "true",
+            "[users.read, tweet.read]",
+            "false",
+            "[openid, email, profile]"
+        ]
+    );
+    for (provider, opts, reason) in [
+        ("github", r#""use_pkce": Ok(true)"#, "does not support PKCE"),
+        ("google", r#""use_pkce": Some("false")"#, "use_pkce"),
+        ("google", r#""scopes": [Ok("email"), None]"#, "scopes"),
+        (
+            "google",
+            r#""prompt": Err(get_env("TEST_DETAIL"))"#,
+            "extra_params",
+        ),
+        ("google", r#""state": Some("ignored")"#, "extra_params"),
+        (
+            "google",
+            r#""unknown_setting": Some("not-public")"#,
+            "extra_params",
+        ),
+    ] {
+        let src = format!(
+            r#"import {{ oauth }} from "std/auth"
+let p = oauth("{provider}", "id", "fixture", map {{ {opts} }})
+print("accepted")"#
+        );
+        let mut run =
+            fixture::Fixture::start(&src, &["run"], &[("TEST_DETAIL", "not-for-display")]);
+        assert!(!run.wait().success(), "{opts}");
+        assert!(
+            run.stderr().contains(reason)
+                && !run.stderr().contains("not-for-display")
+                && !run.stdout().contains("accepted")
+        );
+    }
+}
+
+#[test]
+fn provider_errors_keep_the_location_without_printing_nearby_credentials() {
+    for (call, reason) in [
+        (
+            r#"oauth("google", "client", "PRIVATE_FIXTURE", map { "prompt": Err("no") })"#,
+            "extra_params",
+        ),
+        (
+            r#"oauth("github", "client", "PRIVATE_FIXTURE", map { "use_pkce": Some(true) })"#,
+            "does not support PKCE",
+        ),
+        (
+            r#"enable_auth([map { "name": "manual", "client_id": "id", "client_secret": "PRIVATE_FIXTURE", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t", "use_pkce": Err("no") }])"#,
+            "use_pkce",
+        ),
+    ] {
+        let src = format!("import {{ oauth, enable_auth }} from \"std/auth\"\n{call}\nprint(\"ADJACENT_FIXTURE\")");
+        let mut run = fixture::Fixture::start(&src, &["run"], &[("NTNT_ENV", "production")]);
+        assert!(!run.wait().success());
+        let err = run.stderr();
+        assert!(
+            err.contains("fixture.tnt:2") && err.contains(reason),
+            "{err}"
+        );
+        assert!(!err.contains("PRIVATE_FIXTURE") && !err.contains("ADJACENT_FIXTURE"));
+    }
+}
+
+#[test]
+fn oauth_rejects_options_in_unused_argument_positions() {
+    let source = r#"import { oauth } from "std/auth"
+let custom = map { "client_id": "id", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t" }
+let settings = map { "use_pkce": Some(true) }
+print(is_err(try { oauth("own", custom, settings) }))
+print(is_err(try { oauth("google", "id", "", map {}, settings) }))"#;
+    let mut run = fixture::Fixture::start(source, &["run"], &[]);
+    assert!(run.wait().success(), "{}", run.stderr());
+    assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true", "true"]);
+}
+
+#[test]
 fn computed_provider_fields_do_not_hide_known_errors() {
     for (fields, key) in [
         (r#""name": 42, "client_id": dynamic"#, "name"),
