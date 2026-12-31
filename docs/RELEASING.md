@@ -86,10 +86,17 @@ CLI evaluates that file. Keep worker definitions and startup actions separate.
   tracked batch. Never copy job keys into the new store or add a format marker
   by hand.
 
-For a compatible format, also share one queue between the two versions, both
-ways round. Let one version enqueue jobs and finish some of them, then let the
-other finish the rest. Include retries, delayed jobs, `rate` and `concurrency`.
-Every job must run exactly once, or an upgrade or rollback can lose work.
+For a compatible format, test the handoff in both directions. Let one version
+queue the jobs and finish some of them. Stop its writers and workers before
+starting the other version on that store. Include delayed jobs, `rate` and
+`concurrency`. Keep a higher-priority future job in the same band as a due job.
+
+Count attempts separately from effects. Make one job fail **before** its effect,
+confirm it is waiting for a retry, then let the other version finish it. Expect
+two attempts and one effect for that job. Check each job ID and final state
+against an independent effect log: every due job should complete with one effect,
+and the future job should stay scheduled with none. These checks describe this
+fixture, not an exactly-once guarantee for arbitrary job bodies.
 
 For rollback, stop the new writers and reconcile their effects. Keep the new
 store and matching reader for inspection. Restore the old snapshot separately
