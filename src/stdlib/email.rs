@@ -115,6 +115,8 @@ fn parse_config(map: &HashMap<String, Value>) -> Result<EmailConfig> {
             "configure_email() requires both username and password or neither",
         ));
     }
+    // Validate the default sender before replacing a working configuration.
+    parse_mailbox(&config.from, config.from_name.as_deref(), "from")?;
     Ok(config)
 }
 

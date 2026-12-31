@@ -87,6 +87,21 @@ print(is_err(try { configure_email(map { "from": "sender@example.com", "host": "
 }
 
 #[test]
+fn invalid_default_sender_preserves_the_working_configuration() {
+    let code = r#"import { configure_email, send_email } from "std/email"
+configure_email(map { "transport": "log", "from": "sender@example.com" })
+let changed = try { configure_email(map { "transport": Some("log"), "from": Some("invalid-sender") }) }
+print(is_err(changed))
+let sent = send_email(map { "to": "user@example.com", "subject": "after-rejection", "text": "test" })
+print(is_ok(sent))"#;
+    let (out, log, status) = run(code, &[]);
+    assert_eq!(status, 0, "{log}");
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["true", "true"]);
+    assert_eq!(log.matches("[EMAIL:log]").count(), 1);
+    assert!(log.contains("after-rejection"));
+}
+
+#[test]
 fn a_bad_override_fails_only_its_message_before_log_delivery() {
     let code = r#"
 import { configure_email, send_email_batch } from "std/email"
