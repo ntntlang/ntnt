@@ -6740,6 +6740,7 @@ query(db, "SELECT * FROM users WHERE active = $1", [true])  // => Result::Ok([..
 **Gotchas:**
 
 - SQL NULL column values are returned as None, not Unit
+- An unreadable column returns Err naming the column and type, not partial results. The statement already ran; do not blindly retry writes.
 
 **See also:** `query_one`, `execute`, `connect`
 
@@ -6779,6 +6780,7 @@ query_one(db, "SELECT * FROM users WHERE id = $1", [999])  // => Result::Ok(None
 **Gotchas:**
 
 - SQL NULL column values are returned as None, not Unit
+- An unreadable column returns Err naming the column and type, not partial results. The statement already ran; do not blindly retry writes.
 - After `otherwise`, the value is a Map (row found) or None (no match). Use `is_none(user)` or `user == None` to check for no match — both work.
 
 **See also:** `query`, `execute`, `connect`
