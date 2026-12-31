@@ -15,24 +15,41 @@ local function integer(raw)
                or raw:match('^{"v":([^,}]+),"__ntnt_t":"int"}$')
     if not token then
         -- Old two-key records have a type hint. Without it, even "42" is text.
-        if raw:match('^[+-]?%d+$') and redis.call('GET', KEYS[1] .. ':__type') == 'int' then
-            return raw:gsub('^%+', ''):gsub('^(%-?)0+(%d)', '%1%2')
+        if not raw:match('^[+-]?%d+$') then return nil end
+        -- Four bytes distinguish 'int' from a longer prefix. As on get(),
+        -- a wrong-type side key is not a hint. Surface other server errors.
+        local hint = redis.pcall('GETRANGE', KEYS[1] .. ':__type', 0, 3)
+        if type(hint) == 'table' and not hint.err:match('^WRONGTYPE') then
+            return nil, hint
         end
-        return nil
+        if hint ~= 'int' then return nil end
+        return (raw:gsub('^%+', ''):gsub('^(%-?)0+(%d)', '%1%2'))
     end
-    if token:match('^%-?%d+$') and not token:match('^%-?0%d') then return token end
+    if token:match('^%-?0%d') then return nil end
+    if token:match('^%-?%d+$') then return token end
 
-    -- Earlier cjson writers emitted e.g. 1e+14 and -1.2e+14. Expand the
-    -- digits, never a rounded mantissa. Bound the exponent before string.rep.
-    local first, fraction, exponent = token:match('^(%-?[1-9])%.(%d+)[eE]%+?(%d+)$')
-    if not first then
-        first, exponent = token:match('^(%-?[1-9])[eE]%+?(%d+)$')
-        fraction = ''
+    -- Expand old scientific notation without rounding. Moving the decimal
+    -- point left is safe only when it drops zeros (1.20e+1, 120e-1).
+    local sign, mantissa, exponent = token:match('^(%-?)([%d.]+)[eE]([+-]?%d+)$')
+    if not sign then return nil end
+    local whole, fraction = mantissa:match('^(%d+)%.(%d+)$')
+    if not whole then
+        if not mantissa:match('^%d+$') then return nil end
+        whole, fraction = mantissa, ''
     end
-    if not first or #exponent > 2 then return nil end
-    local places = tonumber(exponent)
-    if places < #fraction or places > 18 then return nil end
-    return first .. fraction .. string.rep('0', places - #fraction)
+    local digits = (whole .. fraction):gsub('^0+', '')
+    local power = tonumber(exponent)
+    local shift = power - #fraction
+    -- Stay within the exact decimal precision and scale of the KV reader.
+    if #digits > 28 or #fraction > 28 or power > 28 or shift < -28 then return nil end
+    if digits == '' then return '0' end
+    if shift < 0 then
+        if digits:sub(shift):find('[1-9]') then return nil end
+        digits = digits:sub(1, shift - 1)
+    else
+        digits = digits .. string.rep('0', shift)
+    end
+    return sign .. digits
 end
 
 -- Split at nine decimal places. Even the sum of two high parts fits in
@@ -67,7 +84,8 @@ end
 local current = redis.call('GET', KEYS[1])
 local result = ARGV[1]
 if current then
-    local n = integer(current)
+    local n, err = integer(current)
+    if err then return err end
     result = n and add(n, result)
     if not result then return redis.error_reply('ERR value is not an integer or out of range') end
 end

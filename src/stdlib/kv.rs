@@ -1013,6 +1013,17 @@ impl RedisKV {
         }
     }
 
+    fn encode_for_write(&self, key: &str, value: &Value) -> Result<String> {
+        let raw = serialize_value_envelope(&named(key), value)?;
+        // Only text can be bare. An old :__type=int hint may outlive the
+        // primary key or still exist between SET and cleanup. Protect new
+        // public text in the write itself without changing job queue records.
+        if matches!(self.conn, RedisSocket::Public { .. }) && raw.parse::<i64>().is_ok() {
+            return Ok(serde_json::json!({"__ntnt_t": "string", "v": raw}).to_string());
+        }
+        Ok(raw)
+    }
+
     /// Set a value with optional TTL
     pub fn set(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<()> {
         KVBackend::Redis.check_write_depth(key, value)?;
@@ -1022,7 +1033,7 @@ impl RedisKV {
         }
 
         // Use envelope format — single key, no __type sibling
-        let serialized = serialize_value_envelope(&named(key), value)?;
+        let serialized = self.encode_for_write(key, value)?;
         self.conn.begin()?;
 
         if job_leases::is_pending_key(key) {
@@ -1071,7 +1082,7 @@ impl RedisKV {
     /// Returns `Ok(true)` if set, `Ok(false)` if the key already existed.
     pub fn set_nx(&mut self, key: &str, value: &Value, ttl_seconds: Option<i64>) -> Result<bool> {
         KVBackend::Redis.check_write_depth(key, value)?;
-        let serialized = serialize_value_envelope(&named(key), value)?;
+        let serialized = self.encode_for_write(key, value)?;
         self.conn.begin()?;
 
         let result: Option<String> = if job_leases::is_pending_key(key) {

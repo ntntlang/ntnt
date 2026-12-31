@@ -1,19 +1,25 @@
 //! Run against the disposable Redis 7 database in the backend contract job.
 use super::*;
 
-fn fixture() -> (OwnedKvHandle, redis::Connection) {
+fn fixture() -> (OwnedKvHandle, RedisSocket) {
+    use crate::stdlib::redis_test_server::HANG_GUARD;
     let url = std::env::var("NTNT_RETENTION_TEST_REDIS").unwrap();
-    let store = open_scoped_kv(&url, None).unwrap();
-    let conn = redis::Client::open(url).unwrap().get_connection().unwrap();
+    let ms = Value::Int(HANG_GUARD.as_millis().try_into().unwrap());
+    let limits = Value::Map(HashMap::from([
+        ("connect_timeout_ms".into(), ms.clone()),
+        ("operation_timeout_ms".into(), ms),
+    ]));
+    let store = open_scoped_kv(&url, Some(&limits)).unwrap();
+    let conn = RedisSocket::public(&url, public_timeouts(&url, Some(&limits)).unwrap()).unwrap();
     (store, conn)
 }
 
 // Compare absolute deadlines, not two samples of a ticking TTL.
-fn deadline(conn: &mut redis::Connection, key: &str) -> i64 {
+fn deadline(conn: &mut RedisSocket, key: &str) -> i64 {
     redis::cmd("PEXPIRETIME").arg(key).query(conn).unwrap()
 }
 
-fn seed(conn: &mut redis::Connection, key: &str, bytes: &str) -> i64 {
+fn seed(conn: &mut RedisSocket, key: &str, bytes: &str) -> i64 {
     conn.set::<_, _, ()>(key, bytes).unwrap();
     assert!(conn.pexpire::<_, bool>(key, 1_000_000_000_123).unwrap());
     let at = deadline(conn, key);
@@ -56,6 +62,53 @@ fn rejects_text_without_changing_bytes_or_expiry() {
 
 #[test]
 #[ignore = "requires a disposable Redis 7 database via NTNT_RETENTION_TEST_REDIS"]
+fn reusing_a_legacy_counter_key_keeps_new_text_as_text() {
+    let (store, mut conn) = fixture();
+    let h = store.value();
+    let key = "kv:test:reuse";
+    let hint = format!("{key}:__type");
+    conn.set::<_, _, ()>(&hint, "int").unwrap();
+    seed(&mut conn, key, "12");
+    assert_eq!(kv_incr(h, key, 1).unwrap(), 13);
+    assert!(kv_expire(h, key, 0).unwrap());
+    let text = Value::String("42".into());
+    assert!(kv_set_nx(h, key, &text, None).unwrap());
+    assert!(matches!(kv_get(h, key).unwrap(), Value::String(s) if s == "42"));
+    assert!(matches!(
+        unwrap_err(native_counter_delta(h, key, 1).unwrap()),
+        Value::String(_)
+    ));
+    // Simulate an old hint still present before set's separate cleanup.
+    kv_set(h, key, &Value::some(text), None).unwrap();
+    conn.set::<_, _, ()>(&hint, "int").unwrap();
+    assert!(matches!(
+        unwrap_err(native_counter_delta(h, key, -1).unwrap()),
+        Value::String(_)
+    ));
+    assert!(matches!(kv_get(h, key).unwrap(), Value::String(s) if s == "42"));
+    kv_del(h, key).unwrap();
+}
+
+#[test]
+#[ignore = "requires a disposable Redis 7 database via NTNT_RETENTION_TEST_REDIS"]
+fn malformed_legacy_hint_does_not_turn_rejection_into_an_exception() {
+    let (store, mut conn) = fixture();
+    let key = "kv:test:malformed";
+    let hint = format!("{key}:__type");
+    conn.del::<_, ()>(&hint).unwrap();
+    conn.lpush::<_, _, ()>(&hint, "int").unwrap();
+    let at = seed(&mut conn, key, "42");
+    assert!(matches!(
+        unwrap_err(native_counter_delta(store.value(), key, 1).unwrap()),
+        Value::String(_)
+    ));
+    assert_eq!(conn.get::<_, String>(key).unwrap(), "42");
+    assert_eq!(deadline(&mut conn, key), at);
+    kv_del(store.value(), key).unwrap();
+}
+
+#[test]
+#[ignore = "requires a disposable Redis 7 database via NTNT_RETENTION_TEST_REDIS"]
 fn returned_integers_match_storage_and_keep_the_deadline() {
     let (store, mut conn) = fixture();
     let h = store.value();
@@ -71,9 +124,13 @@ fn returned_integers_match_storage_and_keep_the_deadline() {
     assert_eq!(deadline(&mut conn, key), -1);
     for (raw, start) in [
         (r#"{"v":1e+14,"__ntnt_t":"int"}"#, 100_000_000_000_000_i64),
+        (r#"{"v":1.20e+1,"__ntnt_t":"int"}"#, 12),
+        (r#"{"v":12e+1,"__ntnt_t":"int"}"#, 120),
+        (r#"{"v":-120e-1,"__ntnt_t":"int"}"#, -12),
         (r#"{"__ntnt_t":"int","v":-1.2e+14}"#, -120_000_000_000_000),
     ] {
         let at = seed(&mut conn, key, raw);
+        assert!(matches!(kv_get(h, key).unwrap(), Value::Int(n) if n == start));
         check(-1, start - 1);
         assert_eq!(deadline(&mut conn, key), at);
         assert_eq!(
