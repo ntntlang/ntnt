@@ -30,4 +30,15 @@ Tasks also reject empty removal paths and partially qualified Windows paths such
 
 **Write destinations haven't changed.** `write_bytes`, `write_file_atomic` and `write_file_exclusive` still use the working directory for relative paths. If cleanup relied on the fallback, [use one absolute path](../AI_AGENT_GUIDE.md#file-paths-in-tasks) for the whole operation. No files move on upgrade. Rolling back restores the fallback.
 
+## Importing types
+
+You can now import a struct, enum or type alias from another file by name. Before, `import { User } from "./user.tnt"` failed with `'User' is not exported`, even when the file said `export struct User`.
+
+- `ntnt lint` checks the fields of a struct you import, including one declared with `export`.
+- Lint reports an error for an import of a name the other file doesn't have. That import already failed when it ran. Lint says nothing if it can't be sure, for example when the other file has an `import *`.
+- A type can't be renamed with `as`.
+- A type used only in an annotation no longer counts as an unused import.
+
+Types that you use without importing them keep working. Lint still doesn't check functions declared with `export fn` ([#749](https://github.com/ntntlang/ntnt/issues/749)).
+
 See the [0.6.13 release notes](v0.6.13.md).

@@ -5807,7 +5807,8 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
             }
 
             // Lambda/closures - recurse into body
-            Expression::Lambda { body, .. } => {
+            Expression::Lambda { params, body } => {
+                collect_from_params(params, names);
                 for s in &body.statements {
                     collect_used_names(s, names);
                 }
@@ -5876,6 +5877,48 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
         }
     }
 
+    fn collect_from_params(
+        params: &[ntnt::ast::Parameter],
+        names: &mut std::collections::HashSet<String>,
+    ) {
+        for param in params {
+            collect_from_types(&param.type_annotation, names);
+        }
+    }
+
+    // An imported struct, enum or type may be used only in annotations.
+    fn collect_from_types<'a>(
+        types: impl IntoIterator<Item = &'a ntnt::ast::TypeExpr>,
+        names: &mut std::collections::HashSet<String>,
+    ) {
+        use ntnt::ast::TypeExpr;
+        let mut pending: Vec<&TypeExpr> = types.into_iter().collect();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                TypeExpr::Named(name) => {
+                    names.insert(name.clone());
+                }
+                TypeExpr::Generic { name, args } => {
+                    names.insert(name.clone());
+                    pending.extend(args);
+                }
+                TypeExpr::Array(inner) | TypeExpr::Optional(inner) => pending.push(inner),
+                TypeExpr::Map {
+                    key_type,
+                    value_type,
+                } => pending.extend([key_type.as_ref(), value_type.as_ref()]),
+                TypeExpr::Tuple(types) | TypeExpr::Union(types) => pending.extend(types),
+                TypeExpr::Function {
+                    params,
+                    return_type,
+                } => {
+                    pending.extend(params);
+                    pending.push(return_type);
+                }
+            }
+        }
+    }
+
     fn collect_from_pattern(
         pattern: &ntnt::ast::Pattern,
         names: &mut std::collections::HashSet<String>,
@@ -5921,11 +5964,13 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
     match stmt {
         Statement::Expression(expr) => collect_from_expr(expr, names),
         Statement::Let {
+            type_annotation,
             value,
             pattern,
             otherwise,
             ..
         } => {
+            collect_from_types(type_annotation, names);
             if let Some(expr) = value {
                 collect_from_expr(expr, names);
             }
@@ -5938,7 +5983,15 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
                 }
             }
         }
-        Statement::Function { body, contract, .. } => {
+        Statement::Function {
+            params,
+            return_type,
+            body,
+            contract,
+            ..
+        } => {
+            collect_from_params(params, names);
+            collect_from_types(return_type, names);
             // Collect from function body
             for s in &body.statements {
                 collect_used_names(s, names);
@@ -5998,10 +6051,12 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
         }
         Statement::Defer(expr) => collect_from_expr(expr, names),
         Statement::Impl {
+            type_name,
             methods,
             invariants,
             ..
         } => {
+            names.insert(type_name.clone());
             for method in methods {
                 collect_used_names(method, names);
             }
@@ -6014,13 +6069,30 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
                 collect_used_names(s, names);
             }
         }
-        Statement::Export { statement, .. } => {
+        Statement::Export { items, statement } => {
+            names.extend(items.iter().cloned());
             if let Some(s) = statement {
                 collect_used_names(s, names);
             }
         }
         Statement::Intent { target, .. } => {
             collect_used_names(target, names);
+        }
+        Statement::Struct { fields, .. } => {
+            collect_from_types(fields.iter().map(|field| &field.type_annotation), names);
+        }
+        Statement::Enum { variants, .. } => {
+            let fields = variants
+                .iter()
+                .filter_map(|variant| variant.fields.as_ref());
+            collect_from_types(fields.flatten(), names);
+        }
+        Statement::TypeAlias { target, .. } => collect_from_types([target], names),
+        Statement::Trait { methods, .. } => {
+            for method in methods {
+                collect_from_params(&method.params, names);
+                collect_from_types(&method.return_type, names);
+            }
         }
         // These don't contain expressions to analyze
         Statement::Return {
@@ -6029,10 +6101,6 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
         }
         | Statement::Break
         | Statement::Continue
-        | Statement::Struct { .. }
-        | Statement::Enum { .. }
-        | Statement::Trait { .. }
-        | Statement::TypeAlias { .. }
         | Statement::Use { .. }
         | Statement::Import { .. } => {}
         // Server block contains expressions in port, directives, routes, and groups
@@ -6072,10 +6140,12 @@ fn collect_used_names(stmt: &ntnt::ast::Statement, names: &mut std::collections:
             collect_from_groups(groups, names);
         }
         Statement::Job {
+            perform_params,
             perform_body,
             on_failure,
             ..
         } => {
+            collect_from_params(perform_params, names);
             for s in &perform_body.statements {
                 collect_used_names(s, names);
             }

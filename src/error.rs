@@ -413,6 +413,12 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
     prev_row[b_len]
 }
 
+/// Types keep the name they were declared with: values, invariants and `impl`
+/// blocks all refer to it.
+pub(crate) fn renamed_type_import(name: &str, alias: &str) -> String {
+    format!("'{name}' is a type, so it can't be renamed to '{alias}'. Import it as '{name}'")
+}
+
 /// Find the best suggestion from a list of candidates for a misspelled name.
 /// Returns None if no candidate is close enough.
 pub fn find_suggestion(name: &str, candidates: &[String]) -> Option<String> {

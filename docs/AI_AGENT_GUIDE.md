@@ -5082,6 +5082,18 @@ import { get_or } from "std/collections"  // Required even if lib/data.tnt also 
 
 This is intentional — explicit imports make dependencies clear and prevent hidden coupling between files.
 
+**Types:** import structs, enums and type aliases by name, like functions:
+
+```ntnt
+import { User, new_user } from "./lib/user.tnt"
+
+fn greet(user: User) -> String {
+    return "Hello, " + user.name
+}
+```
+
+`ntnt lint` then checks the fields of an imported struct. A type can't be renamed with `as`. All files in a program share one set of type names, so don't declare two different types with the same name.
+
 **File paths:** `./` and `../` imports resolve relative to the file containing the import, including imports inside functions, callbacks, jobs, and concurrent tasks. Running from another working directory or invoking a helper from another module does not change that base. Imports remain lazy: an import inside a function or branch runs only when execution reaches it.
 
 Bare imports such as `"lib/helper.tnt"` remain relative to the process working directory; absolute paths and `std/*` imports are unchanged. Filesystem calls have [their own path rules](#file-paths-in-tasks).

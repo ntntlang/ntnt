@@ -529,12 +529,16 @@ impl fmt::Display for Value {
 }
 
 type Exports = HashMap<String, Value>;
+/// Structs, enums and type aliases a file declares or imports. They have no
+/// value to export: the interpreter keeps one table of types for the program.
+type TypeNames = std::collections::BTreeSet<String>;
 type ModuleCache = HashMap<String, Rc<CachedModule>>;
 
 // One evaluated revision. Sharing the whole module across route scopes would
 // hide which closure edges the cycle collector can subtract.
 struct CachedModule {
     exports: Exports,
+    types: TypeNames,
     route_data: std::cell::OnceCell<Rc<RouteData>>,
 }
 
@@ -585,9 +589,10 @@ impl RouteBinding {
 }
 
 impl CachedModule {
-    fn new(exports: Exports) -> Rc<Self> {
+    fn new(exports: Exports, types: TypeNames) -> Rc<Self> {
         Rc::new(Self {
             exports,
+            types,
             route_data: Default::default(),
         })
     }
@@ -654,8 +659,8 @@ pub struct Environment {
     mutable_vars: std::collections::HashSet<String>,
     parent: Option<Rc<RefCell<Environment>>>,
     /// Source file of a module scope, set once by the file loader that
-    /// creates it (`module_scope`); `None` for every other scope. Read only
-    /// to name the file of a runtime error's line (#412).
+    /// creates it (`module_scope`); `None` for every other scope. It names the
+    /// file of a runtime error's line (#412) and marks a file's top level.
     origin: Option<error_trace::SourceOrigin>,
     /// Assignments stop here: they change a copy in this scope, not the
     /// caller's variable. Used by a partial that shares its caller's scope.
@@ -1740,6 +1745,8 @@ pub struct Interpreter {
     enums: HashMap<String, Vec<EnumVariant>>,
     /// Type aliases (alias -> target type expression)
     type_aliases: HashMap<String, TypeExpr>,
+    /// Types named by the file being loaded.
+    file_types: TypeNames,
     /// Struct invariants
     struct_invariants: HashMap<String, Vec<Expression>>,
     /// True in an interpreter rebuilt for a task. Struct invariants there
@@ -2108,6 +2115,7 @@ impl Interpreter {
             structs: HashMap::new(),
             enums: HashMap::new(),
             type_aliases: HashMap::new(),
+            file_types: TypeNames::new(),
             struct_invariants: HashMap::new(),
             task_interpreter: false,
             trait_implementations: HashMap::new(),
@@ -3076,14 +3084,14 @@ impl Interpreter {
             let library = if let Some(module) = self.loaded_modules.get(&source_key).cloned() {
                 module
             } else {
-                let module_exports = self.load_module_exports(&canonical_path).map_err(|e| {
+                let (exports, types) = self.load_module_exports(&canonical_path).map_err(|e| {
                     // Annotate error with the filename so users know which lib file failed
                     IntentError::runtime_error(format!(
                         "Error loading lib file '{}': {}",
                         display_name, e
                     ))
                 })?;
-                let module = CachedModule::new(module_exports);
+                let module = CachedModule::new(exports, types);
                 self.loaded_modules
                     .insert(source_key.clone(), Rc::clone(&module));
                 module
@@ -3790,7 +3798,7 @@ impl Interpreter {
             let module_name = self.lib_module_name_for_path(path);
 
             match self.load_module_exports(path) {
-                Ok(exports) => {
+                Ok((exports, types)) => {
                     if let Some(old_names) = old_exports_by_file.get(&file_path) {
                         let new_names: std::collections::HashSet<String> =
                             exports.keys().cloned().collect();
@@ -3798,7 +3806,7 @@ impl Interpreter {
                             stale_export_names.insert(name.clone());
                         }
                     }
-                    let module = CachedModule::new(exports);
+                    let module = CachedModule::new(exports, types);
                     self.lib_modules.insert(module_name, Rc::clone(&module));
                     self.loaded_modules.insert(file_path.clone(), module);
                     if let Ok(metadata) = std::fs::metadata(path) {
@@ -6144,7 +6152,8 @@ impl Interpreter {
         module_names.sort();
         for name in module_names {
             if let Some(module) = modules.remove(&name) {
-                self.loaded_modules.insert(name, CachedModule::new(module));
+                self.loaded_modules
+                    .insert(name, CachedModule::new(module, TypeNames::new()));
             }
         }
     }
@@ -6241,7 +6250,7 @@ impl Interpreter {
             {
                 self.fast_path_hits.import_exact += 1;
             }
-            return self.bind_imports(items, &module.exports, source, alias, wildcard);
+            return self.bind_imports(items, &module, source, alias, wildcard);
         }
 
         // Use the declaration's path for both cache lookup and file loading.
@@ -6258,7 +6267,7 @@ impl Interpreter {
             {
                 self.fast_path_hits.import_canonical += 1;
             }
-            return self.bind_imports(items, &module.exports, &canonical_source, alias, wildcard);
+            return self.bind_imports(items, &module, &canonical_source, alias, wildcard);
         }
 
         // Try to load from file
@@ -6282,20 +6291,29 @@ impl Interpreter {
             IntentError::runtime_error(msg)
         })?;
 
-        self.bind_imports(items, &module.exports, source, alias, wildcard)
+        self.bind_imports(items, &module, source, alias, wildcard)
+    }
+
+    /// A file exports what its top level declares or imports. As with values,
+    /// a type inside a block or function isn't exported.
+    fn add_file_types<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        if self.environment.borrow().origin.is_some() {
+            self.file_types.extend(names.into_iter().cloned());
+        }
     }
 
     fn bind_imports(
         &mut self,
         items: &[ImportItem],
-        module: &HashMap<String, Value>,
+        module: &CachedModule,
         source: &str,
         alias: Option<&str>,
         wildcard: bool,
     ) -> Result<Value> {
         if wildcard && items.is_empty() && alias.is_none() {
             // Wildcard import: inject all exports flat into the current scope
-            for (name, value) in module {
+            self.add_file_types(&module.types);
+            for (name, value) in &module.exports {
                 self.environment
                     .borrow_mut()
                     .define(name.clone(), value.clone());
@@ -6305,7 +6323,7 @@ impl Interpreter {
             let module_name = alias.unwrap_or_else(|| source.rsplit('/').next().unwrap_or(source));
             // Create a struct-like value for the module
             let mut fields = HashMap::new();
-            for (name, value) in module {
+            for (name, value) in &module.exports {
                 fields.insert(name.clone(), value.clone());
             }
             self.environment.borrow_mut().define(
@@ -6318,8 +6336,28 @@ impl Interpreter {
         } else {
             // Import specific items
             for item in items {
-                let value = module.get(&item.name).ok_or_else(|| {
-                    let export_names: Vec<String> = module.keys().cloned().collect();
+                if module.types.contains(&item.name) {
+                    let renamed = item.alias.as_ref().filter(|alias| **alias != item.name);
+                    if renamed.is_none() {
+                        self.add_file_types([&item.name]);
+                    }
+                    // A function or variable can have the same name.
+                    if !module.exports.contains_key(&item.name) {
+                        if let Some(alias) = renamed {
+                            return Err(IntentError::runtime_error(
+                                crate::error::renamed_type_import(&item.name, alias),
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                let value = module.exports.get(&item.name).ok_or_else(|| {
+                    let export_names: Vec<String> = module
+                        .exports
+                        .keys()
+                        .chain(&module.types)
+                        .cloned()
+                        .collect();
                     let suggestion = crate::error::find_suggestion(&item.name, &export_names);
                     let mut msg = format!("'{}' is not exported from '{}'", item.name, source);
                     if let Some(s) = suggestion {
@@ -6378,7 +6416,9 @@ impl Interpreter {
         self.define_prelude();
 
         // Evaluate the module
+        let previous_types = std::mem::take(&mut self.file_types);
         let eval_result = self.eval_file_source(&parsed_source);
+        let types = std::mem::replace(&mut self.file_types, previous_types);
         // A module that starts the listener remains a reload dependency even
         // though its caller never reaches the export bindings.
         if eval_result.is_ok() || self.block_replay == BlockReplay::Complete {
@@ -6409,10 +6449,10 @@ impl Interpreter {
         self.current_file = previous_file;
 
         // Cache the module
-        let module = CachedModule::new(module_exports);
+        let module = CachedModule::new(module_exports, types);
         self.loaded_modules
             .insert(source_key.clone(), Rc::clone(&module));
-        self.bind_imports(items, &module.exports, &source_key, alias, wildcard)
+        self.bind_imports(items, &module, &source_key, alias, wildcard)
     }
 
     fn resolve_import_path(
@@ -6490,7 +6530,8 @@ impl Interpreter {
                 let exports = if let Some(module) = self.loaded_modules.get(&source_key).cloned() {
                     module
                 } else {
-                    let module = CachedModule::new(self.load_module_exports(&canonical_path)?);
+                    let (exports, types) = self.load_module_exports(&canonical_path)?;
+                    let module = CachedModule::new(exports, types);
                     self.loaded_modules
                         .insert(source_key.clone(), Rc::clone(&module));
                     module
@@ -6540,7 +6581,7 @@ impl Interpreter {
             for entry in middleware_files {
                 let path = entry.path();
                 // A failed setup must not silently publish a partial middleware chain.
-                let exports = self.load_module_exports(&path)?;
+                let (exports, _) = self.load_module_exports(&path)?;
                 // Look for a handler function (middleware or handler)
                 if let Some(handler) = exports.get("middleware").or_else(|| exports.get("handler"))
                 {
@@ -6626,10 +6667,7 @@ impl Interpreter {
     }
 
     /// Load a module and return its exports
-    fn load_module_exports(
-        &mut self,
-        file_path: &std::path::Path,
-    ) -> Result<HashMap<String, Value>> {
+    fn load_module_exports(&mut self, file_path: &std::path::Path) -> Result<(Exports, TypeNames)> {
         let canonical_path = Self::canonicalize_path(file_path);
 
         let source_file = crate::source::SourceFile::read_resolved(canonical_path.clone())
@@ -6659,7 +6697,9 @@ impl Interpreter {
         self.define_prelude();
 
         // Evaluate the module
+        let previous_types = std::mem::take(&mut self.file_types);
         let eval_result = self.eval_file_source(&parsed_source);
+        let types = std::mem::replace(&mut self.file_types, previous_types);
         if let Err(e) = eval_result {
             // Restore environment on error
             cycles::retire(std::mem::replace(&mut self.environment, previous_env));
@@ -6683,7 +6723,7 @@ impl Interpreter {
         cycles::retire(std::mem::replace(&mut self.environment, previous_env));
         self.current_file = previous_file;
 
-        Ok(exports)
+        Ok((exports, types))
     }
 
     /// Recursively discover routes in a directory
@@ -7230,6 +7270,7 @@ impl Interpreter {
                 // Store the raw TypeExpr. The interpreter doesn't resolve type
                 // aliases at runtime — they're used by the type checker only.
                 self.type_aliases.insert(name.clone(), target.clone());
+                self.add_file_types([name]);
                 Ok(Value::Unit)
             }
 
@@ -7269,6 +7310,7 @@ impl Interpreter {
                 type_params: _, // TODO: Use for generic struct instantiation
             } => {
                 self.structs.insert(name.clone(), fields.clone());
+                self.add_file_types([name]);
                 Ok(Value::Unit)
             }
 
@@ -7525,6 +7567,7 @@ impl Interpreter {
             } => {
                 // Register the enum type
                 self.enums.insert(name.clone(), variants.clone());
+                self.add_file_types([name]);
 
                 // Create constructors for each variant
                 for variant in variants {
