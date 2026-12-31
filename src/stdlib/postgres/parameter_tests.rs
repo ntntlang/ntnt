@@ -311,7 +311,7 @@ fn nulls_and_numbers_survive_a_parameter_round_trip() {
     }
 }
 
-fn assert_read_error(result: Result<Value>, column: &str, ty: &str) {
+fn assert_read_error(result: Result<Value>, column: &str, ty: &str) -> String {
     let Value::EnumValue {
         enum_name,
         variant,
@@ -326,10 +326,54 @@ fn assert_read_error(result: Result<Value>, column: &str, ty: &str) {
         panic!("expected a string error");
     };
     assert!(
-        message.contains(&format!("{column:?}")) && message.contains(&format!("{ty:?}")),
+        message.contains(&format!("{column:?}")) && message.contains(ty),
         "{message}"
     );
     assert!(!message.contains("private-709") && !message.contains("SELECT"));
+    message.clone()
+}
+
+#[test]
+#[ignore = "requires NTNT_POSTGRES_TEST_URL"]
+fn a_composite_is_not_a_text_extension_even_if_the_name_matches() {
+    if in_parent() {
+        return;
+    }
+    let db = connect_test_db();
+    ok(pg_begin(&db.0));
+    ok(pg_execute(
+        &db.0,
+        "CREATE TYPE pg_temp.citext AS (v int)",
+        &[],
+    ));
+    // The binary record for 42 happens to be valid UTF-8, including its framing.
+    assert_read_error(
+        pg_query_one(&db.0, "SELECT ROW(42)::pg_temp.citext AS item", &[]),
+        "item",
+        "citext",
+    );
+    // ALTER TYPE preserves the OID, but a connection may cache the old name.
+    ok(pg_execute(
+        &db.0,
+        "ALTER TYPE pg_temp.citext RENAME TO renamed",
+        &[],
+    ));
+    let Value::Array(rows) = ok(pg_query(
+        &db.0,
+        "SELECT 'pg_temp.renamed'::regtype::oid::text AS id",
+        &[],
+    )) else {
+        panic!("expected rows")
+    };
+    let Value::Map(row) = &rows[0] else {
+        panic!("expected a row")
+    };
+    let message = assert_read_error(
+        pg_query(&db.0, "SELECT ROW(42)::pg_temp.renamed AS item", &[]),
+        "item",
+        "driver type",
+    );
+    assert!(message.contains(&format!("OID {}", row["id"])), "{message}");
 }
 
 #[test]
@@ -351,6 +395,8 @@ fn unreadable_columns_fail_the_query_not_just_one_field() {
             ("SELECT ARRAY[[1, 2], [3, 4]] AS matrix", "matrix", "int4[]"),
             ("SELECT 'private-709'::bytea AS payload", "payload", "bytea"),
             ("SELECT 'infinity'::date AS deadline", "deadline", "date"),
+            ("SELECT '1 2'::int2vector AS keys", "keys", "int2vector"),
+            ("SELECT '1 2'::oidvector AS keys", "keys", "oidvector"),
         ] {
             assert_read_error(pg_query_one(&db.0, sql, &[]), column, ty);
         }
@@ -387,14 +433,14 @@ fn sql_null_is_not_an_unsupported_value_or_a_void_result() {
     }
     let db = connect_test_db();
     let sql = "SELECT NULL::point AS missing, NULL::integer[] AS absent_list,
-               ARRAY[1,NULL,3] AS items, ''::void AS nothing_returned";
+               ARRAY[1,NULL,3] AS items, NULL::void AS missing_void, ''::void AS nothing_returned";
     let Value::Array(rows) = ok(pg_query(&db.0, sql, &[])) else {
         panic!("expected rows")
     };
     let Value::Map(row) = &rows[0] else {
         panic!("expected a row")
     };
-    for key in ["missing", "absent_list"] {
+    for key in ["missing", "absent_list", "missing_void"] {
         assert!(
             matches!(&row[key], Value::EnumValue { enum_name, variant, values }
             if enum_name == "Option" && variant == "None" && values.is_empty()),

@@ -296,8 +296,11 @@ impl<'a> FromSql<'a> for PgField {
             Type::UUID_ARRAY => read_list(ty, raw, |id: uuid::Uuid| Value::String(id.to_string()))?,
             // Functions such as pg_advisory_xact_lock have no result payload.
             Type::VOID => Value::Unit,
-            // Includes text-compatible extensions recognized by the driver.
-            _ if <String as FromSql>::accepts(ty) => Value::String(String::from_sql(ty, raw)?),
+            // The driver recognizes extensions such as citext by name alone.
+            // A composite with the same name can contain valid UTF-8 framing.
+            _ if matches!(ty.kind(), Kind::Simple) && <String as FromSql>::accepts(ty) => {
+                Value::String(String::from_sql(ty, raw)?)
+            }
             _ => return Err("unsupported PostgreSQL type".into()),
         };
         Ok(Self(value))
@@ -324,13 +327,18 @@ fn row_to_value(row: &tokio_postgres::Row) -> std::result::Result<Value, String>
         let PgField(value) = row.try_get(idx).map_err(|_| {
             // A driver error can contain field data. Only report metadata.
             let ty = column.type_();
+            // The driver also classifies int2vector and oidvector as arrays.
             let name = match ty.kind() {
-                Kind::Array(element) => format!("{element}[]"),
+                Kind::Array(element) if !matches!(*ty, Type::INT2_VECTOR | Type::OID_VECTOR) => {
+                    format!("{element}[]")
+                }
                 _ => ty.to_string(),
             };
+            // The driver can cache a name across a type rename. Keep the OID
+            // from this result instead of querying the catalog on failure.
             format!(
-                "Cannot decode PostgreSQL column {:?} (type {name:?}). The statement has already run.",
-                column.name()
+                "Cannot decode PostgreSQL column {:?} (driver type {name:?}, OID {}). The statement has already run.",
+                column.name(), ty.oid()
             )
         })?;
         map.insert(column.name().to_owned(), value);
