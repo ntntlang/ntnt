@@ -38,7 +38,7 @@ Source files:
 
 | Document | Description |
 |----------|-------------|
-| [Roadmap](../ROADMAP.md) | Implementation phases and progress |
+| [Roadmap](../ROADMAP.md) | What's next, what 1.0 needs, later ideas and what isn't planned |
 | [v0.6.13 Release Notes](release-notes/v0.6.13.md) | Safer data writes, exact Redis counters and concurrent tasks with `gather()` |
 | [v0.6.12 Release Notes](release-notes/v0.6.12.md) | Steadier servers under load, safer sign-in and faster pages |
 | [v0.6.11 Release Notes](release-notes/v0.6.11.md) | Fresh job stores, outcome reconciliation and optional Redis and Valkey wait limits |
