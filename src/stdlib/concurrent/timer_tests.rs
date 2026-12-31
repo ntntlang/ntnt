@@ -108,3 +108,30 @@ fn test_after_cancel_before_execution() {
 fn cancel_schedule_prevents_the_next_tick() {
     check_cancelled_timer("schedule");
 }
+
+#[test]
+fn a_blocked_contract_warning_cannot_hold_the_next_tick() {
+    let source = r#"
+import { schedule, send, channel } from "std/concurrent"
+let [tx, rx] = channel()
+fn tick() -> Int ensures result == 20 { send(tx, 1); return 10 }
+let handle = schedule(1, tick)
+"#;
+    let program = crate::parser::Parser::new(crate::lexer::Lexer::new(source).collect())
+        .parse()
+        .unwrap();
+    let mut interpreter = crate::interpreter::Interpreter::new();
+    // A synchronous writer cannot finish while this thread owns stderr.
+    let stderr = std::io::stderr().lock();
+    interpreter.eval(&program).unwrap();
+    let handle = interpreter.get_global("handle").unwrap();
+    let id = get_handle_id(&interpreter.get_global("rx").unwrap(), "RxChannel").unwrap();
+    let events = RUNTIME.get_receiver_clone(id).unwrap();
+    let first = events.recv_timeout(HANG_GUARD);
+    let second = events.recv_timeout(HANG_GUARD);
+    drop(stderr);
+    concurrent_cancel_schedule(&handle).unwrap();
+    RUNTIME.close_channel(id);
+    assert!(matches!(first, Ok(SerializedValue::Int(1))));
+    assert!(matches!(second, Ok(SerializedValue::Int(1))));
+}

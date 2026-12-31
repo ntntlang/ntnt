@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Task contracts:** `old(x)` no longer captures an unrelated binding named `old`. Each schedule warns on its first uncaught contract violation and continues running (#714).
+- **Task contracts:** `old(x)` no longer captures an unrelated binding named `old`. Each schedule queues a best-effort warning on its first uncaught contract violation and continues running (#714).
 - **`gather()`** no longer starts waiting callbacks after a child reports failure or the caller is cancelled (#714).
 - **Task limits:** Concurrent callers can no longer take the same last `NTNT_MAX_TASKS` slot (#714).
 - **Session data:** `set_session` returns `Err` and keeps saved preferences when a replacement contains unsupported data (#728).

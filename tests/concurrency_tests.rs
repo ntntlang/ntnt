@@ -5,6 +5,11 @@
 #[path = "support/bounded_output.rs"]
 mod bounded_output;
 use bounded_output::BoundedOutput;
+#[allow(dead_code)]
+#[path = "support/process_gate.rs"]
+mod process_gate;
+#[path = "support/system_fixture.rs"]
+mod system_fixture;
 
 use std::fs;
 use std::io::Write;
@@ -1168,6 +1173,7 @@ fn schedule_reports_a_contract_violation_once_and_keeps_ticking() {
     // checking their postconditions. Only the two failing schedules warn.
     let source = r#"
 import { schedule, cancel_schedule, channel, send, recv } from "std/concurrent"
+import { exists } from "std/fs"
 fn exercise(fail: Bool) -> Bool {
     let [commands, input] = channel()
     let [events, output] = channel()
@@ -1197,9 +1203,26 @@ fn exercise(fail: Bool) -> Bool {
 assert(exercise(false))
 assert(exercise(true))
 assert(exercise(true))
+while !exists("release") {}
 "#;
-    let (out, err, status) = run_ntnt_code_with_env(source, &[("NTNT_TYPE_MODE", "strict")]);
-    assert_eq!(status, 0, "{err}");
+    // The writer is asynchronous. Keep the CLI alive until both complete
+    // lines have arrived instead of racing process exit.
+    let mut child = system_fixture::Fixture::start_with_command(source, &[], |file| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ntnt"));
+        cmd.arg("run").arg(file).current_dir(file.parent().unwrap());
+        cmd
+    });
+    process_gate::until("schedule warnings", || {
+        assert!(
+            child.child.try_wait().unwrap().is_none(),
+            "{}",
+            child.stderr()
+        );
+        (child.stderr().matches('\n').count() >= 2).then_some(())
+    });
+    fs::write(child.dir.path().join("release"), "").unwrap();
+    assert!(child.wait().success(), "{}", child.stderr());
+    let (out, err) = (child.stdout(), child.stderr());
     let ids: Vec<u64> = out
         .lines()
         .map(|s| {

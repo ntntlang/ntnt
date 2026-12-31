@@ -3545,6 +3545,36 @@ fn concurrent_after(delay: &Value, handler: &Value) -> Result<Value> {
 
 // --- schedule(interval, handler) ---
 
+// A blocked stderr must not hold a tick open or keep its captures alive.
+// Share one lazy writer across schedules and queue only non-sensitive fields.
+fn warn_schedule_contract(schedule_id: u64, line: usize) {
+    static WARNINGS: LazyLock<Option<crossbeam::Sender<(u64, usize)>>> = LazyLock::new(|| {
+        let (tx, rx) = crossbeam::bounded(64);
+        thread::Builder::new()
+            .name("ntnt-schedule-warnings".into())
+            .spawn(move || {
+                use std::io::Write;
+                for (id, line) in rx {
+                    let location = if line == 0 {
+                        String::new()
+                    } else {
+                        format!(" at line {line}")
+                    };
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[WARN] schedule {id}: contract violation{location}"
+                    );
+                }
+            })
+            .ok()?;
+        Some(tx)
+    });
+    // Best effort: never block or retry a warning if the sink falls behind.
+    if let Some(sender) = &*WARNINGS {
+        let _ = sender.try_send((schedule_id, line));
+    }
+}
+
 fn concurrent_schedule(interval: &Value, handler: &Value) -> Result<Value> {
     let interval_duration = match interval {
         Value::Int(ms) => {
@@ -3621,19 +3651,9 @@ fn concurrent_schedule(interval: &Value, handler: &Value) -> Result<Value> {
                             if let Err(IntentError::ContractViolation { line, .. }) =
                                 run_in_fresh_interpreter(&tick_captured, &tick_body)
                             {
-                                // A bad contract can fire every millisecond. Report once
-                                // per schedule without exposing the expression or values.
+                                // A bad contract can fire every millisecond.
                                 if !reported.swap(true, AtomicOrdering::Relaxed) {
-                                    use std::io::Write;
-                                    let location = if line == 0 {
-                                        String::new()
-                                    } else {
-                                        format!(" at line {line}")
-                                    };
-                                    let _ = writeln!(
-                                        std::io::stderr(),
-                                        "[WARN] schedule {schedule_id}: contract violation{location}"
-                                    );
+                                    warn_schedule_contract(schedule_id, line);
                                 }
                             }
                         }));
@@ -4273,8 +4293,8 @@ pub fn init() -> HashMap<String, Value> {
     // Each tick spawns a thread with catch_unwind; overlap prevention ensures a new tick
     // won't start until the previous one finishes. Panics in tick execution are caught
     // and logged — they don't kill the schedule. The first uncaught contract
-    // violation per schedule warns on stderr with its schedule ID and the
-    // source line when known. Later ticks still run.
+    // violation per schedule queues a best-effort stderr warning with its
+    // schedule ID and source line when known. Later ticks do not wait for it.
     // @param interval Interval in milliseconds (Int) or as a string
     // @param handler A zero-parameter function to run on each tick
     // @returns Schedule handle for use with cancel_schedule
