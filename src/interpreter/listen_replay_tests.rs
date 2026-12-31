@@ -160,6 +160,32 @@ fn reload_follows_a_port_that_worked_the_second_time() {
     }
 }
 
+/// An app can wait for its port for as long as it likes. Setup that runs again
+/// must not wait again: a day of it would hang this test.
+#[test]
+fn replay_does_not_repeat_the_wait_for_a_busy_port() {
+    let source = format!(
+        "import {{ sleep_ms }} from \"std/concurrent\"\nimport {{ sleep }} from \"std/time\"\n\
+         {PRELUDE}while true {{\n    let ended = try {{ listen(port()) }}\n    \
+         sleep_ms(86400000)\n    sleep(86400000)\n}}\n"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.tnt");
+    std::fs::write(&path, source).unwrap();
+    let source = crate::source::SourceFile::read(&path).unwrap();
+    for mode in [ExecutionMode::Worker, ExecutionMode::HotReload] {
+        let mut interpreter = Interpreter::new();
+        interpreter.set_execution_mode(mode);
+        interpreter.failed_listeners = vec![(0, IntentError::runtime_error("taken")); 3];
+        assert!(interpreter
+            .replay_http_setup(&source.parse().unwrap())
+            .unwrap());
+        assert_eq!(interpreter.replayed_listeners.len(), 4);
+        // Handlers can sleep as usual.
+        assert!(!crate::stdlib::concurrent::sleeps_skipped());
+    }
+}
+
 /// A port can fail, then work when the app tries it again.
 #[test]
 fn workers_repeat_each_failed_listener_once() {

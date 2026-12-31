@@ -29,8 +29,8 @@ A route registered while NTNT works out the arguments of `listen()`, such as `li
 When setup runs again, for another worker or a reload during development:
 
 - It evaluates the arguments of `listen()`. If they fail, setup fails, as it does for code before `listen()`. Do work that only the main worker can do, such as opening a socket, somewhere else.
-- It stops at the listener that is serving. Code after `listen()` no longer runs there. Register routes before `listen()`: one registered after it was never available in the main worker.
-- A listener that failed in the main worker fails there too, so an app that falls back to another port gets the same routes in every worker.
+- It stops at the listener that is serving. Code after `listen()` no longer runs there. Register routes before `listen()`. The main worker had a route registered after it only once a development reload had run.
+- A listener that failed in the main worker fails there too, so an app that falls back to another port gets the same routes in every worker. After such a failure, `sleep` and `sleep_ms` return at once, so an app that waited for a busy port does not wait again.
 
 ## Task cleanup
 

@@ -3465,9 +3465,24 @@ fn concurrent_race(fns_val: &Value) -> Result<Value> {
 
 // --- sleep_ms (cancellation-aware) ---
 
+thread_local! {
+    static SKIP_SLEEPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make `sleep()` and `sleep_ms()` return at once on this thread. HTTP setup
+/// that runs again uses this after a listener that failed in the main worker:
+/// what the app waited for has already happened.
+pub(crate) fn skip_sleeps(skip: bool) {
+    SKIP_SLEEPS.set(skip);
+}
+
+pub(crate) fn sleeps_skipped() -> bool {
+    SKIP_SLEEPS.get()
+}
+
 /// sleep_ms(ms) — cancellation-aware sleep. Uses CancelToken::wait_timeout for instant wakeup.
 fn concurrent_sleep_ms(ms: i64) -> Result<Value> {
-    if ms <= 0 {
+    if ms <= 0 || sleeps_skipped() {
         return Ok(Value::Unit);
     }
     check_cancellation()?;

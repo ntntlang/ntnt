@@ -2707,6 +2707,8 @@ impl Interpreter {
             };
             self.replayed_listeners.push(port);
             if let Some((_, error)) = failed {
+                // An app that retries a busy port waits between tries.
+                crate::stdlib::concurrent::skip_sleeps(true);
                 return error.clone();
             }
             if self.execution_mode == ExecutionMode::Worker {
@@ -7051,11 +7053,13 @@ impl Interpreter {
     fn replay_http_setup(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<bool> {
         self.setup_replay = SetupReplay::Pending;
         self.replayed_listeners.clear();
+        crate::stdlib::concurrent::skip_sleeps(false);
         let outcome = if self.execution_mode == ExecutionMode::Worker {
             self.eval_source(source)
         } else {
             self.eval_file_source(source)
         };
+        crate::stdlib::concurrent::skip_sleeps(false);
         // Completion is interpreter-owned, never inferred from an error message.
         // Ordinary failures before the block finishes must still fail setup.
         if std::mem::replace(&mut self.setup_replay, SetupReplay::Off) == SetupReplay::Complete {
