@@ -1,6 +1,7 @@
 use super::ProviderConfig;
 use crate::error::{IntentError, Result};
 use crate::interpreter::Value;
+use crate::stdlib::data::{setting, text_setting, unpack};
 use std::collections::HashMap;
 
 /// Built-in provider template (without credentials)
@@ -183,71 +184,150 @@ pub(super) fn validate_provider_name(name: &str) -> std::result::Result<(), Stri
     }
 }
 
-fn get_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
-    map.get(key).and_then(|value| match value {
-        Value::String(string) => Some(string.clone()),
-        _ => None,
-    })
-}
-
-fn get_bool(map: &HashMap<String, Value>, key: &str, default: bool) -> bool {
-    match map.get(key) {
-        Some(Value::Bool(value)) => *value,
-        _ => default,
+pub(super) fn flag(map: &HashMap<String, Value>, key: &str, default: bool) -> Result<bool> {
+    match setting(map, key)? {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(IntentError::type_error(format!(
+            "Provider {key} must be a Bool"
+        ))),
     }
 }
 
-fn get_str_array(map: &HashMap<String, Value>, key: &str) -> Vec<String> {
-    map.get(key)
-        .and_then(|value| match value {
-            Value::Array(values) => Some(
-                values
-                    .iter()
-                    .filter_map(|value| match value {
-                        Value::String(string) => Some(string.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .unwrap_or_default()
+pub(super) fn scopes(map: &HashMap<String, Value>) -> Result<Option<Vec<String>>> {
+    match setting(map, "scopes")? {
+        None => Ok(None),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match unpack(item) {
+                Ok(Some(Value::String(s))) => Ok(s.clone()),
+                _ => Err(IntentError::type_error(
+                    "Provider scopes must contain only strings",
+                )),
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(_) => Err(IntentError::type_error(
+            "Provider scopes must be an array of strings",
+        )),
+    }
 }
 
+/// Only public parameters belong in an authorization URL. Never forward a
+/// credential or a second copy of a parameter owned by the OAuth flow.
+pub(super) fn public_params(
+    fields: &HashMap<String, Value>,
+    builtin_options: bool,
+) -> Result<HashMap<String, String>> {
+    let mut params = HashMap::new();
+    for (key, value) in fields {
+        if builtin_options && matches!(key.as_str(), "use_pkce" | "scopes") {
+            continue;
+        }
+        let text = match unpack(value) {
+            Ok(None) => continue,
+            Ok(Some(Value::String(s))) => s,
+            _ => {
+                return Err(IntentError::type_error(
+                    "Provider extra_params must contain only strings",
+                ))
+            }
+        };
+        // Built-in providers historically forward arbitrary plain strings. Don't
+        // start exposing an unrelated wrapped setting as a new URL parameter.
+        if builtin_options
+            && !matches!(value, Value::String(_))
+            && !matches!(key.as_str(), "prompt" | "access_type")
+        {
+            return Err(IntentError::type_error(
+                "Provider extra_params: pass a plain string for a public extension parameter",
+            ));
+        }
+        if matches!(
+            key.to_ascii_lowercase().as_str(),
+            "client_secret"
+                | "client_assertion"
+                | "password"
+                | "code"
+                | "access_token"
+                | "refresh_token"
+                | "id_token"
+                | "client_id"
+                | "state"
+                | "nonce"
+                | "response_type"
+                | "redirect_uri"
+                | "scope"
+                | "code_verifier"
+                | "code_challenge"
+                | "code_challenge_method"
+        ) {
+            return Err(IntentError::type_error(
+                "Provider extra_params cannot include credentials or reserved OAuth fields",
+            ));
+        }
+        params.insert(key.clone(), text.clone());
+    }
+    Ok(params)
+}
+
+pub(super) enum Source<'a> {
+    Server,
+    Standalone,
+    Custom(&'a str),
+}
+
+/// The three entry points share field validation but keep their own defaults.
 pub(super) fn value_map_to_provider(
     map: &HashMap<String, Value>,
-) -> std::result::Result<ProviderConfig, String> {
-    let name = get_str(map, "name").ok_or("Provider must have a 'name'")?;
-    let authorize_url =
-        get_str(map, "authorize_url").ok_or("Provider must have 'authorize_url'")?;
-    let token_url = get_str(map, "token_url").ok_or("Provider must have 'token_url'")?;
-    let client_id = get_str(map, "client_id").ok_or("Provider must have 'client_id'")?;
-
-    validate_provider_name(&name)?;
-
+    source: Source,
+) -> Result<ProviderConfig> {
+    let required = |key: &str| {
+        text_setting(map, key)?
+            .ok_or_else(|| IntentError::type_error(format!("Provider must have '{key}'")))
+    };
+    let custom = matches!(source, Source::Custom(_));
+    let name = match source {
+        Source::Custom(name) => name.to_owned(),
+        _ => required("name")?,
+    };
+    validate_provider_name(&name).map_err(IntentError::type_error)?;
+    let authorize_url = required("authorize_url")?;
+    let token_url = required("token_url")?;
+    let client_id = required("client_id")?;
+    let client_secret = match source {
+        Source::Standalone => required("client_secret")?,
+        _ => text_setting(map, "client_secret")?.unwrap_or_default(),
+    };
+    let issuer = text_setting(map, "issuer")?;
+    let extra_params = match setting(map, "extra_params")? {
+        None => HashMap::new(),
+        Some(Value::Map(params)) => public_params(params, false)?,
+        Some(_) => {
+            return Err(IntentError::type_error(
+                "Provider extra_params must be a map",
+            ))
+        }
+    };
     Ok(ProviderConfig {
         name,
         client_id,
-        client_secret: get_str(map, "client_secret").unwrap_or_default(),
+        client_secret,
         authorize_url,
         token_url,
-        userinfo_url: get_str(map, "userinfo_url").unwrap_or_default(),
-        scopes: get_str_array(map, "scopes"),
-        supports_oidc: get_bool(map, "supports_oidc", false),
-        issuer: get_str(map, "issuer"),
-        jwks_uri: get_str(map, "jwks_uri"),
-        use_pkce: get_bool(map, "use_pkce", false),
-        extra_params: {
-            let mut params = HashMap::new();
-            if let Some(Value::Map(extra_params)) = map.get("extra_params") {
-                for (key, value) in extra_params {
-                    if let Value::String(string) = value {
-                        params.insert(key.clone(), string.clone());
-                    }
-                }
+        userinfo_url: text_setting(map, "userinfo_url")?.unwrap_or_default(),
+        scopes: scopes(map)?.unwrap_or_else(|| {
+            if custom {
+                vec!["openid".into(), "email".into(), "profile".into()]
+            } else {
+                Vec::new()
             }
-            params
-        },
+        }),
+        supports_oidc: flag(map, "supports_oidc", custom && issuer.is_some())?,
+        issuer,
+        jwks_uri: text_setting(map, "jwks_uri")?,
+        use_pkce: flag(map, "use_pkce", false)?,
+        extra_params,
     })
 }
 
@@ -294,6 +374,9 @@ pub fn provider_to_value(provider: &ProviderConfig) -> Value {
     if let Some(issuer) = &provider.issuer {
         map.insert("issuer".to_string(), Value::String(issuer.clone()));
     }
+    if let Some(uri) = &provider.jwks_uri {
+        map.insert("jwks_uri".into(), Value::String(uri.clone()));
+    }
     if !provider.extra_params.is_empty() {
         let mut extra = HashMap::new();
         for (key, value) in &provider.extra_params {
@@ -306,65 +389,104 @@ pub fn provider_to_value(provider: &ProviderConfig) -> Value {
 }
 
 pub fn value_to_provider(value: &Value) -> Result<ProviderConfig> {
-    match value {
-        Value::Map(map) => {
-            let get_required_str = |key: &str| -> Result<String> {
-                match map.get(key) {
-                    Some(Value::String(string)) => Ok(string.clone()),
-                    _ => Err(IntentError::type_error(format!(
-                        "Provider {} must be a string",
-                        key
-                    ))),
-                }
-            };
+    let Value::Map(map) = value else {
+        return Err(IntentError::type_error("Provider must be a map"));
+    };
+    value_map_to_provider(map, Source::Standalone)
+}
 
-            let name = get_required_str("name")?;
-            validate_provider_name(&name).map_err(IntentError::type_error)?;
-            let client_id = get_required_str("client_id")?;
-            let client_secret = get_required_str("client_secret")?;
-            let authorize_url = get_required_str("authorize_url")?;
-            let token_url = get_required_str("token_url")?;
-            let userinfo_url = get_str(map, "userinfo_url").unwrap_or_default();
-            let issuer = get_str(map, "issuer");
-            let jwks_uri = get_str(map, "jwks_uri");
-            let scopes = match map.get("scopes") {
-                Some(Value::Array(values)) => values
-                    .iter()
-                    .filter_map(|value| match value {
-                        Value::String(string) => Some(string.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => vec![],
-            };
-            let extra_params = match map.get("extra_params") {
-                Some(Value::Map(extra)) => extra
-                    .iter()
-                    .filter_map(|(key, value)| match value {
-                        Value::String(string) => Some((key.clone(), string.clone())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => HashMap::new(),
-            };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            Ok(ProviderConfig {
-                name,
-                client_id,
-                client_secret,
-                authorize_url,
-                token_url,
-                userinfo_url,
-                issuer,
-                jwks_uri,
-                scopes,
-                extra_params,
-                use_pkce: get_bool(map, "use_pkce", false),
-                supports_oidc: get_bool(map, "supports_oidc", false),
-            })
+    fn text(s: &str) -> Value {
+        Value::String(s.to_owned())
+    }
+
+    fn provider() -> HashMap<String, Value> {
+        HashMap::from([
+            ("name".into(), text("fixture")),
+            ("client_id".into(), text("id")),
+            ("client_secret".into(), text("test")),
+            ("authorize_url".into(), text("https://idp.invalid/a")),
+            ("token_url".into(), text("https://idp.invalid/t")),
+        ])
+    }
+
+    #[test]
+    fn server_and_standalone_provider_fields_agree() {
+        let mut fields = provider();
+        fields.extend([
+            ("use_pkce".into(), Value::some(Value::Bool(true))),
+            ("supports_oidc".into(), Value::ok(Value::Bool(true))),
+            (
+                "scopes".into(),
+                Value::some(Value::array(vec![Value::ok(text("email"))])),
+            ),
+            ("issuer".into(), Value::some(text("https://idp.invalid"))),
+            (
+                "userinfo_url".into(),
+                Value::ok(text("https://idp.invalid/info")),
+            ),
+            (
+                "jwks_uri".into(),
+                Value::some(text("https://idp.invalid/keys")),
+            ),
+            (
+                "extra_params".into(),
+                Value::ok(Value::Map(HashMap::from([(
+                    "prompt".into(),
+                    Value::some(text("consent")),
+                )]))),
+            ),
+        ]);
+        let map = Value::Map(fields);
+        let config =
+            super::super::parse_enable_auth_args(&[Value::array(vec![map.clone()])]).unwrap();
+        let direct = value_to_provider(&map).unwrap();
+        let roundtrip = value_to_provider(&provider_to_value(&direct)).unwrap();
+        for p in [&config.providers[0], &direct, &roundtrip] {
+            assert!(p.use_pkce && p.supports_oidc);
+            assert_eq!(p.scopes, ["email"]);
+            assert_eq!(p.issuer.as_deref(), Some("https://idp.invalid"));
+            assert_eq!(p.userinfo_url, "https://idp.invalid/info");
+            assert_eq!(p.jwks_uri.as_deref(), Some("https://idp.invalid/keys"));
+            assert_eq!(p.extra_params["prompt"], "consent");
         }
-        _ => Err(IntentError::type_error(
-            "Provider must be a map".to_string(),
-        )),
+    }
+
+    #[test]
+    fn bad_settings_are_rejected_without_echoing_the_payload() {
+        for (field, value) in [
+            ("use_pkce", Value::some(Value::err(text("private detail")))),
+            ("supports_oidc", text("false")),
+            ("client_secret", Value::err(text("private detail"))),
+            ("scopes", Value::array(vec![text("email"), Value::none()])),
+            (
+                "extra_params",
+                Value::Map(HashMap::from([(
+                    "prompt".into(),
+                    Value::err(text("private detail")),
+                )])),
+            ),
+            (
+                "extra_params",
+                Value::Map(HashMap::from([(
+                    "client_secret".into(),
+                    Value::some(text("private detail")),
+                )])),
+            ),
+        ] {
+            let mut fields = provider();
+            fields.insert(field.into(), value);
+            let map = Value::Map(fields);
+            let server = super::super::parse_auth_provider(1, &map)
+                .unwrap_err()
+                .to_string();
+            let direct = value_to_provider(&map).unwrap_err().to_string();
+            for error in [server, direct] {
+                assert!(error.contains(field) && !error.contains("private detail"));
+            }
+        }
     }
 }

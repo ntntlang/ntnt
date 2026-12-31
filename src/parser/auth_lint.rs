@@ -65,6 +65,10 @@ fn parts(tokens: &[Token]) -> impl Iterator<Item = &[Token]> {
 // Never invoke a function or resolve a variable. Array members whose values
 // are unknown cannot invalidate the types of their literal siblings.
 fn literal(expr: &Expression) -> Option<Value> {
+    literal_value(expr, false)
+}
+
+fn literal_value(expr: &Expression, provider: bool) -> Option<Value> {
     match expr {
         Expression::Integer(n) => Some(Value::Int(*n)),
         Expression::Float(n) => Some(Value::Float(*n)),
@@ -81,17 +85,37 @@ fn literal(expr: &Expression) -> Option<Value> {
         },
         Expression::Array(items) => Some(Value::array(items.iter().filter_map(literal).collect())),
         Expression::MapLiteral(pairs) => {
+            const REQUIRED: [&str; 4] = ["name", "client_id", "authorize_url", "token_url"];
             let mut fields = HashMap::new();
-            for (k, v) in pairs {
-                let Expression::String(key) = k else {
-                    return None;
+            // Last write wins, including integer keys and their text equivalents.
+            // A computed key can replace any earlier field, but not a later one.
+            for (k, v) in pairs.iter().rev() {
+                let key = match literal(k) {
+                    Some(Value::String(s)) => s,
+                    Some(Value::Int(n)) => n.to_string(),
+                    _ => {
+                        if provider {
+                            // A dynamic key could supply a required field or marker.
+                            for name in REQUIRED {
+                                fields
+                                    .entry(name.to_owned())
+                                    .or_insert_with(|| Value::String("dynamic".into()));
+                            }
+                            fields.entry("_provider".into()).or_insert(Value::Unit);
+                        }
+                        break;
+                    }
                 };
-                // Required provider fields are strings. Give an unknown field
-                // a valid string so it cannot hide a missing or invalid sibling.
-                fields.insert(
-                    key.clone(),
-                    literal(v).unwrap_or_else(|| Value::String("dynamic".into())),
-                );
+                let required = provider && REQUIRED.contains(&key.as_str());
+                fields.entry(key).or_insert_with(|| {
+                    literal(v).unwrap_or_else(|| {
+                        if required {
+                            Value::String("dynamic".into())
+                        } else {
+                            Value::Unit
+                        }
+                    })
+                });
             }
             Some(Value::Map(fields))
         }
@@ -107,7 +131,7 @@ fn providers(expr: &Expression, source: &[Token], issues: &mut Vec<CallDiagnosti
             return;
         };
         for (idx, (item, entry)) in items.iter().zip(parts(&source[open + 1..])).enumerate() {
-            if let Some(value) = literal(item) {
+            if let Some(value) = literal_value(item, true) {
                 if let Err(err) = parse_auth_provider(idx, &value) {
                     issues.push(error(
                         entry.first().unwrap_or(at),
@@ -117,7 +141,7 @@ fn providers(expr: &Expression, source: &[Token], issues: &mut Vec<CallDiagnosti
                 }
             }
         }
-    } else if let Some(value) = literal(expr) {
+    } else if let Some(value) = literal_value(expr, true) {
         if matches!(&value, Value::Map(map) if map.contains_key("_provider")) {
             if let Err(err) = parse_auth_provider(0, &value) {
                 issues.push(error(at, err.to_string(), hint.into()));

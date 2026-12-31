@@ -380,6 +380,41 @@ fn statuses(reported: &[Reported]) -> Vec<(&str, u16)> {
 }
 
 #[test]
+fn wrapped_provider_options_reach_the_sign_in_redirect() {
+    let source = r#"
+import { oauth, enable_auth } from "std/auth"
+let builtin = oauth("google", "client", "fixture", map { "use_pkce": Some(true), "scopes": Ok([Some("profile"), "read"]), "prompt": Ok("select_account") })
+let custom = oauth("own", map { "client_id": "client", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t", "use_pkce": Ok(true), "supports_oidc": Some(true), "scopes": [Ok("profile"), Some("read")], "extra_params": Some(map { "prompt": "select_account" }) })
+let manual = map { "name": "manual", "client_id": "client", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t", "use_pkce": Some(Ok(true)), "supports_oidc": Ok(true), "scopes": Some(["profile", "read"]), "extra_params": map { "prompt": Some("select_account") } }
+enable_auth([builtin, custom, manual], map { "session_store": "memory", "session_secret": "fixture-session-secret-0123456789abcdef", "cookie_secure": false })
+listen(0, map { "fixture": true, "readiness": "json" })
+"#;
+    let mut server = fixture::Fixture::start(source, &["run"], &[("NTNT_TYPE_MODE", "strict")]);
+    let addr = server.ready();
+    for provider in ["google", "own", "manual"] {
+        let reply = send(addr, "GET", &format!("/auth/{provider}"), &[]);
+        assert_eq!(reply.status, 302, "{provider}");
+        let url = reqwest::Url::parse(reply.location().unwrap()).unwrap();
+        let values = |key: &str| {
+            url.query_pairs()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("code_challenge_method"), ["S256"], "{provider}");
+        assert_eq!(values("scope"), ["profile read"], "{provider}");
+        assert_eq!(values("prompt"), ["select_account"], "{provider}");
+        for key in ["code_challenge", "state", "nonce"] {
+            assert!(
+                matches!(values(key).as_slice(), [v] if !v.is_empty()),
+                "{provider} {key}"
+            );
+        }
+        assert!(values("client_secret").is_empty());
+    }
+}
+
+#[test]
 fn require_auth_middleware_protects_custom_handlers_under_the_auth_prefix() {
     let mut server = fixture::Fixture::start(REQUIRE_AUTH_APP, &["run"], &[]);
     let addr = server.ready();
