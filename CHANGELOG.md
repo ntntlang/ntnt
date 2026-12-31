@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **HTTP workers and reloads:** Routes registered in the arguments of `listen()` exist in every worker, and setup that runs again stops at the listener that serves. [Upgrade notes](docs/release-notes/unreleased.md#http-workers-and-reloads) · [#708](https://github.com/ntntlang/ntnt/issues/708)
 - **Templates:** `None` renders blank, `Err` follows the template error policy without printing its contents, and loops accept collections wrapped in `Some` or `Ok`. [Upgrade notes](docs/release-notes/unreleased.md#template-output) · [#695](https://github.com/ntntlang/ntnt/issues/695)
 - NTNT now targets PostgreSQL 17 and 18. CI no longer runs on 16, but `ntnt db` still accepts it during upgrades. [Upgrade guidance](docs/release-notes/unreleased.md#postgresql-versions)
 - PostgreSQL `query` and `query_one` now return `Err` instead of silently substituting `()` for an unreadable column. SQL `NULL` returns `None` even for unsupported types. [Upgrade notes](docs/release-notes/unreleased.md) · [#709](https://github.com/ntntlang/ntnt/issues/709)

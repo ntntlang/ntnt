@@ -1120,9 +1120,20 @@ enum WorkerExit {
 
 type HttpWorkerStartup = std::sync::mpsc::Sender<(usize, std::result::Result<[u8; 32], String>)>;
 
-/// The source the server runs. A worker that starts later, for example after a
-/// crash, serves only if it loaded the same.
-type CommittedGeneration = std::sync::Arc<std::sync::OnceLock<RunningSource>>;
+/// Listeners that failed before the one that serves, with the port each asked
+/// for, in order.
+type FailedListeners = Vec<(u16, IntentError)>;
+
+/// What the main worker's setup came to, for the workers beside it.
+#[derive(Default)]
+struct Generation {
+    /// The source the server runs. A worker that starts later, for example
+    /// after a crash, serves only if it loaded the same.
+    source: std::sync::OnceLock<RunningSource>,
+    failed_listeners: FailedListeners,
+}
+
+type CommittedGeneration = std::sync::Arc<Generation>;
 
 #[derive(Debug)]
 enum RunningSource {
@@ -1625,10 +1636,11 @@ impl ExecutionMode {
     }
 }
 
-/// Replaying a server block builds the handler table but never binds a socket.
-/// Finish evaluating handler expressions (including imports) before stopping.
+/// Setup runs again in every other HTTP worker and in a development reload. It
+/// never binds a socket. It ends where the main worker is serving, once the
+/// listener's arguments or the server block's handlers are evaluated.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BlockReplay {
+enum SetupReplay {
     Off,
     Pending,
     Complete,
@@ -1759,9 +1771,8 @@ pub struct Interpreter {
     loaded_modules: ModuleCache,
     /// Exact parsed inputs, separate from mtime-based reload detection.
     loaded_sources: crate::source::SourceLedger,
-    /// Source fingerprint where setup first reached `listen`. The primary
-    /// blocks there while workers continue, so realtime workers are compared
-    /// at this point rather than after setup ends.
+    /// Source fingerprint where setup reached the listener that serves. The
+    /// main worker stays there, so other workers are compared at this point.
     listen_source: Option<std::result::Result<crate::source::SourceSnapshot, String>>,
     /// WebSocket endpoints registered by this interpreter's setup. Callback
     /// values stay here; only the endpoint name crosses threads.
@@ -1798,7 +1809,12 @@ pub struct Interpreter {
     /// Execution mode controls how server-related functions behave
     execution_mode: ExecutionMode,
     http_worker_phase: Option<HttpWorkerPhase>,
-    block_replay: BlockReplay,
+    setup_replay: SetupReplay,
+    failed_listeners: FailedListeners,
+    /// Listeners reached so far in the setup that is running again.
+    replayed_listeners: usize,
+    /// The port the main worker last tried to listen on.
+    listener_port: Option<u16>,
     /// Lib modules for file-based routing (stored for hot-reload)
     lib_modules: ModuleCache,
     /// Tracked lib module files for hot-reload (file_path -> mtime)
@@ -2135,7 +2151,10 @@ impl Interpreter {
             request_timeout_secs: 30,
             execution_mode: ExecutionMode::Normal,
             http_worker_phase: None,
-            block_replay: BlockReplay::Off,
+            setup_replay: SetupReplay::Off,
+            failed_listeners: Vec::new(),
+            replayed_listeners: 0,
+            listener_port: None,
             probe_scope: crate::stdlib::net::persistent::Scope::new(),
             lib_modules: HashMap::new(),
             lib_module_files: HashMap::new(),
@@ -2653,22 +2672,60 @@ impl Interpreter {
         reply.send(outcome);
     }
 
-    /// Record the source fingerprint the first time setup reaches a server
-    /// start (`listen` or a `server { }` block), in every execution mode.
+    /// Record what is loaded where setup reaches the listener that serves.
     fn record_listen_source(&mut self) {
-        if self.listen_source.is_none() {
-            self.listen_source = Some(self.source_snapshot().map_err(|error| error.to_string()));
+        self.listen_source = Some(self.source_snapshot().map_err(|error| error.to_string()));
+    }
+
+    /// Serve on `port`, or end a setup that is running again.
+    fn reach_listener(
+        &mut self,
+        port: u16,
+        options: crate::stdlib::http_server::ListenOptions,
+    ) -> Result<Value> {
+        if self.execution_mode != ExecutionMode::Normal {
+            return Err(self.replay_listener(port));
         }
+        self.record_listen_source();
+        self.listener_port = Some(port);
+        self.run_async_http_server(port, options)
+            .inspect_err(|error| self.failed_listeners.push((port, error.clone())))
+    }
+
+    /// What reaching a listener does when setup runs again: fail as it did in
+    /// the main worker, or stop because the main worker is serving from it.
+    /// Stopping is an error too, because it has to unwind to
+    /// `replay_http_setup`. A normal return would let setup go on.
+    fn replay_listener(&mut self, port: u16) -> IntentError {
+        if self.setup_replay == SetupReplay::Pending {
+            let failed = if self.execution_mode == ExecutionMode::Worker {
+                self.failed_listeners.get(self.replayed_listeners)
+            } else {
+                // An edit may have added or removed a listener, so go by port.
+                self.failed_listeners
+                    .iter()
+                    .find(|(failed, _)| *failed == port && self.listener_port != Some(port))
+            };
+            self.replayed_listeners += 1;
+            if let Some((_, error)) = failed {
+                return error.clone();
+            }
+            if self.execution_mode == ExecutionMode::Worker {
+                self.record_listen_source();
+            }
+            self.setup_replay = SetupReplay::Complete;
+        }
+        IntentError::runtime_error("HTTP setup reached its listener")
     }
 
     fn sa_listen(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        interp.record_listen_source();
-        // A later server block is unreachable when listen() owns the socket.
-        if interp.block_replay == BlockReplay::Pending {
-            interp.block_replay = BlockReplay::Off;
-        }
-        // listen() only runs in Normal mode (no server in Worker/HotReload/Job/UnitTest)
-        if interp.execution_mode != ExecutionMode::Normal {
+        // Only the main worker listens. Setup that runs again still needs the
+        // arguments, which can register routes.
+        if interp.execution_mode != ExecutionMode::Normal && interp.setup_replay == SetupReplay::Off
+        {
+            if interp.listen_source.is_none() {
+                interp.record_listen_source();
+            }
             return Ok(Value::Unit);
         }
         let port = interp.eval_expression(&args[0])?;
@@ -2679,7 +2736,7 @@ impl Interpreter {
             .map_err(|_| IntentError::type_error("listen port must be in 0..65535"))?;
         let value = args.get(1).map(|v| interp.eval_expression(v)).transpose()?;
         let options = crate::stdlib::http_server::ListenOptions::parse(value.as_ref())?;
-        interp.run_async_http_server(port, options)
+        interp.reach_listener(port, options)
     }
 
     fn sa_new_server(interp: &mut Interpreter, _args: &[Expression]) -> Result<Value> {
@@ -2849,12 +2906,11 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
-    /// A secondary worker replays past listen(), where the primary would
-    /// already be serving. Only replay registrations made before that point.
+    /// Whether this is setup running again for another HTTP worker.
     fn is_worker_replay(&self) -> bool {
         self.execution_mode == ExecutionMode::Worker
             && self.http_worker_phase == Some(HttpWorkerPhase::Setup)
-            && self.listen_source.is_none()
+            && self.setup_replay != SetupReplay::Complete
     }
 
     fn sa_on_error(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
@@ -6381,7 +6437,7 @@ impl Interpreter {
         let eval_result = self.eval_file_source(&parsed_source);
         // A module that starts the listener remains a reload dependency even
         // though its caller never reaches the export bindings.
-        if eval_result.is_ok() || self.block_replay == BlockReplay::Complete {
+        if eval_result.is_ok() || self.setup_replay == SetupReplay::Complete {
             if let Ok(mtime) = std::fs::metadata(&file_path).and_then(|m| m.modified()) {
                 self.imported_files.insert(source_key.clone(), mtime);
             }
@@ -6971,7 +7027,8 @@ impl Interpreter {
     }
 
     fn replay_http_setup(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<()> {
-        self.block_replay = BlockReplay::Pending;
+        self.setup_replay = SetupReplay::Pending;
+        self.replayed_listeners = 0;
         let outcome = if self.execution_mode == ExecutionMode::Worker {
             self.eval_source(source)
         } else {
@@ -6979,7 +7036,7 @@ impl Interpreter {
         };
         // Completion is interpreter-owned, never inferred from an error message.
         // Ordinary failures before the block finishes must still fail setup.
-        if std::mem::replace(&mut self.block_replay, BlockReplay::Off) == BlockReplay::Complete {
+        if std::mem::replace(&mut self.setup_replay, SetupReplay::Off) == SetupReplay::Complete {
             self.error_trace.clear();
             return Ok(());
         }
@@ -7059,18 +7116,24 @@ impl Interpreter {
     /// Run deferred expressions newest first, ignoring their results. They
     /// may run while an error unwinds; an error one of them raises is
     /// dropped and must not replace the unwinding error's trace.
-    fn run_deferred_expressions(&mut self, pending: Vec<Expression>) {
+    ///
+    /// A listener that one of them reached ends a setup that is running again.
+    fn run_deferred_expressions(&mut self, pending: Vec<Expression>) -> Result<()> {
         // These scopes are still live on the primary, blocked in the listener.
-        if self.block_replay == BlockReplay::Complete {
-            return;
+        if self.setup_replay == SetupReplay::Complete {
+            return Ok(());
         }
         let unwinding = std::mem::take(&mut self.error_trace);
         for deferred_expr in pending.into_iter().rev() {
-            if self.eval_expression(&deferred_expr).is_err() {
+            if let Err(error) = self.eval_expression(&deferred_expr) {
+                if self.setup_replay == SetupReplay::Complete {
+                    return Err(error);
+                }
                 crate::stdlib::jobs::outcome::defer_failed();
             }
         }
         self.error_trace = unwinding;
+        Ok(())
     }
 
     /// Evaluate a source-less AST. Setting a filename independently does not
@@ -7125,7 +7188,7 @@ impl Interpreter {
                         };
                         match evaluated {
                             Ok(v) => v,
-                            Err(e) if self.block_replay == BlockReplay::Complete => return Err(e),
+                            Err(e) if self.setup_replay == SetupReplay::Complete => return Err(e),
                             Err(e) => {
                                 // A handled error's trace ends with it.
                                 self.error_trace.clear();
@@ -7367,7 +7430,7 @@ impl Interpreter {
                         };
                         match evaluated {
                             Ok(v) => v,
-                            Err(e) if self.block_replay == BlockReplay::Complete => return Err(e),
+                            Err(e) if self.setup_replay == SetupReplay::Complete => return Err(e),
                             Err(e) => {
                                 // A handled error's trace ends with it.
                                 self.error_trace.clear();
@@ -8137,7 +8200,10 @@ impl Interpreter {
             .drain(deferred_count_before..)
             .collect();
         if !deferred_to_run.is_empty() {
-            self.run_deferred_expressions(deferred_to_run);
+            error = self
+                .run_deferred_expressions(deferred_to_run)
+                .err()
+                .or(error);
         }
 
         cycles::retire(std::mem::replace(&mut self.environment, previous));
@@ -8233,7 +8299,10 @@ impl Interpreter {
             .drain(deferred_count_before..)
             .collect();
         if !deferred_to_run.is_empty() {
-            self.run_deferred_expressions(deferred_to_run);
+            body_error = self
+                .run_deferred_expressions(deferred_to_run)
+                .err()
+                .or(body_error);
         }
 
         if let Some(e) = body_error {
@@ -9215,7 +9284,7 @@ impl Interpreter {
                             other => Ok(Value::ok(other)),
                         }
                     }
-                    Err(e) if self.block_replay == BlockReplay::Complete => Err(e),
+                    Err(e) if self.setup_replay == SetupReplay::Complete => Err(e),
                     Err(e) => {
                         // A handled error's trace ends with it.
                         self.error_trace.clear();
@@ -11037,7 +11106,7 @@ impl Interpreter {
 
         // Final cleanup: anything registered after the body cleanup (for
         // example by a failing ensures clause), still in the callee frame.
-        self.run_deferred_above(deferred_base);
+        let outcome = self.run_deferred_above(deferred_base).and(outcome);
 
         let finished_env = std::mem::replace(&mut self.environment, caller_env);
         self.current_old_values = caller_old;
@@ -11130,7 +11199,7 @@ impl Interpreter {
 
         // Body cleanup: run this call's deferred statements (LIFO) in the
         // callee scope, before result binding and postconditions.
-        self.run_deferred_above(deferred_base);
+        self.run_deferred_above(deferred_base)?;
 
         let result = body_outcome?;
 
@@ -11171,13 +11240,14 @@ impl Interpreter {
     /// in the current scope. The entries are moved out in one step, so
     /// statements registered while these run are not picked up by this
     /// pass and nothing runs twice. Errors and control-flow values from
-    /// deferred statements are ignored, as they always have been.
-    fn run_deferred_above(&mut self, base: usize) {
+    /// deferred statements are ignored, as they always have been, except a
+    /// listener that ends setup.
+    fn run_deferred_above(&mut self, base: usize) -> Result<()> {
         if self.deferred_statements.len() <= base {
-            return;
+            return Ok(());
         }
         let pending = self.deferred_statements.split_off(base);
-        self.run_deferred_expressions(pending);
+        self.run_deferred_expressions(pending)
     }
 
     /// Run the HTTP server using Axum + Tokio
@@ -11325,7 +11395,10 @@ impl Interpreter {
         });
         let source_file = self.main_source_file.clone().unwrap_or_default();
         let mut worker_handles = Vec::new();
-        let generation = CommittedGeneration::default();
+        let generation = std::sync::Arc::new(Generation {
+            source: Default::default(),
+            failed_listeners: self.failed_listeners.clone(),
+        });
         // From here on setup runs again while requests may be served: in
         // secondary workers (at startup and after a restart) and in this
         // worker's development reloads. std/auth then only adds protection
@@ -11379,7 +11452,7 @@ impl Interpreter {
                     )),
                 }
             }
-            let _ = generation.set(RunningSource::Exact(primary));
+            let _ = generation.source.set(RunningSource::Exact(primary));
         }
 
         // Spawn async server in a separate thread
@@ -11421,7 +11494,7 @@ impl Interpreter {
             if is_production && num_workers > 1 {
                 match self.listen_source.clone() {
                     Some(Ok(source)) => {
-                        let _ = generation.set(RunningSource::Code(source));
+                        let _ = generation.source.set(RunningSource::Code(source));
                     }
                     Some(Err(error)) => eprintln!(
                         "[WARN] Cannot check that workers run the same code: {error}. Restart the server."
@@ -12075,7 +12148,7 @@ impl Interpreter {
         callbacks: Option<crate::stdlib::websocket::CallbackReceiver>,
         source_file: &str,
         startup: &mut Option<HttpWorkerStartup>,
-        generation: &std::sync::OnceLock<RunningSource>,
+        generation: &Generation,
     ) -> WorkerExit {
         // Read and parse the source file
         let source = match crate::source::SourceFile::read(source_file) {
@@ -12100,6 +12173,7 @@ impl Interpreter {
         let mut interpreter = Interpreter::new();
         interpreter.set_execution_mode(ExecutionMode::Worker);
         interpreter.http_worker_phase = Some(HttpWorkerPhase::Setup);
+        interpreter.failed_listeners = generation.failed_listeners.clone();
         interpreter.server_state.hot_reload = false; // Workers don't hot-reload
         interpreter.set_current_file(source_file);
 
@@ -12117,7 +12191,7 @@ impl Interpreter {
         // listen. Any other worker that loaded different source than the
         // server runs stays out of service (retried with backoff) until it
         // matches.
-        if startup.is_some() || generation.get().is_some() {
+        if startup.is_some() || generation.source.get().is_some() {
             // No fallback snapshot: a worker that never reached a server
             // start was not compared at the same point as the primary.
             let loaded = interpreter
@@ -12129,7 +12203,7 @@ impl Interpreter {
                 if startup.send((worker_id, digest)).is_err() {
                     return WorkerExit::Shutdown;
                 }
-            } else if let Some(running) = generation.get() {
+            } else if let Some(running) = generation.source.get() {
                 match loaded.map(|source| running.check(&source)) {
                     Ok(Ok(())) => {}
                     Ok(Err(difference)) => {
@@ -13082,7 +13156,7 @@ impl Interpreter {
     ) -> Result<Value> {
         use crate::ast::ServerDirective;
 
-        if self.execution_mode != ExecutionMode::Normal && self.block_replay != BlockReplay::Pending
+        if self.execution_mode != ExecutionMode::Normal && self.setup_replay != SetupReplay::Pending
         {
             return Ok(Value::Unit);
         }
@@ -13144,30 +13218,15 @@ impl Interpreter {
             self.eval_server_group(group, "")?;
         }
 
-        // Both primary and secondary fingerprints include imports made by
-        // handler factories; taking the snapshot on block entry misses them.
-        self.record_listen_source();
-        if self.execution_mode != ExecutionMode::Normal {
-            self.block_replay = BlockReplay::Complete;
-            // Use the evaluator's short-circuit path to unwind to replay_http_setup.
-            // A normal return would be consumed by a function or argument list.
-            return Err(IntentError::runtime_error(
-                "HTTP setup reached its listener",
-            ));
-        }
-
-        let port_val = self.eval_expression(port)?;
-        let port_num = match port_val {
-            Value::Int(p) => p as u16,
+        let port = match self.eval_expression(port)? {
+            Value::Int(port) => port as u16,
             _ => {
                 return Err(IntentError::type_error(
                     "Server port must be an integer".to_string(),
                 ))
             }
         };
-
-        // Use the existing listen mechanism
-        self.start_http_server(port_num)
+        self.reach_listener(port, crate::stdlib::http_server::ListenOptions::default())
     }
 
     /// Evaluate a single server route
@@ -13250,11 +13309,6 @@ impl Interpreter {
 
         Ok(())
     }
-
-    /// Start the HTTP server (delegates to existing mechanism)
-    fn start_http_server(&mut self, port: u16) -> Result<Value> {
-        self.run_async_http_server(port, crate::stdlib::http_server::ListenOptions::default())
-    }
 }
 
 /// HTML-escape a string for safe rendering in templates.
@@ -13288,6 +13342,9 @@ mod cycle_tests;
 
 #[cfg(test)]
 mod source_provenance_tests;
+
+#[cfg(test)]
+mod listen_replay_tests;
 
 #[cfg(test)]
 mod frame_restore_tests;
@@ -18086,7 +18143,7 @@ if true { outer(); new_server() }
         }
     }
 
-    fn enqueue_worker_get(
+    pub(super) fn enqueue_worker_get(
         tx: &flume::Sender<WorkerRequest>,
         path: &str,
     ) -> tokio::sync::oneshot::Receiver<crate::stdlib::http_bridge::BridgeResponse> {
@@ -18258,6 +18315,7 @@ get("/file", fn(req: Request) {
         assert_eq!(probe.join().unwrap(), WorkerExit::Shutdown);
         let generation = CommittedGeneration::default();
         generation
+            .source
             .set(RunningSource::Exact(loaded.unwrap()))
             .unwrap();
 

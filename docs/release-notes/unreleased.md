@@ -22,4 +22,14 @@ A template slot no longer prints the contents of an `Err`. Handle the result bef
 
 The `number` filter formats integers without rounding them through floating point. Decimal precision outside 0–65535 now produces a template error rather than a formatting panic.
 
+## HTTP workers and reloads
+
+A route registered while NTNT works out the arguments of `listen()`, such as `listen(port())` where `port()` calls `get()`, now exists in every HTTP worker. Before, only the main worker had it, so the same address could answer 200 or 404.
+
+When setup runs again, for another worker or a reload during development:
+
+- It evaluates the arguments of `listen()`. If they fail, setup fails, as it does for code before `listen()`. Do work that only the main worker can do, such as opening a socket, somewhere else.
+- It stops at the listener that is serving. Code after `listen()` no longer runs there. Register routes before `listen()`: one registered after it was never available in the main worker.
+- A listener that failed in the main worker fails there too, so an app that falls back to another port gets the same routes in every worker.
+
 See the [0.6.13 release notes](v0.6.13.md).
