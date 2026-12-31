@@ -659,8 +659,8 @@ pub struct Environment {
     mutable_vars: std::collections::HashSet<String>,
     parent: Option<Rc<RefCell<Environment>>>,
     /// Source file of a module scope, set once by the file loader that
-    /// creates it (`module_scope`); `None` for every other scope. Read only
-    /// to name the file of a runtime error's line (#412).
+    /// creates it (`module_scope`); `None` for every other scope. It names the
+    /// file of a runtime error's line (#412) and marks a file's top level.
     origin: Option<error_trace::SourceOrigin>,
     /// Assignments stop here: they change a copy in this scope, not the
     /// caller's variable. Used by a partial that shares its caller's scope.
@@ -6294,6 +6294,14 @@ impl Interpreter {
         self.bind_imports(items, &module, source, alias, wildcard)
     }
 
+    /// A file exports what its top level declares or imports. As with values,
+    /// a type inside a block or function isn't exported.
+    fn add_file_types<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        if self.environment.borrow().origin.is_some() {
+            self.file_types.extend(names.into_iter().cloned());
+        }
+    }
+
     fn bind_imports(
         &mut self,
         items: &[ImportItem],
@@ -6304,7 +6312,7 @@ impl Interpreter {
     ) -> Result<Value> {
         if wildcard && items.is_empty() && alias.is_none() {
             // Wildcard import: inject all exports flat into the current scope
-            self.file_types.extend(module.types.iter().cloned());
+            self.add_file_types(&module.types);
             for (name, value) in &module.exports {
                 self.environment
                     .borrow_mut()
@@ -6331,7 +6339,7 @@ impl Interpreter {
                 if module.types.contains(&item.name) {
                     let renamed = item.alias.as_ref().filter(|alias| **alias != item.name);
                     if renamed.is_none() {
-                        self.file_types.insert(item.name.clone());
+                        self.add_file_types([&item.name]);
                     }
                     // A function or variable can have the same name.
                     if !module.exports.contains_key(&item.name) {
@@ -7262,7 +7270,7 @@ impl Interpreter {
                 // Store the raw TypeExpr. The interpreter doesn't resolve type
                 // aliases at runtime — they're used by the type checker only.
                 self.type_aliases.insert(name.clone(), target.clone());
-                self.file_types.insert(name.clone());
+                self.add_file_types([name]);
                 Ok(Value::Unit)
             }
 
@@ -7302,7 +7310,7 @@ impl Interpreter {
                 type_params: _, // TODO: Use for generic struct instantiation
             } => {
                 self.structs.insert(name.clone(), fields.clone());
-                self.file_types.insert(name.clone());
+                self.add_file_types([name]);
                 Ok(Value::Unit)
             }
 
@@ -7559,7 +7567,7 @@ impl Interpreter {
             } => {
                 // Register the enum type
                 self.enums.insert(name.clone(), variants.clone());
-                self.file_types.insert(name.clone());
+                self.add_file_types([name]);
 
                 // Create constructors for each variant
                 for variant in variants {

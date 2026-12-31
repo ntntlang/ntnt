@@ -176,3 +176,19 @@ print([Red, Rgb(1), Color::Red])
     assert!(!output.contains("not exported"), "{output}");
     assert!(!output.contains("renamed"), "{output}");
 }
+
+/// Like a function or variable, a type inside a block stays there.
+#[test]
+fn a_type_inside_a_block_is_not_exported() {
+    let types = "if true { struct Hidden { name: String } }\nstruct Shown { name: String }\n";
+    for (name, expected) in [("Hidden", false), ("Shown", true)] {
+        let main = format!("import {{ {name} }} from \"./types.tnt\"\nprint(1)\n");
+        let dir = project(&[("types.tnt", types), ("main.tnt", &main)]);
+        for command in ["run", "lint"] {
+            let (ok, output) = ntnt(dir.path(), &[command, "main.tnt"]);
+            assert_eq!(ok, expected, "{command} {name}: {output}");
+            let reported = output.contains(&format!("'{name}' is not exported"));
+            assert_eq!(reported, !expected, "{command} {name}: {output}");
+        }
+    }
+}
