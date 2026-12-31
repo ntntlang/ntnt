@@ -1461,6 +1461,12 @@ This is the output of `ntnt run`. When a contract fails inside an HTTP handler, 
 
 ## Error Handling with Result/Option
 
+### Compare the value inside
+
+`get_env("MODE")` returns an Option. With `MODE=worker`, the answer is `Some("worker")`, not `"worker"`. Use `(get_env("MODE") ?? "") == "worker"` or `get_env("MODE") == Some("worker")`. A check like `mode != None` tests presence; it does not unwrap `mode`.
+
+`ntnt lint` warns when it can prove this mistake in `==`, `!=`, a literal `match` arm or `includes()`. For a Result, handle `Err` with `otherwise` or match both variants. For `std/kv`'s `get`, the value inside `Ok` is itself an Option.
+
 ### The `?` Operator (Error Propagation)
 
 The `?` operator unwraps `Ok`/`Some` values or early-returns `Err`/`None` from the enclosing function:

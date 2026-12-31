@@ -13429,7 +13429,7 @@ fn exported_route_option_names(
 }
 
 /// Every name a destructuring pattern binds (e.g. `export let { rate } = ...`).
-fn pattern_binding_names(pattern: &Pattern, out: &mut Vec<String>) {
+pub(crate) fn pattern_binding_names(pattern: &Pattern, out: &mut Vec<String>) {
     match pattern {
         Pattern::Variable(n) => out.push(n.clone()),
         Pattern::Struct { fields, .. } | Pattern::Map { fields, .. } => {
