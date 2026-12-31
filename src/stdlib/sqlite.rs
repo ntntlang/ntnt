@@ -679,19 +679,18 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt commit
     // @module std/db/sqlite
-    // @signature commit(conn: Connection) -> Result<Bool, String>
+    // @signature commit(conn: Connection) -> Bool | Err
     // Commit the current transaction.
     //
-    // Commits all changes made since the last begin() call, making them
-    // permanent in the database. Returns true on success. If no transaction
-    // is active, SQLite will return an error.
+    // Makes the transaction's changes permanent. If no transaction is active,
+    // SQLite returns an error.
     // @param conn A connection handle with an active transaction
-    // @returns true on success, or a Result::Err with an error string on failure
+    // @returns Plain true (not Ok(true)) on success, or Result::Err with a message if SQLite rejects the commit.
     // @see_also begin, rollback
     // @since v0.2.0
     // @tags #database
     // @example commit(db) => true ~ "Commit the active transaction"
-    // @error RuntimeError ~ "COMMIT failed: ..." fix: "Ensure a transaction was started with begin() before committing"
+    // @error Result::Err ~ "COMMIT failed: ..." fix: "Ensure a transaction was started with begin() before committing"
     // @error RuntimeError ~ "Invalid or closed SQLite connection" fix: "Use an open connection handle from connect()"
     // @error RuntimeError ~ "Failed to lock connection: ..." fix: "Ensure connection is not used concurrently in conflicting ways"
     module.insert(
@@ -707,20 +706,18 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt rollback
     // @module std/db/sqlite
-    // @signature rollback(conn: Connection) -> Result<Bool, String>
+    // @signature rollback(conn: Connection) -> Bool | Err
     // Roll back the current transaction.
     //
-    // Discards all changes made since the last begin() call, reverting
-    // the database to the state before the transaction started. Returns
-    // true on success. Typically used in error-handling paths to undo
-    // partial changes.
+    // Discards the transaction's changes. If no transaction is active,
+    // SQLite returns an error.
     // @param conn A connection handle with an active transaction
-    // @returns true on success, or a Result::Err with an error string on failure
+    // @returns Plain true (not Ok(true)) on success, or Result::Err with a message if SQLite rejects the rollback.
     // @see_also begin, commit
     // @since v0.2.0
     // @tags #database
     // @example rollback(db) => true ~ "Roll back the active transaction"
-    // @error RuntimeError ~ "ROLLBACK failed: ..." fix: "Ensure a transaction was started with begin() before rolling back"
+    // @error Result::Err ~ "ROLLBACK failed: ..." fix: "Ensure a transaction was started with begin() before rolling back"
     // @error RuntimeError ~ "Invalid or closed SQLite connection" fix: "Use an open connection handle from connect()"
     // @error RuntimeError ~ "Failed to lock connection: ..." fix: "Ensure connection is not used concurrently in conflicting ways"
     module.insert(
