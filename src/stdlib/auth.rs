@@ -1273,136 +1273,30 @@ pub fn init() -> HashMap<String, Value> {
     // @signature oauth_discover(issuer: String, client_id: String, client_secret?: String, options?: Map) -> Result<Provider, String>
     // Create an OAuth provider using OIDC Discovery.
     //
-    // Automatically fetches configuration from the issuer's .well-known/openid-configuration
-    // endpoint. Useful for Okta, Auth0, Keycloak, and other OIDC providers.
-    // @param issuer The OIDC issuer URL (e.g., "https://mycompany.okta.com")
-    // @param client_id OAuth client ID
-    // @param client_secret OAuth client secret (optional for PKCE)
-    // @param options Optional map: scopes, use_pkce
-    // @returns Result containing Provider or error message
+    // Fetches the issuer's .well-known/openid-configuration without sending client
+    // credentials. The returned provider holds the client secret; do not log it.
+    // With a nonempty secret, discovery requires a successful response without
+    // redirects, an exact issuer match and HTTPS for the issuer and token endpoint
+    // (APP_ENV=development also permits HTTP on loopback).
+    // @param issuer Trusted OIDC issuer URL from application configuration, never user input.
+    // @param client_id OAuth client ID.
+    // @param client_secret Optional string. Pass an empty string before options for a public client.
+    // @param options Only scopes (array of strings, default openid, email, profile) and use_pkce (Bool, default false). Some and Ok wrap values; None omits a field.
+    // @returns Ok(provider) on success, or Err(message) if discovery fails. Invalid arguments raise an error before the request.
     // @see_also oauth, enable_auth
     // @since v0.3.11
     // @tags #auth, #oidc, #discovery
-    // @example oauth_discover("https://mycompany.okta.com", "client_id", "secret") => Ok(Provider) ~ "Okta with auto-discovery"
+    // @example oauth_discover(issuer, client_id) => Ok(Provider) ~ "Default scopes without a client secret"
+    // @example oauth_discover(issuer, client_id, client_secret) => Ok(Provider) ~ "Confidential client"
+    // @example oauth_discover(issuer, client_id, "", map { "use_pkce": true, "scopes": ["openid", "email"] }) => Ok(Provider) ~ "Public client with PKCE"
     module.insert(
         "oauth_discover".to_string(),
         Value::NativeFunction {
             name: "oauth_discover".to_string(),
             arity: 2,
-            max_arity: 2,
+            max_arity: 4,
             requires: None,
-            func: |args| {
-                if args.len() < 2 {
-                    return Err(IntentError::type_error(
-                        "[auth] oauth_discover() requires issuer and client_id".to_string(),
-                    ));
-                }
-
-                let issuer = match &args[0] {
-                    Value::String(s) => s.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] oauth_discover() issuer must be a string".to_string(),
-                        ))
-                    }
-                };
-
-                let client_id = match &args[1] {
-                    Value::String(s) => s.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] oauth_discover() client_id must be a string".to_string(),
-                        ))
-                    }
-                };
-
-                let client_secret = args
-                    .get(2)
-                    .and_then(|v| {
-                        if let Value::String(s) = v {
-                            Some(s.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-
-                let options = args.get(3).and_then(|v| {
-                    if let Value::Map(m) = v {
-                        Some(m.clone())
-                    } else {
-                        None
-                    }
-                });
-
-                // Fetch OIDC discovery
-                let discovery = match fetch_oidc_discovery(&issuer) {
-                    Ok(d) => d,
-                    Err(e) => return Ok(make_err(Value::String(e.to_string()))),
-                };
-
-                let use_pkce = options
-                    .as_ref()
-                    .and_then(|o| o.get("use_pkce"))
-                    .and_then(|v| {
-                        if let Value::Bool(b) = v {
-                            Some(*b)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(false);
-
-                let scopes = options
-                    .as_ref()
-                    .and_then(|o| o.get("scopes"))
-                    .and_then(|v| match v {
-                        Value::Array(arr) => Some(
-                            arr.iter()
-                                .filter_map(|v| {
-                                    if let Value::String(s) = v {
-                                        Some(s.clone())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect(),
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| {
-                        vec![
-                            "openid".to_string(),
-                            "email".to_string(),
-                            "profile".to_string(),
-                        ]
-                    });
-
-                let provider_name = issuer
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://")
-                    .split('.')
-                    .next()
-                    .unwrap_or("custom")
-                    .to_string();
-
-                let config = ProviderConfig {
-                    name: provider_name,
-                    client_id,
-                    client_secret,
-                    authorize_url: discovery.authorization_endpoint,
-                    token_url: discovery.token_endpoint,
-                    userinfo_url: discovery.userinfo_endpoint.unwrap_or_default(),
-                    issuer: Some(discovery.issuer),
-                    jwks_uri: Some(discovery.jwks_uri),
-                    scopes,
-                    extra_params: HashMap::new(),
-                    use_pkce,
-                    supports_oidc: true,
-                };
-
-                Ok(make_ok(provider_to_value(&config)))
-            },
+            func: |args| super::data::with_private_settings(|| oauth::oauth_discover(args)),
         },
     );
 

@@ -352,6 +352,49 @@ fn provider_errors_keep_the_location_without_printing_nearby_credentials() {
 }
 
 #[test]
+fn oauth_discovery_validates_before_fetching_without_quoting_credentials() {
+    for (tail, reason) in [
+        (r#", map {}"#, "client_secret"),
+        (
+            r#", "PRIVATE_FIXTURE", map { "use_pkce": Err("failed") }"#,
+            "use_pkce",
+        ),
+        (r#", "PRIVATE_FIXTURE", false"#, "options"),
+        (
+            r#", "PRIVATE_FIXTURE", map { "use_pkce": "false" }"#,
+            "use_pkce",
+        ),
+        (
+            r#", "PRIVATE_FIXTURE", map { "scopes": ["openid", None] }"#,
+            "scopes",
+        ),
+        (
+            r#", "PRIVATE_FIXTURE", map { "scopes": Err("PRIVATE_FIXTURE") }"#,
+            "scopes",
+        ),
+        (
+            r#", "PRIVATE_FIXTURE", map { "use_pcke": true }"#,
+            "options",
+        ),
+        (r#", "PRIVATE_FIXTURE", map {}, true"#, "arguments"),
+    ] {
+        let src = format!(
+            r#"import {{ oauth_discover }} from "std/auth"
+let p = oauth_discover("invalid-url", "id"{tail})
+print("ADJACENT_FIXTURE")"#
+        );
+        let mut run = fixture::Fixture::start(&src, &["run"], &[]);
+        assert!(!run.wait().success(), "accepted {tail}");
+        let error = run.stderr();
+        assert!(
+            error.contains("fixture.tnt:2") && error.contains(reason),
+            "{error}"
+        );
+        assert!(!error.contains("PRIVATE_FIXTURE") && !error.contains("ADJACENT_FIXTURE"));
+    }
+}
+
+#[test]
 fn oauth_rejects_options_in_unused_argument_positions() {
     let source = r#"import { oauth } from "std/auth"
 let custom = map { "client_id": "id", "authorize_url": "https://idp.invalid/a", "token_url": "https://idp.invalid/t" }

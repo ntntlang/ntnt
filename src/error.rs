@@ -194,6 +194,10 @@ impl IntentError {
 
     /// Whether a diagnostic may include the original lines of source.
     pub fn show_source(&self) -> bool {
+        // Arity checks run before the provider's private-settings guard.
+        if matches!(self, Self::ArityMismatch { name, .. } if name == "oauth_discover") {
+            return false;
+        }
         !matches!(
             self,
             Self::TypeError {

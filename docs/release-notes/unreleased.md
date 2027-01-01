@@ -14,6 +14,19 @@ Use PostgreSQL 17 or 18 for new deployments. CI no longer tests PostgreSQL 16. I
 
 Upgrading NTNT does not upgrade PostgreSQL. Use `pg_upgrade` or restore a verified backup into a fresh cluster. Do not just change the image tag on an existing data volume. See the [Docker volume guidance](../DEPLOYMENT_GUIDE.md#postgresql-recommended-for-production) for PostgreSQL 18.
 
+## OAuth discovery
+
+`oauth_discover(issuer, client_id)` still requests `openid`, `email` and `profile` with PKCE off. You can now pass a client secret as the third argument and an options map as the fourth. On 0.6.13 those calls failed before discovery. To use PKCE without a client secret:
+
+```ntnt
+import { oauth_discover } from "std/auth"
+let provider = unwrap(oauth_discover(issuer, client_id, "", map { "use_pkce": true, "scopes": ["openid", "email"] }))
+```
+
+Use a trusted issuer from configuration. With a nonempty secret, discovery rejects redirects, unsuccessful responses and mismatched issuer names. Both the issuer and the discovered token endpoint must use HTTPS, except for loopback HTTP with `APP_ENV=development`. The provider contains the secret; never print it.
+
+Only `scopes` and `use_pkce` are supported. An unknown key, the wrong type or an `Err` raises an argument error before discovery. A failed discovery returns `Err`. On rollback, change new callers back to the two-argument form only if the defaults suit the client.
+
 ## Template output
 
 `{{value}}` and `{{{value}}}` now leave `None` blank instead of printing `none`. If the old text mattered, write `{{value | default("none")}}`. The `json` filter still emits `null` for `None`. `Some` and `Ok` pass their contents to filters and loops, so `Some(false)` displays `false`, `Ok(0)` displays `0`, and `Some([1, 2])` iterates twice. A missing collection (`None`) uses `{{#empty}}`.

@@ -183,20 +183,102 @@ pub fn generate_pkce_challenge(verifier: &str) -> String {
 // SECTION 5: OIDC Discovery
 // ============================================================================
 
+pub(super) fn oauth_discover(args: &[Value]) -> Result<Value> {
+    let [Value::String(issuer), Value::String(client_id), rest @ ..] = args else {
+        return Err(IntentError::type_error(
+            "[auth] oauth_discover() requires issuer and client_id strings",
+        ));
+    };
+    let client_secret = match rest.first() {
+        None => String::new(),
+        Some(Value::String(secret)) => secret.clone(),
+        Some(_) => {
+            return Err(IntentError::type_error(
+                "[auth] oauth_discover() client_secret must be a string",
+            ))
+        }
+    };
+    let empty = HashMap::new();
+    let options = match rest.get(1) {
+        None => &empty,
+        Some(Value::Map(options)) => options,
+        Some(_) => {
+            return Err(IntentError::type_error(
+                "[auth] oauth_discover() options must be a map",
+            ))
+        }
+    };
+    if options
+        .keys()
+        .any(|key| !matches!(key.as_str(), "scopes" | "use_pkce"))
+    {
+        return Err(IntentError::type_error(
+            "[auth] oauth_discover() options support only scopes and use_pkce",
+        ));
+    }
+    let use_pkce = providers::flag(options, "use_pkce", false)?;
+    let scopes = providers::scopes(options)?
+        .unwrap_or_else(|| vec!["openid".into(), "email".into(), "profile".into()]);
+    let discovery = match discover(issuer, !client_secret.is_empty()) {
+        Ok(doc) => doc,
+        Err(error) => return Ok(make_err(Value::String(error.to_string()))),
+    };
+    let name = issuer
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('.')
+        .next()
+        .unwrap_or("custom")
+        .to_string();
+    Ok(make_ok(provider_to_value(&ProviderConfig {
+        name,
+        client_id: client_id.clone(),
+        client_secret,
+        authorize_url: discovery.authorization_endpoint,
+        token_url: discovery.token_endpoint,
+        userinfo_url: discovery.userinfo_endpoint.unwrap_or_default(),
+        issuer: Some(discovery.issuer),
+        jwks_uri: Some(discovery.jwks_uri),
+        scopes,
+        extra_params: HashMap::new(),
+        use_pkce,
+        supports_oidc: true,
+    })))
+}
+
 /// Fetch OIDC discovery document from issuer
 pub fn fetch_oidc_discovery(issuer: &str) -> Result<OidcDiscovery> {
+    discover(issuer, false)
+}
+
+fn discover(issuer: &str, confidential: bool) -> Result<OidcDiscovery> {
     let discovery_url = format!(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
 
-    let client = reqwest::blocking::Client::new();
+    // A confidential client's token request will send its secret to the
+    // endpoint named by this document. Don't delegate discovery to a redirect.
+    let app_env = std::env::var("APP_ENV").ok();
+    let mut client = reqwest::blocking::Client::builder();
+    if confidential {
+        crate::stdlib::http::validate_secret_transport(issuer, true, app_env.as_deref())?;
+        client = client.redirect(reqwest::redirect::Policy::none());
+    }
     let response = client
+        .build()
+        .map_err(|_| IntentError::runtime_error("[auth] Cannot create OIDC discovery client"))?
         .get(&discovery_url)
         .header("Accept", "application/json")
         .send()
         .map_err(|e| IntentError::runtime_error(format!("[auth] OIDC discovery failed: {}", e)))?;
 
+    if confidential && !response.status().is_success() {
+        return Err(IntentError::runtime_error(format!(
+            "[auth] OIDC discovery returned HTTP {}",
+            response.status()
+        )));
+    }
     let body = response.text().map_err(|e| {
         IntentError::runtime_error(format!("[auth] Failed to read discovery response: {}", e))
     })?;
@@ -222,7 +304,7 @@ pub fn fetch_oidc_discovery(issuer: &str) -> Result<OidcDiscovery> {
             .unwrap_or_default()
     };
 
-    Ok(OidcDiscovery {
+    let document = OidcDiscovery {
         issuer: get_str("issuer").ok_or_else(|| {
             IntentError::runtime_error("[auth] Discovery missing issuer".to_string())
         })?,
@@ -241,7 +323,20 @@ pub fn fetch_oidc_discovery(issuer: &str) -> Result<OidcDiscovery> {
         scopes_supported: get_arr("scopes_supported"),
         response_types_supported: get_arr("response_types_supported"),
         token_endpoint_auth_methods_supported: get_arr("token_endpoint_auth_methods_supported"),
-    })
+    };
+    if confidential {
+        if document.issuer != issuer {
+            return Err(IntentError::runtime_error(
+                "[auth] OIDC discovery issuer mismatch",
+            ));
+        }
+        crate::stdlib::http::validate_secret_transport(
+            &document.token_endpoint,
+            true,
+            app_env.as_deref(),
+        )?;
+    }
+    Ok(document)
 }
 
 // ============================================================================

@@ -3175,21 +3175,23 @@ oauth_discover(issuer: String, client_id: String, client_secret?: String, option
 
 Create an OAuth provider using OIDC Discovery.
 
-Automatically fetches configuration from the issuer's .well-known/openid-configuration endpoint. Useful for Okta, Auth0, Keycloak, and other OIDC providers.
+Fetches the issuer's .well-known/openid-configuration without sending client credentials. The returned provider holds the client secret; do not log it. With a nonempty secret, discovery requires a successful response without redirects, an exact issuer match and HTTPS for the issuer and token endpoint (APP_ENV=development also permits HTTP on loopback).
 
 **Parameters:**
 
-- `issuer` — The OIDC issuer URL (e.g., "https://mycompany.okta.com")
-- `client_id` — OAuth client ID
-- `client_secret` — OAuth client secret (optional for PKCE)
-- `options` — Optional map: scopes, use_pkce
+- `issuer` — Trusted OIDC issuer URL from application configuration, never user input.
+- `client_id` — OAuth client ID.
+- `client_secret` — Optional string. Pass an empty string before options for a public client.
+- `options` — Only scopes (array of strings, default openid, email, profile) and use_pkce (Bool, default false). Some and Ok wrap values; None omits a field.
 
-**Returns:** Result containing Provider or error message
+**Returns:** Ok(provider) on success, or Err(message) if discovery fails. Invalid arguments raise an error before the request.
 
 **Examples:**
 
 ```ntnt
-oauth_discover("https://mycompany.okta.com", "client_id", "secret")  // => Ok(Provider)  // Okta with auto-discovery
+oauth_discover(issuer, client_id)  // => Ok(Provider)  // Default scopes without a client secret
+oauth_discover(issuer, client_id, client_secret)  // => Ok(Provider)  // Confidential client
+oauth_discover(issuer, client_id, "", map { "use_pkce": true, "scopes": ["openid", "email"] })  // => Ok(Provider)  // Public client with PKCE
 ```
 
 **See also:** `oauth`, `enable_auth`

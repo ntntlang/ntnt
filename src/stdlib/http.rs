@@ -889,7 +889,7 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-fn validate_secret_transport(
+pub(super) fn validate_secret_transport(
     url: &str,
     contains_secret: bool,
     app_env: Option<&str>,

@@ -409,6 +409,115 @@ listen(0, map { "fixture": true, "readiness": "json" })"#;
 }
 
 #[test]
+fn oauth_discovery_uses_the_supplied_credentials_and_options() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let metadata = serde_json::json!({
+        "issuer": issuer,
+        "authorization_endpoint": "https://idp.invalid/authorize",
+        "token_endpoint": "https://idp.invalid/token",
+        "jwks_uri": "https://idp.invalid/keys",
+    });
+    let (done, stop) = tokio::sync::oneshot::channel();
+    let peer = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        http_peer::serve_connections(listener, stop, |mut stream| {
+            let request = http_peer::read_fixture_request(&mut stream);
+            let mut document = metadata.clone();
+            let status = if request.starts_with("GET /redirect/") {
+                "302 Found\r\nLocation: /.well-known/openid-configuration"
+            } else if request.starts_with("GET /failed/") {
+                document["issuer"] =
+                    format!("{}/failed", metadata["issuer"].as_str().unwrap()).into();
+                "503 Unavailable"
+            } else {
+                if request.starts_with("GET /insecure/") {
+                    document["issuer"] =
+                        format!("{}/insecure", metadata["issuer"].as_str().unwrap()).into();
+                    document["token_endpoint"] = "http://idp.invalid/token".into();
+                }
+                "200 OK"
+            };
+            let document = document.to_string();
+            requests.push(request);
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{document}", document.len()).unwrap();
+        });
+        requests
+    });
+    let source = r#"import { oauth_discover, oauth_start } from "std/auth"
+import { get_env } from "std/env"
+let issuer = unwrap(get_env("FIXTURE_ISSUER"))
+let basic = unwrap(oauth_discover(issuer, "fixture-id"))
+let private = unwrap(oauth_discover(issuer, "fixture-id", "fixture-secret"))
+let scoped = unwrap(oauth_discover(issuer, "fixture-id", "fixture-secret", map { "scopes": ["openid", "read"], "use_pkce": true }))
+let public_client = unwrap(oauth_discover(issuer, "fixture-id", "", map { "scopes": Some([Ok("read")]), "use_pkce": Ok(true) }))
+for suffix in ["/wrong-issuer", "/insecure", "/redirect", "/failed"] {
+    assert(is_err(oauth_discover(issuer + suffix, "fixture-id", "fixture-secret")))
+}
+assert(basic["client_secret"] == "")
+assert(private["client_secret"] == "fixture-secret")
+assert(scoped["client_secret"] == "fixture-secret")
+assert(public_client["client_secret"] == "")
+for p in [basic, private, scoped, public_client] {
+    assert(p["issuer"] == issuer)
+    assert(p["token_url"] == "https://idp.invalid/token")
+    print(unwrap(oauth_start(p, "https://client.invalid/callback")))
+}
+"#;
+    let mut run = fixture::Fixture::start(
+        source,
+        &["run"],
+        &[
+            ("FIXTURE_ISSUER", &issuer),
+            ("APP_ENV", "development"),
+            ("NO_PROXY", "*"),
+            ("no_proxy", "*"),
+        ],
+    );
+    let status = run.wait();
+    done.send(()).unwrap();
+    let requests = peer.join().unwrap();
+    assert!(status.success(), "{}", run.stderr());
+    let expected = [
+        ("openid email profile", false),
+        ("openid email profile", false),
+        ("openid read", true),
+        ("read", true),
+    ];
+    let paths = [
+        "",
+        "",
+        "",
+        "",
+        "/wrong-issuer",
+        "/insecure",
+        "/redirect",
+        "/failed",
+    ];
+    assert_eq!(requests.len(), paths.len());
+    for (request, path) in requests.iter().zip(paths) {
+        assert!(request.starts_with(&format!("GET {path}/.well-known/openid-configuration ")));
+        assert!(!request.contains("fixture-secret") && !request.contains("fixture-id"));
+    }
+    let output = run.stdout();
+    assert_eq!(output.lines().count(), expected.len());
+    for (line, (scope, pkce)) in output.lines().zip(expected) {
+        assert!(line.starts_with("https://idp.invalid/authorize?"));
+        assert!(!line.contains("fixture-secret"));
+        let url = reqwest::Url::parse(line).unwrap();
+        let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["client_id"], "fixture-id");
+        assert_eq!(params["scope"], scope);
+        assert_eq!(params.contains_key("code_challenge"), pkce);
+        assert_eq!(
+            params.get("code_challenge_method").map(|s| s.as_ref()),
+            pkce.then_some("S256")
+        );
+        assert!(!params.contains_key("client_secret"));
+    }
+}
+
+#[test]
 fn wrapped_provider_options_reach_the_sign_in_redirect() {
     let source = r#"
 import { oauth, enable_auth } from "std/auth"
