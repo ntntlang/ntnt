@@ -32,6 +32,18 @@ fn padding(function: &str, s: &str, len: i64, pad_char: &str) -> crate::error::R
 }
 
 /// Initialize the std/string module
+fn text_parts<'a>(
+    items: impl Iterator<Item = &'a Value>,
+    function: &str,
+) -> crate::error::Result<Vec<String>> {
+    items
+        .map(|item| {
+            let text = item.text_part(format_args!("{function} can't use an Err"))?;
+            Ok(text.unwrap_or_default())
+        })
+        .collect()
+}
+
 pub fn init() -> HashMap<String, Value> {
     let mut module: HashMap<String, Value> = HashMap::new();
 
@@ -83,6 +95,8 @@ pub fn init() -> HashMap<String, Value> {
     // Joins array elements into a string with a delimiter.
     //
     // Non-string elements are converted to their string representation.
+    // Some(x) and Ok(x) are written as x, and None as an empty string.
+    // @error TypeError ~ "join() can't use an Err; handle the error first" fix: "Unwrap the value or give it a default with ??"
     // @see_also split, concat
     // @since v0.1.0
     // @tags #pure, #deterministic
@@ -102,13 +116,7 @@ pub fn init() -> HashMap<String, Value> {
                 }
                 match (&args[0], &args[1]) {
                     (Value::Array(arr), Value::String(delim)) => {
-                        let parts: Vec<String> = arr
-                            .iter()
-                            .map(|v| match v {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            })
-                            .collect();
+                        let parts = text_parts(arr.iter(), "join()")?;
                         Ok(Value::String(parts.join(delim)))
                     }
                     _ => Err(IntentError::type_error(
@@ -147,14 +155,7 @@ pub fn init() -> HashMap<String, Value> {
                 }
                 match &args[0] {
                     Value::Array(arr) => {
-                        let result: String = arr
-                            .iter()
-                            .map(|v| match v {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            })
-                            .collect();
-                        Ok(Value::String(result))
+                        Ok(Value::String(text_parts(arr.iter(), "concat()")?.concat()))
                     }
                     Value::String(s1) => match &args[1] {
                         Value::String(s2) => Ok(Value::String(format!("{}{}", s1, s2))),
