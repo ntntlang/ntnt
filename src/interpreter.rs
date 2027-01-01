@@ -337,6 +337,53 @@ impl Value {
         self
     }
 
+    /// What this adds to a longer text such as a link: the text of the value
+    /// inside any `Some` and `Ok`, or nothing for `None`. An `Err` anywhere in
+    /// it is refused, as its text is for the log, not the reader. `function`
+    /// names the caller in the error.
+    pub(crate) fn text_part(&self, function: fmt::Arguments<'_>) -> Result<Option<String>> {
+        let mut value = self;
+        while let Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } = value
+        {
+            match (enum_name.as_str(), variant.as_str(), values.as_slice()) {
+                ("Option", "Some", [inner]) | ("Result", "Ok", [inner]) => value = inner,
+                _ => break,
+            }
+        }
+        if value.contains_err() {
+            return Err(
+                IntentError::type_error(format!("{function}; handle the error first"))
+                    .without_source(),
+            );
+        }
+        Ok((!value.is_none()).then(|| value.to_string()))
+    }
+
+    fn contains_err(&self) -> bool {
+        match self {
+            Value::EnumValue {
+                enum_name,
+                variant,
+                values,
+            } => {
+                (enum_name == "Result" && variant == "Err")
+                    || values.iter().any(Value::contains_err)
+            }
+            Value::Array(items) => items
+                .dense_values()
+                .is_some_and(|items| items.iter().any(Value::contains_err)),
+            Value::Map(fields) | Value::Struct { fields, .. } => {
+                fields.values().any(Value::contains_err)
+            }
+            Value::Return(value) => value.contains_err(),
+            _ => false,
+        }
+    }
+
     /// Whether this is `None`, not `()`.
     pub(crate) fn is_none(&self) -> bool {
         matches!(self, Value::EnumValue { enum_name, variant, values }

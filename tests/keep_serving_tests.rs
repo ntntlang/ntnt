@@ -165,20 +165,28 @@ fn a_job_waiting_for_its_turn_does_not_hold_up_others() {
     assert_eq!(count(&server, "single "), 5);
 }
 
-/// Every stored job that is waiting, as (key in the queue, start time).
-fn waiting(server: &Fixture) -> Vec<(String, String)> {
+/// Every stored job that is waiting, as (key in the queue, start time), or
+/// `None` if a worker is writing to the database.
+fn waiting(server: &Fixture) -> Option<Vec<(String, String)>> {
     let db = rusqlite::Connection::open(server.dir.path().join("jobs.db")).unwrap();
-    let mut rows = db
-        .prepare("SELECT value FROM _kv WHERE key LIKE 'jobs:data:%'")
-        .unwrap();
-    let jobs = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
-    jobs.filter_map(|job| {
-        let job: serde_json::Value = serde_json::from_str(&job.unwrap()).unwrap();
+    let read = || -> rusqlite::Result<Vec<String>> {
+        db.prepare("SELECT value FROM _kv WHERE key LIKE 'jobs:data:%'")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    let jobs = match read() {
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            return None
+        }
+        jobs => jobs.unwrap(),
+    };
+    let jobs = jobs.iter().filter_map(|job| {
+        let job: serde_json::Value = serde_json::from_str(job).unwrap();
         let text = |name: &str| job[name].as_str().map(str::to_owned);
         (text("status")? == "pending").then_some(())?;
         Some((text("pending_key")?, text("scheduled_at")?))
-    })
-    .collect()
+    });
+    Some(jobs.collect())
 }
 
 #[test]
@@ -205,7 +213,7 @@ fn a_job_put_back_twice_moves_in_the_queue_both_times() {
     process_gate::until("repeated refusals", || (refused() == 2).then_some(()));
     // Skip a moment when both are being looked at.
     let jobs = process_gate::until("a waiting job", || {
-        Some(waiting(&server)).filter(|jobs| !jobs.is_empty())
+        waiting(&server).filter(|jobs| !jobs.is_empty())
     });
     for (key, start) in jobs {
         assert!(key.contains(&format!(":s{start}:")), "{key} {start}");

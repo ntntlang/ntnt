@@ -36,6 +36,16 @@ Now:
 
 **Before you upgrade,** look for handlers that return data as the response, such as `map { "status": "ok" }`. That was an empty page with status 200 and is now a 500. Use `json(...)` for data.
 
+## Links and joined text
+
+`build_query`, `join` and `concat` (with a list) wrote `None` as the word `none`, and an `Err` as `error: ` and its message. A visitor could see either one.
+
+- `build_query` leaves out a parameter that is `None`. `join` and `concat` treat `None` as an empty string, so `join(["a", None, "b"], ",")` is `a,,b`.
+- An `Err` stops with an error that doesn't show its message. Handle it first, or give it a default: `value ?? ""`.
+- `Some` and `Ok` still give the value inside.
+
+If another system relied on `q=none`, pass the text yourself: `value ?? "none"`. `print` and `"#{value}"` are unchanged.
+
 ## HTTP workers and reloads
 
 A route registered while NTNT works out the arguments of `listen()`, such as `listen(port())` where `port()` calls `get()`, now exists in every HTTP worker. Before, only the main worker had it, so the same address could answer 200 or 404.
