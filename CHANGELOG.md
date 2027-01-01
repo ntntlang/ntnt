@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Lint:** Check functions declared with `export fn` like any other. Stop reporting values of unknown type, values from mixed maps, arguments for parameters that default to `None`, and `a ?? b ?? c`. [Upgrade notes](docs/release-notes/unreleased.md#lint-checks-exported-functions) · [#749](https://github.com/ntntlang/ntnt/issues/749)
 - **HTTP workers and reloads:** Routes registered in the arguments of `listen()` exist in every worker, and setup that runs again stops at the listener that serves. [Upgrade notes](docs/release-notes/unreleased.md#http-workers-and-reloads) · [#708](https://github.com/ntntlang/ntnt/issues/708)
 - **Imports:** Import structs, enums and type aliases from another file by name. Lint checks the fields of an imported struct and reports a name the other file doesn't export. [Upgrade notes](docs/release-notes/unreleased.md#importing-types) · [#744](https://github.com/ntntlang/ntnt/issues/744)
 - **Task cleanup:** `remove`, `remove_dir` and `remove_dir_all` no longer fall back to a same-named working-directory entry. Write destinations are unchanged. [Upgrade notes](docs/release-notes/unreleased.md#task-cleanup) · [#699](https://github.com/ntntlang/ntnt/issues/699)

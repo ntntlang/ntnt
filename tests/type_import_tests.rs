@@ -192,3 +192,32 @@ fn a_type_inside_a_block_is_not_exported() {
         }
     }
 }
+
+#[test]
+fn lint_checks_exported_functions_and_calls_from_other_files() {
+    for (shape, library) in [
+        (
+            "export",
+            "export fn double(n: Int) -> Int { return n * 2 }\nexport fn label() { return \"x\" }\n",
+        ),
+        (
+            "list",
+            "fn double(n: Int) -> Int { return n * 2 }\nfn label() { return \"x\" }\nexport { double, label }\n",
+        ),
+    ] {
+        let main = r#"
+import { double, label } from "./library.tnt"
+print(double("x"))
+print(double(label()))
+print(double(2))
+"#;
+        let dir = project(&[("library.tnt", library), ("main.tnt", main)]);
+        let (ok, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
+        assert!(!ok, "{shape}: {output}");
+        assert_eq!(
+            output.matches("of 'double': expected Int but got String").count(),
+            2,
+            "{shape}: {output}"
+        );
+    }
+}

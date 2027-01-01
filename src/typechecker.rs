@@ -1571,15 +1571,31 @@ impl TypeContext {
 
     /// Compute the union of two types
     fn union_type(&self, a: &Type, b: &Type) -> Type {
-        if a.is_compatible(b) {
-            // If compatible, prefer the more specific one
-            if matches!(a, Type::Any) {
-                b.clone()
-            } else {
+        // A value that may be anything stays unknown.
+        if matches!(a, Type::Any) || matches!(b, Type::Any) {
+            return Type::Any;
+        }
+        let compatible = a.is_compatible(b) || b.is_compatible(a);
+        if let (
+            true,
+            Type::Map {
+                key_type,
+                value_type: a,
+            },
+            Type::Map { value_type: b, .. },
+        ) = (compatible, a, b)
+        {
+            return Type::Map {
+                key_type: key_type.clone(),
+                value_type: Box::new(self.union_type(a, b)),
+            };
+        }
+        if compatible && !matches!(a, Type::Union(_)) && !matches!(b, Type::Union(_)) {
+            if a.is_compatible(b) {
                 a.clone()
+            } else {
+                b.clone()
             }
-        } else if b.is_compatible(a) {
-            b.clone()
         } else {
             // Flatten nested unions and deduplicate
             let mut members = Vec::new();
@@ -1840,8 +1856,11 @@ impl TypeContext {
                         let typ = if let Some(ref t) = p.type_annotation {
                             self.resolve_type_expr(t)
                         } else if let Some(ref default_expr) = p.default {
-                            // Infer type from default expression
-                            self.infer_expression(default_expr)
+                            // `None` says nothing about the values callers pass
+                            match self.infer_expression(default_expr) {
+                                Type::Optional(inner) if *inner == Type::Any => Type::Any,
+                                typ => typ,
+                            }
                         } else {
                             Type::Any
                         };
@@ -1942,20 +1961,13 @@ impl TypeContext {
                 }
             }
             Statement::Located { stmt, .. } => self.collect_declaration(stmt),
-            // Exported functions and variables aren't checked yet (#749, #716).
+            // Exported variables aren't checked yet (#716).
             Statement::Export {
                 statement: Some(stmt),
                 ..
             } => {
-                let mut declaration = stmt.as_ref();
-                while let Statement::Located { stmt, .. } = declaration {
-                    declaration = stmt;
-                }
-                if matches!(
-                    declaration,
-                    Statement::Struct { .. } | Statement::Enum { .. } | Statement::TypeAlias { .. }
-                ) {
-                    self.collect_declaration(declaration);
+                if !matches!(**stmt, Statement::Let { .. }) {
+                    self.collect_declaration(stmt);
                 }
             }
             Statement::Import {
@@ -2250,7 +2262,7 @@ impl TypeContext {
                 if return_type.is_none() {
                     let mut returns = std::mem::take(&mut self.collected_returns);
                     // Include trailing expression if non-trivial
-                    if !matches!(body_type, Type::Unit | Type::Any) {
+                    if !matches!(body_type, Type::Unit) {
                         returns.push(body_type.clone());
                     } else if returns.is_empty() {
                         returns.push(Type::Unit);
@@ -2519,11 +2531,19 @@ impl TypeContext {
             Statement::Break
             | Statement::Continue
             | Statement::Use { .. }
-            | Statement::Export { .. }
             | Statement::Module { .. }
             | Statement::Intent { .. }
             | Statement::Defer(_)
             | Statement::Server { .. } => {}
+
+            // Exported variables aren't checked yet (#716).
+            Statement::Export { statement, .. } => {
+                if let Some(stmt) = statement {
+                    if !matches!(**stmt, Statement::Let { .. }) {
+                        self.check_statement(stmt);
+                    }
+                }
+            }
 
             Statement::Job {
                 options,
@@ -3094,6 +3114,11 @@ impl TypeContext {
                 let _idx_type = self.infer_expression(index);
                 match &obj_type {
                     Type::Array(inner) => (**inner).clone(),
+                    // The values of a mixed map have different types, and which
+                    // one a key has isn't known.
+                    Type::Map { value_type, .. } if matches!(**value_type, Type::Union(_)) => {
+                        Type::Any
+                    }
                     Type::Map { value_type, .. } => (**value_type).clone(),
                     Type::String => Type::String,
                     _ => Type::Any,
@@ -3489,8 +3514,28 @@ impl TypeContext {
             Expression::Assign { target, value } => {
                 let _target_type = self.infer_expression(target);
                 let value_type = self.infer_expression(value);
-                if let Expression::Identifier(name) = target.as_ref() {
-                    self.rebind(name, value_type);
+                match target.as_ref() {
+                    Expression::Identifier(name) => self.rebind(name, value_type),
+                    // `m[key] = value` can add a value of another type.
+                    Expression::Index { object, .. } => {
+                        if let Expression::Identifier(name) = object.as_ref() {
+                            if let Some(Type::Map {
+                                key_type,
+                                value_type: old,
+                            }) = self.lookup(name).cloned()
+                            {
+                                let value_type = Box::new(self.union_type(&old, &value_type));
+                                self.rebind(
+                                    name,
+                                    Type::Map {
+                                        key_type,
+                                        value_type,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 Type::Unit
             }
@@ -3595,7 +3640,14 @@ impl TypeContext {
             BinaryOp::NullCoalesce => {
                 // a ?? b: unwrap Option<T>/Result<T, E> on success, otherwise use b
                 match left {
-                    Type::Optional(inner) => self.union_type(inner, right),
+                    Type::Optional(inner) => match right {
+                        // `a ?? None` and `a ?? b ?? c`: still optional
+                        Type::Optional(other) if **other == Type::Any => left.clone(),
+                        Type::Optional(other) => {
+                            Type::Optional(Box::new(self.union_type(inner, other)))
+                        }
+                        _ => self.union_type(inner, right),
+                    },
                     Type::Generic { name, args } if name == "Result" && !args.is_empty() => {
                         self.union_type(&args[0], right)
                     }
@@ -10324,5 +10376,102 @@ let n: Int = double(5)"#;
             "Assigning Int field to String variable should produce a type error: {:?}",
             errors
         );
+    }
+
+    // ── Exported functions (#749) ─────────────────────────────────────
+
+    #[test]
+    fn exported_functions_are_checked_like_any_other() {
+        let source = r#"
+fn count() -> Int { return "a" }
+fn double(n: Int) -> Int { return n * 2 }
+fn label() { return "x" }
+print(double("x"))
+let wrong: Int = label()
+"#;
+        let messages = |source: &str| -> Vec<String> {
+            let errors = check_errors(source);
+            errors.into_iter().map(|error| error.message).collect()
+        };
+        let plain = messages(source);
+        assert_eq!(plain.len(), 4, "{plain:?}");
+        for word in ["export", "pub"] {
+            let exported = source.replace("\nfn ", &format!("\n{word} fn "));
+            assert_eq!(messages(&exported), plain, "{word}");
+        }
+    }
+
+    /// Each of these runs. None may be reported.
+    #[test]
+    fn values_of_unknown_or_mixed_type_are_not_reported() {
+        for source in [
+            // An unknown value next to a known one
+            r#"
+fn failure(code) { return map { "ok": false, "code": code } }
+print(trim(failure("bad")["code"]))
+print(failure("bad")["code"] == "bad")"#,
+            // A map with values of several types
+            r#"
+let user = map { "name": "Ada", "age": 36, "admin": true }
+print(trim(user["name"]))"#,
+            // Maps that differ between returns
+            r#"
+fn find(id) {
+    if id == 0 { return map { "ok": false } }
+    return map { "ok": true, "name": "Ada" }
+}
+print(trim(find(1)["name"]))"#,
+            // A value of another type added later
+            r#"
+fn build() {
+    let mut out = map { "ok": true }
+    out["name"] = "Ada"
+    return out
+}
+print(trim(build()["name"]))"#,
+            // A parameter that defaults to None
+            r#"
+fn greet(name = None) { return name ?? "you" }
+print(greet("Ada"))"#,
+            // Two fallbacks in a row
+            r#"
+import { get_env } from "std/env"
+let url = get_env("NTNT_TEST_UNSET_1") ?? get_env("NTNT_TEST_UNSET_2") ?? "redis://"
+print(trim(url))"#,
+            // None from one return and an unknown value from another
+            r#"
+fn counter(ready, value) {
+    if !ready { return None }
+    return value
+}
+print(counter(true, 5) > 3)"#,
+            // A body that ends in a value of unknown type
+            r#"
+fn pick(values, key) {
+    match key {
+        "first" => values[0],
+        _ => values[1],
+    }
+}
+print(trim(pick(["a", "b"], "first")))"#,
+        ] {
+            let source = &format!("import {{ trim }} from \"std/string\"{source}\n");
+            let diagnostics = check(source);
+            assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn a_map_of_one_type_is_still_checked() {
+        let errors = check_errors(
+            r#"
+fn ages() { return map { "ada": 36, "bob": 41 } }
+print(starts_with(ages()["ada"], "3"))
+let names: Map<String, Int> = map { "ada": "x", "bob": 1 }
+fn first(x: String) -> String { return x }
+print(first(ages()["ada"]))
+"#,
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
     }
 }
