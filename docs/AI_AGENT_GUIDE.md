@@ -1493,6 +1493,8 @@ fn find_user_email(id) {
 - `Err(e)?` → early-returns `Err(e)` from the enclosing function
 - `Some(v)?` → evaluates to `v`
 - `None?` → early-returns `None` from the enclosing function
+
+It works anywhere in an expression: in `save(load(text)?)`, `save` isn't called if `load` fails. In a contract clause or a template slot, `?` gives the `Err` or `None` itself, which counts as no.
 - Non-Result/Option values pass through unchanged (gradual typing)
 
 ### The `??` Operator (Null Coalescing)
