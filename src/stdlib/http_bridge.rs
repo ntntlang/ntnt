@@ -187,6 +187,101 @@ impl BridgeRequest {
     }
 }
 
+/// Check a handler's answer and put it in the form it is sent in. Answers that
+/// aren't a response map are left to `BridgeResponse::from_value`.
+pub(crate) fn sendable(mut response: Value) -> crate::error::Result<Value> {
+    if let Value::Map(map) = &mut response {
+        make_sendable(map)?;
+    }
+    Ok(response)
+}
+
+/// Make `status` an Int, `body` a String and every header a String or a list of
+/// them. `Some` and `Ok` give the value inside, and numbers and Booleans become
+/// text. `None` and `()` leave out a header or body. Anything else is an error,
+/// which names the part and its type but never shows the value.
+pub(crate) fn make_sendable(map: &mut HashMap<String, Value>) -> crate::error::Result<()> {
+    if let Some(status) = map.get_mut("status") {
+        let value = std::mem::replace(status, Value::Unit).unwrapped();
+        match value {
+            Value::Int(100..=999) => *status = value,
+            Value::Int(code) => {
+                return Err(unsendable("status is", &code.to_string(), "100 to 999"))
+            }
+            other => return Err(unsendable("status is", &described(&other), "a number")),
+        }
+    }
+    if let Some(body) = map.get_mut("body") {
+        let text = text_to_send(std::mem::replace(body, Value::Unit))
+            .map_err(|found| unsendable("body is", &found, "text"))?;
+        *body = Value::String(text.unwrap_or_default());
+    }
+    let Some(headers) = map.get_mut("headers") else {
+        return Ok(());
+    };
+    let value = std::mem::replace(headers, Value::Unit).unwrapped();
+    let mut fields = match value {
+        Value::Map(fields) => fields,
+        Value::Unit => HashMap::new(),
+        other if other.is_none() => HashMap::new(),
+        other => return Err(unsendable("headers are", &described(&other), "a map")),
+    };
+    for (name, value) in &mut fields {
+        let bad = |found: String| unsendable(&format!("'{name}' header is"), &found, "text");
+        *value = match std::mem::replace(value, Value::Unit).unwrapped() {
+            Value::Array(items) => {
+                let mut lines = Vec::with_capacity(items.len());
+                for item in &items {
+                    lines.extend(text_to_send(item.clone()).map_err(bad)?.map(Value::String));
+                }
+                Value::array(lines)
+            }
+            value => text_to_send(value)
+                .map_err(bad)?
+                .map_or(Value::Unit, Value::String),
+        };
+    }
+    fields.retain(|_, value| !matches!(value, Value::Unit));
+    *headers = Value::Map(fields);
+    Ok(())
+}
+
+/// The text of one value, `None` if there is nothing to send, or what was found.
+fn text_to_send(value: Value) -> std::result::Result<Option<String>, String> {
+    match value.unwrapped() {
+        Value::String(text) => Ok(Some(text)),
+        value @ (Value::Int(_) | Value::Float(_) | Value::Bool(_)) => Ok(Some(value.to_string())),
+        Value::Unit => Ok(None),
+        value if value.is_none() => Ok(None),
+        other => Err(described(&other)),
+    }
+}
+
+fn described(value: &Value) -> String {
+    match value {
+        Value::EnumValue {
+            enum_name, variant, ..
+        } if enum_name == "Result" && variant == "Err" => "an Err".to_string(),
+        value if value.is_none() => "None".to_string(),
+        value => {
+            let name = value.type_name();
+            let article = if name.starts_with(['A', 'E', 'I', 'O', 'U']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!("{article} {name}")
+        }
+    }
+}
+
+fn unsendable(part: &str, found: &str, wanted: &str) -> crate::error::IntentError {
+    crate::error::IntentError::type_error(format!(
+        "the response's {part} {found}, but it must be {wanted}"
+    ))
+    .without_source()
+}
+
 /// A serializable HTTP response that can be sent back from the interpreter
 #[derive(Debug, Clone)]
 pub struct BridgeResponse {

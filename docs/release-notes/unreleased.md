@@ -22,6 +22,19 @@ A template slot no longer prints the contents of an `Err`. Handle the result bef
 
 The `number` filter formats integers without rounding them through floating point. Decimal precision outside 0–65535 now produces a template error rather than a formatting panic.
 
+## HTTP responses
+
+A handler's answer could be sent as something else, with nothing in the log. `"status": Some(404)` went out as 200, a body that wasn't a String was blank, and a header such as `"retry-after": 5` was left out.
+
+Now:
+
+- `Some` and `Ok` send the value inside, in the status, the body and headers.
+- A number or Boolean in a header or body is sent as text.
+- `None` or `()` leaves out that header, or sends an empty body. So `"x-id": req.headers["x-id"]` still works when the request has no such header.
+- Anything else is an error: a status that isn't a number from 100 to 999, or an `Err`, map, list or Secret where text belongs. A header can still be a list of values. The visitor gets a 500, and the log names the part and its type, never the value. If you use `on_error`, it handles this like any other error in a handler.
+
+**Before you upgrade,** look for handlers that return data as the response, such as `map { "status": "ok" }`. That was an empty page with status 200 and is now a 500. Use `json(...)` for data.
+
 ## HTTP workers and reloads
 
 A route registered while NTNT works out the arguments of `listen()`, such as `listen(port())` where `port()` calls `get()`, now exists in every HTTP worker. Before, only the main worker had it, so the same address could answer 200 or 404.
