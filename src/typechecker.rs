@@ -786,6 +786,15 @@ fn expr_search_hint(expr: &Expression) -> String {
     }
 }
 
+/// The type of one value of a map. In a mixed map, which of the types a key has
+/// isn't known.
+fn map_value(value_type: &Type) -> Type {
+    match value_type {
+        Type::Union(_) => Type::Any,
+        _ => value_type.clone(),
+    }
+}
+
 /// Generate an actionable hint for a non-Bool condition type.
 fn condition_type_hint(cond_type: &Type) -> String {
     match cond_type {
@@ -1683,7 +1692,11 @@ impl TypeContext {
             }
         }
 
-        if !matches!(left_ty, Type::Optional(_) | Type::Any) && !left_is_result {
+        let may_be_none = match left_ty {
+            Type::Union(types) => types.iter().any(|t| matches!(t, Type::Optional(_))),
+            _ => matches!(left_ty, Type::Optional(_) | Type::Any),
+        };
+        if !may_be_none && !left_is_result {
             return left_ty.clone();
         }
 
@@ -3045,7 +3058,9 @@ impl TypeContext {
                         _ => Type::Array(Box::new(Type::String)),
                     },
                     "values" => match &obj_type {
-                        Type::Map { value_type, .. } => Type::Array(value_type.clone()),
+                        Type::Map { value_type, .. } => {
+                            Type::Array(Box::new(map_value(value_type)))
+                        }
                         _ => Type::Any,
                     },
                     "entries" => match &obj_type {
@@ -3053,7 +3068,7 @@ impl TypeContext {
                         _ => Type::Any,
                     },
                     "get_key" | "get" => match &obj_type {
-                        Type::Map { value_type, .. } => (**value_type).clone(),
+                        Type::Map { value_type, .. } => map_value(value_type),
                         _ => Type::Any,
                     },
                     _ if !is_module_call => self
@@ -3095,7 +3110,7 @@ impl TypeContext {
                         Type::Any
                     }
                     // Map field access: map.field is syntactic sugar for map["field"]
-                    Type::Map { value_type, .. } => (**value_type).clone(),
+                    Type::Map { value_type, .. } => map_value(value_type),
                     _ => Type::Any,
                 }
             }
@@ -3114,12 +3129,7 @@ impl TypeContext {
                 let _idx_type = self.infer_expression(index);
                 match &obj_type {
                     Type::Array(inner) => (**inner).clone(),
-                    // The values of a mixed map have different types, and which
-                    // one a key has isn't known.
-                    Type::Map { value_type, .. } if matches!(**value_type, Type::Union(_)) => {
-                        Type::Any
-                    }
-                    Type::Map { value_type, .. } => (**value_type).clone(),
+                    Type::Map { value_type, .. } => map_value(value_type),
                     Type::String => Type::String,
                     _ => Type::Any,
                 }
@@ -3524,14 +3534,15 @@ impl TypeContext {
                                 value_type: old,
                             }) = self.lookup(name).cloned()
                             {
-                                let value_type = Box::new(self.union_type(&old, &value_type));
-                                self.rebind(
-                                    name,
-                                    Type::Map {
-                                        key_type,
-                                        value_type,
-                                    },
-                                );
+                                if !value_type.is_compatible(&old) {
+                                    self.rebind(
+                                        name,
+                                        Type::Map {
+                                            key_type,
+                                            value_type: Box::new(Type::Any),
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -3640,14 +3651,16 @@ impl TypeContext {
             BinaryOp::NullCoalesce => {
                 // a ?? b: unwrap Option<T>/Result<T, E> on success, otherwise use b
                 match left {
-                    Type::Optional(inner) => match right {
-                        // `a ?? None` and `a ?? b ?? c`: still optional
-                        Type::Optional(other) if **other == Type::Any => left.clone(),
-                        Type::Optional(other) => {
-                            Type::Optional(Box::new(self.union_type(inner, other)))
-                        }
-                        _ => self.union_type(inner, right),
-                    },
+                    Type::Optional(inner) => self.union_type(inner, right),
+                    // `a ?? b` may be a's value or still b's Option, and then
+                    // `?? c` unwraps that.
+                    Type::Union(types) => types.iter().fold(right.clone(), |all, t| {
+                        let value = match t {
+                            Type::Optional(inner) => inner,
+                            t => t,
+                        };
+                        self.union_type(&all, value)
+                    }),
                     Type::Generic { name, args } if name == "Result" && !args.is_empty() => {
                         self.union_type(&args[0], right)
                     }
@@ -4035,7 +4048,7 @@ impl TypeContext {
                 }
                 "values" if arguments.len() == 1 => {
                     if let Type::Map { value_type, .. } = &arg_types[0] {
-                        return Type::Array(value_type.clone());
+                        return Type::Array(Box::new(map_value(value_type)));
                     }
                 }
                 "entries" if arguments.len() == 1 => {
@@ -4045,7 +4058,7 @@ impl TypeContext {
                 }
                 "get_key" if arguments.len() >= 2 => {
                     if let Type::Map { value_type, .. } = &arg_types[0] {
-                        return (**value_type).clone();
+                        return map_value(value_type);
                     }
                 }
                 "get_index" if arguments.len() >= 2 => {
@@ -4408,7 +4421,7 @@ impl TypeContext {
             }
             Pattern::Map { fields, rest } => {
                 let value_type = match scrutinee_type {
-                    Type::Map { value_type, .. } => (**value_type).clone(),
+                    Type::Map { value_type, .. } => map_value(value_type),
                     _ => Type::Any,
                 };
                 for (_key, p) in fields {
@@ -10413,7 +10426,27 @@ print(failure("bad")["code"] == "bad")"#,
             // A map with values of several types
             r#"
 let user = map { "name": "Ada", "age": 36, "admin": true }
-print(trim(user["name"]))"#,
+print(trim(user["name"]))
+print(trim(user.name))
+print(trim(get_key(user, "name") ?? ""))
+let { name } = user
+print(trim(name))"#,
+            // One of its values, after a check
+            r#"
+for value in values(map { "name": "Ada", "age": 36 }) {
+    if typeof(value) == "String" { print(trim(value)) }
+}"#,
+            // A map changed after it was made
+            r#"
+let mut user = map { "name": "Ada" }
+user["age"] = 36
+print(trim(user.name))"#,
+            // A map that only an uncalled function would change
+            r#"
+let mut names = map { "first": "Ada" }
+fn change() { names["count"] = 1 }
+fn first(names: Map<String, String>) { return names["first"] }
+print(first(names))"#,
             // Maps that differ between returns
             r#"
 fn find(id) {
@@ -10455,9 +10488,24 @@ fn pick(values, key) {
 }
 print(trim(pick(["a", "b"], "first")))"#,
         ] {
-            let source = &format!("import {{ trim }} from \"std/string\"{source}\n");
+            let source = &format!("import {{ trim }} from \"std/string\"\nimport {{ get_key, values }} from \"std/collections\"{source}\n");
             let diagnostics = check(source);
             assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        }
+    }
+
+    /// `a ?? Some(b)` is a's bare value or an Option, so neither use is safe.
+    #[test]
+    fn a_fallback_that_is_an_option_is_still_checked() {
+        for parameter in ["String", "Option<String>"] {
+            let source = format!(
+                r#"
+import {{ get_env }} from "std/env"
+fn read(x: {parameter}) {{ return 1 }}
+print(read(get_env("FIRST") ?? Some("fallback")))"#
+            );
+            let errors = check_errors(&source);
+            assert_eq!(errors.len(), 1, "{parameter}: {errors:?}");
         }
     }
 
