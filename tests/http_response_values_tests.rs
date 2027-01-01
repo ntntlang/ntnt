@@ -58,6 +58,13 @@ get("/plain", fn(req) {
         "body": 12
     }
 })
+get("/unsafe", fn(req) {
+    map {
+        "status": 200,
+        "headers": map { "x-break": "private detail\r\nx-added: 1", "x-cut": ["a", "private detail\n"], "x bad": "b", "x-accent": "é" },
+        "body": "page"
+    }
+})
 get("/empty", fn(req) { map { "status": 200, "headers": map {}, "body": None } })
 get("/defaults", fn(req) { map { "body": "only a body" } })
 get("/status-err", fn(req) { map { "status": Err("private detail"), "headers": map {}, "body": "x" } })
@@ -100,7 +107,7 @@ fn wrapped_values_and_numbers_reach_the_client() {
         &[("NTNT_ENV", "production"), ("NTNT_WORKERS", "3")][..],
         &[("NTNT_ENV", "development")],
     ] {
-        let (_server, addr) = start(&format!("{ROUTES}{LISTEN}"), env);
+        let (server, addr) = start(&format!("{ROUTES}{LISTEN}"), env);
 
         let reply = get(addr, "/wrapped");
         assert_eq!((reply.status, reply.body.as_str()), (404, "gone"));
@@ -117,6 +124,20 @@ fn wrapped_values_and_numbers_reach_the_client() {
         for name in ["x-none", "x-missing", "x-unit"] {
             assert!(reply.all(name).is_empty(), "{name}");
         }
+
+        let reply = get(addr, "/unsafe");
+        assert_eq!((reply.status, reply.body.as_str()), (200, "page"));
+        assert_eq!(reply.all("x-cut"), ["a"]);
+        assert_eq!(reply.all("x-accent"), ["é"]);
+        for name in ["x-break", "x-added", "x bad"] {
+            assert!(reply.all(name).is_empty(), "{name}");
+        }
+        let log = server.stderr();
+        for name in ["x-break", "x-cut", "x bad"] {
+            let line = format!("response header {name:?} was left out");
+            assert_eq!(log.matches(&line).count(), 1, "{log}");
+        }
+        assert!(!log.contains("private detail"), "{log}");
 
         let reply = get(addr, "/empty");
         assert_eq!((reply.status, reply.body.as_str()), (200, ""));

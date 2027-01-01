@@ -4862,7 +4862,7 @@ with_cookie(resp, "k", "v", map { "httpOnly": true })  // Add cookie
 with_header(resp, "X-Custom", "value")                  // Add header
 ```
 
-A status is a number from 100 to 999, and a body and header values are text. `Some` and `Ok` send the value inside, numbers and Booleans become text, and `None` leaves out the header or body. Anything else, such as an `Err` or a map, is a logged 500. Return data with `json(...)`, not as a plain map.
+A status is a whole number from 100 to 999, and a body and header values are text. `Some` and `Ok` send the value inside, numbers and Booleans become text, and `None` leaves out the header or body. Anything else, such as an `Err` or a map, is a logged 500. A header with a line break in it is left out, with a warning in the log. Return data with `json(...)`, not as a plain map.
 
 ---
 
