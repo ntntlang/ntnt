@@ -404,7 +404,6 @@ impl KvHandleInfo {
     fn to_value(&self) -> Value {
         let mut handle = HashMap::new();
         handle.insert("_backend".to_string(), Value::String(self.backend.clone()));
-        handle.insert("_url".to_string(), Value::String(self.endpoint.url.clone()));
         handle.insert("_kv_store_id".to_string(), Value::Int(self.store_id));
         Value::Map(handle)
     }
@@ -833,10 +832,6 @@ fn extract_kv_handle_info(handle: &Value) -> Result<KvHandleInfo> {
                 Some(Value::String(s)) => s.clone(),
                 _ => "unknown".to_string(),
             };
-            let url = match m.get("_url") {
-                Some(Value::String(s)) => s.clone(),
-                _ => String::new(),
-            };
             let store_id = match m.get("_kv_store_id") {
                 Some(Value::Int(i)) => *i,
                 _ => 0,
@@ -844,7 +839,7 @@ fn extract_kv_handle_info(handle: &Value) -> Result<KvHandleInfo> {
             Ok(KvHandleInfo {
                 backend,
                 endpoint: QueueStore {
-                    url,
+                    url: kv::store_url(handle)?,
                     timeouts: Default::default(),
                 },
                 store_id,

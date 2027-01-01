@@ -571,11 +571,7 @@ pub(crate) fn check_redis_acl_abort(handle: &Value) {
         .arg("(+set ~conditional-acl:data)")
         .query::<()>(&mut store.lock().unwrap().conn)
         .unwrap();
-    let Value::Map(m) = handle else { panic!() };
-    let Some(Value::String(raw_url)) = m.get("_url") else {
-        panic!()
-    };
-    let mut url = reqwest::Url::parse(raw_url).unwrap();
+    let mut url = reqwest::Url::parse(&super::store_url(handle).unwrap()).unwrap();
     url.set_username(&name).unwrap();
     url.set_password(Some("fixture-only")).unwrap();
     let restricted = open_kv(url.as_str()).unwrap();
@@ -985,10 +981,44 @@ mod tests {
         }
     }
 
+    /// An app may print a handle, log it or put it in JSON.
+    #[test]
+    fn a_handle_does_not_show_the_address_or_password() {
+        fn check(handle: &Value, url: &str) {
+            let json = crate::stdlib::json::intent_value_to_json(handle).to_string();
+            for text in [handle.to_string(), format!("{handle:?}"), json] {
+                assert!(!text.contains("canary"), "the handle shows its address");
+            }
+            // Jobs still find it, to open connections of their own.
+            assert!(store_url(handle).unwrap() == url);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canary.db");
+        let file = file.to_str().unwrap();
+        check(&open_public_kv(file, None).unwrap(), file);
+
+        let start = |plan| {
+            let server = stand_in::start(vec![plan], None);
+            let url = format!("valkey://app:canary@127.0.0.1:{}/7", server.port);
+            (server, url)
+        };
+        let (_server, url) = start(Plan::Serve);
+        check(&open_public_kv(&url, None).unwrap(), &url);
+        let (_server, url) = start(Plan::Serve);
+        check(
+            open_owned_kv(&url, stand_in::HANG_GUARD).unwrap().value(),
+            &url,
+        );
+        let (_server, url) = start(Plan::Queue);
+        let queue = open_queue_reader(&url, KvTimeouts::default()).unwrap();
+        check(queue.value(), &url);
+    }
+
     #[test]
     fn reconnect_uses_the_registered_database_without_replaying_the_write() {
         use redis::ConnectionLike;
-        for omit_url in [false, true] {
+        // An app can add fields to its copy of a handle. They choose nothing.
+        for add_url in [false, true] {
             let server = stand_in::start(vec![Plan::LoseSetReply, Plan::Serve], None);
             let worker = open_owned_kv(
                 &format!("valkey://127.0.0.1:{}/7", server.port),
@@ -999,9 +1029,8 @@ mod tests {
             let Value::Map(fields) = &mut alias else {
                 unreachable!()
             };
-            if omit_url {
-                fields.remove("_url");
-            } else {
+            assert!(!fields.contains_key("_url"));
+            if add_url {
                 fields.insert(
                     "_url".into(),
                     Value::String(format!("valkey://127.0.0.1:{}/0", server.port)),

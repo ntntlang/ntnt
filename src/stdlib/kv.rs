@@ -34,6 +34,9 @@ use transport::RedisSocket;
 // closing another store, especially an internal job worker's connection.
 struct Entry<T> {
     store: Arc<Mutex<T>>,
+    /// Kept here, not in the handle: it can hold a password, and an app can
+    /// print its handle or turn it into JSON.
+    url: String,
     close_key: Option<u128>,
 }
 
@@ -50,9 +53,10 @@ fn next_id() -> Result<u64> {
     .map_err(|_| IntentError::runtime_error("KV store IDs exhausted"))
 }
 
-fn register<T>(registry: &Registry<T>, id: u64, store: T, close_key: Option<u128>) {
+fn register<T>(registry: &Registry<T>, id: u64, url: &str, store: T, close_key: Option<u128>) {
     let entry = Entry {
         store: Arc::new(Mutex::new(store)),
+        url: url.to_string(),
         close_key,
     };
     registry
@@ -1461,6 +1465,28 @@ pub(crate) fn get_backend_type(handle: &Value) -> Result<KVBackend> {
             "Expected a KV store handle".to_string(),
         )),
     }
+}
+
+/// The address an open store was opened with. It can hold a password, so it is
+/// for reconnecting only, never for a message or a value an app can see.
+pub(crate) fn store_url(handle: &Value) -> Result<String> {
+    fn find<T>(registry: &Registry<T>, id: u64) -> Option<String> {
+        let stores = registry.lock().ok()?;
+        stores.get(&id).map(|entry| entry.url.clone())
+    }
+    let backend = get_backend_type(handle)?;
+    let id = match handle {
+        Value::Map(map) => match map.get("_kv_store_id") {
+            Some(Value::Int(id)) => *id as u64,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    match backend {
+        KVBackend::SQLite => find(&SQLITE_KV_REGISTRY, id),
+        KVBackend::Redis => find(&REDIS_KV_REGISTRY, id),
+    }
+    .ok_or_else(|| IntentError::runtime_error("Invalid or closed KV store"))
 }
 
 /// Get SQLite KV store from the registry
@@ -2957,15 +2983,14 @@ fn open_store(
 ) -> Result<Value> {
     let id = next_id()?;
     let backend = if crate::stdlib::redis_tls::is_redis_url(url) {
-        register(&REDIS_KV_REGISTRY, id, redis(id, url)?, close_key);
+        register(&REDIS_KV_REGISTRY, id, url, redis(id, url)?, close_key);
         crate::stdlib::redis_tls::backend_name(url)
     } else {
-        register(&SQLITE_KV_REGISTRY, id, sqlite(url)?, close_key);
+        register(&SQLITE_KV_REGISTRY, id, url, sqlite(url)?, close_key);
         "sqlite"
     };
     let mut map = HashMap::from([
         ("_backend".to_string(), Value::String(backend.to_string())),
-        ("_url".to_string(), Value::String(url.to_string())),
         ("_kv_store_id".to_string(), Value::Int(id as i64)),
     ]);
     if let Some(key) = close_key {
@@ -2993,14 +3018,13 @@ pub(super) fn open_private_queue(
     }
     let id = next_id()?;
     let kv = RedisKV::queue(id, url, timeouts, Some(ceiling))?;
-    register(&REDIS_KV_REGISTRY, id, kv, None);
+    register(&REDIS_KV_REGISTRY, id, url, kv, None);
     let backend_name = crate::stdlib::redis_tls::backend_name(url);
     let mut map = HashMap::new();
     map.insert(
         "_backend".to_string(),
         Value::String(backend_name.to_string()),
     );
-    map.insert("_url".to_string(), Value::String(url.to_string()));
     map.insert("_kv_store_id".to_string(), Value::Int(id as i64));
     Ok(OwnedKvHandle {
         handle: Value::Map(map),
