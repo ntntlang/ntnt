@@ -58,6 +58,13 @@ pub(super) fn json(operation: &'static str, endpoint: &str, request: Request<'_>
     }
     let json = read_json(response, limit).map_err(fail)?;
     remaining()?;
+    // A profile may include a null extension claim. A grant must never mix
+    // an error member with tokens, even when the member is null.
+    if let Some(error) = json.get("error") {
+        if !matches!(request, Request::UserInfo(_)) || !error.is_null() {
+            return Err(fail("provider did not return a successful response"));
+        }
+    }
     Ok(json)
 }
 
@@ -71,7 +78,7 @@ fn read_json(response: impl Read, limit: usize) -> std::result::Result<Value, &'
         return Err("response too large");
     }
     let json: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid JSON response")?;
-    if !json.is_object() || json.get("error").is_some() {
+    if !json.is_object() {
         return Err("provider did not return a successful response");
     }
     Ok(json)

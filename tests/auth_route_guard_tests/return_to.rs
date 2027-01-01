@@ -102,6 +102,9 @@ fn provider_reply(request: &str, port: u16) -> String {
     let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
     if head.starts_with("POST /token ") {
         let code = form_value(body, "code").unwrap_or("missing");
+        if code == "null-grant" {
+            return r#"{"access_token":"token-reader","error":null}"#.into();
+        }
         return format!(r#"{{"access_token":"token-{code}","token_type":"Bearer"}}"#);
     }
     if head.starts_with("GET /userinfo ") {
@@ -115,6 +118,12 @@ fn provider_reply(request: &str, port: u16) -> String {
             .unwrap_or("missing");
         if user == "noid" {
             return r#"{"private-key":"private-value"}"#.to_string();
+        }
+        if user == "null-profile" {
+            return r#"{"sub":"reader","error":null}"#.into();
+        }
+        if user == "denied-profile" {
+            return r#"{"sub":"reader","error":"invalid_token"}"#.into();
         }
         return format!(r#"{{"id":"{user}","email":"{user}@example.com","name":"{user}"}}"#);
     }
@@ -600,6 +609,27 @@ fn assert_no_destination(text: &str, place: &str) {
     for trace in ["reports", "return_to", "members", "admin"] {
         assert!(!text.contains(trace), "{place} saw {trace:?}: {text}");
     }
+}
+
+#[test]
+fn only_userinfo_allows_a_null_error_extension() {
+    let app = App::start(true);
+    for (code, requests) in [("null-grant", 1), ("denied-profile", 2)] {
+        let mut browser = app.browser();
+        let attempt = browser.start("/auth/fixture");
+        let failure = browser.get(&attempt.callback(code));
+        assert_eq!(failure.redirect(), "/sign-in-failed");
+        assert!(browser.session.is_none());
+        assert_eq!(
+            std::mem::take(&mut *app.provider.requests.lock().unwrap()).len(),
+            requests
+        );
+    }
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture?return_to=%2Freports%2F1");
+    let landed = browser.finish(&attempt, "null-profile");
+    assert_eq!(landed.redirect(), "/reports/1");
+    assert_eq!(browser.get("/reports/1").status, 200);
 }
 
 #[test]
