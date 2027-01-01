@@ -62,6 +62,10 @@ fn an_err_stops_and_is_not_shown() {
             r#"concat(["a", Ok(Err("private detail"))], "")"#,
             "concat() can't use an Err",
         ),
+        (
+            r#"fn() { join([Err("private detail")?], ",") }()"#,
+            "join() can't use an Err",
+        ),
     ] {
         for mode in ["forgiving", "warn", "strict"] {
             let (ok, output) = run(line, mode);

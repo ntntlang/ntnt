@@ -379,6 +379,7 @@ impl Value {
             Value::Map(fields) | Value::Struct { fields, .. } => {
                 fields.values().any(Value::contains_err)
             }
+            Value::Return(value) => value.contains_err(),
             _ => false,
         }
     }
