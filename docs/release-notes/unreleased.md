@@ -46,6 +46,12 @@ When setup runs again, for another worker or a reload during development:
 - It stops at the listener that is serving. Code after `listen()` no longer runs there. Register routes before `listen()`. The main worker had a route registered after it only once a development reload had run.
 - A listener that failed in the main worker fails there too, so an app that falls back to another port gets the same routes in every worker. After such a failure, `sleep` and `sleep_ms` return at once, so an app that waited for a busy port does not wait again.
 
+## KV store addresses
+
+`open()` in `std/kv` returned a map that included the store's full address. Printing it, logging it or turning it into JSON showed any Redis or Valkey password in that address. NTNT now keeps the address to itself, and the returned map only identifies the open store. PostgreSQL connections already worked this way.
+
+If you have printed or logged an open Redis or Valkey store, check where that output went, and change the password if anyone else could read it. Code that reads `_url` from a store has to keep its own copy of the address.
+
 ## Task cleanup
 
 Previously, if both `app/report` and `report` existed when you ran `ntnt run app/main.tnt`, a task calling `remove("report")` twice could delete both. Now the second call returns `Err`. The same rule applies to `remove_dir` and `remove_dir_all`, even on the first call if only the working-directory entry exists.

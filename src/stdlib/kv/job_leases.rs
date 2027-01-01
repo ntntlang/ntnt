@@ -3557,23 +3557,17 @@ mod tests {
     fn redis_shared_handle_serializes_32_callers() {
         let (_, handle) = redis_fixture();
         let Value::Map(info) = &handle else { panic!() };
-        let Value::String(url) = info.get("_url").unwrap() else {
-            panic!()
-        };
         let Value::Int(store_id) = info.get("_kv_store_id").unwrap() else {
             panic!()
         };
-        let url = url.clone();
         let store_id = *store_id;
         let barrier = Arc::new(Barrier::new(33));
         let threads: Vec<_> = (0..32)
             .map(|_| {
-                let url = url.clone();
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     let handle = Value::Map(HashMap::from([
                         ("_backend".into(), Value::String("redis".into())),
-                        ("_url".into(), Value::String(url)),
                         ("_kv_store_id".into(), Value::Int(store_id)),
                     ]));
                     barrier.wait();
