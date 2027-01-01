@@ -251,12 +251,13 @@ pub struct FunctionContract {
 /// around it, up to the function or loop it leaves. Nothing else may run or use
 /// the value.
 macro_rules! operand {
-    ($evaluated:expr) => {
-        match $evaluated? {
-            jump if jump.is_jump() => return Ok(jump),
-            value => value,
+    ($evaluated:expr) => {{
+        let evaluated = $evaluated;
+        if evaluated.as_ref().map_or(true, Value::is_jump) {
+            return evaluated;
         }
-    };
+        evaluated?
+    }};
 }
 
 impl Value {
@@ -336,6 +337,7 @@ impl Value {
 
     /// Whether this is not a value but a `return`, `break` or `continue` on its
     /// way out to the function or loop it leaves.
+    #[inline(always)]
     fn is_jump(&self) -> bool {
         matches!(self, Value::Return(_) | Value::Break | Value::Continue)
     }
