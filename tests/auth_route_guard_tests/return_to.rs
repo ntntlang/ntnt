@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 const PAGE: &str = "/reports/42?view=history&tag=a&tag=b&q=a%20b";
 const ENCODED_PAGE: &str = "/reports/42%3Fview%3Dhistory%26tag%3Da%26tag%3Db%26q%3Da%2520b";
 
-/// A provider's token and userinfo endpoints on loopback. The code names the
+/// A provider's discovery, token and userinfo endpoints on loopback. The code names the
 /// user, so a test chooses who signs in. Every request is kept.
 struct Provider {
     port: u16,
@@ -34,7 +34,7 @@ impl Provider {
         let thread = std::thread::spawn(move || {
             serve_connections(listener, stop, |mut stream| {
                 let request = read_fixture_request(&mut stream);
-                let body = provider_reply(&request);
+                let body = provider_reply(&request, port);
                 recorded.lock().unwrap().push(request);
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -68,7 +68,18 @@ fn form_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|pair| pair.strip_prefix(&format!("{key}=")))
 }
 
-fn provider_reply(request: &str) -> String {
+fn provider_reply(request: &str, port: u16) -> String {
+    if request.starts_with("GET /.well-known/openid-configuration ") {
+        let issuer = format!("http://127.0.0.1:{port}");
+        return serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "userinfo_endpoint": format!("{issuer}/userinfo"),
+            "jwks_uri": format!("{issuer}/keys"),
+        })
+        .to_string();
+    }
     let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
     if head.starts_with("POST /token ") {
         let code = form_value(body, "code").unwrap_or("missing");
@@ -86,6 +97,57 @@ fn provider_reply(request: &str) -> String {
         return format!(r#"{{"id":"{user}","email":"{user}@example.com","name":"{user}"}}"#);
     }
     r#"{"error":"unexpected_request"}"#.to_string()
+}
+
+#[test]
+fn oauth_discovery_matches_the_documented_call_and_defaults() {
+    let peer = Provider::start();
+    let issuer = format!("http://127.0.0.1:{}", peer.port);
+    let source = r#"import { oauth_discover, oauth_start } from "std/auth"
+import { get_env } from "std/env"
+let issuer = unwrap(get_env("FIXTURE_ISSUER"))
+let client_id = "fixture-id"
+let p = unwrap(oauth_discover(issuer, client_id))
+assert(p["issuer"] == issuer && p["client_secret"] == "")
+assert(p["supports_oidc"] && !p["use_pkce"])
+assert(is_err(try { oauth_discover(issuer, client_id, "unused") }))
+assert(is_err(try { oauth_discover(issuer, client_id, "", map { "use_pkce": true }) }))
+print(unwrap(oauth_start(p, "https://client.invalid/callback")))"#;
+    let mut run = Fixture::start(
+        source,
+        &["run"],
+        &[
+            ("FIXTURE_ISSUER", &issuer),
+            ("NO_PROXY", "*"),
+            ("no_proxy", "*"),
+        ],
+    );
+    assert!(run.wait().success(), "{}", run.stderr());
+    let requests = peer.requests.clone();
+    drop(peer);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let url = reqwest::Url::parse(run.stdout().trim()).unwrap();
+    assert_eq!(url.path(), "/authorize");
+    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["client_id"], "fixture-id");
+    assert_eq!(params["scope"], "openid email profile");
+    assert!(!params.contains_key("code_challenge"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
+        .args(["docs", "oauth_discover", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let docs: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        docs["signature"],
+        "oauth_discover(issuer: String, client_id: String) -> Result<Provider, String>"
+    );
+    assert_eq!(docs["params"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        docs["examples"][0]["code"],
+        "oauth_discover(issuer, client_id)"
+    );
 }
 
 fn literal(text: &str) -> String {
