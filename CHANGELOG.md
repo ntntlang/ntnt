@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **HTTP responses:** `Some` and `Ok` in a status, header or body send the value inside, and numbers and Booleans in a header or body are sent as text. A response that can't be sent is a logged 500, not a 200 or a blank page. [Upgrade notes](docs/release-notes/unreleased.md#http-responses) · [#695](https://github.com/ntntlang/ntnt/issues/695)
 - **KV stores:** Printing the store that `open()` returns, or turning it into JSON, no longer shows its address and password. [Upgrade notes](docs/release-notes/unreleased.md#kv-store-addresses)
 - **OAuth:** Use direct HTTPS endpoints for discovery and provider requests. Redirects and unsuccessful responses fail. [Upgrade notes](docs/release-notes/unreleased.md#oauth-provider-requests)
 - **Lint:** Check functions declared with `export fn` like any other. Stop reporting values of unknown type, values from mixed maps, arguments for parameters that default to `None`, and `a ?? b ?? c`. [Upgrade notes](docs/release-notes/unreleased.md#lint-checks-exported-functions) · [#749](https://github.com/ntntlang/ntnt/issues/749)

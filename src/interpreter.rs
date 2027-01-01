@@ -321,6 +321,28 @@ impl Value {
         }
     }
 
+    /// The value inside any `Some` and `Ok`. `None` and `Err` stay as they are.
+    pub(crate) fn unwrapped(mut self) -> Self {
+        while let Value::EnumValue {
+            enum_name,
+            variant,
+            values,
+        } = &mut self
+        {
+            match (enum_name.as_str(), variant.as_str(), values.len()) {
+                ("Option", "Some", 1) | ("Result", "Ok", 1) => self = values.swap_remove(0),
+                _ => break,
+            }
+        }
+        self
+    }
+
+    /// Whether this is `None`, not `()`.
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Value::EnumValue { enum_name, variant, values }
+            if enum_name == "Option" && variant == "None" && values.is_empty())
+    }
+
     /// A failed check counts as no, even where no interpreter is available to log it.
     pub fn is_truthy(&self) -> bool {
         self.condition_answer().unwrap_or(false)
@@ -2953,8 +2975,11 @@ impl Interpreter {
     fn not_found_response(&mut self, method: &str, path: &str, req: Value) -> Value {
         if let Some(handler) = self.server_state.not_found_handler.clone() {
             match self.call_function(handler, vec![req]) {
-                Ok(Value::Map(map)) if matches!(map.get("status"), Some(Value::Int(_))) => {
-                    return Value::Map(map)
+                Ok(Value::Map(mut map)) if map.contains_key("status") => {
+                    match crate::stdlib::http_bridge::make_sendable(&mut map) {
+                        Ok(()) => return Value::Map(map),
+                        Err(e) => eprintln!("[ERROR] {method} {path} | on_not_found | {e}"),
+                    }
                 }
                 Ok(Value::Map(_)) => eprintln!(
                     "[ERROR] {method} {path} | on_not_found returned a map without a status"
@@ -9979,27 +10004,6 @@ impl Interpreter {
         }
     }
 
-    fn template_absent(value: &Value) -> bool {
-        matches!(value, Value::EnumValue { enum_name, variant, values }
-            if enum_name == "Option" && variant == "None" && values.is_empty())
-    }
-
-    // Move out of success wrappers, but keep None distinct from a literal ().
-    fn template_value(mut value: Value) -> Value {
-        while let Value::EnumValue {
-            enum_name,
-            variant,
-            values,
-        } = &mut value
-        {
-            match (enum_name.as_str(), variant.as_str(), values.len()) {
-                ("Option", "Some", 1) | ("Result", "Ok", 1) => value = values.swap_remove(0),
-                _ => break,
-            }
-        }
-        value
-    }
-
     // Display and JSON both include nested Err payloads. Check only what is about
     // to be rendered, not every field in the data supplied to a page.
     fn check_template_output(value: &Value) -> Result<()> {
@@ -10046,7 +10050,7 @@ impl Interpreter {
             (true, false) => "raw filtered expression",
         };
         let mut value = match self.eval_expression(expr) {
-            Ok(value) => Self::template_value(value),
+            Ok(value) => value.unwrapped(),
             Err(IntentError::UndefinedVariable { .. }) if filters.is_empty() => return Ok(()),
             Err(e) if filters.iter().any(|f| f.name == "default") => {
                 if !matches!(e, IntentError::UndefinedVariable { .. }) {
@@ -10083,7 +10087,7 @@ impl Interpreter {
             }
             skip_escape |= matches!(filter.name.as_str(), "safe" | "raw");
             value = match self.apply_template_filter(value, filter) {
-                Ok(v) => Self::template_value(v),
+                Ok(v) => v.unwrapped(),
                 Err(e) => {
                     let kind = if raw { "raw filter" } else { "filter" };
                     return Self::handle_template_error(e, kind, result);
@@ -10093,7 +10097,7 @@ impl Interpreter {
         if let Err(e) = Self::check_template_output(&value) {
             return Self::handle_template_error(e, &format!("{context} at {slot}"), result);
         }
-        if !Self::template_absent(&value) {
+        if !value.is_none() {
             let text = value.to_string();
             if skip_escape {
                 result.push_str(&text);
@@ -10142,7 +10146,7 @@ impl Interpreter {
                     empty_body,
                 } => {
                     let iterable_value = match self.eval_expression(iterable) {
-                        Ok(v) => Self::template_value(v),
+                        Ok(v) => v.unwrapped(),
                         Err(e) => {
                             Self::handle_template_error(e, "for-loop iterable", &mut result)?;
                             Value::none()
@@ -10191,7 +10195,7 @@ impl Interpreter {
                             continue 'parts;
                         }
                         Value::Array(_) | Value::Map(_) => {}
-                        v if Self::template_absent(&v) => {}
+                        v if v.is_none() => {}
                         other => {
                             let error = Self::check_template_output(&other).err().unwrap_or_else(|| {
                                 IntentError::runtime_error(format!(
@@ -10320,7 +10324,7 @@ impl Interpreter {
             args.push(self.eval_expression(arg_expr)?);
         }
 
-        let absent = Self::template_absent(&value);
+        let absent = value.is_none();
         match filter.name.as_str() {
             "default"
                 if absent
@@ -10463,9 +10467,9 @@ impl Interpreter {
                     Value::Array(arr) => {
                         let strings: Vec<String> = arr
                             .into_iter()
-                            .map(Self::template_value)
+                            .map(Value::unwrapped)
                             .map(|item| match item {
-                                v if Self::template_absent(&v) => String::new(),
+                                v if v.is_none() => String::new(),
                                 v => v.to_string(),
                             })
                             .collect();
@@ -11919,7 +11923,8 @@ impl Interpreter {
                 )
             }
         };
-        let mut response = self.finish_response(refusal, origin.as_deref());
+        let mut response =
+            self.finish_response(refusal, origin.as_deref(), &format!("{method} {path}"));
         // It can answer, not open a connection of its own.
         response.ws = None;
         response.sse = None;
@@ -11929,9 +11934,19 @@ impl Interpreter {
     /// Add the app's CORS and CSP headers and hand the response back.
     fn finish_response(
         &self,
-        mut response: Value,
+        response: Value,
         origin: Option<&str>,
+        request: &str,
     ) -> crate::stdlib::http_bridge::BridgeResponse {
+        let mut response = crate::stdlib::http_bridge::sendable(response).unwrap_or_else(|e| {
+            eprintln!("[ERROR] {request} | {e}");
+            crate::stdlib::http_server::create_error_response_with_context(
+                500,
+                &e.to_string(),
+                request,
+                "",
+            )
+        });
         if let Value::Map(headers) = &mut response {
             if let Some(cors) = self.server_state.get_cors_config() {
                 cors.apply_to_response(headers, origin);
@@ -12086,7 +12101,8 @@ impl Interpreter {
             } else {
                 // Clone req for potential on_error handler use
                 let req_for_error = current_req.clone();
-                match self.call_function(handler, vec![current_req]) {
+                let answer = self.call_function(handler, vec![current_req]);
+                match answer.and_then(crate::stdlib::http_bridge::sendable) {
                     Ok(response) => response,
                     Err(e) => {
                         let handler_file = self
@@ -12140,7 +12156,11 @@ impl Interpreter {
             self.not_found_response(&method, &path, Value::Unit)
         };
 
-        self.finish_response(final_response, request_origin.as_deref())
+        self.finish_response(
+            final_response,
+            request_origin.as_deref(),
+            &format!("{method} {path}"),
+        )
     }
 
     /// Supervision is shared by both startup paths. Only the initial realtime
