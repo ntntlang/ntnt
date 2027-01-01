@@ -31,7 +31,7 @@ Now:
 - `Some` and `Ok` send the value inside, in the status, the body and headers.
 - A number or Boolean in a header or body is sent as text.
 - `None` or `()` leaves out that header, or sends an empty body. So `"x-id": req.headers["x-id"]` still works when the request has no such header.
-- Anything else is an error: a status that isn't a whole number from 100 to 999, or an `Err`, map, list or Secret where text belongs. A header can still be a list of values. The visitor gets a 500, and the log names the part and its type, never the value. If you use `on_error`, it handles this like any other error in a handler.
+- Anything else is an error: a status that isn't a whole number from 100 to 999, or an `Err`, map, list or Secret where text belongs. A header can still be a list of values. The visitor gets a 500, and the log names the part and its type. It shows a status number that is out of range, but no other value. If you use `on_error`, it handles this like any other error in a handler.
 - A header with a line break or an invalid name is still left out, but now the log says so.
 
 **Before you upgrade,** look for handlers that return data as the response, such as `map { "status": "ok" }`. That was an empty page with status 200 and is now a 500. Use `json(...)` for data.

@@ -199,7 +199,8 @@ pub(crate) fn sendable(mut response: Value) -> crate::error::Result<Value> {
 /// Make `status` an Int, `body` a String and every header a String or a list of
 /// them. `Some` and `Ok` give the value inside, and numbers and Booleans become
 /// text. `None` and `()` leave out a header or body. Anything else is an error,
-/// which names the part and its type but never shows the value. A header that
+/// which names the part and its type. It shows no value except a status that is
+/// out of range. A header that
 /// HTTP can't carry is logged and left out, as the text may come from a visitor.
 pub(crate) fn make_sendable(map: &mut HashMap<String, Value>) -> crate::error::Result<()> {
     if let Some(status) = map.get_mut("status") {
