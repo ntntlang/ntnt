@@ -341,9 +341,11 @@ pub fn init() -> HashMap<String, Value> {
     // Builds a URL query string from a map of key-value pairs.
     //
     // Keys and values are URL-encoded using component encoding. Pairs are
-    // joined with & separators.
+    // joined with & separators. Some(x) and Ok(x) are written as x, and a
+    // parameter that is None is left out.
     // @param params Map of query parameter names to values
     // @returns Query string like "key1=value1&key2=value2"
+    // @error TypeError ~ "build_query() can't use an Err for 'q'; handle the error first" fix: "Unwrap the value or give it a default with ??"
     // @see_also parse_query, encode_component
     // @since v0.2.0
     // @tags #pure, #deterministic
@@ -363,14 +365,14 @@ pub fn init() -> HashMap<String, Value> {
                 }
                 match &args[0] {
                     Value::Map(params) => {
-                        let pairs: Vec<String> = params
-                            .iter()
-                            .map(|(k, v)| {
+                        let mut pairs = Vec::with_capacity(params.len());
+                        for (k, v) in params {
+                            let refusal = format_args!("build_query() can't use an Err for '{k}'");
+                            if let Some(value) = v.text_part(refusal)? {
                                 let key = url_encode_component(k);
-                                let value = url_encode_component(&v.to_string());
-                                format!("{}={}", key, value)
-                            })
-                            .collect();
+                                pairs.push(format!("{key}={}", url_encode_component(&value)));
+                            }
+                        }
                         Ok(Value::String(pairs.join("&")))
                     }
                     _ => Err(IntentError::type_error(
