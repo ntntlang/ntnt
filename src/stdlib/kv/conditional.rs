@@ -995,7 +995,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("canary.db");
         let file = file.to_str().unwrap();
-        check(&open_public_kv(file, None).unwrap(), file);
+        let store = open_scoped_kv(file, None).unwrap();
+        check(store.value(), file);
 
         let start = |plan| {
             let server = stand_in::start(vec![plan], None);
@@ -1003,7 +1004,8 @@ mod tests {
             (server, url)
         };
         let (_server, url) = start(Plan::Serve);
-        check(&open_public_kv(&url, None).unwrap(), &url);
+        let store = open_scoped_kv(&url, None).unwrap();
+        check(store.value(), &url);
         let (_server, url) = start(Plan::Serve);
         check(
             open_owned_kv(&url, stand_in::HANG_GUARD).unwrap().value(),
