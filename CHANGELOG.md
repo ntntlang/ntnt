@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **KV stores:** Printing the store that `open()` returns, or turning it into JSON, no longer shows its address and password. [Upgrade notes](docs/release-notes/unreleased.md#kv-store-addresses)
+- **OAuth:** Use direct HTTPS endpoints for discovery and provider requests. Redirects and unsuccessful responses fail. [Upgrade notes](docs/release-notes/unreleased.md#oauth-provider-requests)
 - **Lint:** Check functions declared with `export fn` like any other. Stop reporting values of unknown type, values from mixed maps, arguments for parameters that default to `None`, and `a ?? b ?? c`. [Upgrade notes](docs/release-notes/unreleased.md#lint-checks-exported-functions) · [#749](https://github.com/ntntlang/ntnt/issues/749)
 - **HTTP workers and reloads:** Routes registered in the arguments of `listen()` exist in every worker, and setup that runs again stops at the listener that serves. [Upgrade notes](docs/release-notes/unreleased.md#http-workers-and-reloads) · [#708](https://github.com/ntntlang/ntnt/issues/708)
 - **Imports:** Import structs, enums and type aliases from another file by name. Lint checks the fields of an imported struct and reports a name the other file doesn't export. [Upgrade notes](docs/release-notes/unreleased.md#importing-types) · [#744](https://github.com/ntntlang/ntnt/issues/744)

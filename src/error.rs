@@ -194,16 +194,33 @@ impl IntentError {
 
     /// Whether a diagnostic may include the original lines of source.
     pub fn show_source(&self) -> bool {
-        !matches!(
-            self,
+        // Auth helpers can also return Err(String). unwrap creates a new
+        // runtime error, so the original without_source flag cannot survive.
+        match self {
+            Self::ArityMismatch { name, .. } => !matches!(
+                name.as_str(),
+                "oauth"
+                    | "oauth_discover"
+                    | "oauth_m2m"
+                    | "oauth_refresh"
+                    | "oauth_introspect"
+                    | "oauth_validate"
+                    | "oauth_start"
+                    | "oauth_exchange"
+                    | "create_session_from_oauth"
+            ),
             Self::TypeError {
-                omit_source: true,
-                ..
-            } | Self::RuntimeError {
-                omit_source: true,
+                message,
+                omit_source,
                 ..
             }
-        )
+            | Self::RuntimeError {
+                message,
+                omit_source,
+                ..
+            } => !omit_source && !message.contains("[auth]"),
+            _ => true,
+        }
     }
 
     /// Set the line number on a TypeError or RuntimeError (builder pattern).

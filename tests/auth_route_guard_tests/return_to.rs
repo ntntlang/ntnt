@@ -34,10 +34,29 @@ impl Provider {
         let thread = std::thread::spawn(move || {
             serve_connections(listener, stop, |mut stream| {
                 let request = read_fixture_request(&mut stream);
-                let body = provider_reply(&request, port);
+                let (status, body) = if request.starts_with("POST /redirect ") {
+                    ("307 Temporary Redirect\r\nLocation: /token", String::new())
+                } else if request.starts_with("POST /status ") {
+                    (
+                        "503 Unavailable",
+                        r#"{"access_token":"not-success","active":true}"#.into(),
+                    )
+                } else if request.starts_with("POST /denied ") {
+                    (
+                        "200 OK",
+                        r#"{"error":"invalid_client","error_description":"private-reply"}"#.into(),
+                    )
+                } else if request.starts_with("POST /large ") {
+                    (
+                        "200 OK",
+                        format!(r#"{{"active":true,"extra":"{}"}}"#, "x".repeat(1024 * 1024)),
+                    )
+                } else {
+                    ("200 OK", provider_reply(&request, port))
+                };
                 recorded.lock().unwrap().push(request);
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(reply.as_bytes());
@@ -118,6 +137,7 @@ print(unwrap(oauth_start(p, "https://client.invalid/callback")))"#;
         &["run"],
         &[
             ("FIXTURE_ISSUER", &issuer),
+            ("APP_ENV", "development"),
             ("NO_PROXY", "*"),
             ("no_proxy", "*"),
         ],
@@ -148,6 +168,147 @@ print(unwrap(oauth_start(p, "https://client.invalid/callback")))"#;
         docs["examples"][0]["code"],
         "oauth_discover(issuer, client_id)"
     );
+}
+
+#[test]
+fn oauth_needs_explicit_development_on_loopback() {
+    let peer = Provider::start();
+    let source = format!(
+        r#"import {{ oauth_m2m, oauth_discover }} from "std/auth"
+let base = "http://127.0.0.1:{}"
+print(is_err(oauth_m2m(base + "/token", "fixture", "", [])))
+print(is_err(oauth_discover(base, "fixture")))"#,
+        peer.port
+    );
+    for (app, mode, blocked) in [
+        ("", "", ""),
+        ("development", "production", ""),
+        ("development", "", "127.0.0.1"),
+    ] {
+        let mut run = Fixture::start(
+            &source,
+            &["run"],
+            &[
+                ("APP_ENV", app),
+                ("NTNT_ENV", mode),
+                ("NTNT_BLOCKED_HOSTS", blocked),
+                ("NTNT_ALLOW_LOCALHOST", "true"),
+                ("NTNT_SSRF_PROTECTION", "false"),
+                ("NO_PROXY", "*"),
+                ("no_proxy", "*"),
+            ],
+        );
+        assert!(run.wait().success());
+        assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true", "true"]);
+    }
+    let requests = peer.requests.clone();
+    drop(peer);
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn oauth_uses_direct_requests_and_rejects_redirects_and_bad_responses() {
+    let peer = Provider::start();
+    let proxy = Provider::start();
+    let proxy_url = format!("http://127.0.0.1:{}", proxy.port);
+    let source = format!(
+        r#"import {{ oauth_m2m, oauth_introspect }} from "std/auth"
+let base = "http://127.0.0.1:{}"
+fn grant(path) {{ return oauth_m2m(base + path, "fixture", "", []) }}
+print(is_ok(grant("/token")))
+print(is_err(grant("/redirect")))
+print(is_err(grant("/status")))
+print(is_err(oauth_introspect(base + "/status", "", "fixture", "")))
+print(is_err(oauth_introspect(base + "/large", "", "fixture", "")))"#,
+        peer.port
+    );
+    let mut run = Fixture::start(
+        &source,
+        &["run"],
+        &[
+            ("APP_ENV", "development"),
+            ("HTTP_PROXY", &proxy_url),
+            ("http_proxy", &proxy_url),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+        ],
+    );
+    assert!(run.wait().success());
+    let requests = peer.requests.clone();
+    let forwarded = proxy.requests.clone();
+    drop((peer, proxy));
+    assert!(forwarded.lock().unwrap().is_empty());
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true"; 5]);
+}
+
+#[test]
+fn oauth_transport_errors_keep_location_but_not_source_or_response() {
+    let peer = Provider::start();
+    let source = format!(
+        r#"import {{ oauth_m2m }} from "std/auth"
+let base = "http://127.0.0.1:{}"
+unwrap(oauth_m2m(base + "/denied", "private-source", "", []))"#,
+        peer.port
+    );
+    let mut run = Fixture::start(
+        &source,
+        &["run"],
+        &[
+            ("APP_ENV", "development"),
+            ("NO_PROXY", "*"),
+            ("no_proxy", "*"),
+        ],
+    );
+    assert!(!run.wait().success());
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    let diagnostic = run.stderr();
+    assert!(diagnostic.contains("fixture.tnt:3") && diagnostic.contains("[auth]"));
+    assert!(!diagnostic.contains("private-reply"));
+    assert!(!diagnostic.contains("private-source"));
+}
+
+#[test]
+fn oauth_call_errors_do_not_quote_arguments() {
+    for call in [
+        r#"oauth_m2m("private-source", "fixture")"#,
+        r#"oauth_m2m(42, "private-source", "", [])"#,
+        r#"unwrap(oauth_discover("https://private-source@localhost/", "fixture"))"#,
+        r#"unwrap(oauth_introspect("https://localhost/#private-source", "", "fixture", ""))"#,
+    ] {
+        let source = format!(
+            "import {{ oauth_m2m, oauth_discover, oauth_introspect }} from \"std/auth\"\n{call}"
+        );
+        let mut run = Fixture::start(&source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:2"));
+        assert!(!diagnostic.contains("private-source"));
+    }
+}
+
+#[test]
+fn oauth_checks_the_body_limit_before_parsing_and_bounds_the_host_setting() {
+    let peer = Provider::start();
+    let source = format!(
+        r#"import {{ oauth_m2m }} from "std/auth"
+print(is_ok(oauth_m2m("http://127.0.0.1:{}/token", "fixture", "", [])))"#,
+        peer.port
+    );
+    let maximum = usize::MAX.to_string();
+    for (limit, expected) in [("1", "false"), (maximum.as_str(), "true")] {
+        let mut run = Fixture::start(
+            &source,
+            &["run"],
+            &[
+                ("APP_ENV", "development"),
+                ("NTNT_MAX_RESPONSE_SIZE", limit),
+            ],
+        );
+        assert!(run.wait().success());
+        assert_eq!(run.stdout().trim(), expected);
+    }
+    assert_eq!(peer.requests.lock().unwrap().len(), 2);
 }
 
 fn literal(text: &str) -> String {
@@ -228,7 +389,7 @@ listen(0, map {{ "fixture": true, "readiness": "json" }})
 /// `ntnt run` without inherited proxy settings, so the server reaches the
 /// loopback provider directly.
 fn serve(source: &str) -> (Fixture, SocketAddr) {
-    let mut server = Fixture::start_with_command(source, &[], |file| {
+    let mut server = Fixture::start_with_command(source, &[("APP_ENV", "development")], |file| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ntnt"));
         for (key, _) in std::env::vars_os() {
             if key

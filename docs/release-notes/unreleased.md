@@ -8,6 +8,12 @@ If you used `SELECT *` and ignored those fields, select only the columns you nee
 
 **Do not retry a write just because its `RETURNING` column failed to decode.** PostgreSQL already ran the statement. Use an explicit transaction and roll it back on error if the write depends on reading the result. Going back to 0.6.13 restores the silent placeholder; it does not undo writes.
 
+## OAuth provider requests
+
+Use the final HTTPS URLs for discovery, code exchange, refresh, UserInfo, client credentials and token introspection. NTNT connects directly to checked addresses, without proxy settings, redirects or automatic request retries. Endpoints must not contain credentials or fragments. Private-network destinations are not enabled by the general `fetch` opt-outs. For local tests only, start the process with `APP_ENV=development` and use `http://localhost` or a loopback IP. Production mode or a host policy blocking that destination still prevents plaintext requests.
+
+The request budget is 15 seconds including DNS. Responses must be successful JSON objects no larger than 1 MiB (or `NTNT_MAX_RESPONSE_SIZE` if lower). Handle `Err` rather than parsing provider text from diagnostics. A timeout does not mean an authorization code or refresh token can be used again.
+
 ## PostgreSQL versions
 
 Use PostgreSQL 17 or 18 for new deployments. CI no longer tests PostgreSQL 16. If you run 16, `ntnt db` still accepts it while you upgrade, and NTNT adds no version check to application connections.

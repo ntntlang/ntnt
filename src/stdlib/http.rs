@@ -52,6 +52,8 @@ type Result<T> = std::result::Result<T, IntentError>;
 /// before application code runs (see `crate::stdlib::capture_host_policy`).
 #[derive(Debug, Clone)]
 struct SsrfConfig {
+    // App configuration may tighten the host's development exemption, never grant it.
+    oauth_loopback_http: bool,
     /// Whether SSRF protection is enabled (default: true)
     enabled: bool,
     /// Allow localhost requests (default: false in production, true in development)
@@ -73,6 +75,8 @@ impl SsrfConfig {
             var("NTNT_ALLOW_LOCALHOST").map(|v| v == "1" || v.to_lowercase() == "true");
 
         SsrfConfig {
+            oauth_loopback_http: !production_mode
+                && var("APP_ENV").is_some_and(|v| v.eq_ignore_ascii_case("development")),
             enabled: var("NTNT_SSRF_PROTECTION")
                 .map(|v| v != "0" && v.to_lowercase() != "false")
                 .unwrap_or(true), // Enabled by default
@@ -791,6 +795,18 @@ fn build_http_client_for_target(
     direct_loopback_http: bool,
     target: Option<ValidatedHttpTarget>,
 ) -> Result<reqwest::blocking::Client> {
+    client_builder_for_target(cookie_store, direct_loopback_http, target)
+        .build()
+        .map_err(|error| {
+            IntentError::runtime_error(format!("Failed to create HTTP client: {error}"))
+        })
+}
+
+fn client_builder_for_target(
+    cookie_store: bool,
+    direct_loopback_http: bool,
+    target: Option<ValidatedHttpTarget>,
+) -> reqwest::blocking::ClientBuilder {
     let mut builder = reqwest::blocking::Client::builder()
         .cookie_store(cookie_store)
         .redirect(reqwest::redirect::Policy::none());
@@ -817,9 +833,48 @@ fn build_http_client_for_target(
         // has system proxy settings.
         builder = builder.no_proxy();
     }
-    builder.build().map_err(|error| {
-        IntentError::runtime_error(format!("Failed to create HTTP client: {error}"))
+    builder
+}
+
+// The validated URL is the one sent. Only the resolver can outlive the deadline;
+// it never receives request headers or a form body.
+pub(super) fn oauth_request(
+    method: reqwest::Method,
+    url: reqwest::Url,
+    expires: Instant,
+) -> std::result::Result<reqwest::blocking::RequestBuilder, &'static str> {
+    let mut policy = get_ssrf_config().clone();
+    let production = production_mode_now();
+    let dev = policy.oauth_loopback_http && !production;
+    let app_env = std::env::var("APP_ENV").ok();
+    let direct = validate_secret_transport(
+        url.as_str(),
+        true,
+        if dev { app_env.as_deref() } else { None },
+    )
+    .map_err(|_| "HTTPS required")?;
+    // Generic fetch opt-outs must not turn off OAuth destination checks.
+    policy.enabled = true;
+    policy.allow_private = false;
+    let endpoint = url.clone();
+    let target = probe::resolve_before(expires, move || {
+        validated_http_target_with(
+            &policy,
+            production,
+            endpoint.as_str(),
+            &resolve_with_system_dns,
+        )?
+        .ok_or_else(|| "Missing target".into())
     })
+    .map_err(|_| "destination blocked or unresolved")?;
+    if direct && !target.addresses.iter().all(|a| a.ip().is_loopback()) {
+        return Err("development HTTP requires only loopback addresses");
+    }
+    let client = client_builder_for_target(false, direct, Some(target))
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "could not initialize HTTP client")?;
+    Ok(client.request(method, url))
 }
 
 fn check_http_cancellation() -> Result<()> {
@@ -2835,6 +2890,37 @@ mod tests {
     }
 
     #[test]
+    fn oauth_refresh_uses_verified_tls_and_does_not_follow_a_redirect() {
+        use crate::stdlib::auth::{refresh_access_token, ProviderConfig};
+        let (fixture, _roots) = ChainFixture::tls(|n, _| {
+            if n == 1 {
+                return redirect_response(307, "/another");
+            }
+            let body = r#"{"access_token":"fixture","expires_in":42}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let mut provider = ProviderConfig {
+            token_url: fixture.url.clone(),
+            ..Default::default()
+        };
+        let response = refresh_access_token(&provider, "fixture").unwrap();
+        assert_eq!(response.expires_in, Some(42));
+        assert!(response.refresh_token.is_none());
+        let rejected = refresh_access_token(&provider, "fixture").unwrap_err();
+        assert!(rejected.to_string().contains("HTTP 307"));
+        provider.token_url = fixture.url.replace("localhost", "127.0.0.1");
+        assert!(refresh_access_token(&provider, "fixture").is_err());
+        let requests = fixture.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|r| r.starts_with("POST /start ") && r.contains("grant_type=refresh_token")));
+    }
+
+    #[test]
     fn trusted_tls_secret_redirects_and_hostname_verification() {
         for status in [302, 307] {
             let (fixture, _roots) = ChainFixture::tls(move |n, _| {
@@ -4418,6 +4504,7 @@ fetch(target, map { "method": "PUT", "body_file": "part" })
     #[test]
     fn safe_redirect_resolution_set_is_all_validated() {
         let config = SsrfConfig {
+            oauth_loopback_http: false,
             enabled: true,
             allow_localhost: false,
             localhost_follows_mode: false,

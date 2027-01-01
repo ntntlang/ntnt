@@ -1,4 +1,6 @@
 use super::*;
+mod transport;
+use transport::Request;
 
 const NTNT_USER_AGENT: &str = concat!("NTNT/", env!("CARGO_PKG_VERSION"));
 
@@ -190,20 +192,7 @@ pub fn fetch_oidc_discovery(issuer: &str) -> Result<OidcDiscovery> {
         issuer.trim_end_matches('/')
     );
 
-    let client = reqwest::blocking::Client::new();
-    let response = client
-        .get(&discovery_url)
-        .header("Accept", "application/json")
-        .send()
-        .map_err(|e| IntentError::runtime_error(format!("[auth] OIDC discovery failed: {}", e)))?;
-
-    let body = response.text().map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to read discovery response: {}", e))
-    })?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to parse discovery document: {}", e))
-    })?;
+    let json = transport::json("OIDC discovery", &discovery_url, Request::Discovery)?;
 
     let get_str = |key: &str| -> Option<String> {
         json.get(key)
@@ -298,8 +287,6 @@ pub fn exchange_code_for_tokens(
     redirect_uri: &str,
     pkce_verifier: Option<&str>,
 ) -> Result<TokenResponse> {
-    let client = reqwest::blocking::Client::new();
-
     let mut params = vec![
         ("client_id", provider.client_id.as_str()),
         ("code", code),
@@ -313,50 +300,26 @@ pub fn exchange_code_for_tokens(
     }
 
     // Add PKCE verifier
-    let verifier_owned;
     if let Some(v) = pkce_verifier {
-        verifier_owned = v.to_string();
-        params.push(("code_verifier", verifier_owned.as_str()));
+        params.push(("code_verifier", v));
     }
 
-    let response = client
-        .post(&provider.token_url)
-        .header("Accept", "application/json")
-        .header("User-Agent", NTNT_USER_AGENT) // Required by GitHub
-        .form(&params)
-        .send()
-        .map_err(|e| IntentError::runtime_error(format!("[auth] Token exchange failed: {}", e)))?;
+    token_request("Token exchange", &provider.token_url, &params)
+}
 
-    let body = response.text().map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to read token response: {}", e))
-    })?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-        IntentError::runtime_error(format!(
-            "[auth] Failed to parse token response: {} - Body: {}",
-            e, body
-        ))
-    })?;
-
-    // Check for error in response
-    if let Some(error) = json.get("error") {
-        let error_desc = json
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown error");
-        return Err(IntentError::runtime_error(format!(
-            "[auth] OAuth error: {} - {}",
-            error.as_str().unwrap_or("unknown"),
-            error_desc
-        )));
-    }
-
+fn token_request(
+    operation: &'static str,
+    endpoint: &str,
+    params: &[(&str, &str)],
+) -> Result<TokenResponse> {
+    let json = transport::json(operation, endpoint, Request::Form(params))?;
     let access_token = json
         .get("access_token")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .ok_or_else(|| {
-            IntentError::runtime_error(format!("[auth] No access_token in response: {}", body))
+            IntentError::runtime_error(format!("[auth] {operation}: missing access_token"))
         })?;
 
     // Default expires_in to 1 hour if not provided (security: don't allow infinite-lived tokens)
@@ -393,8 +356,6 @@ pub fn refresh_access_token(
     provider: &ProviderConfig,
     refresh_token: &str,
 ) -> Result<TokenResponse> {
-    let client = reqwest::blocking::Client::new();
-
     let params = [
         ("client_id", provider.client_id.as_str()),
         ("client_secret", provider.client_secret.as_str()),
@@ -402,68 +363,7 @@ pub fn refresh_access_token(
         ("grant_type", "refresh_token"),
     ];
 
-    let response = client
-        .post(&provider.token_url)
-        .header("Accept", "application/json")
-        .form(&params)
-        .send()
-        .map_err(|e| IntentError::runtime_error(format!("[auth] Token refresh failed: {}", e)))?;
-
-    let body = response.text().map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to read refresh response: {}", e))
-    })?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to parse refresh response: {}", e))
-    })?;
-
-    if let Some(error) = json.get("error") {
-        let error_desc = json
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown error");
-        return Err(IntentError::runtime_error(format!(
-            "[auth] Refresh error: {} - {}",
-            error.as_str().unwrap_or("unknown"),
-            error_desc
-        )));
-    }
-
-    let access_token = json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            IntentError::runtime_error("[auth] No access_token in refresh response".to_string())
-        })?;
-
-    // Default expires_in to 1 hour if not provided
-    let expires_in = json
-        .get("expires_in")
-        .and_then(|v| v.as_i64())
-        .or(Some(3600));
-
-    Ok(TokenResponse {
-        access_token,
-        token_type: json
-            .get("token_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Bearer")
-            .to_string(),
-        expires_in,
-        refresh_token: json
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        id_token: json
-            .get("id_token")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        scope: json
-            .get("scope")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-    })
+    token_request("Token refresh", &provider.token_url, &params)
 }
 
 /// Client credentials flow for M2M authentication
@@ -473,8 +373,6 @@ pub fn client_credentials_grant(
     client_secret: &str,
     scopes: &[String],
 ) -> Result<TokenResponse> {
-    let client = reqwest::blocking::Client::new();
-
     let scope = scopes.join(" ");
     let params = [
         ("client_id", client_id),
@@ -483,63 +381,10 @@ pub fn client_credentials_grant(
         ("scope", &scope),
     ];
 
-    let response = client
-        .post(token_url)
-        .header("Accept", "application/json")
-        .form(&params)
-        .send()
-        .map_err(|e| {
-            IntentError::runtime_error(format!("[auth] Client credentials grant failed: {}", e))
-        })?;
-
-    let body = response.text().map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to read token response: {}", e))
-    })?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to parse token response: {}", e))
-    })?;
-
-    if let Some(error) = json.get("error") {
-        let error_desc = json
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown error");
-        return Err(IntentError::runtime_error(format!(
-            "[auth] Client credentials error: {} - {}",
-            error.as_str().unwrap_or("unknown"),
-            error_desc
-        )));
-    }
-
-    let access_token = json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            IntentError::runtime_error("[auth] No access_token in response".to_string())
-        })?;
-
-    // Default expires_in to 1 hour if not provided
-    let expires_in = json
-        .get("expires_in")
-        .and_then(|v| v.as_i64())
-        .or(Some(3600));
-
     Ok(TokenResponse {
-        access_token,
-        token_type: json
-            .get("token_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Bearer")
-            .to_string(),
-        expires_in,
         refresh_token: None,
         id_token: None,
-        scope: json
-            .get("scope")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
+        ..token_request("Client credentials grant", token_url, &params)?
     })
 }
 
@@ -554,10 +399,10 @@ pub fn decode_id_token(id_token: &str) -> Result<HashMap<String, Value>> {
 
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(parts[1])
-        .map_err(|e| IntentError::runtime_error(format!("[auth] ID token decode error: {}", e)))?;
+        .map_err(|_| IntentError::runtime_error("[auth] ID token decode error"))?;
 
     let json: serde_json::Value = serde_json::from_slice(&payload)
-        .map_err(|e| IntentError::runtime_error(format!("[auth] ID token parse error: {}", e)))?;
+        .map_err(|_| IntentError::runtime_error("[auth] ID token parse error"))?;
 
     json_to_value_map(&json)
 }
@@ -585,10 +430,9 @@ pub fn validate_id_token_claims(
             })?;
 
         if iss != expected_iss {
-            return Err(IntentError::runtime_error(format!(
-                "[auth] ID token issuer mismatch: expected {}, got {}",
-                expected_iss, iss
-            )));
+            return Err(IntentError::runtime_error(
+                "[auth] ID token issuer mismatch",
+            ));
         }
     }
 
@@ -665,28 +509,11 @@ pub fn fetch_userinfo(
         return Ok(HashMap::new());
     }
 
-    let client = reqwest::blocking::Client::new();
-
-    let response = client
-        .get(&provider.userinfo_url)
-        .header("Authorization", format!("Bearer {}", access_token))
-        .header("Accept", "application/json")
-        .header("User-Agent", NTNT_USER_AGENT) // Required by GitHub
-        .send()
-        .map_err(|e| {
-            IntentError::runtime_error(format!("[auth] Userinfo request failed: {}", e))
-        })?;
-
-    let body = response.text().map_err(|e| {
-        IntentError::runtime_error(format!("[auth] Failed to read userinfo response: {}", e))
-    })?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-        IntentError::runtime_error(format!(
-            "[auth] Failed to parse userinfo: {} - Body: {}",
-            e, body
-        ))
-    })?;
+    let json = transport::json(
+        "UserInfo",
+        &provider.userinfo_url,
+        Request::UserInfo(access_token),
+    )?;
 
     json_to_value_map(&json)
 }
@@ -698,36 +525,17 @@ pub fn introspect_token(
     client_id: &str,
     client_secret: &str,
 ) -> Result<HashMap<String, Value>> {
-    let client = reqwest::blocking::Client::new();
-
     let params = [
         ("token", token),
         ("client_id", client_id),
         ("client_secret", client_secret),
     ];
 
-    let response = client
-        .post(introspection_url)
-        .header("Accept", "application/json")
-        .form(&params)
-        .send()
-        .map_err(|e| {
-            IntentError::runtime_error(format!("[auth] Token introspection failed: {}", e))
-        })?;
-
-    let body = response.text().map_err(|e| {
-        IntentError::runtime_error(format!(
-            "[auth] Failed to read introspection response: {}",
-            e
-        ))
-    })?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-        IntentError::runtime_error(format!(
-            "[auth] Failed to parse introspection response: {}",
-            e
-        ))
-    })?;
+    let json = transport::json(
+        "Token introspection",
+        introspection_url,
+        Request::Form(&params),
+    )?;
 
     json_to_value_map(&json)
 }
