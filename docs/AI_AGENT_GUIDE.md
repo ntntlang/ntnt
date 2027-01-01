@@ -2405,6 +2405,7 @@ fn get(req) {
 - `serve_static` folders are public: middleware runs for one only with `serve_static("/members", "./members", map { "middleware": true })`
 - Returning a map with `"status"` key short-circuits (treated as HTTP response)
 - Returning `Unit` (nothing) passes the original request unchanged
+- Returning an `Err` or `None`, for example by `?`, refuses the request with a 403
 - Context keys are convention-based — use `"user"`, `"permissions"`, `"feature_flags"`, etc.
 
 ---

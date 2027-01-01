@@ -7280,9 +7280,19 @@ impl Interpreter {
             let evaluated = self.eval_statement(stmt);
             cycles::collect(false);
             result = evaluated?;
-            // Unwrap return values at top level
-            if let Value::Return(v) = result {
-                return Ok(*v);
+            if let Value::Return(value) = result {
+                // Nobody gets this value, so a failure has to be reported here.
+                let failure = match value.as_ref() {
+                    Value::EnumValue {
+                        enum_name, variant, ..
+                    } if enum_name == "Result" && variant == "Err" => value.to_string(),
+                    value if value.is_none() => "a value was None".to_string(),
+                    _ => return Ok(*value),
+                };
+                return Err(IntentError::runtime_error(format!(
+                    "The program stopped early: {failure}"
+                ))
+                .at_line(self.current_line));
             }
         }
         Ok(result)
@@ -7673,7 +7683,7 @@ impl Interpreter {
 
             Statement::Module { name: _, body } => {
                 for stmt in body {
-                    self.eval_statement(stmt)?;
+                    operand!(self.eval_statement(stmt));
                 }
                 Ok(Value::Unit)
             }
@@ -7779,7 +7789,7 @@ impl Interpreter {
                 // For now, just evaluate the exported statement
                 // The export metadata would be used by the module system
                 if let Some(stmt) = statement {
-                    self.eval_statement(stmt)?;
+                    operand!(self.eval_statement(stmt));
                 }
                 Ok(Value::Unit)
             }
@@ -8014,10 +8024,11 @@ impl Interpreter {
                 else_branch,
             } => self.eval_if(condition, then_branch, else_branch.as_ref(), true),
             Statement::Expression(expr) => {
-                if self.try_eval_array_self_append_statement(expr)?
-                    || self.try_eval_string_self_concat_statement(expr)?
-                {
-                    return Ok(Value::Unit);
+                if let Some(done) = self.try_eval_array_self_append_statement(expr)? {
+                    return Ok(done);
+                }
+                if let Some(done) = self.try_eval_string_self_concat_statement(expr)? {
+                    return Ok(done);
                 }
 
                 let value = self.eval_expression(expr)?;
@@ -8038,12 +8049,14 @@ impl Interpreter {
         }
     }
 
-    fn try_eval_array_self_append_statement(&mut self, expr: &Expression) -> Result<bool> {
+    /// `None` if this is not such a statement. Otherwise it is done, and the value
+    /// is `()` or the jump that an operand made instead.
+    fn try_eval_array_self_append_statement(&mut self, expr: &Expression) -> Result<Option<Value>> {
         let Expression::Assign { target, value } = expr else {
-            return Ok(false);
+            return Ok(None);
         };
         let Expression::Identifier(target_name) = target.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
         let (elements, kind) = match value.as_ref() {
             Expression::Binary {
@@ -8054,10 +8067,10 @@ impl Interpreter {
                 let (Expression::Identifier(source), Expression::Array(items)) =
                     (left.as_ref(), right.as_ref())
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if source != target_name {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 (items.as_slice(), ArrayAppend::Add)
             }
@@ -8068,26 +8081,30 @@ impl Interpreter {
                 let (Expression::Identifier(name), [Expression::Identifier(source), item]) =
                     (function.as_ref(), arguments.as_slice())
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if name != "push" || source != target_name || !self.resolves_to_builtin_push() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 (std::slice::from_ref(item), ArrayAppend::Push)
             }
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         if !self.environment.borrow().can_append(target_name, kind)
             || !elements
                 .iter()
                 .all(|e| self.expression_is_side_effect_free(e))
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let mut items = Vec::with_capacity(elements.len());
         for element in elements {
-            items.push(self.eval_expression(element)?);
+            let value = self.eval_expression(element)?;
+            if value.is_jump() {
+                return Ok(Some(value));
+            }
+            items.push(value);
         }
 
         let appended = self.environment.borrow_mut().append_to_array_binding(
@@ -8104,34 +8121,40 @@ impl Interpreter {
         {
             self.fast_path_hits.array_append += 1;
         }
-        Ok(true)
+        Ok(Some(Value::Unit))
     }
 
-    fn try_eval_string_self_concat_statement(&mut self, expr: &Expression) -> Result<bool> {
+    fn try_eval_string_self_concat_statement(
+        &mut self,
+        expr: &Expression,
+    ) -> Result<Option<Value>> {
         let Expression::Assign { target, value } = expr else {
-            return Ok(false);
+            return Ok(None);
         };
         let Expression::Identifier(target_name) = target.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
 
         let mut terms = Vec::new();
         if !Self::collect_string_self_concat_terms(value, target_name, &mut terms) {
-            return Ok(false);
+            return Ok(None);
         }
         if !terms
             .iter()
             .all(|term| self.expression_is_side_effect_free(term))
         {
-            return Ok(false);
+            return Ok(None);
         }
         if !self.environment.borrow().binding_is_string(target_name) {
-            return Ok(false);
+            return Ok(None);
         }
 
         let mut suffix = String::new();
         for term in terms {
             let value = self.eval_expression(term)?;
+            if value.is_jump() {
+                return Ok(Some(value));
+            }
             suffix.push_str(&Self::coerce_string_concat_rhs(value)?);
         }
 
@@ -8148,7 +8171,7 @@ impl Interpreter {
         {
             self.fast_path_hits.string_concat += 1;
         }
-        Ok(true)
+        Ok(Some(Value::Unit))
     }
 
     fn collect_string_self_concat_terms<'a>(
@@ -8224,7 +8247,9 @@ impl Interpreter {
             | Expression::Bool(_)
             | Expression::Unit
             | Expression::Identifier(_) => true,
-            Expression::Unary { operand, .. } => self.expression_is_side_effect_free(operand),
+            Expression::Unary { operand, .. } | Expression::Try(operand) => {
+                self.expression_is_side_effect_free(operand)
+            }
             Expression::Binary { left, right, .. } => {
                 self.expression_is_side_effect_free(left)
                     && self.expression_is_side_effect_free(right)
@@ -8276,8 +8301,6 @@ impl Interpreter {
             | Expression::Assign { .. }
             | Expression::TemplateString(_)
             | Expression::Await(_)
-            // It can return from the function.
-            | Expression::Try(_)
             | Expression::TryCatch { .. } => false,
         }
     }
@@ -12133,7 +12156,8 @@ impl Interpreter {
             let mut early_response: Option<Value> = None;
 
             for mw in middleware_handlers {
-                match self.call_function(mw.clone(), vec![current_req.clone()]) {
+                let answer = self.call_function(mw.clone(), vec![current_req.clone()]);
+                match answer.map(Value::unwrapped) {
                     Ok(result) => match &result {
                         Value::Map(map) if map.contains_key("status") => {
                             early_response = Some(result);
@@ -12141,6 +12165,19 @@ impl Interpreter {
                         }
                         Value::Map(_) => {
                             current_req = result;
+                        }
+                        // A check that failed, often by `?`, has not said yes.
+                        Value::EnumValue { enum_name, .. }
+                            if enum_name == "Result" || result.is_none() =>
+                        {
+                            let found = if result.is_none() { "None" } else { "an Err" };
+                            eprintln!(
+                                "[ERROR] {method} {path} | middleware returned {found}, so the request was refused"
+                            );
+                            early_response = Some(
+                                crate::stdlib::http_server::create_error_response(403, "Forbidden"),
+                            );
+                            break;
                         }
                         _ => {}
                     },
@@ -13894,10 +13931,12 @@ mod tests {
             .unwrap();
         assert!(interp
             .try_eval_string_self_concat_statement(&parse("s = s + \"x\""))
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert!(interp
             .try_eval_array_self_append_statement(&parse("a = a + [1]"))
-            .unwrap());
+            .unwrap()
+            .is_some());
     }
 
     fn eval(source: &str) -> Result<Value> {

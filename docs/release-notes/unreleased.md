@@ -34,6 +34,11 @@ Now they leave at once, wherever they are written. Nothing later in the expressi
 
 **Check your code for a `?` inside a larger expression, above all in an `if` that guards something.** Code after it that used to run with a bad value no longer runs.
 
+Two related changes keep a failure from passing for success:
+
+- **Middleware that returns an `Err` or `None` now refuses the request with a 403,** and the log says so. Before, the request went on to the handler, so `let user = find_user(req)?` in middleware let everyone in when it failed. To let a request through, return the request or nothing.
+- A program that stops early at the top level on an `Err` or `None`, as in `listen(int(port)?)`, reports it and exits with status 1. Before, `let port = int(text)?` ended the program silently with status 0.
+
 A contract clause or a template slot isn't part of a function's body. There, `?` gives the `Err` or `None` itself, so a contract fails and a template condition is false.
 
 ## HTTP responses

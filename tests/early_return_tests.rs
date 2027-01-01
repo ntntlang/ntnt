@@ -2,7 +2,9 @@
 //! (#758).
 #[path = "support/system_fixture.rs"]
 mod system_fixture;
-use system_fixture::Fixture;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use system_fixture::{Fixture, HANG_GUARD};
 
 const PRELUDE: &str = r##"
 import { join } from "std/string"
@@ -214,4 +216,77 @@ print(page())
     let (stdout, stderr) = run_with_warnings(source, "strict");
     assert_eq!(stdout, "true\ntrue\n[no][]\n");
     assert!(stderr.contains("counted as no"), "{stderr}");
+}
+
+/// Nobody is left to get the value, so the program must not look finished.
+#[test]
+fn a_program_that_stops_early_on_a_failure_says_so() {
+    for (source, expected) in [
+        ("let x = fail()?", "stopped early: error: stop"),
+        ("print(str(fail()?))", "stopped early: error: stop"),
+        ("export let x = str(fail()?)", "stopped early: error: stop"),
+        ("listen(int(\"80x80\")?)", "stopped early: error:"),
+        ("listen(nothing()?)", "stopped early: a value was None"),
+    ] {
+        let mut fixture = Fixture::start(
+            &format!("{PRELUDE}{source}\nprint(\"CONTINUED\")\n"),
+            &["run"],
+            &[("NTNT_LINT_MODE", "warn")],
+        );
+        assert!(!fixture.wait().success(), "{source}");
+        assert_eq!(fixture.stdout(), "", "{source}");
+        assert!(
+            fixture.stderr().contains(expected),
+            "{source}: {}",
+            fixture.stderr()
+        );
+    }
+}
+
+#[test]
+fn middleware_that_fails_refuses_the_request() {
+    let source = r##"
+import { text, status } from "std/http/server"
+fn role(req) { return None }
+use_middleware(fn(req) {
+    if req.path == "/let" { let found = role(req)?
+        return req }
+    if req.path == "/condition" { if len(role(req)?) < 10 { return status(401, "short") } }
+    if req.path == "/err" { return Err("private detail") }
+    if req.path == "/none" { return None }
+    if req.path == "/wrapped" { return Some(status(401, "wrapped")) }
+    if req.path == "/ok" { return Ok(req) }
+})
+for path in ["/let", "/condition", "/err", "/none", "/wrapped", "/ok", "/nothing"] {
+    get(path, fn(req) { return text("SECRET") })
+}
+listen(0, map { "readiness": "json" })
+"##;
+    let mut server = Fixture::start(source, &["run"], &[("NTNT_ENV", "production")]);
+    let addr = server.ready();
+    for (path, code) in [
+        ("/let", 403),
+        ("/condition", 403),
+        ("/err", 403),
+        ("/none", 403),
+        ("/wrapped", 401),
+        ("/ok", 200),
+        ("/nothing", 200),
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", addr.port())).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains(&format!(" {code} ")), "{path}: {reply}");
+        assert_eq!(reply.contains("SECRET"), code == 200, "{path}: {reply}");
+    }
+    let log = server.stderr();
+    assert_eq!(log.matches("middleware returned None").count(), 3, "{log}");
+    assert_eq!(
+        log.matches("middleware returned an Err").count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("private detail"), "{log}");
 }
