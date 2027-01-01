@@ -7225,7 +7225,27 @@ impl Interpreter {
     fn eval_file_source(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<Value> {
         self.loaded_sources.record(source);
         self.eval_program(source.program())
+            .and_then(|result| self.finished_file(result))
             .inspect_err(|error| self.trace_file_exit(error, source.file().path()))
+    }
+
+    /// Nobody gets the value a file returns at its top level, so a failure has
+    /// to be reported here. `eval` gives it to its caller instead.
+    fn finished_file(&self, result: Value) -> Result<Value> {
+        let Value::Return(value) = result else {
+            return Ok(result);
+        };
+        let failure = match value.as_ref() {
+            Value::EnumValue {
+                enum_name, variant, ..
+            } if enum_name == "Result" && variant == "Err" => value.to_string(),
+            value if value.is_none() => "a value was None".to_string(),
+            _ => return Ok(*value),
+        };
+        Err(
+            IntentError::runtime_error(format!("The program stopped early: {failure}"))
+                .at_line(self.current_line),
+        )
     }
 
     /// Where `error` was raised and the call sites that led there, across
@@ -7317,7 +7337,10 @@ impl Interpreter {
     /// attest to the bytes from which a caller constructed this Program.
     pub fn eval(&mut self, program: &Program) -> Result<Value> {
         self.loaded_sources.source_less();
-        self.eval_program(program)
+        Ok(match self.eval_program(program)? {
+            Value::Return(value) => *value,
+            value => value,
+        })
     }
 
     fn eval_program(&mut self, program: &Program) -> Result<Value> {
@@ -7328,19 +7351,8 @@ impl Interpreter {
             let evaluated = self.eval_statement(stmt);
             cycles::collect(false);
             result = evaluated?;
-            if let Value::Return(value) = result {
-                // Nobody gets this value, so a failure has to be reported here.
-                let failure = match value.as_ref() {
-                    Value::EnumValue {
-                        enum_name, variant, ..
-                    } if enum_name == "Result" && variant == "Err" => value.to_string(),
-                    value if value.is_none() => "a value was None".to_string(),
-                    _ => return Ok(*value),
-                };
-                return Err(IntentError::runtime_error(format!(
-                    "The program stopped early: {failure}"
-                ))
-                .at_line(self.current_line));
+            if matches!(result, Value::Return(_)) {
+                break;
             }
         }
         Ok(result)

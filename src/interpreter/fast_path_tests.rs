@@ -606,3 +606,16 @@ fn build(items, words) {
     assert_eq!(interpreter.fast_path_hits.array_append, 6);
     assert_eq!(interpreter.fast_path_hits.string_concat, 3);
 }
+
+/// The caller of `eval`, such as the REPL, gets what the code returned.
+#[test]
+fn eval_gives_an_early_return_to_its_caller() {
+    for (source, expected) in [
+        ("return None", "none"),
+        ("return 5", "5"),
+        ("str(Err(\"no\")?)", "error: no"),
+    ] {
+        let value = run(&mut Interpreter::new(), source).unwrap();
+        assert_eq!(value.to_string(), expected, "{source}");
+    }
+}
