@@ -221,3 +221,48 @@ print(double(2))
         );
     }
 }
+
+#[test]
+fn lint_knows_the_types_of_imported_variables() {
+    let library = r#"
+let count = 1
+let name = "ada"
+let [first, second] = [1, 2]
+let mut later = None
+fn fill() { later = "text" }
+"#;
+    let exported = library.replace("\nlet ", "\nexport let ");
+    for (import, prefix) in [
+        ("import { count, name as who, first, later } from", ""),
+        ("import * from", "let who = name\n"),
+    ] {
+        for library in [library, &exported] {
+            let right = format!(
+                r#"
+{import} "./library.tnt"
+{prefix}fn twice(n: Int) -> Int {{ return n * 2 }}
+let total: Int = count
+print(twice(first))
+print(who == "ada")
+if later != None {{ print(twice(later)) }}
+"#
+            );
+            let wrong = format!("{right}let text: String = count\nprint(twice(who))\n");
+            let dir = project(&[
+                ("library.tnt", library),
+                ("right.tnt", &right),
+                ("wrong.tnt", &wrong),
+            ]);
+            let (ok, output) = ntnt(dir.path(), &["lint", "right.tnt"]);
+            assert!(ok && !output.contains("type_check"), "{right}: {output}");
+            let (ok, output) = ntnt(dir.path(), &["lint", "wrong.tnt"]);
+            assert!(!ok, "{wrong}: {output}");
+            for problem in [
+                "'text' declared as String but initialized with Int",
+                "of 'twice': expected Int but got String",
+            ] {
+                assert!(output.contains(problem), "{wrong}: {problem}: {output}");
+            }
+        }
+    }
+}

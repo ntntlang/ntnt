@@ -89,9 +89,38 @@ struct FileExports {
     enums: HashMap<String, Vec<EnumVariantSig>>,
     type_aliases: HashMap<String, Type>,
     struct_type_params: HashMap<String, Vec<String>>,
+    /// The types of its variables. One declared with `let mut` isn't here, as
+    /// a function may have given it a value of another type.
+    variables: HashMap<String, Type>,
     /// Every function, variable and enum variant the file may export. `None`
     /// when that can't be known from its source.
     values: Option<HashSet<String>>,
+}
+
+/// Remove what `statements` declare with `let mut` at the top level.
+fn forget_mutable(statements: &[Statement], variables: &mut HashMap<String, Type>) {
+    for statement in statements {
+        match statement {
+            Statement::Located { stmt, .. }
+            | Statement::Export {
+                statement: Some(stmt),
+                ..
+            } => forget_mutable(std::slice::from_ref(stmt), variables),
+            Statement::Let {
+                name,
+                pattern,
+                mutable: true,
+                ..
+            } => {
+                let mut names = vec![name.clone()];
+                if let Some(pattern) = pattern {
+                    crate::interpreter::pattern_binding_names(pattern, &mut names);
+                }
+                variables.retain(|variable, _| !names.contains(variable));
+            }
+            _ => {}
+        }
+    }
 }
 
 impl FileExports {
@@ -1974,15 +2003,10 @@ impl TypeContext {
                 }
             }
             Statement::Located { stmt, .. } => self.collect_declaration(stmt),
-            // Exported variables aren't checked yet (#716).
             Statement::Export {
                 statement: Some(stmt),
                 ..
-            } => {
-                if !matches!(**stmt, Statement::Let { .. }) {
-                    self.collect_declaration(stmt);
-                }
-            }
+            } => self.collect_declaration(stmt),
             Statement::Import {
                 items,
                 source,
@@ -2549,12 +2573,9 @@ impl TypeContext {
             | Statement::Defer(_)
             | Statement::Server { .. } => {}
 
-            // Exported variables aren't checked yet (#716).
             Statement::Export { statement, .. } => {
                 if let Some(stmt) = statement {
-                    if !matches!(**stmt, Statement::Let { .. }) {
-                        self.check_statement(stmt);
-                    }
+                    self.check_statement(stmt);
                 }
             }
 
@@ -4619,6 +4640,7 @@ impl TypeContext {
             enums: temp_ctx.enums.clone(),
             type_aliases: temp_ctx.type_aliases.clone(),
             struct_type_params: temp_ctx.struct_type_params.clone(),
+            variables: HashMap::new(),
             values: values.clone(),
         };
         temp_ctx
@@ -4631,6 +4653,9 @@ impl TypeContext {
             temp_ctx.check_statement(stmt);
         }
 
+        let mut variables = temp_ctx.scopes.swap_remove(0);
+        forget_mutable(&ast.statements, &mut variables);
+
         // Extract all exports (now with inferred return types)
         let exports = FileExports {
             functions: temp_ctx.functions,
@@ -4638,6 +4663,7 @@ impl TypeContext {
             enums: temp_ctx.enums,
             type_aliases: temp_ctx.type_aliases,
             struct_type_params: temp_ctx.struct_type_params,
+            variables,
             values,
         };
 
@@ -4733,6 +4759,9 @@ impl TypeContext {
                     for (name, typ) in exports.type_aliases {
                         self.type_aliases.insert(name, typ);
                     }
+                    for (name, typ) in exports.variables {
+                        self.bind(&name, typ);
+                    }
                 }
                 // Wildcard import of something we can't see — any method
                 // name might exist in it
@@ -4775,8 +4804,8 @@ impl TypeContext {
                 } else if let Some(typ) = exports.type_aliases.get(&item.name) {
                     self.type_aliases.insert(local_name.clone(), typ.clone());
                 } else {
-                    // Not found in any export category
-                    self.bind(local_name, Type::Named(item.name.clone()));
+                    let typ = exports.variables.get(&item.name).cloned();
+                    self.bind(local_name, typ.unwrap_or(Type::Any));
                 }
             }
             return;
@@ -10532,5 +10561,30 @@ print(first(ages()["ada"]))
 "#,
         );
         assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    // ── Exported variables (#716) ─────────────────────────────────────
+
+    #[test]
+    fn exported_variables_are_checked_like_any_other() {
+        let source = r#"
+let count = 1
+let text: String = count
+let typed: Int = "no"
+let mode = 5
+let mode = "worker"
+let valid: String = mode
+fn name() -> String { return count }
+"#;
+        let messages = |source: &str| -> Vec<String> {
+            let errors = check_errors(source);
+            errors.into_iter().map(|error| error.message).collect()
+        };
+        let plain = messages(source);
+        assert_eq!(plain.len(), 4, "{plain:?}");
+        for word in ["export", "pub"] {
+            let exported = source.replace("\nlet ", &format!("\n{word} let "));
+            assert_eq!(messages(&exported), plain, "{word}");
+        }
     }
 }
