@@ -56,6 +56,22 @@ impl std::fmt::Debug for ChannelSender {
 /// Signature of a builtin that receives the interpreter.
 pub type ContextFn = fn(&mut Interpreter, &[Value]) -> Result<Value>;
 
+// Only called for the resolved native function, never a user-defined name.
+fn private_native(name: &str) -> bool {
+    matches!(
+        name,
+        "oauth"
+            | "oauth_discover"
+            | "oauth_m2m"
+            | "oauth_refresh"
+            | "oauth_introspect"
+            | "oauth_validate"
+            | "oauth_start"
+            | "oauth_exchange"
+            | "create_session_from_oauth"
+    )
+}
+
 /// The `unwrap` builtin. `call_function` recognizes it by address and moves a
 /// successful payload out instead of calling it.
 fn unwrap(args: &[Value]) -> Result<Value> {
@@ -1881,6 +1897,10 @@ pub struct Interpreter {
     /// Files and call sites of the runtime error that is unwinding. Written
     /// on error paths only, and separate from `current_file` (#412).
     error_trace: error_trace::ErrorTrace,
+    // Err(String) is ordinary app data. Track the statements that call
+    // credential-taking natives, never the string or the credentials.
+    private_calls: u64,
+    previous_statement_private: bool,
     /// Current function call depth (for recursion limit)
     call_depth: usize,
     /// Maximum allowed recursion depth
@@ -2204,6 +2224,8 @@ impl Interpreter {
             current_line: 0,
             current_col: 0,
             error_trace: error_trace::ErrorTrace::default(),
+            private_calls: 0,
+            previous_statement_private: false,
             call_depth: 0,
             suppress_index_warn: std::cell::Cell::new(false),
             worker_count_override: None,
@@ -3514,6 +3536,7 @@ impl Interpreter {
         self.reset_call_depth();
         self.clear_contract_state();
         self.error_trace.clear();
+        self.previous_statement_private = false;
         self.suppress_index_warn.set(false);
         eprintln!("[ERROR] {what} | crashed (panic); the server keeps running");
     }
@@ -7243,6 +7266,7 @@ impl Interpreter {
     }
 
     fn eval_program(&mut self, program: &Program) -> Result<Value> {
+        self.previous_statement_private = false;
         // Clear warning dedup state so each eval/request gets fresh warnings
         crate::config::clear_type_warnings();
         let mut result = Value::Unit;
@@ -7258,14 +7282,34 @@ impl Interpreter {
         Ok(result)
     }
 
+    fn finish_statement(
+        &mut self,
+        result: Result<Value>,
+        line: usize,
+        before: u64,
+    ) -> Result<Value> {
+        // A multi-line call can end just above unwrap(result). The source
+        // excerpt includes that line, even when the call began much earlier.
+        let private = before != self.private_calls;
+        let previous = std::mem::replace(&mut self.previous_statement_private, private);
+        result.map_err(|error| {
+            let error = if (private || previous) && error.line().is_none() {
+                error.without_source()
+            } else {
+                error
+            };
+            self.error_left_statement(error, line)
+        })
+    }
+
     fn eval_statement(&mut self, stmt: &Statement) -> Result<Value> {
         match stmt {
             Statement::Located { line, col, stmt } => {
                 self.current_line = *line;
                 self.current_col = *col;
-                // Annotate errors with line info if they don't already have it
-                self.eval_statement(stmt)
-                    .map_err(|e| self.error_left_statement(e, *line))
+                let before = self.private_calls;
+                let result = self.eval_statement(stmt);
+                self.finish_statement(result, *line, before)
             }
             Statement::Let {
                 name,
@@ -7975,8 +8019,9 @@ impl Interpreter {
             Statement::Located { line, col, stmt } => {
                 self.current_line = *line;
                 self.current_col = *col;
-                self.eval_statement_for_control(stmt)
-                    .map_err(|e| self.error_left_statement(e, *line))
+                let before = self.private_calls;
+                let result = self.eval_statement_for_control(stmt);
+                self.finish_statement(result, *line, before)
             }
             // Only a discarded if can discard the value of its chosen branch.
             Statement::If {
@@ -10942,6 +10987,7 @@ impl Interpreter {
             if nargs != arity && arity != 0 {
                 return Err(IntentError::ArityMismatch {
                     name: fn_name.to_string(),
+                    omit_source: private_native(fn_name),
                     expected: format!("{}", arity),
                     got: nargs,
                     line: 0,
@@ -10952,6 +10998,7 @@ impl Interpreter {
             if nargs < arity || nargs > max_arity {
                 return Err(IntentError::ArityMismatch {
                     name: fn_name.to_string(),
+                    omit_source: private_native(fn_name),
                     expected: if arity == max_arity - 1 {
                         format!("{} or {}", arity, max_arity)
                     } else {
@@ -10990,6 +11037,7 @@ impl Interpreter {
                     )));
                 }
                 self.call_depth += 1;
+                let caller_private = std::mem::take(&mut self.previous_statement_private);
                 let result = if self.native_test_entry.is_some() {
                     let previous_file = self.current_file.clone();
                     let previous_line = self.current_line;
@@ -11017,6 +11065,7 @@ impl Interpreter {
                 } else {
                     self.call_user_function(name, params, body, closure, contract, args)
                 };
+                self.previous_statement_private = caller_private;
                 self.call_depth -= 1;
                 result
             }
@@ -11072,6 +11121,10 @@ impl Interpreter {
                 } else {
                     func(&args)
                 };
+                if private_native(&fn_name) {
+                    self.private_calls = self.private_calls.wrapping_add(1);
+                    return result.map_err(IntentError::without_source);
+                }
                 if fn_name == "assert" {
                     if let Some(assertions) = &mut self.native_assertions {
                         assertions.push(crate::native_test::NativeAssertion {
@@ -11112,6 +11165,7 @@ impl Interpreter {
                 if args.len() != arity {
                     return Err(IntentError::ArityMismatch {
                         name: format!("{}::{}", enum_name, variant),
+                        omit_source: false,
                         expected: format!("{}", arity),
                         got: args.len(),
                         line: 0,
@@ -11153,6 +11207,7 @@ impl Interpreter {
             };
             return Err(IntentError::ArityMismatch {
                 name: name.clone(),
+                omit_source: false,
                 expected,
                 got: args.len(),
                 line: 0,

@@ -113,6 +113,9 @@ fn provider_reply(request: &str, port: u16) -> String {
                     .find_map(|line| line.strip_prefix("Authorization: Bearer token-"))
             })
             .unwrap_or("missing");
+        if user == "noid" {
+            return r#"{"private-key":"private-value"}"#.to_string();
+        }
         return format!(r#"{{"id":"{user}","email":"{user}@example.com","name":"{user}"}}"#);
     }
     r#"{"error":"unexpected_request"}"#.to_string()
@@ -287,6 +290,62 @@ fn oauth_call_errors_do_not_quote_arguments() {
         assert!(diagnostic.contains("fixture.tnt:2"));
         assert!(!diagnostic.contains("private-source"));
     }
+}
+
+#[test]
+fn oauth_native_errors_are_private_but_unrelated_diagnostics_keep_source() {
+    for (source, private) in [
+        ("import { oauth_validate } from \"std/auth\"\nunwrap(oauth_validate(\"source-marker\", map {}))", true),
+        ("import { oauth_validate } from \"std/auth\"\nfn validate(v) { return oauth_validate(v, map {}) }\n\n\nunwrap(validate(\"source-marker\"))", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\nlet response = check(\"source-marker\", map {})\nunwrap(response)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet answer = oauth_validate(\n    \"source-marker\", map {})\nunwrap(answer)", true),
+        ("fn oauth(x) { return x }\nlet functions = [oauth]\nfunctions[0](1, 2) // source-marker", false),
+        ("unwrap(Err(\"[auth] ordinary\")) // source-marker", false),
+        ("import { oauth_validate } from \"std/auth\"\nfn ordinary() { unwrap(Err(\"ordinary\")) } // source-marker\n\nlet ignored = oauth_validate(\"fixture\", map {})\nordinary()", false),
+    ] {
+        let mut run = Fixture::start(source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:"), "{diagnostic}");
+        assert_eq!(diagnostic.contains("source-marker"), !private);
+    }
+}
+
+#[test]
+fn oauth_does_not_initialize_the_fetch_limit() {
+    let peer = Provider::start();
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("lower.env");
+    std::fs::write(&env_file, "NTNT_MAX_RESPONSE_SIZE=1\n").unwrap();
+    for initial in [false, true] {
+        let source = format!(
+            r#"import {{ oauth_m2m }} from "std/auth"
+import {{ fetch }} from "std/http"
+import {{ get_env, load_env }} from "std/env"
+let base = "http://127.0.0.1:{}"
+fn grant() {{ return oauth_m2m(base + "/token", "fixture", "", []) }}
+if {initial} {{ assert(is_ok(grant())) }}
+unwrap(load_env({}))
+assert(unwrap(get_env("NTNT_MAX_RESPONSE_SIZE")) == "1")
+print(is_err(grant()))
+print(is_err(fetch(base + "/userinfo")))"#,
+            peer.port,
+            literal(&env_file.to_string_lossy())
+        );
+        let mut run = Fixture::start(
+            &source,
+            &["run"],
+            &[
+                ("APP_ENV", "development"),
+                ("NTNT_MAX_RESPONSE_SIZE", "50000"),
+                ("NO_PROXY", "*"),
+                ("no_proxy", "*"),
+            ],
+        );
+        assert!(run.wait().success(), "{}", run.stderr());
+        assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true", "true"]);
+    }
+    assert_eq!(peer.requests.lock().unwrap().len(), 5);
 }
 
 #[test]
@@ -541,6 +600,20 @@ fn assert_no_destination(text: &str, place: &str) {
     for trace in ["reports", "return_to", "members", "admin"] {
         assert!(!text.contains(trace), "{place} saw {trace:?}: {text}");
     }
+}
+
+#[test]
+fn missing_identifier_never_reports_userinfo_fields() {
+    let app = App::start(true);
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture");
+    let reply = browser.get(&attempt.callback("noid"));
+    assert_eq!(reply.status, 500);
+    assert!(browser.session.is_none());
+    let diagnostics = format!("{}{}", reply.body, app.server.stderr());
+    assert!(diagnostics.contains("no user ID"));
+    assert!(!diagnostics.contains("private-key"));
+    assert!(!diagnostics.contains("private-value"));
 }
 
 #[test]

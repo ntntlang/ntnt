@@ -1056,11 +1056,7 @@ pub(super) fn create_session(
 
     // Validate that we got a valid user ID from the provider
     if user_id.is_empty() {
-        return Err(format!(
-            "Provider '{}' returned no user ID. Response keys: {:?}",
-            provider_name,
-            user_info.keys().collect::<Vec<_>>()
-        ));
+        return Err("Provider returned no user ID".into());
     }
 
     let raw_json = value_map_to_json_string(&user_info);

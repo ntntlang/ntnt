@@ -113,7 +113,7 @@ pub enum IntentError {
         name: String,
         expected: String,
         got: usize,
-
+        omit_source: bool,
         line: usize,
     },
 
@@ -184,7 +184,9 @@ impl IntentError {
     /// Keep the location but don't quote a statement that may contain credentials.
     pub(crate) fn without_source(mut self) -> Self {
         match &mut self {
-            Self::TypeError { omit_source, .. } | Self::RuntimeError { omit_source, .. } => {
+            Self::TypeError { omit_source, .. }
+            | Self::RuntimeError { omit_source, .. }
+            | Self::ArityMismatch { omit_source, .. } => {
                 *omit_source = true;
             }
             _ => {}
@@ -194,35 +196,10 @@ impl IntentError {
 
     /// Whether a diagnostic may include the original lines of source.
     pub fn show_source(&self) -> bool {
-        // Auth helpers can also return Err(String). unwrap creates a new
-        // runtime error, so the original without_source flag cannot survive.
         match self {
-            Self::ArityMismatch { name, .. } => !matches!(
-                name.as_str(),
-                "oauth"
-                    | "oauth_discover"
-                    | "oauth_m2m"
-                    | "oauth_refresh"
-                    | "oauth_introspect"
-                    | "oauth_validate"
-                    | "oauth_start"
-                    | "oauth_exchange"
-                    | "create_session_from_oauth"
-            ),
-            Self::TypeError {
-                message,
-                omit_source,
-                ..
-            }
-            | Self::RuntimeError {
-                message,
-                omit_source,
-                ..
-            } => {
-                !omit_source
-                    && !message.contains("[auth]")
-                    && !message.contains("auth store unavailable")
-            }
+            Self::TypeError { omit_source, .. }
+            | Self::RuntimeError { omit_source, .. }
+            | Self::ArityMismatch { omit_source, .. } => !omit_source,
             _ => true,
         }
     }
@@ -610,6 +587,7 @@ mod tests {
             },
             IntentError::ArityMismatch {
                 name: String::new(),
+                omit_source: false,
                 expected: "0".to_string(),
                 got: 0,
                 line: 0,

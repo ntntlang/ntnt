@@ -776,12 +776,15 @@ fn response_to_value(
 /// @since v0.3.14
 pub(crate) fn max_response_size() -> usize {
     static MAX_SIZE: OnceLock<usize> = OnceLock::new();
-    *MAX_SIZE.get_or_init(|| {
-        std::env::var("NTNT_MAX_RESPONSE_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(50 * 1024 * 1024) // 50MB default
-    })
+    *MAX_SIZE.get_or_init(configured_response_size)
+}
+
+// Other clients must not freeze fetch's first-use setting before load_env.
+pub(super) fn configured_response_size() -> usize {
+    std::env::var("NTNT_MAX_RESPONSE_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50 * 1024 * 1024)
 }
 
 // Fixture roots are local to the invoking test thread; production trust is unchanged.

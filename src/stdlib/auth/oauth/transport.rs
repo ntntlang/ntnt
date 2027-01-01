@@ -17,6 +17,7 @@ pub(super) enum Request<'a> {
 
 pub(super) fn json(operation: &'static str, endpoint: &str, request: Request<'_>) -> Result<Value> {
     let expires = Instant::now() + TIMEOUT;
+    let limit = MAX_BYTES.min(http::configured_response_size());
     // Network errors can contain URLs. Provider errors and even JSON parse
     // errors may quote the response. Report only our operation and safe facts.
     let fail = |reason: &str| {
@@ -55,19 +56,35 @@ pub(super) fn json(operation: &'static str, endpoint: &str, request: Request<'_>
     if !response.status().is_success() {
         return Err(fail(&format!("HTTP {}", response.status().as_u16())));
     }
-    let limit = MAX_BYTES.min(http::max_response_size());
+    let json = read_json(response, limit).map_err(fail)?;
+    remaining()?;
+    Ok(json)
+}
+
+fn read_json(response: impl Read, limit: usize) -> std::result::Result<Value, &'static str> {
     let mut bytes = Vec::new();
     response
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| fail("response read failed"))?;
-    remaining()?;
+        .map_err(|_| "response read failed")?;
     if bytes.len() > limit {
-        return Err(fail("response too large"));
+        return Err("response too large");
     }
-    let json: Value = serde_json::from_slice(&bytes).map_err(|_| fail("invalid JSON response"))?;
+    let json: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid JSON response")?;
     if !json.is_object() || json.get("error").is_some() {
-        return Err(fail("provider did not return a successful response"));
+        return Err("provider did not return a successful response");
     }
     Ok(json)
+}
+
+#[test]
+fn oversized_json_stops_at_the_first_excess_byte_before_parsing() {
+    let mut body = std::io::Cursor::new(b"not JSON and not consumed");
+    assert_eq!(read_json(&mut body, 5).unwrap_err(), "response too large");
+    assert_eq!(body.position(), 6);
+    assert!(read_json(&b"{}"[..], 2).is_ok());
+    assert_eq!(
+        read_json(&b"x"[..], 2).unwrap_err(),
+        "invalid JSON response"
+    );
 }
