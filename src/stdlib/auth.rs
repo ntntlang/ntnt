@@ -3445,7 +3445,9 @@ pub fn init() -> HashMap<String, Value> {
                 let provider = match value_to_provider(&args[0]) {
                     Ok(p) => p,
                     Err(e) => {
-                        return Ok(make_err(Value::String(format!("Invalid provider: {}", e))))
+                        return Ok(make_err(Value::String(format!(
+                            "[auth] Invalid provider: {e}"
+                        ))))
                     }
                 };
 
@@ -3542,7 +3544,9 @@ pub fn init() -> HashMap<String, Value> {
                 let provider = match value_to_provider(&args[0]) {
                     Ok(p) => p,
                     Err(e) => {
-                        return Ok(make_err(Value::String(format!("Invalid provider: {}", e))))
+                        return Ok(make_err(Value::String(format!(
+                            "[auth] Invalid provider: {e}"
+                        ))))
                     }
                 };
 
@@ -3578,7 +3582,8 @@ pub fn init() -> HashMap<String, Value> {
                     Ok(Some(s)) => s,
                     Ok(None) => {
                         return Ok(make_err(Value::String(
-                            "Invalid or expired state parameter (CSRF check failed)".to_string(),
+                            "[auth] Invalid or expired state parameter (CSRF check failed)"
+                                .to_string(),
                         )))
                     }
                 };

@@ -218,7 +218,11 @@ impl IntentError {
                 message,
                 omit_source,
                 ..
-            } => !omit_source && !message.contains("[auth]"),
+            } => {
+                !omit_source
+                    && !message.contains("[auth]")
+                    && !message.contains("auth store unavailable")
+            }
             _ => true,
         }
     }

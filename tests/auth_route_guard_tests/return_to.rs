@@ -275,9 +275,11 @@ fn oauth_call_errors_do_not_quote_arguments() {
         r#"oauth_m2m(42, "private-source", "", [])"#,
         r#"unwrap(oauth_discover("https://private-source@localhost/", "fixture"))"#,
         r#"unwrap(oauth_introspect("https://localhost/#private-source", "", "fixture", ""))"#,
+        r#"unwrap(oauth_exchange(map {}, "private-source", "", ""))"#,
+        r#"unwrap(oauth_exchange(oauth("github", "fixture", ""), "private-source", "missing", "https://app.invalid/callback"))"#,
     ] {
         let source = format!(
-            "import {{ oauth_m2m, oauth_discover, oauth_introspect }} from \"std/auth\"\n{call}"
+            "import {{ oauth, oauth_m2m, oauth_discover, oauth_introspect, oauth_exchange }} from \"std/auth\"\n{call}"
         );
         let mut run = Fixture::start(&source, &["run"], &[]);
         assert!(!run.wait().success());
