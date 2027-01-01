@@ -3170,26 +3170,24 @@ oauth("google", "id", "secret", map { "use_pkce": true })  // => Provider  // Go
 #### `oauth_discover`
 
 ```ntnt
-oauth_discover(issuer: String, client_id: String, client_secret?: String, options?: Map) -> Result<Provider, String>
+oauth_discover(issuer: String, client_id: String) -> Result<Provider, String>
 ```
 
 Create an OAuth provider using OIDC Discovery.
 
-Automatically fetches configuration from the issuer's .well-known/openid-configuration endpoint. Useful for Okta, Auth0, Keycloak, and other OIDC providers.
+Fetches the issuer's .well-known/openid-configuration. The provider has no client secret, requests openid, email and profile, and has PKCE off. This call takes exactly two arguments. For a client secret, custom scopes or PKCE, configure the provider explicitly with oauth(name, config).
 
 **Parameters:**
 
-- `issuer` — The OIDC issuer URL (e.g., "https://mycompany.okta.com")
-- `client_id` — OAuth client ID
-- `client_secret` — OAuth client secret (optional for PKCE)
-- `options` — Optional map: scopes, use_pkce
+- `issuer` — Trusted OIDC issuer URL from application configuration.
+- `client_id` — OAuth client ID.
 
-**Returns:** Result containing Provider or error message
+**Returns:** Ok(provider) on success, or Err(message) if discovery fails.
 
 **Examples:**
 
 ```ntnt
-oauth_discover("https://mycompany.okta.com", "client_id", "secret")  // => Ok(Provider)  // Okta with auto-discovery
+oauth_discover(issuer, client_id)  // => Ok(Provider)  // Discover a provider with the default scopes
 ```
 
 **See also:** `oauth`, `enable_auth`

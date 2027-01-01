@@ -1270,20 +1270,20 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt oauth_discover
     // @module std/auth
-    // @signature oauth_discover(issuer: String, client_id: String, client_secret?: String, options?: Map) -> Result<Provider, String>
+    // @signature oauth_discover(issuer: String, client_id: String) -> Result<Provider, String>
     // Create an OAuth provider using OIDC Discovery.
     //
-    // Automatically fetches configuration from the issuer's .well-known/openid-configuration
-    // endpoint. Useful for Okta, Auth0, Keycloak, and other OIDC providers.
-    // @param issuer The OIDC issuer URL (e.g., "https://mycompany.okta.com")
-    // @param client_id OAuth client ID
-    // @param client_secret OAuth client secret (optional for PKCE)
-    // @param options Optional map: scopes, use_pkce
-    // @returns Result containing Provider or error message
+    // Fetches the issuer's .well-known/openid-configuration. The provider has
+    // no client secret, requests openid, email and profile, and has PKCE off.
+    // This call takes exactly two arguments. For a client secret, custom scopes
+    // or PKCE, configure the provider explicitly with oauth(name, config).
+    // @param issuer Trusted OIDC issuer URL from application configuration.
+    // @param client_id OAuth client ID.
+    // @returns Ok(provider) on success, or Err(message) if discovery fails.
     // @see_also oauth, enable_auth
     // @since v0.3.11
     // @tags #auth, #oidc, #discovery
-    // @example oauth_discover("https://mycompany.okta.com", "client_id", "secret") => Ok(Provider) ~ "Okta with auto-discovery"
+    // @example oauth_discover(issuer, client_id) => Ok(Provider) ~ "Discover a provider with the default scopes"
     module.insert(
         "oauth_discover".to_string(),
         Value::NativeFunction {
