@@ -230,10 +230,15 @@ let name = "ada"
 let [first, second] = [1, 2]
 let mut later = None
 fn fill() { later = "text" }
+let maybe = Some(1)
+fn inspect() { if maybe != None { print(maybe + 1) } }
 "#;
     let exported = library.replace("\nlet ", "\nexport let ");
     for (import, prefix) in [
-        ("import { count, name as who, first, later } from", ""),
+        (
+            "import { count, name as who, first, later, maybe } from",
+            "",
+        ),
         ("import * from", "let who = name\n"),
     ] {
         for library in [library, &exported] {
@@ -245,6 +250,7 @@ let total: Int = count
 print(twice(first))
 print(who == "ada")
 if later != None {{ print(twice(later)) }}
+let copy: Int? = maybe
 "#
             );
             let wrong = format!("{right}let text: String = count\nprint(twice(who))\n");

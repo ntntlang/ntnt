@@ -97,29 +97,32 @@ struct FileExports {
     values: Option<HashSet<String>>,
 }
 
-/// Remove what `statements` declare with `let mut` at the top level.
-fn forget_mutable(statements: &[Statement], variables: &mut HashMap<String, Type>) {
-    for statement in statements {
-        match statement {
-            Statement::Located { stmt, .. }
-            | Statement::Export {
-                statement: Some(stmt),
-                ..
-            } => forget_mutable(std::slice::from_ref(stmt), variables),
-            Statement::Let {
-                name,
-                pattern,
-                mutable: true,
-                ..
-            } => {
-                let mut names = vec![name.clone()];
-                if let Some(pattern) = pattern {
-                    crate::interpreter::pattern_binding_names(pattern, &mut names);
-                }
-                variables.retain(|variable, _| !names.contains(variable));
+/// The names that a top-level statement gives a value that stays as it is.
+fn fixed_names(statement: &Statement) -> Vec<String> {
+    match statement {
+        Statement::Located { stmt, .. }
+        | Statement::Export {
+            statement: Some(stmt),
+            ..
+        } => fixed_names(stmt),
+        Statement::Let {
+            name,
+            pattern,
+            mutable: false,
+            ..
+        } => match pattern {
+            Some(pattern) => {
+                let mut names = Vec::new();
+                crate::interpreter::pattern_binding_names(pattern, &mut names);
+                names
             }
-            _ => {}
-        }
+            None => vec![name.clone()],
+        },
+        Statement::Import { items, .. } => items
+            .iter()
+            .map(|item| item.alias.as_ref().unwrap_or(&item.name).clone())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -4649,12 +4652,16 @@ impl TypeContext {
 
         // Run Pass 2 to trigger return type inference for unannotated functions
         // (diagnostics from the imported file are discarded)
+        let mut variables = HashMap::new();
         for stmt in &ast.statements {
             temp_ctx.check_statement(stmt);
+            // Now, as checking a function can narrow the type for its own use.
+            for name in fixed_names(stmt) {
+                if let Some(typ) = temp_ctx.lookup(&name) {
+                    variables.insert(name, typ.clone());
+                }
+            }
         }
-
-        let mut variables = temp_ctx.scopes.swap_remove(0);
-        forget_mutable(&ast.statements, &mut variables);
 
         // Extract all exports (now with inferred return types)
         let exports = FileExports {
