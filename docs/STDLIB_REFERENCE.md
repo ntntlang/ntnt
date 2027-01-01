@@ -14512,7 +14512,7 @@ join(arr: Array, delim: String) -> String
 
 Joins array elements into a string with a delimiter.
 
-Non-string elements are converted to their string representation.
+Non-string elements are converted to their string representation. Some(x) and Ok(x) are written as x, and None as an empty string.
 
 **Parameters:**
 
@@ -14524,6 +14524,10 @@ Non-string elements are converted to their string representation.
 ```ntnt
 join(["a", "b"], ",")  // => "a,b"  // Join with comma
 ```
+
+**Errors:**
+
+- **TypeError**: join() can't use an Err; handle the error first — *Fix: Unwrap the value or give it a default with ??*
 
 **See also:** `split`, `concat`
 
@@ -17010,7 +17014,7 @@ build_query(params: Map) -> String
 
 Builds a URL query string from a map of key-value pairs.
 
-Keys and values are URL-encoded using component encoding. Pairs are joined with & separators.
+Keys and values are URL-encoded using component encoding. Pairs are joined with & separators. Some(x) and Ok(x) are written as x, and a parameter that is None is left out.
 
 **Parameters:**
 
@@ -17023,6 +17027,10 @@ Keys and values are URL-encoded using component encoding. Pairs are joined with 
 ```ntnt
 build_query(map { "a": "1", "b": "2" })  // => "a=1&b=2"  // Map to query string
 ```
+
+**Errors:**
+
+- **TypeError**: build_query() can't use an Err for 'q'; handle the error first — *Fix: Unwrap the value or give it a default with ??*
 
 **See also:** `parse_query`, `encode_component`
 
