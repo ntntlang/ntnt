@@ -89,40 +89,43 @@ struct FileExports {
     enums: HashMap<String, Vec<EnumVariantSig>>,
     type_aliases: HashMap<String, Type>,
     struct_type_params: HashMap<String, Vec<String>>,
-    /// The types of its variables. One declared with `let mut` isn't here, as
-    /// a function may have given it a value of another type.
+    /// The types of its variables. Only one that is declared once, without
+    /// `mut`, and never assigned has a known type. The others are `Any`.
     variables: HashMap<String, Type>,
     /// Every function, variable and enum variant the file may export. `None`
     /// when that can't be known from its source.
     values: Option<HashSet<String>>,
 }
 
-/// The names that a top-level statement gives a value that stays as it is.
-fn fixed_names(statement: &Statement) -> Vec<String> {
+/// The variables that a top-level statement declares or imports, and whether
+/// they are declared with `let mut`.
+fn declared_variables(statement: &Statement) -> (Vec<String>, bool) {
     match statement {
         Statement::Located { stmt, .. }
         | Statement::Export {
             statement: Some(stmt),
             ..
-        } => fixed_names(stmt),
+        } => declared_variables(stmt),
         Statement::Let {
             name,
             pattern,
-            mutable: false,
+            mutable,
             ..
-        } => match pattern {
-            Some(pattern) => {
-                let mut names = Vec::new();
-                crate::interpreter::pattern_binding_names(pattern, &mut names);
-                names
+        } => {
+            let mut names = Vec::new();
+            match pattern {
+                Some(pattern) => crate::interpreter::pattern_binding_names(pattern, &mut names),
+                None => names.push(name.clone()),
             }
-            None => vec![name.clone()],
-        },
-        Statement::Import { items, .. } => items
-            .iter()
-            .map(|item| item.alias.as_ref().unwrap_or(&item.name).clone())
-            .collect(),
-        _ => Vec::new(),
+            (names, *mutable)
+        }
+        Statement::Import { items, .. } => {
+            let names = items
+                .iter()
+                .map(|item| item.alias.as_ref().unwrap_or(&item.name).clone());
+            (names.collect(), false)
+        }
+        _ => (Vec::new(), false),
     }
 }
 
@@ -251,6 +254,9 @@ pub struct TypeContext {
     resolving_files: Vec<String>,
     /// Detected circular import cycles (accumulated from nested contexts)
     detected_cycles: Vec<String>,
+    /// Every name assigned to after its declaration, anywhere in the file.
+    assigned: HashSet<String>,
+    has_wildcard_import: bool,
     /// Last attributed line per `${...}` interpolation finding (snippet + ident).
     /// Suppresses the double-visit of expression statements
     /// (check_statement + infer_statement_terminal_type) while still
@@ -912,6 +918,8 @@ impl TypeContext {
             module_cache: HashMap::new(),
             resolving_files: Vec::new(),
             detected_cycles: Vec::new(),
+            assigned: HashSet::new(),
+            has_wildcard_import: false,
             js_interp_reported: HashMap::new(),
             function_requires: HashMap::new(),
         }
@@ -3546,6 +3554,13 @@ impl TypeContext {
             Expression::Assign { target, value } => {
                 let _target_type = self.infer_expression(target);
                 let value_type = self.infer_expression(value);
+                let mut root = target.as_ref();
+                while let Expression::Index { object, .. } = root {
+                    root = object;
+                }
+                if let Expression::Identifier(name) = root {
+                    self.assigned.insert(name.clone());
+                }
                 match target.as_ref() {
                     Expression::Identifier(name) => self.rebind(name, value_type),
                     // `m[key] = value` can add a value of another type.
@@ -4655,11 +4670,20 @@ impl TypeContext {
         let mut variables = HashMap::new();
         for stmt in &ast.statements {
             temp_ctx.check_statement(stmt);
-            // Now, as checking a function can narrow the type for its own use.
-            for name in fixed_names(stmt) {
-                if let Some(typ) = temp_ctx.lookup(&name) {
-                    variables.insert(name, typ.clone());
-                }
+            // Look now: checking a function can narrow a type for its own use.
+            let (names, mutable) = declared_variables(stmt);
+            for name in names {
+                let typ = match temp_ctx.lookup(&name) {
+                    Some(typ) if !mutable && !variables.contains_key(&name) => typ.clone(),
+                    _ => Type::Any,
+                };
+                variables.insert(name, typ);
+            }
+        }
+        for (name, typ) in &mut variables {
+            // `import *` can replace any of them.
+            if temp_ctx.has_wildcard_import || temp_ctx.assigned.contains(name) {
+                *typ = Type::Any;
             }
         }
 
@@ -4741,6 +4765,7 @@ impl TypeContext {
         }
 
         if wildcard {
+            self.has_wildcard_import = true;
             let module_sigs = get_module_signatures(source);
             if !module_sigs.is_empty() {
                 for (name, sig) in module_sigs {

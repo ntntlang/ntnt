@@ -272,3 +272,38 @@ let copy: Int? = maybe
         }
     }
 }
+
+/// The value another file gets can have another type than the declaration.
+#[test]
+fn lint_does_not_guess_the_type_of_an_imported_variable_that_changes() {
+    for library in [
+        "let mut value = 1\nvalue = \"text\"",
+        "let value = 1\nlet mut value = \"text\"",
+        "let value = 1\nlet value = \"text\"",
+        "let value = 1\nvalue = \"text\"",
+        "let value = 1\nfn change() { value = \"text\" }\nchange()",
+        "let value = 1\nimport * from \"./other.tnt\"",
+        "let [value, rest] = [1, 2]\nlet mut [value, rest] = [\"text\", \"b\"]",
+    ] {
+        for import in [
+            "import { value } from \"./library.tnt\"",
+            "import * from \"./library.tnt\"",
+            "import * from \"./first.tnt\"\nimport * from \"./library.tnt\"",
+        ] {
+            let main = format!("{import}\nlet text: String = value\nprint(text)\n");
+            let dir = project(&[
+                ("library.tnt", library),
+                ("first.tnt", "let value = 1\n"),
+                ("other.tnt", "let value = \"text\"\n"),
+                ("main.tnt", &main),
+            ]);
+            let (ok, output) = ntnt(dir.path(), &["run", "main.tnt"]);
+            assert!(ok && output.ends_with("text\n"), "{library}: {output}");
+            let (_, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
+            assert!(
+                !output.contains("Type mismatch"),
+                "{library}\n{main}{output}"
+            );
+        }
+    }
+}

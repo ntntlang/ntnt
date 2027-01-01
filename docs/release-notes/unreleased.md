@@ -93,6 +93,6 @@ Lint also stops reporting some code that works, exported or not:
 - It reported a value from a map that holds several types, such as `user["name"]` or `user.name` in `map { "name": "Ada", "age": 36 }`. Lint no longer guesses the type. A map whose values all have one type is checked as before.
 - It rejected a plain value for a parameter that defaults to `None`.
 - It reported `a ?? b ?? "default"` as possibly `None`.
-- It gave a variable imported from another file a type of its own, so `let total: Int = count` was an error even when `count` is an Int. A variable declared with `let mut` in the other file now has no known type.
+- It gave a variable imported from another file a type of its own, so `let total: Int = count` was an error even when `count` is an Int. If the other file declares the variable with `let mut`, or changes it later, lint treats its type as unknown.
 
 See the [0.6.13 release notes](v0.6.13.md).
