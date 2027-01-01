@@ -3058,9 +3058,7 @@ impl TypeContext {
                         _ => Type::Array(Box::new(Type::String)),
                     },
                     "values" => match &obj_type {
-                        Type::Map { value_type, .. } => {
-                            Type::Array(Box::new(map_value(value_type)))
-                        }
+                        Type::Map { value_type, .. } => Type::Array(value_type.clone()),
                         _ => Type::Any,
                     },
                     "entries" => match &obj_type {
@@ -3534,7 +3532,7 @@ impl TypeContext {
                                 value_type: old,
                             }) = self.lookup(name).cloned()
                             {
-                                if !value_type.is_compatible(&old) {
+                                if value_type == Type::Any || !value_type.is_compatible(&old) {
                                     self.rebind(
                                         name,
                                         Type::Map {
@@ -4048,7 +4046,7 @@ impl TypeContext {
                 }
                 "values" if arguments.len() == 1 => {
                     if let Type::Map { value_type, .. } = &arg_types[0] {
-                        return Type::Array(Box::new(map_value(value_type)));
+                        return Type::Array(value_type.clone());
                     }
                 }
                 "entries" if arguments.len() == 1 => {
@@ -10431,11 +10429,14 @@ print(trim(user.name))
 print(trim(get_key(user, "name") ?? ""))
 let { name } = user
 print(trim(name))"#,
-            // One of its values, after a check
+            // An unknown value added later
             r#"
-for value in values(map { "name": "Ada", "age": 36 }) {
-    if typeof(value) == "String" { print(trim(value)) }
-}"#,
+fn label(value) {
+    let mut out = map { "ok": true }
+    out["name"] = value
+    return trim(out["name"])
+}
+print(label("Ada"))"#,
             // A map changed after it was made
             r#"
 let mut user = map { "name": "Ada" }
@@ -10488,7 +10489,7 @@ fn pick(values, key) {
 }
 print(trim(pick(["a", "b"], "first")))"#,
         ] {
-            let source = &format!("import {{ trim }} from \"std/string\"\nimport {{ get_key, values }} from \"std/collections\"{source}\n");
+            let source = &format!("import {{ trim }} from \"std/string\"\nimport {{ get_key }} from \"std/collections\"{source}\n");
             let diagnostics = check(source);
             assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
         }
@@ -10507,6 +10508,16 @@ print(read(get_env("FIRST") ?? Some("fallback")))"#
             let errors = check_errors(&source);
             assert_eq!(errors.len(), 1, "{parameter}: {errors:?}");
         }
+    }
+
+    #[test]
+    fn a_list_of_mixed_map_values_is_still_checked() {
+        let errors = check_errors(
+            r#"
+import { values } from "std/collections"
+let names: [String] = values(map { "name": "Ada", "age": 36 })"#,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
     }
 
     #[test]
