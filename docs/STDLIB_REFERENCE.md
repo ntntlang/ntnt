@@ -2035,7 +2035,7 @@ use_middleware(fn(req) { print("Request: " + req.method + " " + req.path) })  //
 
 ## std/auth
 
-Full OAuth 2.0 and OIDC authentication with JWT support
+Local sign-in, sessions, OAuth client operations and JWT verification
 
 ```ntnt
 import { oauth, oauth_discover, oauth_m2m } from "std/auth"
@@ -2045,13 +2045,13 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 
 | Function | Description |
 |----------|-------------|
-| [`auth_callback`](#auth_callback) | Handle OAuth callback - exchanges code for tokens, creates session. |
+| [`auth_callback`](#auth_callback) | Refuse OAuth sign-in while verified completion is unavailable. No code exchange, session write or cookie issuance. A bound attempt can carry its safe return target to a local failure page once. Old exchange links fail. |
 | [`auth_challenge_csrf_field`](#auth_challenge_csrf_field) | Get an HTML hidden input field for the current staged auth challenge CSRF token. |
 | [`auth_challenge_csrf_token`](#auth_challenge_csrf_token) | Get the CSRF token bound to the current staged auth challenge. |
 | [`auth_health`](#auth_health) | Return auth diagnostics for the built-in `/auth/health` route. |
 | [`auth_logout`](#auth_logout) | Handle logout - clears the session and redirects. |
 | [`auth_me`](#auth_me) | Return current user as JSON for SPAs. |
-| [`auth_start`](#auth_start) | Handle OAuth login start - redirects to the provider's authorization page. |
+| [`auth_start`](#auth_start) | Redirect to a provider. Completion is disabled, so do not offer this as a sign-in link. |
 | [`begin_auth_challenge`](#begin_auth_challenge) | Persist a pending auth challenge and attach the challenge cookie. |
 | [`begin_totp_enrollment`](#begin_totp_enrollment) | Start TOTP enrollment for a local identity and return one-time setup material. |
 | [`bootstrap_local_user`](#bootstrap_local_user) | Provision an initial local credential record for app setup flows. |
@@ -2060,7 +2060,7 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 | [`confirm_totp_enrollment`](#confirm_totp_enrollment) | Confirm a pending local TOTP enrollment using a code from the authenticator app. |
 | [`consume_magic_link`](#consume_magic_link) | Atomically consume a one-time passwordless sign-in token. |
 | [`consume_password_reset`](#consume_password_reset) | Consume a one-time password reset token and rotate the local password. |
-| [`create_session_from_oauth`](#create_session_from_oauth) | Create a session from OAuth user info and tokens. |
+| [`create_session_from_oauth`](#create_session_from_oauth) | Retired. A profile or token map is not proof of sign-in. The name remains importable so callers can handle the error. |
 | [`csrf_field`](#csrf_field) | Get an HTML hidden input field with the CSRF token. |
 | [`csrf_token`](#csrf_token) | Get the CSRF token for the current session. |
 | [`current_auth_challenge`](#current_auth_challenge) | Get the current staged auth challenge from the request. |
@@ -2081,11 +2081,11 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 | [`magic_link_flow`](#magic_link_flow) | Coordinate a secure email magic-link request and confirmation flow. |
 | [`oauth`](#oauth) | Create an OAuth provider configuration. |
 | [`oauth_discover`](#oauth_discover) | Create an OAuth provider using OIDC Discovery. |
-| [`oauth_exchange`](#oauth_exchange) | Exchange OAuth authorization code for tokens and user info. |
+| [`oauth_exchange`](#oauth_exchange) | Retired. The request-less exchange does not accept codes or return tokens. The name remains importable so callers can handle the error. |
 | [`oauth_introspect`](#oauth_introspect) | Introspect a token using the provider's introspection endpoint (RFC 7662). |
 | [`oauth_m2m`](#oauth_m2m) | Get an access token using client credentials grant (M2M authentication). |
-| [`oauth_refresh`](#oauth_refresh) | Refresh the access token for the current session. |
-| [`oauth_start`](#oauth_start) | Generate an OAuth authorization URL for manual flow control. |
+| [`oauth_refresh`](#oauth_refresh) | Session token refresh is temporarily unavailable. This call does not read the session, contact the provider, or update stored credentials. |
+| [`oauth_start`](#oauth_start) | Retired. This request-less call cannot bind an attempt to a browser. The name remains importable so callers can handle the error. |
 | [`oauth_validate`](#oauth_validate) | Verify an issuer-signed JWT access token locally. No key is taken from the token or fetched over the network. |
 | [`require_auth`](#require_auth) | Protect routes with the configured auth session. |
 | [`reset_totp`](#reset_totp) | Clear a local user's pending or confirmed TOTP enrollment. |
@@ -2117,15 +2117,13 @@ import { oauth, oauth_discover, oauth_m2m } from "std/auth"
 auth_callback(req: Request) -> Response
 ```
 
-Handle OAuth callback - exchanges code for tokens, creates session.
-
-Use with a route like GET /auth/{provider}/callback. Reads state and code from query params, validates CSRF, exchanges code for tokens, and creates a user session. With `return_to_requested_url`, it then redirects to the page this attempt started from, if any, instead of after_login.
+Refuse OAuth sign-in while verified completion is unavailable. No code exchange, session write or cookie issuance. A bound attempt can carry its safe return target to a local failure page once. Old exchange links fail.
 
 **Parameters:**
 
-- `req` — The HTTP request with query params state and code
+- `req` — HTTP callback request
 
-**Returns:** Redirect response to after_login URL, or the attempt's requested page, with session cookie
+**Returns:** Failure redirect, or HTTP 503 if the attempt store is unavailable
 
 **Examples:**
 
@@ -2287,7 +2285,7 @@ get("/auth/me", auth_me)  // Wire up user endpoint
 auth_start(req: Request) -> Response
 ```
 
-Handle OAuth login start - redirects to the provider's authorization page.
+Redirect to a provider. Completion is disabled, so do not offer this as a sign-in link.
 
 Use with a route like GET /auth/{provider}. Reads the provider name from req.params.provider and generates the OAuth authorization URL with PKCE/nonce. With `return_to_requested_url`, a safe `return_to` query parameter is stored with this attempt's state on the server; the provider never receives it.
 
@@ -2566,25 +2564,23 @@ let user = consume_password_reset(form["token"] ?? "", form["new_password"] ?? "
 create_session_from_oauth(provider_name: String, user_info: Map, tokens?: Map) -> Result<Map, String>
 ```
 
-Create a session from OAuth user info and tokens.
-
-Use this after oauth_exchange to create a session. Returns the session info and Set-Cookie header value.
+Retired. A profile or token map is not proof of sign-in. The name remains importable so callers can handle the error.
 
 **Parameters:**
 
-- `provider_name` — Name of the provider (for user_id prefix)
-- `user_info` — User info map from oauth_exchange
-- `tokens` — Optional tokens map from oauth_exchange
+- `provider_name` — Legacy provider name
+- `user_info` — Legacy user profile map
+- `tokens` — Optional legacy token map
 
-**Returns:** Ok(map with session_id, user_id, cookie) or Err on failure
+**Returns:** Err without contacting a provider or changing session state
 
 **Examples:**
 
 ```ntnt
-create_session_from_oauth("github", user_info, tokens)  // => Ok({session_id: "...", cookie: "..."})  // Create session
+create_session_from_oauth("github", user_info, tokens)  // => Err(...)  // Legacy call refused
 ```
 
-**See also:** `oauth_exchange`, `get_session`
+**See also:** `auth_callback`
 
 *Since v0.3.11*
 
@@ -2738,9 +2734,9 @@ enable_auth(providers: [Provider], preset_or_options?: String | Map, overrides?:
 
 Initialize the authentication system with OAuth providers. Pass an empty provider array for local-only auth (passwords, magic links, sessions) without OAuth. Every call form accepts the same option keys.
 
-Stores provider configurations for use by auth handlers. After calling this, you can use auth_start, auth_callback, and auth_logout with routes to enable OAuth login.
+OAuth starts can still redirect to a provider. Callback sign-in and session token refresh are unavailable in this build. Do not deploy it for SSO.
 
-Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url", "redis://url", "rediss://url", "valkey://url" or "valkeys://url". A PostgreSQL store connection gets connect_timeout (10 seconds by default) per address for name lookup, TLS and login, as std/db/postgres does. PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode honored; without it, verify-full unless every host is local). rediss:// and valkeys:// use TLS verified against the host CA store; redis:// and valkey:// are plaintext. TLS never falls back to plaintext. Redis and Valkey bound lookup and setup together for startup, individual session lookups, session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link counters. TLS shares 10 seconds across addresses and uses the first TCP peer. Ordinary plaintext addresses get separate budgets. Each command on these paths gets another 10 seconds through the complete reply. Session listing (user_sessions) and other Redis store operations still bound individual setup waits only. These are not deadlines for the whole request or sign-in flow. With Redis or Valkey, session creation, staged challenges, OAuth state and exchange records require store confirmation. A miss or failed operation does not switch to process memory. After an unconfirmed sign-in, start a new sign-in when the store is available. Built-in presets: "consumer", "admin", "internal", "strict". Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions, refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure, logout_url/after_logout, protected_paths, route_prefix, login_page, login_page_title, login_page_logo_url, login_page_heading, login_page_copy, cookie_name, cookie_secure, cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint, return_to_requested_url. When a preset string is used, the overrides map is applied on top of the preset. Set `return_to_requested_url: true` to return signed-out GET and HEAD requests to their original local page after OAuth sign-in. The default is false. Missing or unsafe destinations use `after_login`. Existing PostgreSQL stores need one start with this option as schema owner to add the nullable `auth_oauth_states.return_to` column.
+Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url", "redis://url", "rediss://url", "valkey://url" or "valkeys://url". A PostgreSQL store connection gets connect_timeout (10 seconds by default) per address for name lookup, TLS and login, as std/db/postgres does. PostgreSQL stores follow the std/db/postgres connect() TLS policy (sslmode honored; without it, verify-full unless every host is local). rediss:// and valkeys:// use TLS verified against the host CA store; redis:// and valkey:// are plaintext. TLS never falls back to plaintext. Redis and Valkey bound lookup and setup together for startup, individual session lookups, session creation and rotation, OAuth state, challenge creation, lookup and consumption, and magic-link counters. TLS shares 10 seconds across addresses and uses the first TCP peer. Ordinary plaintext addresses get separate budgets. Each command on these paths gets another 10 seconds through the complete reply. Session listing (user_sessions) and other Redis store operations still bound individual setup waits only. These are not deadlines for the whole request or sign-in flow. With Redis or Valkey, session creation, staged challenges, OAuth state writes and reads require store confirmation. A miss or failed operation does not switch to process memory. After an unconfirmed sign-in, start a new sign-in when the store is available. Built-in presets: "consumer", "admin", "internal", "strict". Supported option keys: session_secret, session_ttl, refresh_ttl, sliding_sessions, refresh_throttle, max_session_ttl, success_url/after_login, failure_url/after_failure, logout_url/after_logout, protected_paths, route_prefix, login_page, login_page_title, login_page_logo_url, login_page_heading, login_page_copy, cookie_name, cookie_secure, cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint, return_to_requested_url. When a preset string is used, the overrides map is applied on top of the preset. With `return_to_requested_url: true`, a bound attempt can keep a safe local destination on a local failure redirect. The default is false. Existing PostgreSQL stores need one start with this option as schema owner to add the nullable `auth_oauth_states.return_to` column.
 
 **Parameters:**
 
@@ -2758,7 +2754,7 @@ let github = oauth("github", get_env("GITHUB_ID"), get_env("GITHUB_SECRET"))
 enable_auth([github], map { "session_secret": "my-secret" })
 enable_auth([github], "admin")  // Admin preset
 enable_auth([github], "consumer", map { "session_store": "sqlite:./sessions.db" })  // Preset plus overrides
-enable_auth([github], map { "after_login": "/", "return_to_requested_url": true })  // Return to the requested page after sign-in
+enable_auth([github], map { "after_login": "/", "return_to_requested_url": true })  // Keep the requested page with the attempt
 enable_auth([github], map { "session_store": "redis://localhost:6379" })  // Redis sessions
 enable_auth([github], map { "session_store": "rediss://:secret@cache.example.com:6380/0" })  // Redis sessions over verified TLS
 ```
@@ -3139,7 +3135,7 @@ oauth(provider: String, config: Map) -> Provider
 
 Create an OAuth provider configuration.
 
-Supports built-in providers (google, github, facebook, microsoft, discord, twitter, linkedin, apple) with sensible defaults, or custom providers with full configuration. Supports OIDC (ID tokens, nonce validation) and PKCE.
+Supports built-in providers (google, github, facebook, microsoft, discord, twitter, linkedin, apple) with sensible defaults, or custom providers with full configuration. Registration does not enable callback sign-in in this build.
 
 Provider map fields accept Some(x) and Ok(x). None omits a field. An Err, a wrong type or a missing scope entry fails validation. Extra authorization parameters are public: never put credentials or protocol fields there.
 
@@ -3202,26 +3198,24 @@ oauth_discover(issuer, client_id)  // => Ok(Provider)  // Discover a provider wi
 oauth_exchange(provider: Map, code: String, state: String, redirect_uri: String) -> Result<Map, String>
 ```
 
-Exchange OAuth authorization code for tokens and user info.
-
-Use this after receiving the callback with code and state parameters. Returns tokens and user info - you decide what to do with them (create session, etc).
+Retired. The request-less exchange does not accept codes or return tokens. The name remains importable so callers can handle the error.
 
 **Parameters:**
 
 - `provider` — Provider config from oauth()
 - `code` — Authorization code from callback
-- `state` — State parameter from callback (for CSRF validation)
-- `redirect_uri` — Same redirect_uri used in oauth_start
+- `state` — Legacy state parameter from callback
+- `redirect_uri` — Legacy redirect URI
 
-**Returns:** Ok(map with tokens and user_info) or Err on failure
+**Returns:** Err without contacting a provider or changing session state
 
 **Examples:**
 
 ```ntnt
-oauth_exchange(github, code, state, redirect_uri)  // => Ok({access_token: "...", user_info: {...}})  // Exchange code
+oauth_exchange(github, code, state, redirect_uri)  // => Err(...)  // Legacy call refused
 ```
 
-**See also:** `oauth_start`, `create_session_from_oauth`
+**See also:** `auth_callback`
 
 *Since v0.3.11*
 
@@ -3295,23 +3289,21 @@ oauth_m2m("https://oauth.example.com/token", "id", "secret", ["api.read"])  // =
 oauth_refresh(req: Request) -> Result<Map, String>
 ```
 
-Refresh the access token for the current session.
-
-Uses the stored refresh token to get a new access token. Updates the session with new tokens. Requires enable_auth() with store_tokens: true.
+Session token refresh is temporarily unavailable. This call does not read the session, contact the provider, or update stored credentials.
 
 **Parameters:**
 
-- `req` — The HTTP request object
+- `req` — Current HTTP request
 
-**Returns:** Result containing new token info or error
+**Returns:** Err indicating that refresh is unavailable
 
 **Examples:**
 
 ```ntnt
-oauth_refresh(req)  // => Ok({access_token: "...", expires_in: 3600})  // Refresh tokens
+oauth_refresh(req)  // => Err(...)  // No token refresh during the transition
 ```
 
-**See also:** `get_session`, `oauth`
+**See also:** `get_session`
 
 *Since v0.3.11*
 
@@ -3323,24 +3315,22 @@ oauth_refresh(req)  // => Ok({access_token: "...", expires_in: 3600})  // Refres
 oauth_start(provider: Map, redirect_uri: String) -> Result<String, String>
 ```
 
-Generate an OAuth authorization URL for manual flow control.
-
-Use this when you want to control the OAuth flow manually instead of using auth_start. Returns the authorization URL with state parameter for CSRF protection.
+Retired. This request-less call cannot bind an attempt to a browser. The name remains importable so callers can handle the error.
 
 **Parameters:**
 
 - `provider` — Provider config from oauth()
 - `redirect_uri` — Your callback URL
 
-**Returns:** Ok(auth_url) to redirect user to, Err on failure
+**Returns:** Err without contacting a provider or changing session state
 
 **Examples:**
 
 ```ntnt
-oauth_start(github, "https://myapp.com/callback")  // => Ok("https://github.com/...")  // Get auth URL
+oauth_start(github, "https://myapp.com/callback")  // => Err(...)  // Legacy call refused
 ```
 
-**See also:** `oauth_exchange`, `oauth`
+**See also:** `auth_start`
 
 *Since v0.3.11*
 
@@ -3638,7 +3628,7 @@ sign_in_session(response: Response, req: Request, session: Map, options?: Map) -
 
 Persist a request-aware session and attach the auth cookie to an existing response.
 
-Use this after password, magic-link, or other non-OAuth login flows. The request argument lets `std/auth` rotate/migrate any existing session and capture the same device/IP/user-agent metadata used by OAuth callbacks. If an existing session for the same user is rotated and the new session has no explicit `claims`/`data`, its session data is preserved. Cross-user sign-in always starts with only the provided session data. Migration note for 0.4.9 pre-release callers: the old `sign_in_session(response, session, options?)` shape is intentionally not supported; pass the current request as the second argument so metadata and session rotation are not silently skipped. The session map must include `subject_id`, and may optionally include `provider`, `email`, `name`, `picture`, `claims`, `data`, or `raw`.
+Use this after password, magic-link, or other non-OAuth login flows. The request argument lets `std/auth` rotate/migrate any existing session and capture device, IP and user-agent metadata. If an existing session for the same user is rotated and the new session has no explicit `claims`/`data`, its session data is preserved. Cross-user sign-in always starts with only the provided session data. Migration note for 0.4.9 pre-release callers: the old `sign_in_session(response, session, options?)` shape is intentionally not supported; pass the current request as the second argument so metadata and session rotation are not silently skipped. The session map must include `subject_id`, and may optionally include `provider`, `email`, `name`, `picture`, `claims`, `data`, or `raw`.
 
 **Parameters:**
 

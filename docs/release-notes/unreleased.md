@@ -8,6 +8,14 @@ If you used `SELECT *` and ignored those fields, select only the columns you nee
 
 **Do not retry a write just because its `RETURNING` column failed to decode.** PostgreSQL already ran the statement. Use an explicit transaction and roll it back on error if the write depends on reading the result. Going back to 0.6.13 restores the silent placeholder; it does not undo writes.
 
+## OAuth sign-in transition
+
+**Do not deploy this intermediate build to applications that need browser SSO.** Request-aware starts still build a provider redirect, including for a registered HTTP localhost callback in development. The callback now follows the failure path without exchanging the code, accepting an old ticket, issuing a cookie or creating a session. A bound attempt can preserve a safe requested page on a local failure redirect.
+
+- `oauth_start`, `oauth_exchange` and `create_session_from_oauth` remain importable but return `Err`. Remove those calls. Do not substitute an application-created session from unverified provider data.
+- `oauth_refresh` returns `Err`. Session reads no longer redeem a stored refresh token on expiry. Local sign-in, session rotation and ordinary sliding expiry remain available. This change does not migrate or revoke existing sessions.
+- Test applications that require provider sign-in again when verified callbacks are available. Do not run mixed versions against the same session store during the transition.
+
 ## OAuth provider requests
 
 Use the final HTTPS URLs for discovery, code exchange, refresh, UserInfo, client credentials and token introspection. NTNT connects directly to checked addresses, without proxy settings, redirects or automatic request retries. Endpoints must not contain credentials or fragments. Private-network destinations are not enabled by the general `fetch` opt-outs. For local tests only, start the process with `APP_ENV=development` and use `http://localhost` or a loopback IP. Production mode or a host policy blocking that destination still prevents plaintext requests.

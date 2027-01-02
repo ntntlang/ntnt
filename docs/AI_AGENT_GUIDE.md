@@ -1989,7 +1989,7 @@ Redis/Valkey URLs (`std/kv` `open()`, `std/jobs` `configure_queue` stores and au
 
 Each startup `PING`, `SCAN` page and legacy cleanup `DEL` has its own 10 seconds through the final reply byte. This is not a 10-second limit on the whole migration. A timeout closes the connection and fails initialization without switching stores or retrying the command. A deletion may have committed even if its reply was lost. A later explicit startup scans for remaining legacy keys.
 
-**Live sign-in storage** uses the same setup policy for individual session lookups (including refresh lookup), session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
+**Live sign-in storage** uses the same setup policy for individual session lookups, session creation and rotation, OAuth state, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
 
 **Public `std/kv` stores** opened by `open()` or `with_store()` use the same setup budgets by default. On ordinary plaintext connections, a transport failure can advance to the next address even after a partial reply if setup consists only of optional client metadata (RESP2, no password, database 0). A rejected or partially answered setup involving `AUTH`, `HELLO` or `SELECT` stops the attempt. The setup limit does not apply to later commands or pipelines. [KV recovery](#redis-and-valkey-deadlines) explains how to handle an uncertain result.
 
@@ -2414,7 +2414,7 @@ fn get(req) {
 
 Boundary rule: use `std/auth` for auth flows, sessions, CSRF, current-user helpers, and TOTP. Use `std/crypto` for generic crypto helpers like `uuid`, `hash_password`, and `verify_password`.
 
-Full OAuth, session management, CSRF, JWT, TOTP, and local credential bootstrap, setup completion, password reset, and verification support.
+Local sign-in, sessions, CSRF, JWT, TOTP, credential bootstrap, password reset, OAuth discovery, machine grants and access-token verification. This build does not complete browser OAuth sign-in or refresh session tokens.
 
 Persistent `session_store` URLs follow the [Runtime TLS](#runtime-tls-postgresql-redisvalkey) rules: `postgres://` stores honor `sslmode` (verify-full by default for non-local hosts), `rediss://` and `valkeys://` use verified TLS, and `redis://`/`valkey://` are plaintext. Session rows can hold retained OAuth tokens, so use TLS for any store reached over a network.
 
@@ -2816,13 +2816,15 @@ fn admin_api(req) {
 
 ### Basic OAuth Setup
 
+**Intermediate build: do not deploy for browser SSO.** Provider configuration and request-aware starts are available for integration tests, but callbacks cannot sign in. Do not expose a provider button until verified completion is available. `oauth_start`, `oauth_exchange` and `create_session_from_oauth` are retired and return `Err`. Do not pass provider data to `sign_in_session` as a replacement. `oauth_refresh` returns `Err`; session reads do not contact providers. The example below shows configuration only.
+
 Configure the final HTTPS URLs, not redirectors. Provider requests go directly to checked addresses and do not use proxy settings. For a loopback test provider only, set `APP_ENV=development` before starting NTNT. Keep credentials out of URLs and source. Handle a failed exchange without automatically resending a code or refresh token.
 
 Provider map fields accept `Some(x)` and `Ok(x)`. `None` leaves a field out; an `Err` or a wrong type stops setup instead of selecting a default. For example, `"use_pkce": Some(true)` requests PKCE. Pass all custom settings in `oauth(name, config)`. Built-in `prompt` and `access_type` and custom `extra_params` appear in the browser URL. Never put credentials there.
 
 With Redis or Valkey configured, `std/auth` uses that store alone for sessions, OAuth state, exchange records and staged challenges. An unavailable store is not a reason to switch to memory. A failed write may already have committed. Wait for the service to recover and start a fresh sign-in rather than resubmitting a one-time operation.
 
-If the store cannot confirm sign-in, built-in OAuth routes return HTTP 503 without a new cookie or redirect. `oauth_start`, `oauth_exchange` and `create_session_from_oauth` report a storage `Err`; response-building sign-in and challenge helpers raise an error. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
+If the store cannot confirm an OAuth start, the built-in route returns HTTP 503 without a browser cookie or redirect. Response-building local sign-in and challenge helpers raise an error on storage failure. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
 
 ```ntnt
 import { oauth, enable_auth, get_user, logout_user } from "std/auth"
@@ -2908,47 +2910,26 @@ With the default `route_prefix` of `/auth`, `enable_auth()` registers these sign
 
 - `GET /auth` — Built-in sign-in page (provider chooser)
 - `GET /auth/{provider}` — Start the OAuth flow for one provider
-- `GET /auth/{provider}/callback` — Handle the OAuth callback for that provider (for example, `/auth/github/callback`)
+- `GET /auth/{provider}/callback` — Refuse completion without issuing a session cookie; a bound attempt can preserve its page on the failure redirect.
 - `POST /auth/logout` — Clear the session and redirect to `logout_url`
 
 There is no `login_url` option. Local-only apps pass an empty provider array and mount their own login form (see the Local Auth Quickstart). Every call form (`enable_auth(providers)`, `enable_auth(providers, options)`, `enable_auth(providers, "preset")`, `enable_auth(providers, "preset", overrides)`) accepts the same option keys.
 
 ### Returning to the Requested Page
 
-Set `return_to_requested_url: true` to return a visitor to the requested local page after OAuth sign-in. The default is off; `after_login` remains the fallback.
+`return_to_requested_url: true` keeps a safe local GET or HEAD destination with a browser-bound attempt. The default is off. For example, a signed-out visitor opening `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The provider receives opaque state, not the page. During the transition, the callback can pass that destination once to a local `after_failure` page, not sign the visitor in. A POST is never replayed.
 
-```ntnt
-enable_auth([google], map {
-    "after_login": "/",
-    "return_to_requested_url": true,
-    "protected_paths": ["/reports/*"]
-})
-```
+Off-site targets, paths under the auth route prefix, dot segments, control characters and targets over 2048 bytes are rejected. Destinations grant no access: the page still checks the session and authorization. Browsers never send a URL fragment (`#section`).
 
-A signed-out visitor who opens `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The sign-in page passes the destination on to `/auth/{provider}`, which stores it with that attempt's OAuth state on the server. The provider receives only the opaque state. After the callback, the browser lands on `/reports/42?view=history`, with repeated and encoded query parameters as they were.
-
-- Only GET and HEAD requests carry their page. A signed-out form POST still goes to sign in and then to `after_login`, so a write is never repeated.
-- Each attempt keeps its own destination and uses it once, so two tabs can finish signing in in either order.
-- `safe_return_to` checks every destination and never rewrites one. Off-site targets (`//host`, `/\host`, `https://...`), control characters, `"`, `<` and `>`, dot segments, anything over 2048 bytes and paths under `route_prefix`, where std/auth's sign-in routes live, fall back to `after_login`.
-- The page runs its own checks with the new session. Returning there grants no access.
-- After a failed or cancelled sign-in, a local `after_failure` page receives the destination as `return_to`. Forward it as shown below, and the next attempt still ends there.
-- Browsers never send the URL fragment (`#section`). To keep one, capture it in the page and include it in `return_to` yourself.
-
-Custom guards and sign-in pages hand the destination on with `sign_in_url`:
+For a custom sign-in page, use `sign_in_url` to forward the destination to your local handler:
 
 ```ntnt
 import { get_user, sign_in_url } from "std/auth"
-import { html, redirect, text } from "std/http/server"
+import { redirect, text } from "std/http/server"
 
 fn members(req) {
     let user = get_user(req) otherwise { return redirect(sign_in_url(req, "/login")) }
     return text("Hello, #{user["name"]}")
-}
-
-fn login_page(req) {
-    // Forward the destination this page received to the provider's start route.
-    let google = sign_in_url(req.query_params.return_to, "/auth/google")
-    return html("<a href=\"#{google}\">Sign in with Google</a>")
 }
 ```
 

@@ -226,6 +226,9 @@ fn oauth_return_does_not_copy_the_requested_page_into_email() {
 #[test]
 fn a_failed_sign_in_keeps_the_requested_page() {
     let _guard = AUTH_TEST_MUTEX.lock().unwrap();
+    let (suffix, cookie) =
+        browser_binding::bind("", &request("GET", "/", ""), &AuthConfig::default()).unwrap();
+    let browser = cookie.split(';').next().unwrap();
     let start = |failure_url: &str, enabled: bool| {
         reset_auth_test_state();
         init_test_auth_with(SessionStore::Memory, |c| {
@@ -234,7 +237,7 @@ fn a_failed_sign_in_keeps_the_requested_page() {
         });
         let attempt = |state: &str, page: Option<&str>| {
             let state = OAuthState {
-                state: state.into(),
+                state: format!("{state}{suffix}"),
                 nonce: None,
                 pkce_verifier: None,
                 provider: "removed".into(),
@@ -254,8 +257,21 @@ fn a_failed_sign_in_keeps_the_requested_page() {
         attempt("unsafe", Some("//evil.example"));
     };
     let callback = |params: &[(&str, &str)]| {
-        let query = params.iter().map(|(k, v)| (k.to_string(), text(v)));
-        let request = HashMap::from([("query_params".into(), Value::Map(query.collect()))]);
+        let query = params.iter().map(|(k, v)| {
+            let value = if *k == "state" {
+                text(&format!("{v}{suffix}"))
+            } else {
+                text(v)
+            };
+            (k.to_string(), value)
+        });
+        let request = HashMap::from([
+            ("query_params".into(), Value::Map(query.collect())),
+            (
+                "headers".into(),
+                Value::Map(HashMap::from([("cookie".into(), text(browser))])),
+            ),
+        ]);
         let response = expect_map(handle_auth_callback(&[Value::Map(request)]).unwrap());
         header_string(&response, "Location")
     };

@@ -57,12 +57,10 @@ pub(super) fn bind(
     Ok((format!("{token}.{}", digest(&browser)), cookie))
 }
 
-/// Whether `token` was made for the browser that sent this request. One
-/// without a hash was made before this check existed, or by `oauth_start`.
-/// The store still has to know it.
+/// An attempt without a browser binding cannot be completed after an upgrade.
 pub(super) fn is_bound(token: &str, req: &Value, config: &AuthConfig) -> bool {
     let Some((_, hash)) = token.rsplit_once('.') else {
-        return true;
+        return false;
     };
     let bound = from_request(req, config)
         .iter()

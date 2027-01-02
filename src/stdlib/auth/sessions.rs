@@ -1,9 +1,8 @@
 use super::storage::{
     active_auth_storage_backend, cleanup_expired_session_records,
     delete_all_session_records_for_user, delete_session_record, extend_session_record_expiry,
-    get_refreshable_session_record, list_session_records_for_user, lookup_session,
-    migrate_session_record, store_session_record, update_session_record_data,
-    update_session_record_tokens, write_transient, SessionWriteError,
+    list_session_records_for_user, lookup_session, migrate_session_record, store_session_record,
+    update_session_record_data, write_transient, SessionWriteError,
 };
 use super::*;
 
@@ -49,13 +48,7 @@ pub(super) fn persist_for_request(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SessionAccessEffect {
     Unchanged,
-    ExpiryUpdated {
-        expires_at: i64,
-    },
-    TokensRefreshed {
-        expires_at: i64,
-        refresh_rotated: bool,
-    },
+    ExpiryUpdated { expires_at: i64 },
 }
 
 pub(super) fn get_session_for_request(id: &str) -> (Option<Session>, SessionAccessEffect) {
@@ -82,66 +75,7 @@ pub(super) fn try_session_for_request(
         return Ok((session, effect));
     }
 
-    if let Some(config) = &config {
-        if config.store_tokens {
-            let backend = active_auth_storage_backend();
-            let result = get_refreshable_session_record(backend, id, config.refresh_ttl);
-            let expired_session = if backend.uses_fallback() {
-                result.ok().flatten()
-            } else {
-                backend.checked(result)?
-            };
-
-            if let Some(expired) = expired_session {
-                if let Some(ref refresh_token) = expired.refresh_token {
-                    if let Some(provider) =
-                        config.providers.iter().find(|p| p.name == expired.provider)
-                    {
-                        match refresh_access_token(provider, refresh_token) {
-                            Ok(tokens) => {
-                                let now = chrono::Utc::now().timestamp();
-                                let new_expires_at =
-                                    capped_session_expiry(now, expired.created_at, config);
-
-                                if new_expires_at <= now {
-                                    delete_session_by_id(&expired.id);
-                                    return Ok((None, SessionAccessEffect::Unchanged));
-                                }
-
-                                let rotated_refresh_token =
-                                    tokens.refresh_token.as_ref().is_some_and(|new_rt| {
-                                        expired.refresh_token.as_deref() != Some(new_rt.as_str())
-                                    });
-
-                                update_session_tokens(&expired.id, &tokens);
-                                extend_session_expiry(&expired.id, new_expires_at);
-
-                                let mut refreshed = expired;
-                                refreshed.access_token = Some(tokens.access_token);
-                                refreshed.refresh_token = tokens
-                                    .refresh_token
-                                    .clone()
-                                    .or_else(|| refreshed.refresh_token.clone());
-                                refreshed.token_expires_at = tokens.expires_in.map(|e| now + e);
-                                refreshed.expires_at = new_expires_at;
-                                return Ok((
-                                    Some(refreshed),
-                                    SessionAccessEffect::TokensRefreshed {
-                                        expires_at: new_expires_at,
-                                        refresh_rotated: rotated_refresh_token,
-                                    },
-                                ));
-                            }
-                            Err(e) => {
-                                eprintln!("[auth] Auto-refresh failed: {e}");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    // A session miss must not spend a stored refresh token.
     Ok((None, SessionAccessEffect::Unchanged))
 }
 
@@ -193,17 +127,6 @@ fn maybe_slide_session(session: &mut Session, config: &AuthConfig) -> SessionAcc
     } else {
         SessionAccessEffect::Unchanged
     }
-}
-
-/// Extend a session's expires_at timestamp (used after successful refresh)
-fn extend_session_expiry(id: &str, new_expires_at: i64) {
-    let _ = extend_session_record_expiry(id, new_expires_at);
-}
-
-/// Update session tokens
-pub fn update_session_tokens(id: &str, tokens: &TokenResponse) {
-    let now = chrono::Utc::now().timestamp();
-    let _ = update_session_record_tokens(id, tokens, now);
 }
 
 // Display JSON can turn errors into text and secrets into placeholders. A

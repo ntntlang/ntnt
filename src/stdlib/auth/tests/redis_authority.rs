@@ -57,10 +57,19 @@ fn no_success_response_or_local_write_without_store_confirmation() {
         ("headers".into(), field("host", "app.invalid")),
     ]))]);
     let exchange = store_exchange_token("fixture", "fixture");
-    let callback = handle_auth_callback(&[Value::Map(HashMap::from([(
-        "query_params".into(),
-        field("exchange", "fixture"),
-    )]))]);
+    let (state, cookie) = browser_binding::bind(
+        "fixture",
+        &request_with_cookies(&[]),
+        &get_auth_config().unwrap(),
+    )
+    .unwrap();
+    let callback = handle_auth_callback(&[Value::Map(HashMap::from([
+        ("query_params".into(), field("state", &state)),
+        (
+            "headers".into(),
+            field("cookie", cookie.split(';').next().unwrap()),
+        ),
+    ]))]);
     let local = {
         let s = SESSION_STORE.lock().unwrap();
         (
@@ -80,7 +89,7 @@ fn no_success_response_or_local_write_without_store_confirmation() {
         assert!(
             matches!(&value, Value::EnumValue { enum_name, variant, .. } if enum_name == "Result" && variant == "Err")
         );
-        assert_eq!(result_err_string(value), "auth store unavailable");
+        assert!(result_err_string(value).contains("retired"));
     }
     for response in [route, callback] {
         let Ok(Value::Map(r)) = response else {

@@ -55,6 +55,9 @@ fn take_oauth_state_memory(state: &str) -> Option<OAuthState> {
     }
 }
 
+// Only backend contract tests write or redeem legacy tickets. Production
+// retains expiry cleanup for existing stores.
+#[cfg(test)]
 fn take_exchange_token_memory(token: &str) -> Option<String> {
     let now = chrono::Utc::now().timestamp();
     let mut store = SESSION_STORE.lock().unwrap();
@@ -184,6 +187,7 @@ pub(super) fn consume_oauth_state_record(
     }
 }
 
+#[cfg(test)]
 pub(super) fn store_exchange_token_record(
     backend: AuthStorageBackend,
     token: &str,
@@ -203,6 +207,7 @@ pub(super) fn store_exchange_token_record(
     }
 }
 
+#[cfg(test)]
 pub(super) fn consume_exchange_token_record(
     backend: AuthStorageBackend,
     token: &str,
@@ -931,6 +936,7 @@ pub(super) const AUTH_CHALLENGE_TTL: i64 = 1800;
 
 /// Store an exchange token mapping to a session ID.
 /// Used to break the OAuth redirect chain for Safari ITP cookie persistence.
+#[cfg(test)]
 pub(super) fn store_exchange_token(
     token: &str,
     session_id: &str,
@@ -938,6 +944,7 @@ pub(super) fn store_exchange_token(
     write_transient(|backend| store_exchange_token_record(backend, token, session_id))
 }
 
+#[cfg(test)]
 fn store_exchange_token_sqlite(token: &str, session_id: &str) -> std::result::Result<(), String> {
     let conn_guard = SQLITE_CONN.lock().unwrap();
     let conn = conn_guard.as_ref().ok_or("SQLite not initialized")?;
@@ -952,6 +959,7 @@ fn store_exchange_token_sqlite(token: &str, session_id: &str) -> std::result::Re
     Ok(())
 }
 
+#[cfg(test)]
 fn store_exchange_token_postgres(token: &str, session_id: &str) -> std::result::Result<(), String> {
     let url_guard = POSTGRES_URL.lock().unwrap();
     let url = url_guard.as_ref().ok_or("PostgreSQL not initialized")?;
@@ -970,6 +978,7 @@ fn store_exchange_token_postgres(token: &str, session_id: &str) -> std::result::
     Ok(())
 }
 
+#[cfg(test)]
 fn store_exchange_token_redis(token: &str, session_id: &str) -> std::result::Result<(), String> {
     let mut conn = checked_redis_connection()?;
 
@@ -986,10 +995,12 @@ fn store_exchange_token_redis(token: &str, session_id: &str) -> std::result::Res
 
 /// Consume an exchange token, returning the associated session ID.
 /// The token is deleted after retrieval (one-time use).
+#[cfg(test)]
 pub(super) fn consume_exchange_token(token: &str) -> std::result::Result<Option<String>, String> {
     optional_record(|backend| consume_exchange_token_record(backend, token))
 }
 
+#[cfg(test)]
 fn consume_exchange_token_sqlite(token: &str) -> std::result::Result<Option<String>, String> {
     let conn_guard = SQLITE_CONN.lock().unwrap();
     let conn = conn_guard.as_ref().ok_or("SQLite not initialized")?;
@@ -1014,6 +1025,7 @@ fn consume_exchange_token_sqlite(token: &str) -> std::result::Result<Option<Stri
     }
 }
 
+#[cfg(test)]
 fn consume_exchange_token_postgres(token: &str) -> std::result::Result<Option<String>, String> {
     let url_guard = POSTGRES_URL.lock().unwrap();
     let url = url_guard.as_ref().ok_or("PostgreSQL not initialized")?;
@@ -1040,56 +1052,9 @@ fn consume_exchange_token_postgres(token: &str) -> std::result::Result<Option<St
     }
 }
 
+#[cfg(test)]
 fn consume_exchange_token_redis(token: &str) -> std::result::Result<Option<String>, String> {
     redis_take(&format!("ntnt:auth_exchange:{token}"))
-}
-
-/// Create a session from OAuth user info
-pub(super) fn create_session(
-    provider_name: &str,
-    user_info: HashMap<String, Value>,
-    tokens: Option<&TokenResponse>,
-    ttl: i64,
-) -> std::result::Result<Session, String> {
-    let now = chrono::Utc::now().timestamp();
-    let (user_id, email, name, picture) = extract_user_info(provider_name, &user_info);
-
-    // Validate that we got a valid user ID from the provider
-    if user_id.is_empty() {
-        return Err("Provider returned no user ID".into());
-    }
-
-    let raw_json = value_map_to_json_string(&user_info);
-
-    let (access_token, refresh_token, token_expires_at) = if let Some(t) = tokens {
-        (
-            Some(t.access_token.clone()),
-            t.refresh_token.clone(),
-            t.expires_in.map(|e| now + e),
-        )
-    } else {
-        (None, None, None)
-    };
-
-    Ok(Session {
-        id: generate_session_id(),
-        user_id: format!("{}:{}", provider_name, user_id),
-        provider: provider_name.to_string(),
-        email,
-        name,
-        picture,
-        raw_json,
-        data_json: "{}".to_string(),
-        csrf_token: uuid::Uuid::new_v4().to_string(),
-        access_token,
-        refresh_token,
-        token_expires_at,
-        device_name: None,
-        user_agent_hash: None,
-        last_ip_hash: None,
-        created_at: now,
-        expires_at: now + ttl,
-    })
 }
 
 pub(super) fn create_auth_challenge(
@@ -1861,6 +1826,9 @@ pub(super) fn lookup_session(id: &str) -> std::result::Result<Option<Session>, S
     optional_record(|backend| get_session_record(backend, id))
 }
 
+// The legacy refresh storage operations remain under backend contract tests,
+// but are not available to session lookup.
+#[cfg(test)]
 pub(super) fn get_refreshable_session_record(
     backend: AuthStorageBackend,
     id: &str,
@@ -1892,6 +1860,7 @@ pub(super) fn extend_session_record_expiry(
     }
 }
 
+#[cfg(test)]
 pub(super) fn update_session_record_tokens(
     id: &str,
     tokens: &TokenResponse,
@@ -2352,6 +2321,7 @@ fn get_session_sqlite(id: &str) -> std::result::Result<Option<Session>, String> 
     }
 }
 
+#[cfg(test)]
 fn get_expired_session_sqlite(
     id: &str,
     refresh_ttl: i64,
@@ -2388,6 +2358,7 @@ fn get_expired_session_sqlite(
     }
 }
 
+#[cfg(test)]
 fn get_expired_session_postgres(
     id: &str,
     refresh_ttl: i64,
@@ -2430,6 +2401,7 @@ fn get_expired_session_postgres(
     }
 }
 
+#[cfg(test)]
 fn get_expired_session_redis(
     id: &str,
     refresh_ttl: i64,
@@ -2523,6 +2495,7 @@ fn get_session_redis(id: &str) -> std::result::Result<Option<Session>, String> {
     }
 }
 
+#[cfg(test)]
 fn update_session_tokens_sqlite(
     id: &str,
     tokens: &TokenResponse,
@@ -2541,6 +2514,7 @@ fn update_session_tokens_sqlite(
     Ok(())
 }
 
+#[cfg(test)]
 fn update_session_tokens_postgres(
     id: &str,
     tokens: &TokenResponse,
@@ -2560,6 +2534,7 @@ fn update_session_tokens_postgres(
     Ok(())
 }
 
+#[cfg(test)]
 fn update_session_tokens_redis(
     id: &str,
     tokens: &TokenResponse,

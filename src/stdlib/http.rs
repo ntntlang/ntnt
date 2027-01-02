@@ -2893,6 +2893,35 @@ mod tests {
     }
 
     #[test]
+    fn only_userinfo_allows_a_null_error_extension() {
+        use crate::stdlib::auth::{exchange_code_for_tokens, fetch_userinfo, ProviderConfig};
+        let (fixture, _roots) = ChainFixture::tls(|n, _| {
+            let body = match n {
+                0 => r#"{"access_token":"fixture","error":null}"#,
+                1 => r#"{"sub":"reader","error":"denied"}"#,
+                _ => r#"{"sub":"reader","error":null}"#,
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let provider = ProviderConfig {
+            token_url: fixture.url.clone(),
+            userinfo_url: fixture.url.clone(),
+            ..Default::default()
+        };
+        assert!(
+            exchange_code_for_tokens(&provider, "fixture", "http://localhost/callback", None)
+                .is_err()
+        );
+        assert!(fetch_userinfo(&provider, "fixture").is_err());
+        let profile = fetch_userinfo(&provider, "fixture").unwrap();
+        assert!(matches!(profile.get("sub"), Some(Value::String(sub)) if sub == "reader"));
+        assert_eq!(fixture.finish().len(), 3);
+    }
+
+    #[test]
     fn oauth_refresh_uses_verified_tls_and_does_not_follow_a_redirect() {
         use crate::stdlib::auth::{refresh_access_token, ProviderConfig};
         let (fixture, _roots) = ChainFixture::tls(|n, _| {

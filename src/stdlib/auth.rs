@@ -1,36 +1,17 @@
-//! Auth module for NTNT — Full OAuth 2.0 and OIDC support
+//! Authentication and sessions for NTNT.
 //!
-//! Progressive disclosure design:
-//! - One line for common cases: `enable_auth(oauth("google", id, secret))`
-//! - Customization when needed: scopes, PKCE, refresh tokens
-//! - Full control for enterprise: custom providers, M2M auth, token validation
-//!
-//! # Supported Flows
-//! - Authorization Code (server-side apps)
-//! - Authorization Code + PKCE (SPAs, mobile, CLI)
-//! - Client Credentials (machine-to-machine)
-//! - Refresh Token (long-lived sessions)
-//!
-//! # OIDC Support
-//! - ID token extraction and validation
-//! - Nonce for replay attack protection
-//! - OIDC Discovery (auto-configure from issuer)
-//! - ID token claims as user info source
+//! Browser OAuth completion and session token refresh are unavailable in this
+//! intermediate build. Provider discovery, machine grants and access-token
+//! verification are independent of browser sign-in.
 //!
 //! # Boundary
 //! - `std/auth` is for auth flows, sessions, CSRF, current-user helpers, and TOTP
 //! - generic crypto helpers like `uuid`, `hash_password`, and `verify_password` belong in `std/crypto`
 //!
-//! # Quick Start
+//! # Local sessions
 //! ```ntnt
-//! import { oauth, enable_auth, get_user } from "std/auth"
-//!
-//! enable_auth(oauth("google", get_env("GOOGLE_CLIENT_ID"), get_env("GOOGLE_CLIENT_SECRET")))
-//!
-//! fn dashboard(req) {
-//!     let user = get_user(req) otherwise return redirect("/login")
-//!     return html("<h1>Hello, #{user.name}!</h1>")
-//! }
+//! import { enable_auth } from "std/auth"
+//! enable_auth([], "admin")
 //! ```
 
 use crate::error::{IntentError, Result};
@@ -91,7 +72,6 @@ use local::{
 pub(crate) use magic_link_flow::run_magic_link_flow;
 #[cfg(test)]
 use magic_link_flow::{auth_rate_limit_key, token_from_issued};
-use oauth::extract_user_info;
 pub use oauth::{
     client_credentials_grant, decode_id_token, exchange_code_for_tokens, fetch_oidc_discovery,
     fetch_userinfo, generate_auth_url, generate_pkce_challenge, generate_pkce_verifier,
@@ -118,10 +98,7 @@ pub use routes::{
     auth_server_routes, handle_auth_callback, handle_auth_health, handle_auth_index,
     handle_auth_logout, handle_auth_protect, handle_auth_start, AuthServerRoute,
 };
-use sessions::{
-    build_rotated_session, get_session_by_id, migrate_session, update_session_data,
-    update_session_tokens,
-};
+use sessions::{build_rotated_session, get_session_by_id, migrate_session, update_session_data};
 pub use sessions::{
     cleanup_expired_sessions, delete_all_sessions_for_user, delete_session_by_id,
     get_sessions_for_user, store_session,
@@ -136,8 +113,7 @@ pub use storage::{
     get_auth_challenge_by_id, store_auth_challenge, store_oauth_state,
 };
 use storage::{
-    consume_auth_challenge, consume_exchange_token, create_auth_challenge, create_manual_session,
-    create_session, store_exchange_token, EXCHANGE_TOKEN_TTL,
+    consume_auth_challenge, create_auth_challenge, create_manual_session, EXCHANGE_TOKEN_TTL,
 };
 use utils::{
     html_response, json_map_to_value_map, json_response, json_string_to_value_map,
@@ -521,12 +497,13 @@ impl InMemoryStore {
         self.oauth_states.remove(state);
     }
 
+    #[cfg(test)]
     fn set_exchange_token(&mut self, token: String, session_id: String) {
         let now = chrono::Utc::now().timestamp();
         self.exchange_tokens.insert(token, (session_id, now));
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn get_exchange_token(&self, token: &str) -> Option<&String> {
         self.exchange_tokens
             .get(token)
@@ -540,6 +517,7 @@ impl InMemoryStore {
             })
     }
 
+    #[cfg(test)]
     fn delete_exchange_token(&mut self, token: &str) {
         self.exchange_tokens.remove(token);
     }
@@ -1121,14 +1099,14 @@ pub fn init() -> HashMap<String, Value> {
 
     // @ntnt oauth
     // @module std/auth
-    // @module_description Full OAuth 2.0 and OIDC authentication with JWT support
+    // @module_description Local sign-in, sessions, OAuth client operations and JWT verification
     // @signature oauth(provider: String, client_id: String, client_secret?: String, options?: Map) -> Provider
     // @signature oauth(provider: String, config: Map) -> Provider
     // Create an OAuth provider configuration.
     //
     // Supports built-in providers (google, github, facebook, microsoft, discord,
     // twitter, linkedin, apple) with sensible defaults, or custom providers
-    // with full configuration. Supports OIDC (ID tokens, nonce validation) and PKCE.
+    // with full configuration. Registration does not enable callback sign-in in this build.
     //
     // Provider map fields accept Some(x) and Ok(x). None omits a field. An Err,
     // a wrong type or a missing scope entry fails validation. Extra authorization
@@ -1503,16 +1481,14 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt oauth_refresh
     // @module std/auth
     // @signature oauth_refresh(req: Request) -> Result<Map, String>
-    // Refresh the access token for the current session.
-    //
-    // Uses the stored refresh token to get a new access token. Updates the session
-    // with new tokens. Requires enable_auth() with store_tokens: true.
-    // @param req The HTTP request object
-    // @returns Result containing new token info or error
-    // @see_also get_session, oauth
+    // Session token refresh is temporarily unavailable. This call does not read
+    // the session, contact the provider, or update stored credentials.
+    // @param req Current HTTP request
+    // @returns Err indicating that refresh is unavailable
+    // @see_also get_session
     // @since v0.3.11
     // @tags #auth, #oauth
-    // @example oauth_refresh(req) => Ok({access_token: "...", expires_in: 3600}) ~ "Refresh tokens"
+    // @example oauth_refresh(req) => Err(...) ~ "No token refresh during the transition"
     module.insert(
         "oauth_refresh".to_string(),
         Value::NativeFunction {
@@ -1520,61 +1496,10 @@ pub fn init() -> HashMap<String, Value> {
             arity: 1,
             max_arity: 1,
             requires: None,
-            func: |args| {
-                if args.is_empty() {
-                    return Err(IntentError::type_error(
-                        "[auth] oauth_refresh() requires a request".to_string(),
-                    ));
-                }
-
-                let config = get_auth_config().ok_or_else(|| {
-                    IntentError::runtime_error("[auth] Auth not configured".to_string())
-                })?;
-
-                let session_id = get_session_id_from_request(&args[0]).ok_or_else(|| {
-                    IntentError::runtime_error("[auth] No session found".to_string())
-                })?;
-
-                let session = get_session_by_id(&session_id).ok_or_else(|| {
-                    IntentError::runtime_error("[auth] Session expired".to_string())
-                })?;
-
-                let refresh_token = session.refresh_token.as_ref().ok_or_else(|| {
-                    IntentError::runtime_error(
-                        "[auth] No refresh token stored (enable store_tokens in auth config)"
-                            .to_string(),
-                    )
-                })?;
-
-                let provider = config
-                    .providers
-                    .iter()
-                    .find(|p| p.name == session.provider)
-                    .ok_or_else(|| {
-                        IntentError::runtime_error(format!(
-                            "[auth] Provider {} not found",
-                            session.provider
-                        ))
-                    })?;
-
-                match refresh_access_token(provider, refresh_token) {
-                    Ok(tokens) => {
-                        // Update session with new tokens
-                        update_session_tokens(&session_id, &tokens);
-
-                        let mut map = HashMap::new();
-                        map.insert(
-                            "access_token".to_string(),
-                            Value::String(tokens.access_token),
-                        );
-                        map.insert("token_type".to_string(), Value::String(tokens.token_type));
-                        if let Some(exp) = tokens.expires_in {
-                            map.insert("expires_in".to_string(), Value::Int(exp));
-                        }
-                        Ok(make_ok(Value::Map(map)))
-                    }
-                    Err(e) => Ok(make_err(Value::String(e.to_string()))),
-                }
+            func: |_| {
+                Ok(make_err(Value::String(
+                    "[auth] OAuth session refresh is unavailable".into(),
+                )))
             },
         },
     );
@@ -3197,9 +3122,8 @@ pub fn init() -> HashMap<String, Value> {
     // Pass an empty provider array for local-only auth (passwords, magic links,
     // sessions) without OAuth. Every call form accepts the same option keys.
     //
-    // Stores provider configurations for use by auth handlers. After calling this,
-    // you can use auth_start, auth_callback, and auth_logout
-    // with routes to enable OAuth login.
+    // OAuth starts can still redirect to a provider. Callback sign-in and session
+    // token refresh are unavailable in this build. Do not deploy it for SSO.
     //
     // Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url",
     // "redis://url", "rediss://url", "valkey://url" or "valkeys://url".
@@ -3210,8 +3134,8 @@ pub fn init() -> HashMap<String, Value> {
     // valkeys:// use TLS verified against the host CA store; redis:// and
     // valkey:// are plaintext. TLS never falls back to plaintext. Redis
     // and Valkey bound lookup and setup together for startup, individual
-    // session lookups, session creation and rotation, OAuth state and
-    // exchange records, challenge creation, lookup and consumption, and
+    // session lookups, session creation and rotation, OAuth state,
+    // challenge creation, lookup and consumption, and
     // magic-link counters.
     // TLS shares 10 seconds across addresses and uses the first TCP peer.
     // Ordinary plaintext addresses get separate budgets. Each command on
@@ -3220,7 +3144,7 @@ pub fn init() -> HashMap<String, Value> {
     // still bound individual setup waits only.
     // These are not deadlines for the whole request or sign-in flow.
     // With Redis or Valkey, session creation, staged challenges, OAuth
-    // state and exchange records require store confirmation. A miss or
+    // state writes and reads require store confirmation. A miss or
     // failed operation does not switch to process memory. After an
     // unconfirmed sign-in, start a new sign-in when the store is available.
     // Built-in presets: "consumer", "admin", "internal", "strict".
@@ -3231,9 +3155,8 @@ pub fn init() -> HashMap<String, Value> {
     // cookie_same_site, cookie_http_only, session_store, store_tokens, health_endpoint,
     // return_to_requested_url.
     // When a preset string is used, the overrides map is applied on top of the preset.
-    // Set `return_to_requested_url: true` to return signed-out GET and HEAD
-    // requests to their original local page after OAuth sign-in. The default
-    // is false. Missing or unsafe destinations use `after_login`. Existing
+    // With `return_to_requested_url: true`, a bound attempt can keep a safe
+    // local destination on a local failure redirect. The default is false. Existing
     // PostgreSQL stores need one start with this option as schema owner to
     // add the nullable `auth_oauth_states.return_to` column.
     // @param providers Array of provider configs created by oauth() or oauth_discover()
@@ -3248,7 +3171,7 @@ pub fn init() -> HashMap<String, Value> {
     //   enable_auth([github], map { "session_secret": "my-secret" })
     // @example enable_auth([github], "admin") ~ "Admin preset"
     // @example enable_auth([github], "consumer", map { "session_store": "sqlite:./sessions.db" }) ~ "Preset plus overrides"
-    // @example enable_auth([github], map { "after_login": "/", "return_to_requested_url": true }) ~ "Return to the requested page after sign-in"
+    // @example enable_auth([github], map { "after_login": "/", "return_to_requested_url": true }) ~ "Keep the requested page with the attempt"
     // @example enable_auth([github], map { "session_store": "redis://localhost:6379" }) ~ "Redis sessions"
     // @example enable_auth([github], map { "session_store": "rediss://:secret@cache.example.com:6380/0" }) ~ "Redis sessions over verified TLS"
     module.insert(
@@ -3282,7 +3205,7 @@ pub fn init() -> HashMap<String, Value> {
     );
 
     // ==========================================================================
-    // OAuth Primitives (for manual flow control)
+    // Route protection
     // ==========================================================================
 
     // @ntnt require_auth
@@ -3415,18 +3338,15 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt oauth_start
     // @module std/auth
     // @signature oauth_start(provider: Map, redirect_uri: String) -> Result<String, String>
-    // Generate an OAuth authorization URL for manual flow control.
-    //
-    // Use this when you want to control the OAuth flow manually instead of using
-    // auth_start. Returns the authorization URL with state parameter
-    // for CSRF protection.
+    // Retired. This request-less call cannot bind an attempt to a browser.
+    // The name remains importable so callers can handle the error.
     // @param provider Provider config from oauth()
     // @param redirect_uri Your callback URL
-    // @returns Ok(auth_url) to redirect user to, Err on failure
-    // @see_also oauth_exchange, oauth
+    // @returns Err without contacting a provider or changing session state
+    // @see_also auth_start
     // @since v0.3.11
     // @tags #auth, #oauth, #primitive
-    // @example oauth_start(github, "https://myapp.com/callback") => Ok("https://github.com/...") ~ "Get auth URL"
+    // @example oauth_start(github, "https://myapp.com/callback") => Err(...) ~ "Legacy call refused"
     module.insert(
         "oauth_start".to_string(),
         Value::NativeFunction {
@@ -3434,95 +3354,24 @@ pub fn init() -> HashMap<String, Value> {
             arity: 2,
             max_arity: 2,
             requires: None,
-            func: |args| {
-                if args.len() < 2 {
-                    return Err(IntentError::type_error(
-                        "[auth] oauth_start() requires (provider, redirect_uri)".to_string(),
-                    ));
-                }
-
-                // Parse provider config
-                let provider = match value_to_provider(&args[0]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return Ok(make_err(Value::String(format!("Invalid provider: {}", e))))
-                    }
-                };
-
-                let redirect_uri = match &args[1] {
-                    Value::String(s) => s.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] redirect_uri must be a string".to_string(),
-                        ))
-                    }
-                };
-
-                // Generate state for CSRF protection
-                let state = uuid::Uuid::new_v4().to_string();
-
-                // Generate PKCE if enabled
-                let (pkce_verifier, pkce_challenge) = if provider.use_pkce {
-                    let verifier = generate_pkce_verifier();
-                    let challenge = generate_pkce_challenge(&verifier);
-                    (Some(verifier), Some(challenge))
-                } else {
-                    (None, None)
-                };
-
-                // Generate nonce for OIDC
-                let nonce = if provider.supports_oidc {
-                    Some(uuid::Uuid::new_v4().to_string())
-                } else {
-                    None
-                };
-
-                if let Err(error) = storage::persist_oauth_state(OAuthState {
-                    state: state.clone(),
-                    nonce: nonce.clone(),
-                    pkce_verifier,
-                    provider: provider.name.clone(),
-                    redirect_url: redirect_uri.clone(),
-                    remember_me: false,
-                    device_name: None,
-                    user_agent_hash: None,
-                    last_ip_hash: None,
-                    return_to: None,
-                    created_at: chrono::Utc::now().timestamp(),
-                }) {
-                    return Ok(make_err(Value::String(error)));
-                }
-
-                // Generate the authorization URL
-                let auth_url = generate_auth_url(
-                    &provider,
-                    &redirect_uri,
-                    &state,
-                    nonce.as_deref(),
-                    pkce_challenge.as_deref(),
-                );
-
-                Ok(make_ok(Value::String(auth_url)))
-            },
+            func: oauth::retired_browser_call,
         },
     );
 
     // @ntnt oauth_exchange
     // @module std/auth
     // @signature oauth_exchange(provider: Map, code: String, state: String, redirect_uri: String) -> Result<Map, String>
-    // Exchange OAuth authorization code for tokens and user info.
-    //
-    // Use this after receiving the callback with code and state parameters.
-    // Returns tokens and user info - you decide what to do with them (create session, etc).
+    // Retired. The request-less exchange does not accept codes or return tokens.
+    // The name remains importable so callers can handle the error.
     // @param provider Provider config from oauth()
     // @param code Authorization code from callback
-    // @param state State parameter from callback (for CSRF validation)
-    // @param redirect_uri Same redirect_uri used in oauth_start
-    // @returns Ok(map with tokens and user_info) or Err on failure
-    // @see_also oauth_start, create_session_from_oauth
+    // @param state Legacy state parameter from callback
+    // @param redirect_uri Legacy redirect URI
+    // @returns Err without contacting a provider or changing session state
+    // @see_also auth_callback
     // @since v0.3.11
     // @tags #auth, #oauth, #primitive
-    // @example oauth_exchange(github, code, state, redirect_uri) => Ok({access_token: "...", user_info: {...}}) ~ "Exchange code"
+    // @example oauth_exchange(github, code, state, redirect_uri) => Err(...) ~ "Legacy call refused"
     module.insert(
         "oauth_exchange".to_string(),
         Value::NativeFunction {
@@ -3530,210 +3379,31 @@ pub fn init() -> HashMap<String, Value> {
             arity: 4,
             max_arity: 4,
             requires: None,
-            func: |args| {
-                if args.len() < 4 {
-                    return Err(IntentError::type_error(
-                        "[auth] oauth_exchange() requires (provider, code, state, redirect_uri)"
-                            .to_string(),
-                    ));
-                }
-
-                // Parse provider config
-                let provider = match value_to_provider(&args[0]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return Ok(make_err(Value::String(format!("Invalid provider: {}", e))))
-                    }
-                };
-
-                let code = match &args[1] {
-                    Value::String(s) => s.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] code must be a string".to_string(),
-                        ))
-                    }
-                };
-
-                let state = match &args[2] {
-                    Value::String(s) => s.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] state must be a string".to_string(),
-                        ))
-                    }
-                };
-
-                let redirect_uri = match &args[3] {
-                    Value::String(s) => s.clone(),
-                    _ => {
-                        return Err(IntentError::type_error(
-                            "[auth] redirect_uri must be a string".to_string(),
-                        ))
-                    }
-                };
-
-                let oauth_state = match storage::try_consume_oauth_state(&state) {
-                    Err(error) => return Ok(make_err(Value::String(error))),
-                    Ok(Some(s)) => s,
-                    Ok(None) => {
-                        return Ok(make_err(Value::String(
-                            "Invalid or expired state parameter (CSRF check failed)".to_string(),
-                        )))
-                    }
-                };
-
-                // Exchange code for tokens
-                let tokens = match exchange_code_for_tokens(
-                    &provider,
-                    &code,
-                    &redirect_uri,
-                    oauth_state.pkce_verifier.as_deref(),
-                ) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return Ok(make_err(Value::String(format!(
-                            "Token exchange failed: {}",
-                            e
-                        ))))
-                    }
-                };
-
-                // Fetch user info
-                let user_info = match fetch_userinfo(&provider, &tokens.access_token) {
-                    Ok(info) => info,
-                    Err(e) => {
-                        return Ok(make_err(Value::String(format!(
-                            "Failed to fetch user info: {}",
-                            e
-                        ))))
-                    }
-                };
-
-                // Build result map
-                let mut result = HashMap::new();
-                result.insert(
-                    "access_token".to_string(),
-                    Value::String(tokens.access_token.clone()),
-                );
-                if let Some(ref rt) = tokens.refresh_token {
-                    result.insert("refresh_token".to_string(), Value::String(rt.clone()));
-                }
-                if let Some(exp) = tokens.expires_in {
-                    result.insert("expires_in".to_string(), Value::Int(exp));
-                }
-                if let Some(ref scope) = tokens.scope {
-                    result.insert("scope".to_string(), Value::String(scope.clone()));
-                }
-                result.insert("user_info".to_string(), Value::Map(user_info));
-
-                Ok(make_ok(Value::Map(result)))
-            },
+            func: oauth::retired_browser_call,
         },
     );
 
     // @ntnt create_session_from_oauth
     // @module std/auth
     // @signature create_session_from_oauth(provider_name: String, user_info: Map, tokens?: Map) -> Result<Map, String>
-    // Create a session from OAuth user info and tokens.
-    //
-    // Use this after oauth_exchange to create a session. Returns the session info
-    // and Set-Cookie header value.
-    // @param provider_name Name of the provider (for user_id prefix)
-    // @param user_info User info map from oauth_exchange
-    // @param tokens Optional tokens map from oauth_exchange
-    // @returns Ok(map with session_id, user_id, cookie) or Err on failure
-    // @see_also oauth_exchange, get_session
+    // Retired. A profile or token map is not proof of sign-in.
+    // The name remains importable so callers can handle the error.
+    // @param provider_name Legacy provider name
+    // @param user_info Legacy user profile map
+    // @param tokens Optional legacy token map
+    // @returns Err without contacting a provider or changing session state
+    // @see_also auth_callback
     // @since v0.3.11
     // @tags #auth, #oauth, #session
-    // @example create_session_from_oauth("github", user_info, tokens) => Ok({session_id: "...", cookie: "..."}) ~ "Create session"
+    // @example create_session_from_oauth("github", user_info, tokens) => Err(...) ~ "Legacy call refused"
     module.insert(
         "create_session_from_oauth".to_string(),
         Value::NativeFunction {
             name: "create_session_from_oauth".to_string(),
-            arity: 0, // Variadic: 2-3 args
-            max_arity: 0,
+            arity: 2,
+            max_arity: 3,
             requires: None,
-            func: |args| {
-                if args.len() < 2 {
-                    return Err(IntentError::type_error(
-                        "[auth] create_session_from_oauth() requires (provider_name, user_info, tokens?)".to_string()
-                    ));
-                }
-
-                let config = match get_auth_config() {
-                    Some(c) => c,
-                    None => return Ok(make_err(Value::String("Auth not initialized. Call enable_auth() first.".to_string()))),
-                };
-
-                let provider_name = match &args[0] {
-                    Value::String(s) => s.clone(),
-                    _ => return Err(IntentError::type_error("[auth] provider_name must be a string".to_string())),
-                };
-
-                let user_info = match &args[1] {
-                    Value::Map(m) => m.clone(),
-                    _ => return Err(IntentError::type_error("[auth] user_info must be a map".to_string())),
-                };
-
-                // Parse optional tokens
-                let tokens = if let Some(Value::Map(t)) = args.get(2) {
-                    let access_token = t.get("access_token")
-                        .and_then(|v| if let Value::String(s) = v { Some(s.clone()) } else { None })
-                        .unwrap_or_default();
-                    let refresh_token = t.get("refresh_token")
-                        .and_then(|v| if let Value::String(s) = v { Some(s.clone()) } else { None });
-                    let expires_in = t.get("expires_in")
-                        .and_then(|v| if let Value::Int(i) = v { Some(*i) } else { None });
-                    let scope = t.get("scope")
-                        .and_then(|v| if let Value::String(s) = v { Some(s.clone()) } else { None });
-                    let token_type = t.get("token_type")
-                        .and_then(|v| if let Value::String(s) = v { Some(s.clone()) } else { None })
-                        .unwrap_or_else(|| "Bearer".to_string());
-                    let id_token = t.get("id_token")
-                        .and_then(|v| if let Value::String(s) = v { Some(s.clone()) } else { None });
-
-                    Some(TokenResponse {
-                        access_token,
-                        refresh_token,
-                        expires_in,
-                        token_type,
-                        scope,
-                        id_token,
-                    })
-                } else {
-                    None
-                };
-
-                // Create session
-                let session = match create_session(
-                    &provider_name,
-                    user_info,
-                    tokens.as_ref(),
-                    config.session_ttl.min(config.max_session_ttl.unwrap_or(config.session_ttl)),
-                ) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(make_err(Value::String(e))),
-                };
-
-                // Store session
-                let session_id = session.id.clone();
-                let user_id = session.user_id.clone();
-                if let Err(error) = sessions::try_store_session(&session) {
-                    return Ok(make_err(Value::String(error)));
-                }
-
-                let cookie = build_signed_session_cookie(&config, &session_id, None)
-                    .map_err(IntentError::type_error)?;
-
-                // Return result
-                let mut result = HashMap::new();
-                result.insert("session_id".to_string(), Value::String(session_id));
-                result.insert("user_id".to_string(), Value::String(user_id));
-                result.insert("cookie".to_string(), Value::String(cookie));
-
-                Ok(make_ok(Value::Map(result)))
-            },
+            func: oauth::retired_browser_call,
         },
     );
 
@@ -4670,7 +4340,7 @@ pub fn init() -> HashMap<String, Value> {
     //
     // Use this after password, magic-link, or other non-OAuth login flows. The
     // request argument lets `std/auth` rotate/migrate any existing session and
-    // capture the same device/IP/user-agent metadata used by OAuth callbacks.
+    // capture device, IP and user-agent metadata.
     // If an existing session for the same user is rotated and the new session
     // has no explicit `claims`/`data`, its session data is preserved. Cross-user
     // sign-in always starts with only the provided session data.
@@ -4958,7 +4628,7 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt auth_start
     // @module std/auth
     // @signature auth_start(req: Request) -> Response
-    // Handle OAuth login start - redirects to the provider's authorization page.
+    // Redirect to a provider. Completion is disabled, so do not offer this as a sign-in link.
     //
     // Use with a route like GET /auth/{provider}. Reads the provider name from
     // req.params.provider and generates the OAuth authorization URL with PKCE/nonce.
@@ -5010,14 +4680,11 @@ pub fn init() -> HashMap<String, Value> {
     // @ntnt auth_callback
     // @module std/auth
     // @signature auth_callback(req: Request) -> Response
-    // Handle OAuth callback - exchanges code for tokens, creates session.
-    //
-    // Use with a route like GET /auth/{provider}/callback. Reads state and code from query params,
-    // validates CSRF, exchanges code for tokens, and creates a user session.
-    // With `return_to_requested_url`, it then redirects to the page this
-    // attempt started from, if any, instead of after_login.
-    // @param req The HTTP request with query params state and code
-    // @returns Redirect response to after_login URL, or the attempt's requested page, with session cookie
+    // Refuse OAuth sign-in while verified completion is unavailable. No code
+    // exchange, session write or cookie issuance. A bound attempt can carry its
+    // safe return target to a local failure page once. Old exchange links fail.
+    // @param req HTTP callback request
+    // @returns Failure redirect, or HTTP 503 if the attempt store is unavailable
     // @see_also enable_auth, auth_start
     // @since v0.3.11
     // @tags #auth, #oauth, #handler
@@ -5733,7 +5400,9 @@ mod tests {
     mod redis_authority;
     mod return_to_flows;
     mod sign_in_safety;
-    use super::storage::active_auth_storage_backend as backend;
+    use super::storage::{
+        active_auth_storage_backend as backend, consume_exchange_token, store_exchange_token,
+    };
 
     use super::storage::{
         cleanup_expired_oauth_state_records, cleanup_expired_rate_limit_records,
