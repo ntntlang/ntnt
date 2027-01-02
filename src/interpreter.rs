@@ -11861,25 +11861,77 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
+    /// The file the program started from. Only the main HTTP worker records it
+    /// as such; the others evaluate it as their current file.
+    fn entry_file(&self) -> Option<&String> {
+        self.main_source_file
+            .as_ref()
+            .or(self.current_file.as_ref())
+    }
+
+    /// The file of a route's handler, written as an error's origin writes it,
+    /// so that the two can be compared. Routes of a `server` block have no
+    /// file of their own: they belong to the entry file.
+    fn route_handler_file(&self, route_index: usize) -> String {
+        let source = self.server_state.get_route_source(route_index);
+        let file = source
+            .and_then(|source| source.file_path.as_ref())
+            .or(self.entry_file());
+        let Some(file) = file else {
+            return String::new();
+        };
+        match std::fs::canonicalize(file) {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(_) => file.clone(),
+        }
+    }
+
+    /// Where a route's error was raised, then each call site out to the
+    /// handler. Empty when the error has no line.
+    fn route_error_frames(&self, error: &IntentError, handler_file: &str) -> Vec<(String, usize)> {
+        let Some(line) = error.line() else {
+            return Vec::new();
+        };
+        let Some(origin) = self.error_origin(error) else {
+            return vec![(handler_file.to_string(), line)];
+        };
+        // Code in the entry file's own scope has no recorded file.
+        let entry = self.entry_file().map_or(handler_file, String::as_str);
+        let frames = origin.frames.into_iter().map(|frame| {
+            let file = frame.file.map(|file| file.to_string_lossy().into_owned());
+            (file.unwrap_or_else(|| entry.to_string()), frame.line)
+        });
+        frames.collect()
+    }
+
     /// Format route runtime errors with source context for dev error pages.
     /// Runtime errors currently carry statement-start lines, not expression spans, so the
     /// location is explicitly labeled approximate instead of pretending to be exact.
-    fn format_route_error_context(&self, error: &IntentError, handler_file: &str) -> String {
+    fn format_route_error_context(
+        &self,
+        error: &IntentError,
+        handler_file: &str,
+        frames: &[(String, usize)],
+    ) -> String {
         let mut message = error.to_string();
         if handler_file.is_empty() {
             return message;
         }
 
-        if let Some(line) = error.line() {
+        if let Some((file, line)) = frames.first() {
             message.push_str(&format!(
-                "\n\nLocation: {}:{} (approximate statement start)",
-                handler_file, line
+                "\n\nLocation: {file}:{line} (approximate statement start)"
             ));
+            if let Some((caller, line)) = frames.last().filter(|_| file != handler_file) {
+                if frames.len() > 1 {
+                    message.push_str(&format!("\nCalled from: {caller}:{line}"));
+                }
+            }
 
             if !self.show_error_source(error) {
                 return message;
             }
-            if let Ok(source) = std::fs::read_to_string(handler_file) {
+            if let Ok(source) = std::fs::read_to_string(file) {
                 if let Some(current) = source.lines().nth(line.saturating_sub(1)) {
                     message.push_str("\n\nSource excerpt:");
                     message.push_str(&format!("\n {:>4} | {}", line, current));
@@ -12302,16 +12354,19 @@ impl Interpreter {
                 match answer.and_then(crate::stdlib::http_bridge::sendable) {
                     Ok(response) => response,
                     Err(e) => {
-                        let handler_file = self
-                            .server_state
-                            .get_route_source(route_index)
-                            .and_then(|s| s.file_path.clone())
-                            .unwrap_or_default();
-                        let loc = e
-                            .line()
-                            .map(|line| format!(":{} (approximate statement start)", line))
-                            .unwrap_or_default();
-                        let error_context = self.format_route_error_context(&e, &handler_file);
+                        let handler_file = self.route_handler_file(route_index);
+                        let frames = self.route_error_frames(&e, &handler_file);
+                        let loc = match frames.first() {
+                            Some((file, line)) if *file == handler_file => {
+                                format!(":{line} (approximate statement start)")
+                            }
+                            Some((file, line)) => {
+                                format!(", failed at {file}:{line} (approximate statement start)")
+                            }
+                            None => String::new(),
+                        };
+                        let error_context =
+                            self.format_route_error_context(&e, &handler_file, &frames);
                         eprintln!(
                             "[ERROR] {} {} | handler: {}{} | {}",
                             method, path, handler_file, loc, e
