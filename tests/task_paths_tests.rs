@@ -141,13 +141,13 @@ print(result)
 }
 
 #[test]
-fn task_removal_keeps_explicit_paths_and_existing_write_destinations() {
+fn a_task_writes_and_removes_beside_the_script() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");
     let cwd = root.path().join("cwd");
     write(&cwd.join("only-here"), "keep");
-    write(&app.join("bytes"), "unrelated");
-    write(&app.join("atomic"), "unrelated");
+    write(&cwd.join("bytes"), "unrelated");
+    write(&cwd.join("atomic"), "unrelated");
     write(
         &app.join("main.tnt"),
         r#"
@@ -170,10 +170,10 @@ print(unwrap(await_task(result)))
     assert_eq!(lines, ["true"], "{stderr}");
     assert!(!cwd.join("scratch").try_exists().unwrap());
     assert_eq!(std::fs::read(cwd.join("only-here")).unwrap(), b"keep");
-    assert_eq!(std::fs::read(cwd.join("bytes")).unwrap(), [0, 255]);
-    assert_eq!(std::fs::read(cwd.join("atomic")).unwrap(), [1, 2]);
+    assert_eq!(std::fs::read(app.join("bytes")).unwrap(), [0, 255]);
+    assert_eq!(std::fs::read(app.join("atomic")).unwrap(), [1, 2]);
     for name in ["bytes", "atomic"] {
-        assert_eq!(std::fs::read(app.join(name)).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(cwd.join(name)).unwrap(), b"unrelated");
     }
 }
 
@@ -258,4 +258,66 @@ fn nothing_changes_when_run_from_the_app_folder() {
         );
         assert!(!stderr.contains("in a task"), "{stderr}");
     }
+}
+
+/// Every `std/fs` function starts a relative path in the script's folder
+/// (#699). The working directory has nothing that these could use instead.
+#[test]
+fn every_file_function_starts_in_the_script_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    let cwd = root.path().join("cwd");
+    std::fs::create_dir_all(app.join("temp")).unwrap();
+    std::fs::create_dir(&cwd).unwrap();
+    write(
+        &app.join("main.tnt"),
+        r#"
+import { spawn, await_task } from "std/concurrent"
+import * from "std/fs"
+fn portable(name) {
+    unwrap(write_bytes(name, [1]))
+    assert(len(unwrap(read_bytes(name))) == 1)
+    unwrap(write_file_atomic(name, "atomic", map { "sync": false }))
+    assert(unwrap(read_file(name)) == "atomic")
+    assert(unwrap(file_stat(name))["size"] == 6)
+    assert(unwrap(lstat(name))["is_file"])
+    for make in [temp_file, temp_dir] {
+        let made = unwrap(make(map { "parent": "temp" }))
+        assert(len(unwrap(readdir("temp"))) == 1)
+        unwrap(temp_close(made))
+    }
+    for outcome in [write_bytes("", [1]), write_file_atomic("", "x", map { "sync": false }), file_stat(""), lstat("")] {
+        assert(is_err(outcome))
+    }
+}
+fn unix(name) {
+    unwrap(mkdir_private(name + "-dir"))
+    unwrap(write_file_exclusive(name + "-dir/file", "x"))
+    unwrap(chmod(name + "-dir/file", 384))
+    unwrap(sync_file(name + "-dir/file"))
+    unwrap(sync_dir(name + "-dir"))
+    let owner = unwrap(file_permissions(name + "-dir/file"))
+    assert(owner["mode"] == 384)
+    unwrap(chown(name + "-dir/file", owner["uid"], owner["gid"]))
+    assert(unwrap(access(name + "-dir/file", "r")))
+    unwrap(symlink(name, name + "-link"))
+    assert(unwrap(read_link(name + "-link")) == name)
+    assert(unwrap(read_file(name + "-link")) == "atomic")
+    // An empty path must not mean the script's folder.
+    for outcome in [chmod("", 448), chown("", owner["uid"], owner["gid"]), sync_dir(""), file_permissions("")] {
+        assert(is_err(outcome))
+    }
+}
+fn all(name) { portable(name) UNIX }
+all("main")
+unwrap(await_task(spawn(fn() { all("task") })))
+print("done")
+"#
+        .replace("UNIX", if cfg!(unix) { "unix(name)" } else { "" })
+        .as_str(),
+    );
+    let (lines, stderr) = run(&cwd, "../app/main.tnt");
+    assert_eq!(lines, ["done"], "{stderr}");
+    assert!(app.join("main").is_file() && app.join("task").is_file());
+    assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0);
 }

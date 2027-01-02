@@ -95,7 +95,18 @@ Previously, if both `app/report` and `report` existed when you ran `ntnt run app
 
 Tasks also reject empty removal paths and partially qualified Windows paths such as `C:report` or `\report`. If the script directory contains the replacement character (U+FFFD), a task rejects relative removals because that spelling could come from a lossy conversion. This includes a literal U+FFFD in the directory name. Pass a fully qualified absolute path to name the target explicitly.
 
-**Write destinations haven't changed.** `write_bytes`, `write_file_atomic` and `write_file_exclusive` still use the working directory for relative paths. If cleanup relied on the fallback, [use one absolute path](../AI_AGENT_GUIDE.md#file-paths-in-tasks) for the whole operation. No files move on upgrade. Rolling back restores the fallback.
+Rolling back restores the fallback.
+
+## Relative file paths
+
+Every `std/fs` function now starts a relative path in the folder of the script you run. These used the folder you started NTNT from instead: `write_bytes`, `write_file_atomic`, `write_file_exclusive`, `mkdir_private`, `sync_file`, `sync_dir`, `file_permissions`, `chmod`, `chown`, `access`, `lstat`, `read_link`, `symlink`, `file_stat`, and the `parent` option of `temp_file` and `temp_dir`. So with `ntnt run app/main.tnt`, `read_bytes("data.bin")` didn't find the file that `write_bytes("data.bin", ...)` had just saved.
+
+**Nothing changes if you start the app from its own folder,** or if you pass absolute paths. Otherwise, before you upgrade:
+
+- Look for relative paths passed to these functions. The app will look for those files beside the script, and NTNT doesn't move existing files. Move them, or pass an absolute path.
+- A command-line tool that takes a path from its user should add `cwd()` from `std/env` to a relative one, as it already had to for `write_file`.
+
+`save_upload`, `load_env` and SQLite's `connect` still start in the working directory.
 
 ## Importing types
 

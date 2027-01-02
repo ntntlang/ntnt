@@ -4503,22 +4503,9 @@ let size = file_size("data.db")?
 
 ### File paths in tasks
 
-A task running `remove`, `remove_dir` or `remove_dir_all` uses its script directory for relative paths. If the target is missing, the call returns `Err` even when a file with that name exists in the working directory. Don't use `exists` to predict the target: it still has a compatibility fallback.
+Every `std/fs` function starts a relative path in the folder of the script you run, in a task too, whatever folder you start NTNT from. Use an absolute path, or one built with `cwd()` from `std/env`, for a file somewhere else, such as an output path that someone types on the command line.
 
-`write_bytes`, `write_file_atomic` and `write_file_exclusive` still start in the process working directory. Use the same absolute path for writing, reading, changing permissions, syncing and deleting. For example, in a trusted working directory on Unix, resolve the parent, not the final entry:
-
-```ntnt
-import { resolve_missing } from "std/path"
-import { write_file_exclusive, read_bytes, remove, sync_dir } from "std/fs"
-let dir = unwrap(resolve_missing("."))
-let scratch = dir + "/scratch.bin"
-unwrap(write_file_exclusive(scratch, [1, 2]))
-assert(unwrap(read_bytes(scratch))[0] == 1)
-unwrap(remove(scratch))
-unwrap(sync_dir(dir))
-```
-
-`resolve_missing(".")` returns an error if the directory can't be represented as UTF-8. Use a trusted absolute directory from configuration instead if the launch directory isn't where the file belongs.
+In a task, some older functions, such as `read_file` and `exists`, still use the working directory for a name found only there, and log a warning. `remove`, `remove_dir`, `remove_dir_all` and the functions that write bytes, sync, or read and change metadata never do. So `exists` can be true for a file that `remove` doesn't find.
 
 ### Assemble and upload a large file
 
