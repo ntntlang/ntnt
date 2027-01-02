@@ -306,6 +306,7 @@ fn early_file_errors_respect_oauth_source_privacy() {
     for (source, private) in [
         ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {})?", true),
         ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {})\nlet claims = result?", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", Err(\"stopped\")?)", true),
         ("let result = Err(\"ordinary\")? // source-marker", false),
     ] {
         let mut run = Fixture::start(source, &["run"], &[]);
@@ -353,6 +354,8 @@ fn oauth_native_errors_are_private_but_unrelated_diagnostics_keep_source() {
     for (source, private) in [
         ("import { oauth_validate } from \"std/auth\"\nunwrap(oauth_validate(\"source-marker\", map {}))", true),
         ("import { oauth_validate } from \"std/auth\"\nfn validate(v) { return oauth_validate(v, map {}) }\n\n\nunwrap(validate(\"source-marker\"))", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\ncheck(\"source-marker\", 1 / 0)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\n\"source-marker\".check(1 / 0)", true),
         ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\nlet response = check(\"source-marker\", map {})\nunwrap(response)", true),
         ("import { oauth_validate } from \"std/auth\"\nlet answer = oauth_validate(\n    \"source-marker\", map {})\nunwrap(answer)", true),
         ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {}); let n = 1; unwrap(result)", true),

@@ -45,6 +45,8 @@ struct Frame {
 #[derive(Debug, Default)]
 pub(crate) struct ErrorTrace {
     error: Option<(&'static str, usize)>,
+    // The originating frame decides this before unwinding to the caller.
+    omit_source: bool,
     /// One per frame the error has left, so never more than the call depth.
     frames: Vec<Frame>,
     /// Set when the error left a frame: the next statement it leaves is the
@@ -59,6 +61,14 @@ impl ErrorTrace {
             Some(line) => self.start(error.error_code(), line),
             None => self.clear(),
         }
+    }
+
+    pub(super) fn hide_source(&mut self) {
+        self.omit_source = true;
+    }
+
+    pub(super) fn show_source(&self, error: &IntentError) -> bool {
+        error.show_source() && !(self.omit_source && self.describes(error))
     }
 
     /// `error`, already located, left the statement that starts on `line`.
@@ -107,6 +117,7 @@ impl ErrorTrace {
     /// line can never be taken for it.
     pub(crate) fn clear(&mut self) {
         self.error = None;
+        self.omit_source = false;
         self.frames.clear();
         self.awaiting = None;
     }

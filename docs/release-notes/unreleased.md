@@ -14,6 +14,8 @@ Use the final HTTPS URLs for discovery, code exchange, refresh, UserInfo, client
 
 The request budget is 15 seconds including DNS. Responses must be successful JSON objects no larger than 1 MiB (or `NTNT_MAX_RESPONSE_SIZE` if lower). Handle `Err` rather than parsing provider text from diagnostics. A timeout does not mean an authorization code or refresh token can be used again.
 
+Runtime errors in the CLI and on development error pages now quote at most the reported line, not the lines around it. OAuth calls can suppress that line too. Keep credentials out of source code.
+
 ## PostgreSQL versions
 
 Use PostgreSQL 17 or 18 for new deployments. CI no longer tests PostgreSQL 16. If you run 16, `ntnt db` still accepts it while you upgrade, and NTNT adds no version check to application connections.
