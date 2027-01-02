@@ -100,9 +100,9 @@ You can now import a struct, enum or type alias from another file by name. Befor
 
 Types that you use without importing them keep working.
 
-## Lint checks exported functions
+## Lint checks exported functions and variables
 
-`ntnt lint` skipped the type checks for a function declared with `export fn` or `pub fn`, and for calls to it. It now checks them like any other function, also when another file imports them. Listing a function in `export { ... }` already worked.
+`ntnt lint` skipped the type checks for anything declared with `export fn`, `pub fn` or `export let`, and for the code that uses it. It now checks them like any other declaration. A function is also checked where another file imports it. Listing a name in `export { ... }` already worked.
 
 **Lint may report problems that were there before.** With `NTNT_LINT_MODE=strict` (or the older `NTNT_STRICT`), a type error stops the program, so run `ntnt lint` before you upgrade. In our own applications this found one kind of real bug: `let text = read_file(path) otherwise { "" }`. The `otherwise` block of a `let` must leave with `return`, `break` or `continue`, so this stops with an error when the read fails. Use `read_file(path) ?? ""` for a fallback value.
 
@@ -112,7 +112,6 @@ Lint also stops reporting some code that works, exported or not:
 - It reported a value from a map that holds several types, such as `user["name"]` or `user.name` in `map { "name": "Ada", "age": 36 }`. Lint no longer guesses the type. A map whose values all have one type is checked as before.
 - It rejected a plain value for a parameter that defaults to `None`.
 - It reported `a ?? b ?? "default"` as possibly `None`.
-
-Exported variables (`export let`) are still not checked ([#716](https://github.com/ntntlang/ntnt/issues/716)).
+- It rejected correct uses of a variable imported from another file, such as `let total: Int = count`. Lint now treats the type of an imported variable as unknown.
 
 See the [0.6.13 release notes](v0.6.13.md).

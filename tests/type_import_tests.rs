@@ -221,3 +221,28 @@ print(double(2))
         );
     }
 }
+
+/// Its own file can change an imported variable, so lint can't know its type.
+#[test]
+fn lint_accepts_any_use_of_an_imported_variable() {
+    for library in [
+        "let value = \"text\"",
+        "let value = 1\nlet value = \"text\"",
+        "let mut value = 1\nfn change() { value = \"text\" }\nchange()",
+        "let mut value = 1\nfn change() { defer value = \"text\" }\nchange()",
+        "let found = Some(\"text\")\nfn show() { if found != None { print(len(found)) } }\nlet value = found ?? \"\"",
+    ] {
+        for library in [library.to_string(), library.replace("let ", "export let ")] {
+            for import in ["{ value }", "{ value as value }", "*"] {
+                let main = format!(
+                    "import {import} from \"./library.tnt\"\nlet text: String = value\nprint(text)\nprint(value == \"text\")\n"
+                );
+                let dir = project(&[("library.tnt", &library), ("main.tnt", &main)]);
+                let (ok, output) = ntnt(dir.path(), &["run", "main.tnt"]);
+                assert!(ok && output.ends_with("text\ntrue\n"), "{library}: {output}");
+                let (ok, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
+                assert!(ok && !output.contains("type_check"), "{library}\n{main}{output}");
+            }
+        }
+    }
+}
