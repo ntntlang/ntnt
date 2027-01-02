@@ -302,3 +302,93 @@ print(check())"#,
         assert!(sites(code).is_empty(), "{code}");
     }
 }
+
+/// Lines where lint says that arithmetic or ordering stops the program.
+fn stops(source: &str) -> Vec<usize> {
+    lint(source, false)
+        .into_iter()
+        .filter(|i| i.1.contains("stops with an error here"))
+        .map(|i| i.0)
+        .collect()
+}
+
+/// A `None` check doesn't take the value out (#763).
+#[test]
+fn reported_arithmetic_really_stops() {
+    let mut code = String::from("import { get_env } from \"std/env\"\nlet env = get_env(\"SIZE\")\nlet some = Some(1)\nlet ok = Ok(1)\nlet parsed = int(\"1\")\n");
+    let first = code.lines().count() + 1;
+    for (name, checks) in [
+        ("env", ["env != None", "is_some(env)"]),
+        ("some", ["None != some", "!is_none(some)"]),
+        ("ok", ["is_ok(ok)", "!is_err(ok)"]),
+        ("parsed", ["is_ok(parsed)", "!is_err(parsed)"]),
+    ] {
+        for operation in [
+            "x + 1",
+            "1 + x",
+            "x + [1]",
+            "x + x",
+            "x - 1",
+            "x * 2",
+            "2 / x",
+            "x % 2",
+            "x < 2",
+            "2 <= x",
+            "x > \"a\"",
+            "x >= 2",
+        ] {
+            let operation = operation.replace('x', name);
+            code += &format!("print(is_err(try {{ {operation} }}))\n");
+            for check in checks {
+                code += &format!("if {check} {{ print(is_err(try {{ {operation} }})) }}\n");
+            }
+        }
+    }
+    let last = code.lines().count();
+    let mut app = Fixture::start(
+        &code,
+        &["run"],
+        &[("SIZE", "1"), ("NTNT_LINT_MODE", "warn")],
+    );
+    assert!(app.wait().success(), "{}", app.stderr());
+    let ran = app.stdout();
+    assert_eq!(ran.lines().count(), last - first + 1, "{ran}");
+    assert!(ran.lines().all(|line| line == "true"), "{ran}");
+    assert_eq!(stops(&code), (first..=last).collect::<Vec<_>>());
+    assert_eq!(
+        stops("fn f() {\nlet size = get_env(\"SIZE\")\nif size == None { return 0 }\nreturn size * 2\n}"),
+        [4]
+    );
+    // The arithmetic runs before its result becomes text.
+    assert_eq!(
+        stops("let n = Some(1)\nprint(\"total: #{n * 2}\")\nprint(\"n: #{n}\")"),
+        [2]
+    );
+}
+
+#[test]
+fn arithmetic_that_may_work_is_not_reported() {
+    for source in [
+        "if x != None { print(unwrap(x) + 1) }",
+        "print((x ?? 0) + 1)",
+        "print(\"x: \" + x)",
+        "print(\"#{x} #{\"x: \" + x} #{(x ?? 0) + 1}\")",
+        "fn f(label) { print(label + x) }\nf(\"x: \")",
+        "print(match x { Some(x) => x + 1, None => 0 })",
+        "fn f() { let n = x otherwise { return 0 }\nreturn n + 1 }\nprint(f())",
+        "fn f() { let n = x?\nreturn n + 1 }\nprint(f())",
+        "let mut best = None\nfor v in [3, 9] { if best == None || v > best { best = v } }",
+        "let mut y = None\nfn set() { y = 5 }\nset()\nprint(y + 1)",
+        "let mut y = Some(1)\ny = 5\nprint(y + 1)",
+        "fn f(n: Int? = None) { if n != None { return n + 1 } return 0 }\nfn untyped(n) { return f(n) }\nprint(untyped(5))",
+    ] {
+        let source = format!("let x = Some(1)\n{source}\n");
+        let mut app = Fixture::start(&source, &["run"], &[("NTNT_LINT_MODE", "warn"), ("NTNT_TYPE_MODE", "warn")]);
+        assert!(app.wait().success(), "{source}: {}", app.stderr());
+        let found = lint(&source, false);
+        assert!(
+            !found.iter().any(|i| i.1.contains("stops with") || i.1.contains("incompatible")),
+            "{source}: {found:?}"
+        );
+    }
+}

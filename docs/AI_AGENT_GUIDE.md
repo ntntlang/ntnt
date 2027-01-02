@@ -1760,6 +1760,7 @@ The type checker runs during `ntnt lint` and `ntnt validate`, and reports:
 - **Wrong argument count**: calling `f(a, b)` with one argument
 - **Return type mismatches**: returning `String` from a function declared `-> Int`
 - **Let binding mismatches**: `let x: Int = "hello"`
+- **Arithmetic on a wrapped value** (a warning): `get_env("SIZE") * 2` or `int(text) > 5`. This always stops the program. Lint reports it when it knows that the value is an Option or a Result.
 
 ```ntnt
 fn greet(name: String) -> String {
@@ -1774,7 +1775,7 @@ greet(42)  // Type error: expected String, got Int
 - Untyped parameters default to `Any` — compatible with everything
 - Functions without return type annotations skip return checking
 - Cross-file types from imported `.tnt` modules use `Any`
-- No flow-sensitive narrowing (e.g., checking `None` before access)
+- The value after a `None` or `Err` check. `if x != None { ... }` doesn't take the value out of `x`, so use `unwrap(x)`, `x ?? fallback` or `match`. Lint treats the type of `x` as unknown there, because an `Int?` parameter can also hold a plain Int.
 
 **This means existing untyped code produces zero type errors.**
 

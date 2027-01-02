@@ -147,4 +147,17 @@ Lint also stops reporting some code that works, exported or not:
 - It reported `a ?? b ?? "default"` as possibly `None`.
 - It rejected correct uses of a variable imported from another file, such as `let total: Int = count`. Lint now treats the type of an imported variable as unknown.
 
+## Lint and None checks
+
+Checking for `None` doesn't take the value out of `Some`, but lint acted as if it did:
+
+```ntnt
+let size = get_env("SIZE")
+if size != None { print(size * 2) }   // stops with an error, and lint said nothing
+```
+
+Lint now warns about arithmetic (`+`, `-`, `*`, `/`, `%`) and ordering (`<`, `>`, `<=`, `>=`) on a value it knows is an Option or a Result, with or without a check. Use `unwrap(size)` after the check, `size ?? fallback` or `match`. These are warnings, so they don't stop a program in strict mode.
+
+It also stops reporting correct code. After `if x != None { ... }`, `let copy: Int? = x` was an error.
+
 See the [0.6.13 release notes](v0.6.13.md).
