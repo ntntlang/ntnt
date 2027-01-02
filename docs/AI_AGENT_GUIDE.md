@@ -2442,7 +2442,7 @@ SQLite or Redis bootstrap contract is changed by this PostgreSQL separation.
 
 ### Local Auth Quickstart
 
-Set `SESSION_SECRET` to a strong random secret before running this example. `get_env` returns an option, so unwrap the required secret before passing it to `enable_auth`.
+Set `SESSION_SECRET` to a strong random secret before running this example. `get_env` returns an option, so unwrap the required secret before passing it to `enable_auth`. The example sends users to `/dashboard` after sign-in. To return them to the page they asked for, [carry the destination through the login form](#returning-to-the-requested-page).
 
 `ntnt lint` checks direct `enable_auth(...)` calls. An `auth_config` error gives the line, column and a correction for a literal option, preset or provider. Empty provider arrays select local-only auth. Both direct options and preset overrides accept the same cookie keys. Computed values are checked at runtime; lint does not run your app, open session storage or validate credentials.
 
@@ -2830,7 +2830,7 @@ OAuth attempts use only the configured store, including SQLite and PostgreSQL. I
 
 ### Protecting Routes
 
-Use the [Local Auth Quickstart](#local-auth-quickstart) to set up local authentication and mount your own form at `GET /login`. These handlers use that login page, not the provider chooser. Initialize auth only once.
+Use the [Local Auth Quickstart](#local-auth-quickstart) to set up local authentication and mount your own form at `GET /login`. Initialize auth only once. These handlers redirect to `/login` without a destination. To keep the requested page, [use `sign_in_url` and forward the destination through the form](#returning-to-the-requested-page).
 
 ```ntnt
 import { enable_auth, get_user, validate_csrf } from "std/auth"
@@ -2915,25 +2915,57 @@ There is no `login_url` option. Local-only apps pass an empty provider array and
 
 ### Returning to the Requested Page
 
-Return destinations are opt-in for both local sign-in and OAuth. If you use the [Local Auth Quickstart](#local-auth-quickstart) or [Protecting Routes](#protecting-routes) example, add `"return_to_requested_url": true` to the options map in your existing `enable_auth` call. Both examples leave it off by default.
+Return destinations are opt-in for both local sign-in and OAuth. The [Local Auth Quickstart](#local-auth-quickstart) and [Protecting Routes](#protecting-routes) examples leave `return_to_requested_url` off. Turning it on lets `sign_in_url` build a link with a destination. It does not change a fixed `redirect("/login")` or `redirect("/dashboard")`.
 
 For OAuth integration tests with the option enabled, the built-in guard redirects a signed-out visitor from `/reports/42?view=history` to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The provider receives opaque state, not the page. During the transition, the callback can pass that destination once to a local `after_failure` page, not sign the visitor in.
 
 Off-site targets, paths under the auth route prefix, dot segments, control characters and targets over 2048 bytes are rejected. Destinations grant no access: the page still checks the session and authorization. Browsers never send a URL fragment (`#section`).
 
-For a custom login page, use `sign_in_url(req, "/login")` instead of a fixed redirect. With the option enabled, a GET or HEAD request for `/members?tab=history` redirects to `/login?return_to=/members%3Ftab%3Dhistory`. With the option off, or for a POST, the helper returns just `/login`. A POST is never replayed.
+For local sign-in, set `"return_to_requested_url": true` in the existing `enable_auth` options. The example uses one flag for that option and the form handler. Merge the imports and option into your existing setup; do not initialize auth twice.
 
 ```ntnt
-import { get_user, sign_in_url } from "std/auth"
+import { enable_auth, get_user, safe_return_to, sign_in_session, sign_in_url } from "std/auth"
+import { get_env } from "std/env"
 import { redirect, text } from "std/http/server"
+import { html_escape, split } from "std/string"
 
-fn members(req) {
+let keep_destination = true
+enable_auth([], map {
+    "session_secret": unwrap(get_env("SESSION_SECRET")),
+    "session_store": get_env("AUTH_STORE") ?? "sqlite:./auth.db",
+    "return_to_requested_url": keep_destination,
+    "logout_url": "/"
+})
+
+fn members(req: Request) -> Response {
     let user = get_user(req) otherwise { return redirect(sign_in_url(req, "/login")) }
-    return text("Hello, #{user["name"]}")
+    return text("Members area")
+}
+
+fn local_destination(value: String) -> String {
+    if !keep_destination { return "/dashboard" }
+    let page = safe_return_to(value) ?? "/dashboard"
+    let path = split(split(page, "?")[0], "#")[0]
+    if path == "/members" || path == "/dashboard" { return page }
+    return "/dashboard"
+}
+
+fn return_field(req: Request) -> String {
+    let page = local_destination(req.query_params["return_to"] ?? "")
+    return "<input type=\"hidden\" name=\"return_to\" value=\"#{html_escape(page)}\">"
+}
+
+fn finish_login(req: Request, form: Map<String, String>, session: Map<String, Any>) -> Response {
+    let page = local_destination(form["return_to"] ?? "")
+    return sign_in_session(redirect(page), req, session)
 }
 ```
 
-For custom sign-in or magic-link handlers, `safe_return_to(value) ?? "/home"` applies the same local destination check. Keep the destination tied to the attempt and exclude your own login routes. The built-in `magic_link_flow` still uses `success_url`; enabling OAuth return does not copy page URLs into email.
+1. Use the `members` guard instead of a fixed redirect. A signed-out GET or HEAD for `/members?tab=history` now goes to `/login?return_to=/members%3Ftab%3Dhistory`. A POST goes to `/login` and is never replayed.
+2. On `GET /login`, include the HTML from `return_field(req)` inside your existing `<form method="post" action="/login">` alongside the login and CSRF fields. The hidden field carries the destination, not proof of identity.
+3. In `post_login`, after CSRF and all required authentication checks, replace the fixed `sign_in_session(redirect("/dashboard"), req, …)` with `finish_login(req, form, session)`. Pass the parsed form and the **same server-built session map** as before, never a session supplied by the form. For a multi-step login, keep the destination with the pending challenge until the last step.
+
+The hidden field can be edited, so `finish_login` checks it again. Adapt the allowed paths to your app, excluding login and logout routes. Missing, unsafe or unlisted destinations fall back to `/dashboard`. Setting `keep_destination` to `false` also ignores a submitted destination. The built-in `magic_link_flow` still uses `success_url`; it does not copy page URLs into email.
 
 A PostgreSQL store needs a nullable `auth_oauth_states.return_to` column for this option. New stores have it. An existing store gets it when the app first starts with the option as the schema owner; a runtime login without DDL rights reports the missing column until then. Apps without the option start as before on stores without the column.
 
