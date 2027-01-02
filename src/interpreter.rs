@@ -7265,10 +7265,13 @@ impl Interpreter {
             value if value.is_none() => "a value was None".to_string(),
             _ => return Ok(*value),
         };
-        Err(
-            IntentError::runtime_error(format!("The program stopped early: {failure}"))
-                .at_line(self.current_line),
-        )
+        let error = IntentError::runtime_error(format!("The program stopped early: {failure}"))
+            .at_line(self.current_line);
+        Err(if self.previous_statement_private {
+            error.without_source()
+        } else {
+            error
+        })
     }
 
     /// Where `error` was raised and the call sites that led there, across
@@ -7391,7 +7394,10 @@ impl Interpreter {
         // A multi-line call can end just above unwrap(result). The source
         // excerpt includes that line, even when the call began much earlier.
         let private = before != self.private_calls;
-        let previous = std::mem::replace(&mut self.previous_statement_private, private);
+        let previous = self.previous_statement_private;
+        // File-level `?` reports failure only after the return leaves this statement.
+        self.previous_statement_private =
+            private || (previous && matches!(result, Ok(Value::Return(_))));
         result.map_err(|error| {
             let error = if (private || previous) && error.line().is_none() {
                 error.without_source()

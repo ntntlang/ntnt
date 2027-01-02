@@ -302,6 +302,21 @@ fn oauth_call_errors_do_not_quote_arguments() {
 }
 
 #[test]
+fn early_file_errors_respect_oauth_source_privacy() {
+    for (source, private) in [
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {})?", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {})\nlet claims = result?", true),
+        ("let result = Err(\"ordinary\")? // source-marker", false),
+    ] {
+        let mut run = Fixture::start(source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:") && diagnostic.contains("stopped early"));
+        assert_eq!(diagnostic.contains("source-marker"), !private);
+    }
+}
+
+#[test]
 fn oauth_native_errors_are_private_but_unrelated_diagnostics_keep_source() {
     for (source, private) in [
         ("import { oauth_validate } from \"std/auth\"\nunwrap(oauth_validate(\"source-marker\", map {}))", true),
