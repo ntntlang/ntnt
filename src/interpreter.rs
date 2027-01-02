@@ -11861,6 +11861,14 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
+    /// The file the program started from. Only the main HTTP worker records it
+    /// as such; the others evaluate it as their current file.
+    fn entry_file(&self) -> Option<&String> {
+        self.main_source_file
+            .as_ref()
+            .or(self.current_file.as_ref())
+    }
+
     /// The file of a route's handler, written as an error's origin writes it,
     /// so that the two can be compared. Routes of a `server` block have no
     /// file of their own: they belong to the entry file.
@@ -11868,7 +11876,7 @@ impl Interpreter {
         let source = self.server_state.get_route_source(route_index);
         let file = source
             .and_then(|source| source.file_path.as_ref())
-            .or(self.main_source_file.as_ref());
+            .or(self.entry_file());
         let Some(file) = file else {
             return String::new();
         };
@@ -11888,7 +11896,7 @@ impl Interpreter {
             return vec![(handler_file.to_string(), line)];
         };
         // Code in the entry file's own scope has no recorded file.
-        let entry = self.main_source_file.as_deref().unwrap_or(handler_file);
+        let entry = self.entry_file().map_or(handler_file, String::as_str);
         let frames = origin.frames.into_iter().map(|frame| {
             let file = frame.file.map(|file| file.to_string_lossy().into_owned());
             (file.unwrap_or_else(|| entry.to_string()), frame.line)
