@@ -11861,6 +11861,23 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
+    /// The file of a route's handler, written as an error's origin writes it,
+    /// so that the two can be compared. Routes of a `server` block have no
+    /// file of their own: they belong to the entry file.
+    fn route_handler_file(&self, route_index: usize) -> String {
+        let source = self.server_state.get_route_source(route_index);
+        let file = source
+            .and_then(|source| source.file_path.as_ref())
+            .or(self.main_source_file.as_ref());
+        let Some(file) = file else {
+            return String::new();
+        };
+        match std::fs::canonicalize(file) {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(_) => file.clone(),
+        }
+    }
+
     /// Where a route's error was raised, then each call site out to the
     /// handler. Empty when the error has no line.
     fn route_error_frames(&self, error: &IntentError, handler_file: &str) -> Vec<(String, usize)> {
@@ -12329,11 +12346,7 @@ impl Interpreter {
                 match answer.and_then(crate::stdlib::http_bridge::sendable) {
                     Ok(response) => response,
                     Err(e) => {
-                        let handler_file = self
-                            .server_state
-                            .get_route_source(route_index)
-                            .and_then(|s| s.file_path.clone())
-                            .unwrap_or_default();
+                        let handler_file = self.route_handler_file(route_index);
                         let frames = self.route_error_frames(&e, &handler_file);
                         let loc = match frames.first() {
                             Some((file, line)) if *file == handler_file => {

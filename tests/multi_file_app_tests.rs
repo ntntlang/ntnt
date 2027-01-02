@@ -200,9 +200,18 @@ fn a_route_error_names_the_file_it_was_raised_in() {
         "// pad\nexport fn get(req) {\n    return unwrap(Err(\"own\"))\n}\n",
     )
     .unwrap();
+    // `./routes` is the same folder written in a way that an error's path isn't.
+    let main = std::fs::read_to_string(app.join("main.tnt")).unwrap();
+    let main = main
+        .replace("routes(\"routes\")", "routes(\"./routes\")")
+        .replace(
+            "listen(8080)",
+            "server 8080 {\n    GET /block -> fn(req) { return text(fail_in_lib()) }\n}",
+        );
+    std::fs::write(app.join("main.tnt"), main).unwrap();
     add(
         "main.tnt",
-        "routes(\"routes\")",
+        "routes(\"./routes\")",
         r#"import { fail_in_lib, call_back } from "./lib/failing.tnt"
 fn fail_in_main() {
     return unwrap(Err("main"))
@@ -224,6 +233,13 @@ get("/main-callback", fn(req) { return text(call_back(fail_in_main)) })
             ("lib/failing.tnt", 4),
             "lib",
             Some(("main.tnt", line("/main-lib"))),
+        ),
+        (
+            "/block",
+            "main.tnt",
+            ("lib/failing.tnt", 4),
+            "lib",
+            Some(("main.tnt", line("/block"))),
         ),
         (
             "/failing",
@@ -256,7 +272,7 @@ get("/main-callback", fn(req) { return text(call_back(fail_in_main)) })
     for ((path, handler, (file, line), source, caller), block) in
         cases.iter().zip(responses(&stdout, &paths))
     {
-        assert!(block.contains("[RESPONSE] 500"), "{path}: {block}");
+        assert!(block.contains("[RESPONSE] 500"), "{path}: {block}{stderr}");
         let row = |label: &str| {
             let found = block.lines().find(|row| row.contains(label));
             found.unwrap_or_default().to_string()
