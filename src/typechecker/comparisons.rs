@@ -1,4 +1,4 @@
-//! Equality compares the actual value, not its declared or narrowed type.
+//! Equality, ordering and arithmetic use the actual value, not its declared type.
 //! In particular `x != None` does not take the value out of `x`. Walk once in
 //! evaluation order: inference may skip an export or revisit a function body.
 use super::{get_module_signatures, std_module_export_names, Type, TypeContext};
@@ -116,7 +116,7 @@ struct Comparisons {
     loops: Vec<LoopReads>,
     changed: Vec<bool>,
     pending: Vec<Finding>,
-    equalities: HashSet<usize>,
+    operators: HashSet<usize>,
     line: usize,
 
     returns: HashMap<String, HashMap<String, Kind>>,
@@ -146,7 +146,7 @@ impl TypeContext {
         pass.statements(&program.statements);
         // Don't reissue the generic mismatch for one of these sites, even if
         // a later write invalidated the type visible at function definition.
-        self.wrapped_equalities = pass.equalities;
+        self.wrapped_operands = pass.operators;
         for finding in pass.pending {
             if !finding.guards.iter().any(|&id| pass.changed[id]) {
                 self.warning(finding.message, finding.line, Some(finding.hint.into()));
@@ -322,6 +322,63 @@ impl Comparisons {
         }
     }
 
+    /// What `operand` is, without its arguments or literal contents. `None` is
+    /// an item of an array.
+    fn origin(operand: Option<&Expr>) -> String {
+        match operand {
+            None => "each array item is".into(),
+            Some(Expr::Identifier(name)) => format!("`{name}` is"),
+            Some(Expr::MethodCall { method, .. }) => format!("`{method}()` returns"),
+            Some(Expr::Call { function, .. }) => match function.as_ref() {
+                Expr::Identifier(name) => format!("`{name}()` returns"),
+                _ => "the call returns".into(),
+            },
+            _ => "the value is".into(),
+        }
+    }
+
+    /// Report arithmetic or ordering on a value that is still wrapped. It
+    /// always stops the program, except that `+` can add it to text.
+    fn calculate(&mut self, site: &Expr, a: &Fact, b: &Fact) {
+        let Expr::Binary {
+            left,
+            operator,
+            right,
+        } = site
+        else {
+            return;
+        };
+        let wrapped = |fact: &Fact| match fact.kind() {
+            Some(Kind::Option) => Some("an Option"),
+            Some(Kind::Result | Kind::ResultOption) => Some("a Result"),
+            _ => None,
+        };
+        let (operand, what, other) = match (wrapped(a), wrapped(b)) {
+            (Some(what), _) => (left, what, b),
+            (None, Some(what)) => (right, what, a),
+            _ => return,
+        };
+        let may_be_text = matches!(other.kind(), None | Some(Kind::Plain("String" | "value")));
+        if self.in_string || (*operator == BinaryOp::Add && may_be_text) {
+            return;
+        }
+        self.operators.insert(std::ptr::from_ref(site) as usize);
+        self.pending.push(Finding {
+            line: self.line,
+            message: format!(
+                "'{}' stops with an error here: {} {what}, not the value inside it",
+                super::binary_op_str(operator),
+                Self::origin(Some(operand))
+            ),
+            hint: if what == "an Option" {
+                "Checking for None doesn't take the value out. Use unwrap(value) after the check, match Some(value), or (value ?? fallback)."
+            } else {
+                "Checking for Err doesn't take the value out. Use otherwise, unwrap(value) after the check, or match Ok(value)."
+            },
+            guards: a.guards.iter().chain(&b.guards).copied().collect(),
+        });
+    }
+
     fn compare(&mut self, site: &Expr, a: &Fact, b: &Fact) {
         if self.in_string {
             return;
@@ -366,7 +423,7 @@ impl Comparisons {
                 if sentinel(left, a) || sentinel(right, b) {
                     return;
                 }
-                self.equalities.insert(std::ptr::from_ref(site) as usize);
+                self.operators.insert(std::ptr::from_ref(site) as usize);
                 let action = if *operator == BinaryOp::Eq {
                     "'==' is always false here"
                 } else {
@@ -384,17 +441,7 @@ impl Comparisons {
             ),
             _ => return,
         };
-        // Name the operand, never its arguments or literal contents.
-        let origin = match operand {
-            None => "each array item is".into(),
-            Some(Expr::Identifier(name)) => format!("`{name}` is"),
-            Some(Expr::MethodCall { method, .. }) => format!("`{method}()` returns"),
-            Some(Expr::Call { function, .. }) => match function.as_ref() {
-                Expr::Identifier(name) => format!("`{name}()` returns"),
-                _ => "the call returns".into(),
-            },
-            _ => "the value is".into(),
-        };
+        let origin = Self::origin(operand);
         self.pending.push(Finding {
             line: self.line,
             message: format!("{action}: {origin} {what}, which never equals a plain {plain}"),

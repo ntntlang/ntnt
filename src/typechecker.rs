@@ -76,8 +76,6 @@ pub struct FunctionSig {
 
 /// An enum variant and its field types (None for a unit variant).
 type EnumVariantSig = (String, Option<Vec<Type>>);
-/// Variable bindings narrowed by a condition.
-type Narrowings = Vec<(String, Type)>;
 /// A type variable bound to two incompatible types.
 type TypeConflict = (String, Type, Type);
 
@@ -202,8 +200,8 @@ pub struct TypeContext {
     /// Calls already reported for import_shadows_route, keyed by AST address
     /// (function bodies can be inferred more than once).
     reported_route_calls: HashSet<usize>,
-    /// Equality expressions already handled by the source-order lint pass.
-    wrapped_equalities: HashSet<usize>,
+    /// Operators already handled by the source-order lint pass.
+    wrapped_operands: HashSet<usize>,
     /// Nesting depth of function/lambda bodies being checked. Bodies run
     /// later, so top-level statement order does not apply inside them.
     function_depth: usize,
@@ -873,7 +871,7 @@ impl TypeContext {
             imported_route_names: HashMap::new(),
             route_imports_in_effect: HashSet::new(),
             reported_route_calls: HashSet::new(),
-            wrapped_equalities: HashSet::new(),
+            wrapped_operands: HashSet::new(),
             function_depth: 0,
             block_route_imports: vec![HashMap::new()],
             current_file: None,
@@ -917,6 +915,10 @@ impl TypeContext {
         if matches!(typ, Type::Any) {
             return; // Don't widen concrete types back to Any
         }
+        self.replace_type(name, typ);
+    }
+
+    fn replace_type(&mut self, name: &str, typ: Type) {
         for scope in self.scopes.iter_mut().rev() {
             if scope.contains_key(name) {
                 scope.insert(name.to_string(), typ);
@@ -2370,28 +2372,18 @@ impl TypeContext {
                     );
                 }
 
-                // Extract narrowing facts from the condition
-                let (true_facts, false_facts) = self.extract_narrowing_facts(condition);
-
-                // Then branch: apply true_facts
-                self.push_scope();
-                self.apply_facts(&true_facts);
-                self.check_block(then_branch);
-                let then_diverges = self.block_diverges(then_branch);
-                self.pop_scope();
-
-                // Else branch: apply false_facts
-                if let Some(else_b) = else_branch {
-                    self.push_scope();
-                    self.apply_facts(&false_facts);
-                    self.check_block(else_b);
-                    self.pop_scope();
-                }
-
-                // Guard clause pattern: if then-branch diverges and no else,
-                // false_facts apply to everything after the if statement
-                if then_diverges && else_branch.is_none() {
-                    self.apply_facts(&false_facts);
+                let (if_true, if_false) = self.checked_for_value(condition);
+                let then_diverges = self.in_branch(&if_true, |this| {
+                    this.check_block(then_branch);
+                    this.block_diverges(then_branch)
+                });
+                if let Some(else_branch) = else_branch {
+                    self.in_branch(&if_false, |this| this.check_block(else_branch));
+                } else if then_diverges {
+                    // `if x == None { return }` checks x for the code after it.
+                    for name in &if_false {
+                        self.replace_type(name, Type::Any);
+                    }
                 }
             }
 
@@ -2598,144 +2590,90 @@ impl TypeContext {
         }
     }
 
-    // ── Flow-sensitive narrowing ─────────────────────────────────
+    // ── Checks for None and Err ──────────────────────────────────
 
-    /// Extract narrowing facts from a condition expression.
-    /// Returns (true_branch_facts, false_branch_facts) where each fact
-    /// maps a variable name to its narrowed type.
-    fn extract_narrowing_facts(&self, condition: &Expression) -> (Narrowings, Narrowings) {
+    /// The variables that `condition` checks for a value, when it is true and
+    /// when it is false.
+    ///
+    /// The check doesn't take the value out of `Some` or `Ok`. But an `Int?`
+    /// parameter can also hold a plain Int, and then the code after the check
+    /// is right to use it as one. So the type is unknown from there on.
+    /// `comparisons` reports a value that is certainly still wrapped.
+    fn checked_for_value(&self, condition: &Expression) -> (Vec<String>, Vec<String>) {
+        let present_if_true = |name: &str| (vec![name.to_string()], vec![]);
+        let present_if_false = |name: &str| (vec![], vec![name.to_string()]);
         match condition {
-            // x == None → true: x is None, false: x is unwrapped
             Expression::Binary {
                 left,
-                operator: BinaryOp::Eq,
+                operator: operator @ (BinaryOp::Eq | BinaryOp::Ne),
                 right,
             } => {
-                if let (Expression::Identifier(name), Expression::Identifier(rhs)) =
+                let (Expression::Identifier(left), Expression::Identifier(right)) =
                     (left.as_ref(), right.as_ref())
-                {
-                    if rhs == "None" {
-                        if let Some(Type::Optional(inner)) = self.lookup(name) {
-                            return (
-                                vec![],                                  // true: x is None (no useful narrowing)
-                                vec![(name.clone(), (**inner).clone())], // false: x is T
-                            );
-                        }
-                    }
+                else {
+                    return Default::default();
+                };
+                let name = match (left.as_str(), right.as_str()) {
+                    (name, "None") | ("None", name) => name,
+                    _ => return Default::default(),
+                };
+                match (self.lookup(name), operator) {
+                    (Some(Type::Optional(_)), BinaryOp::Ne) => present_if_true(name),
+                    (Some(Type::Optional(_)), _) => present_if_false(name),
+                    _ => Default::default(),
                 }
-                // Also handle None == x
-                if let (Expression::Identifier(lhs), Expression::Identifier(name)) =
-                    (left.as_ref(), right.as_ref())
-                {
-                    if lhs == "None" {
-                        if let Some(Type::Optional(inner)) = self.lookup(name) {
-                            return (vec![], vec![(name.clone(), (**inner).clone())]);
-                        }
-                    }
-                }
-                (vec![], vec![])
             }
-            // x != None → true: x is unwrapped, false: x is None
-            Expression::Binary {
-                left,
-                operator: BinaryOp::Ne,
-                right,
-            } => {
-                if let (Expression::Identifier(name), Expression::Identifier(rhs)) =
-                    (left.as_ref(), right.as_ref())
-                {
-                    if rhs == "None" {
-                        if let Some(Type::Optional(inner)) = self.lookup(name) {
-                            return (
-                                vec![(name.clone(), (**inner).clone())], // true: x is T
-                                vec![],                                  // false: x is None
-                            );
-                        }
-                    }
-                }
-                // Also handle None != x
-                if let (Expression::Identifier(lhs), Expression::Identifier(name)) =
-                    (left.as_ref(), right.as_ref())
-                {
-                    if lhs == "None" {
-                        if let Some(Type::Optional(inner)) = self.lookup(name) {
-                            return (vec![(name.clone(), (**inner).clone())], vec![]);
-                        }
-                    }
-                }
-                (vec![], vec![])
-            }
-            // !cond → swap true/false facts
             Expression::Unary {
                 operator: UnaryOp::Not,
                 operand,
             } => {
-                let (true_facts, false_facts) = self.extract_narrowing_facts(operand);
-                (false_facts, true_facts)
+                let (if_true, if_false) = self.checked_for_value(operand);
+                (if_false, if_true)
             }
-            // is_some(x), is_none(x), is_ok(x), is_err(x)
             Expression::Call {
                 function,
                 arguments,
             } => {
-                if let Expression::Identifier(fn_name) = function.as_ref() {
-                    if arguments.len() == 1 {
-                        if let Expression::Identifier(var_name) = &arguments[0] {
-                            if let Some(typ) = self.lookup(var_name) {
-                                match fn_name.as_str() {
-                                    "is_some" => {
-                                        if let Type::Optional(inner) = typ {
-                                            return (
-                                                vec![(var_name.clone(), (**inner).clone())],
-                                                vec![],
-                                            );
-                                        }
-                                    }
-                                    "is_none" => {
-                                        if let Type::Optional(inner) = typ {
-                                            return (
-                                                vec![],
-                                                vec![(var_name.clone(), (**inner).clone())],
-                                            );
-                                        }
-                                    }
-                                    "is_ok" => {
-                                        if let Type::Generic { name, args } = typ {
-                                            if name == "Result" && !args.is_empty() {
-                                                return (
-                                                    vec![(var_name.clone(), args[0].clone())],
-                                                    vec![],
-                                                );
-                                            }
-                                        }
-                                    }
-                                    "is_err" => {
-                                        if let Type::Generic { name, args } = typ {
-                                            if name == "Result" && !args.is_empty() {
-                                                return (
-                                                    vec![],
-                                                    vec![(var_name.clone(), args[0].clone())],
-                                                );
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
+                let (Expression::Identifier(check), [Expression::Identifier(name)]) =
+                    (function.as_ref(), arguments.as_slice())
+                else {
+                    return Default::default();
+                };
+                match (check.as_str(), self.lookup(name)) {
+                    ("is_some", Some(Type::Optional(_))) => present_if_true(name),
+                    ("is_none", Some(Type::Optional(_))) => present_if_false(name),
+                    ("is_ok", Some(Type::Generic { name: typ, .. })) if typ == "Result" => {
+                        present_if_true(name)
                     }
+                    ("is_err", Some(Type::Generic { name: typ, .. })) if typ == "Result" => {
+                        present_if_false(name)
+                    }
+                    _ => Default::default(),
                 }
-                (vec![], vec![])
             }
-            _ => (vec![], vec![]),
+            _ => Default::default(),
         }
     }
 
-    /// Apply narrowing facts to the current scope
-    fn apply_facts(&mut self, facts: &[(String, Type)]) {
-        for (name, typ) in facts {
-            self.rebind(name, typ.clone());
+    /// Run `check` on a branch where the types of `names` are unknown. They
+    /// have their own types again after it, unless it assigned another.
+    fn in_branch<T>(&mut self, names: &[String], check: impl FnOnce(&mut Self) -> T) -> T {
+        let before: Vec<_> = names
+            .iter()
+            .map(|name| self.lookup(name).cloned())
+            .collect();
+        for name in names {
+            self.replace_type(name, Type::Any);
         }
+        self.push_scope();
+        let result = check(self);
+        self.pop_scope();
+        for (name, typ) in names.iter().zip(before) {
+            if let (Some(Type::Any), Some(typ)) = (self.lookup(name), typ) {
+                self.rebind(name, typ);
+            }
+        }
+        result
     }
 
     // ── Match exhaustiveness checking ─────────────────────────────
@@ -2923,9 +2861,9 @@ impl TypeContext {
 
                     // For ==/!=, allow comparing with Optional (None checks are valid)
                     let already_checked = self
-                        .wrapped_equalities
+                        .wrapped_operands
                         .contains(&(std::ptr::from_ref(expr) as usize));
-                    if !(is_eq_ne && (either_optional || already_checked)) {
+                    if !(already_checked || is_eq_ne && either_optional) {
                         let op_str = binary_op_str(operator);
                         let search_hint = expr_search_hint(left);
                         let needle = if search_hint.is_empty() {
@@ -3469,18 +3407,10 @@ impl TypeContext {
             } => {
                 self.infer_expression(condition);
 
-                // Apply narrowing facts to if-expression branches
-                let (true_facts, false_facts) = self.extract_narrowing_facts(condition);
-
-                self.push_scope();
-                self.apply_facts(&true_facts);
-                let then_type = self.infer_expression(then_branch);
-                self.pop_scope();
-
-                self.push_scope();
-                self.apply_facts(&false_facts);
-                let else_type = self.infer_expression(else_branch);
-                self.pop_scope();
+                let (if_true, if_false) = self.checked_for_value(condition);
+                let then_type = self.in_branch(&if_true, |this| this.infer_expression(then_branch));
+                let else_type =
+                    self.in_branch(&if_false, |this| this.infer_expression(else_branch));
 
                 self.union_type(&then_type, &else_type)
             }
@@ -8886,11 +8816,11 @@ mod tests {
         );
     }
 
-    // ── Phase 3: Flow-sensitive type narrowing ──────────────────
+    // ── Phase 3: Checks for None and Err ────────────────────────
 
     #[test]
     fn test_narrow_guard_clause_eq_none() {
-        // if x == None { return } → x is narrowed to Int
+        // if x == None { return } → x may be a plain Int
         let errors = check_errors(
             r#"
             fn process(x: Int?) {
@@ -8901,7 +8831,7 @@ mod tests {
         );
         assert!(
             errors.is_empty(),
-            "After guard clause 'if x == None {{ return }}', x should be narrowed to Int: {:?}",
+            "After guard clause 'if x == None {{ return }}', x can be used as an Int: {:?}",
             errors
         );
     }
@@ -8920,7 +8850,7 @@ mod tests {
         );
         assert!(
             errors.is_empty(),
-            "Inside 'if x != None', x should be narrowed to Int: {:?}",
+            "Inside 'if x != None', x can be used as an Int: {:?}",
             errors
         );
     }
@@ -8938,7 +8868,7 @@ mod tests {
         );
         assert!(
             errors.is_empty(),
-            "Inside 'if is_some(x)', x should be narrowed to Int: {:?}",
+            "Inside 'if is_some(x)', x can be used as an Int: {:?}",
             errors
         );
     }
@@ -8956,14 +8886,14 @@ mod tests {
         );
         assert!(
             errors.is_empty(),
-            "Inside 'if is_ok(result)', result should be narrowed to Int: {:?}",
+            "Inside 'if is_ok(result)', result can be used as an Int: {:?}",
             errors
         );
     }
 
     #[test]
     fn test_narrow_negation_guard() {
-        // if !is_some(x) { return } → x is narrowed after
+        // if !is_some(x) { return } → x may be a plain Int after
         let errors = check_errors(
             r#"
             fn process(x: Int?) {
@@ -8974,7 +8904,7 @@ mod tests {
         );
         assert!(
             errors.is_empty(),
-            "After '!is_some(x) {{ return }}', x should be narrowed to Int: {:?}",
+            "After '!is_some(x) {{ return }}', x can be used as an Int: {:?}",
             errors
         );
     }
@@ -8991,14 +8921,14 @@ mod tests {
         );
         assert!(
             errors.is_empty(),
-            "After 'if is_none(x) {{ return }}', x should be narrowed to Int: {:?}",
+            "After 'if is_none(x) {{ return }}', x can be used as an Int: {:?}",
             errors
         );
     }
 
     #[test]
     fn test_narrow_if_expr() {
-        // If-expression should also benefit from narrowing
+        // The same in an if-expression
         let errors = check_errors(
             r#"
             fn process(x: Int?) -> Int {
@@ -9008,7 +8938,7 @@ mod tests {
         );
         assert!(
             errors.is_empty(),
-            "If-expression should narrow x in then-branch: {:?}",
+            "x can be used as an Int in the then-branch: {:?}",
             errors
         );
     }
@@ -10549,5 +10479,43 @@ fn name() -> String { return count }
             let exported = source.replace("\nlet ", &format!("\n{word} let "));
             assert_eq!(messages(&exported), plain, "{word}");
         }
+    }
+
+    // ── None checks (#763) ────────────────────────────────────────────
+
+    /// A parameter of type `Int?` can also get a plain Int, as from untyped
+    /// code, and then the code after the check is right.
+    #[test]
+    fn a_checked_optional_parameter_may_hold_a_plain_value() {
+        let prelude = "fn twice(n: Int) -> Int { return n * 2 }\n";
+        for body in [
+            "if x != None { let n: Int = x\nreturn twice(x) + 1 }\nreturn 0",
+            "if None == x { return 0 }\nreturn twice(x) + 1",
+            "if x == None { return 0 } else { return x + 1 }\nreturn 0",
+            "return if is_none(x) { 0 } else { x }",
+        ] {
+            let source = format!("{prelude}fn f(x: Int?) -> Int {{\n{body}\n}}");
+            let errors = check_errors(&source);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_none_check_does_not_change_the_type_after_it() {
+        for check in [
+            "if x != None { print(\"found\") }",
+            "if x == None { print(\"none\") } else { print(\"found\") }",
+            "fn inspect() { if x != None { print(\"found\") } }",
+            "fn inspect() { let found = if is_some(x) { 1 } else { 0 } }",
+        ] {
+            let right = format!("let x = Some(1)\n{check}\nlet copy: Int? = x");
+            let errors = check_errors(&right);
+            assert!(errors.is_empty(), "{right}: {errors:?}");
+            let wrong = format!("let x = Some(1)\n{check}\nlet total: Int = x");
+            assert_eq!(check_errors(&wrong).len(), 1, "{wrong}");
+        }
+        // A type given in the branch stays.
+        let source = "let mut x = Some(1)\nif x != None { x = \"text\" }\nlet text: String = x";
+        assert!(check_errors(source).is_empty());
     }
 }

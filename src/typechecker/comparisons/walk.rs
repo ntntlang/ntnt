@@ -443,6 +443,11 @@ impl Comparisons {
                     && b.kind() == a.kind()
                 {
                     return Fact::plain("Int");
+                } else if !matches!(
+                    operator,
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::NullCoalesce
+                ) {
+                    self.calculate(expr, &a, &b);
                 }
             }
             Expr::Unary { operator, operand } => {
