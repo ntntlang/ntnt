@@ -8294,7 +8294,7 @@ Errors use invalid_argument:, already_exists:, unsupported: or io: classes. Unix
 
 **Parameters:**
 
-- `path` — Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the working directory, including in tasks.
+- `path` — Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the script's folder, including in tasks.
 - `content` — Integer bytes 0..255, maximum 16 MiB; validated before opening.
 
 **Examples:**
@@ -8350,7 +8350,7 @@ Atomically replace a file using an owned same-parent temporary inode and rename.
 
 **Parameters:**
 
-- `path` — Destination in a trusted existing parent directory. Relative paths start in the working directory, including in tasks.
+- `path` — Destination in a trusted existing parent directory. Relative paths start in the script's folder, including in tasks.
 - `content` — UTF-8 text or checked integer bytes in 0..255.
 - `options` — Optional mode 0..511 and sync Bool (default true); non-Unix requires sync:false without mode.
 
@@ -8376,7 +8376,7 @@ Errors use invalid_argument:, already_exists:, unsupported: or io: classes. Unix
 
 **Parameters:**
 
-- `path` — Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the working directory, including in tasks.
+- `path` — Filesystem path with trusted ancestors; NUL is rejected. Relative paths start in the script's folder, including in tasks.
 - `content` — Exact UTF-8 String or checked integer bytes; maximum 16 MiB.
 - `options` — Optional mode (0..511, default 384) and sync (Bool, default true).
 

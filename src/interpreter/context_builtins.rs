@@ -395,6 +395,7 @@ fn path_call(
     let task_removal =
         interp.task_interpreter && matches!(name, "remove" | "remove_dir" | "remove_dir_all");
     let from_script = task_removal
+        || SCRIPT_ONLY.contains(&name)
         || matches!(
             (name, args.len()),
             ("sha256_file", 1) | ("read_bytes", 2) | ("copy", 3)
@@ -408,6 +409,10 @@ fn path_call(
                         "invalid_argument: {name}({path:?}): {reason}; pass a fully qualified absolute path"
                     ))));
                 }
+            }
+            // Joined, an empty path would name the script's folder itself.
+            if path.is_empty() && SCRIPT_ONLY.contains(&name) {
+                continue;
             }
             let script = if from_script {
                 interp.resource_script().map(str::to_owned)
@@ -448,6 +453,45 @@ fn fetch(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
     fetch(args)
 }
 
+/// `temp_file` and `temp_dir`: the `parent` option is a path like any other.
+fn temp_call(interp: &mut Interpreter, name: &str, args: &[Value]) -> Result<Value> {
+    let mut resolved = args.to_vec();
+    if let Some(Value::Map(options)) = resolved.first_mut() {
+        if let Some(Value::String(parent)) = options.get_mut("parent") {
+            if !parent.is_empty() {
+                *parent = Interpreter::resolve_file_path(interp.resource_script(), parent.as_ref());
+            }
+        }
+    }
+    plain("std/fs", name)(&resolved)
+}
+
+fn temp_file(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    temp_call(interp, "temp_file", args)
+}
+
+fn temp_dir(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
+    temp_call(interp, "temp_dir", args)
+}
+
+/// These never use a file in the working directory instead, not even in a task.
+const SCRIPT_ONLY: &[&str] = &[
+    "write_bytes",
+    "write_file_atomic",
+    "write_file_exclusive",
+    "mkdir_private",
+    "sync_file",
+    "sync_dir",
+    "file_permissions",
+    "chmod",
+    "chown",
+    "access",
+    "lstat",
+    "read_link",
+    "symlink",
+    "file_stat",
+];
+
 macro_rules! fs_wrappers {
     ($($fn_name:ident => $name:literal [$($idx:literal),*]),* $(,)?) => {
         $(fn $fn_name(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
@@ -474,6 +518,20 @@ fs_wrappers! {
     fs_copy => "copy" [0, 1],
     fs_write_file => "write_file" [0],
     fs_append_file => "append_file" [0],
+    fs_write_bytes => "write_bytes" [0],
+    fs_write_file_atomic => "write_file_atomic" [0],
+    fs_write_file_exclusive => "write_file_exclusive" [0],
+    fs_mkdir_private => "mkdir_private" [0],
+    fs_sync_file => "sync_file" [0],
+    fs_sync_dir => "sync_dir" [0],
+    fs_file_permissions => "file_permissions" [0],
+    fs_chmod => "chmod" [0],
+    fs_chown => "chown" [0],
+    fs_access => "access" [0],
+    fs_lstat => "lstat" [0],
+    fs_read_link => "read_link" [0],
+    fs_symlink => "symlink" [1],
+    fs_file_stat => "file_stat" [0],
 }
 
 fn with_store(interp: &mut Interpreter, args: &[Value]) -> Result<Value> {
@@ -520,6 +578,8 @@ pub(crate) fn install_module_overrides(modules: &mut HashMap<String, HashMap<Str
     for (name, func) in FS_WRAPPERS {
         wrap("std/fs", name, *func);
     }
+    wrap("std/fs", "temp_file", temp_file);
+    wrap("std/fs", "temp_dir", temp_dir);
     wrap("std/crypto", "sha256_file", sha256_file);
     wrap("std/http", "fetch", fetch);
     wrap("std/kv", "with_store", with_store);

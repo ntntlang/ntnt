@@ -1263,7 +1263,7 @@ fn opaque_identity_and_nested_task_capture_cover_each_resource_kind() {
 }
 
 #[test]
-fn atomic_bare_relative_path_uses_current_directory() {
+fn atomic_bare_relative_path_works() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("relative.tnt");
     std::fs::write(&source,"import { write_file_atomic, read_bytes } from \"std/fs\"\nimport { stringify } from \"std/json\"\nunwrap(write_file_atomic(\"bare\", [0, 255], map { \"sync\": false }))\nassert(stringify(unwrap(read_bytes(\"bare\"))) == \"[0,255]\")\n").unwrap();
