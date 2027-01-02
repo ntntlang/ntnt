@@ -121,7 +121,11 @@ pub enum IntentError {
     DivisionByZero { line: usize },
 
     #[error("Index out of bounds: index {index}, length {length}")]
-    IndexOutOfBounds { index: i64, length: usize },
+    IndexOutOfBounds {
+        index: i64,
+        length: usize,
+        line: usize,
+    },
 
     #[error("Invalid operation: {0}")]
     InvalidOperation(String),
@@ -216,6 +220,7 @@ impl IntentError {
             IntentError::UndefinedFunction { line: l, .. } => *l = line,
             IntentError::ArityMismatch { line: l, .. } => *l = line,
             IntentError::DivisionByZero { line: l } => *l = line,
+            IntentError::IndexOutOfBounds { line: l, .. } => *l = line,
             // Backfill the call-site line from Located statement tracking,
             // but never overwrite a clause line already captured.
             IntentError::ContractViolation { line: l, .. } if *l == 0 => *l = line,
@@ -286,6 +291,7 @@ impl IntentError {
             IntentError::UndefinedFunction { line, .. } if *line > 0 => Some(*line),
             IntentError::ArityMismatch { line, .. } if *line > 0 => Some(*line),
             IntentError::DivisionByZero { line } if *line > 0 => Some(*line),
+            IntentError::IndexOutOfBounds { line, .. } if *line > 0 => Some(*line),
             IntentError::ContractViolation { line, .. } if *line > 0 => Some(*line),
             _ => None,
         }
@@ -597,6 +603,7 @@ mod tests {
             IntentError::IndexOutOfBounds {
                 index: 0,
                 length: 0,
+                line: 0,
             },
             IntentError::InvalidOperation(String::new()),
             IntentError::RequiresApproval(String::new()),

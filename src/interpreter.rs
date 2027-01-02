@@ -9229,6 +9229,7 @@ impl Interpreter {
                                                 return Err(IntentError::IndexOutOfBounds {
                                                     index: index as i64,
                                                     length: arr.len(),
+                                                    line: 0,
                                                 });
                                             }
                                             arr.set(index, val.clone());
@@ -9268,6 +9269,7 @@ impl Interpreter {
                                                 return Err(IntentError::IndexOutOfBounds {
                                                     index: index as i64,
                                                     length: arr.len(),
+                                                    line: 0,
                                                 });
                                             }
                                             &mut arr.make_dense()[index]
@@ -12619,6 +12621,7 @@ impl Interpreter {
             TypeMode::Strict => Err(IntentError::IndexOutOfBounds {
                 index: requested,
                 length,
+                line: 0,
             }),
             TypeMode::Warn => {
                 // current_line scopes dedup to the statement, so two
@@ -19261,7 +19264,8 @@ listen(0)
             err,
             IntentError::IndexOutOfBounds {
                 index: 99,
-                length: 3
+                length: 3,
+                ..
             }
         ));
 
@@ -19270,7 +19274,8 @@ listen(0)
             err,
             IntentError::IndexOutOfBounds {
                 index: 99,
-                length: 2
+                length: 2,
+                ..
             }
         ));
 
@@ -19279,7 +19284,8 @@ listen(0)
             err,
             IntentError::IndexOutOfBounds {
                 index: -99,
-                length: 3
+                length: 3,
+                ..
             }
         ));
     }
