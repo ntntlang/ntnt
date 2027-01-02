@@ -499,13 +499,14 @@ let items = [map { "name": "a", "tags": ["x", "y"] }, map { "name": "b", "tags":
 let page = map { "title": "T", "rows": items }
 let i = 1
 let key = "name"
-let result = [items[0]["name"], items[i][key], items[i - 1]["tags"][-1], page.title, page.rows[0].name]
+let part = "me"
+let result = [items[0]["name"], items[i][key], items[i - 1]["tags"][-1], page.title, page.rows[0].name, items[7 % 2]["na#{part}"], page["missing"], page.missing, items[0]["missing"]]
 result
 "#,
     )
     .unwrap();
-    assert_eq!(result.to_string(), "[a, b, y, T, a]");
-    assert_eq!(interpreter.fast_path_hits.read_in_place, 5);
+    assert_eq!(result.to_string(), "[a, b, y, T, a, b, none, none, none]");
+    assert_eq!(interpreter.fast_path_hits.read_in_place, 9);
 }
 
 /// Whatever the short path can't answer has to end as it always did.
@@ -514,8 +515,6 @@ fn other_reads_take_the_general_path() {
     for (source, expected) in [
         (r#"items[5] ?? "none""#, "none"),
         (r#"items[-3] ?? "none""#, "none"),
-        (r#"page["missing"] ?? "none""#, "none"),
-        (r#"page.missing ?? "none""#, "none"),
         (r#"word[1]"#, "o"),
         (r#"point.x"#, "3"),
         (r#"Ok(page).title ?? "none""#, "T"),
@@ -546,6 +545,12 @@ result
         assert_eq!(result.to_string(), expected, "{source}");
         assert_eq!(interpreter.fast_path_hits.read_in_place, 0, "{source}");
     }
+    // Only the last key may be missing.
+    let source = "let m = map { \"a\": 1 }\nm[\"b\"][\"c\"] ?? \"none\"";
+    let mut interpreter = Interpreter::new();
+    let result = run(&mut interpreter, source).unwrap();
+    assert_eq!(result.to_string(), "none");
+    assert_eq!(interpreter.fast_path_hits.read_in_place, 1, "only m[\"b\"]");
     let mut interpreter = Interpreter::new();
     let error = run(&mut interpreter, "let m = map { \"a\": 1 }\nm[missing]").unwrap_err();
     assert!(error.to_string().contains("missing"), "{error}");
@@ -617,5 +622,90 @@ fn eval_gives_an_early_return_to_its_caller() {
     ] {
         let value = run(&mut Interpreter::new(), source).unwrap();
         assert_eq!(value.to_string(), expected, "{source}");
+    }
+}
+
+thread_local! {
+    /// Whole lists and maps copied out of a variable on this thread.
+    pub(super) static COLLECTIONS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A write changes one item where it is, so it costs the same however large
+/// the list or map is (#696).
+#[test]
+fn item_writes_copy_no_collection() {
+    let before = COLLECTIONS_COPIED.get();
+    let result = run(
+        &mut Interpreter::new(),
+        r##"
+let mut totals = map {}
+let mut list = [0, 0, 0]
+let mut state = map { "players": [map { "x": 0 }, map { "x": 0 }] }
+fn key(i) { return "k#{i % 7}" }
+fn play(rounds) {
+    for i in 0..rounds {
+        let k = key(i)
+        totals[k] = (totals[k] ?? 0) + i
+        totals["row#{i}"] = (totals["row#{i}"] ?? 0) + 1
+        list[i % 3] = list[i % 3] + i
+        state["players"][i % 2]["x"] = i
+    }
+}
+play(50)
+"#{len(totals)} #{totals["k6"]} #{list[2]} #{state["players"][1]["x"]}"
+"##,
+    )
+    .unwrap();
+    assert_eq!(result.to_string(), "57 189 392 49");
+    assert_eq!(COLLECTIONS_COPIED.get(), before);
+}
+
+#[test]
+fn item_writes_keep_copies_apart_and_failures_harmless() {
+    for (source, expected) in [
+        (
+            "let mut a = [[1], [2]]\nlet b = a\nlet inner = a[0]\na[0][0] = 9\n\"#{a} #{b} #{inner}\"",
+            "[[9], [2]] [[1], [2]] [1]",
+        ),
+        (
+            "let mut a = [1, 2]\nfn change(list) { let mut own = list\nown[0] = 9\nreturn own }\nlet c = change(a)\n\"#{a} #{c}\"",
+            "[1, 2] [9, 2]",
+        ),
+        (
+            "let mut a = [1, 2]\na[1] = a\n\"#{a}\"",
+            "[1, [1, 2]]",
+        ),
+        // What the index expression changes is kept too.
+        (
+            "let mut m = map { \"n\": 0 }\nfn next() { m[\"n\"] = m[\"n\"] + 1\nreturn \"k#{m[\"n\"]}\" }\nm[next()] = true\n\"#{m[\"n\"]} #{m[\"k1\"]}\"",
+            "1 true",
+        ),
+        (
+            "let mut a = 1\nfn f() { let mut a = [0]\na[0] = 5\nreturn a[0] }\n\"#{f()} #{a}\"",
+            "5 1",
+        ),
+    ] {
+        let result = run(&mut Interpreter::new(), source).unwrap();
+        assert_eq!(result.to_string(), expected, "{source}");
+    }
+
+    let setup = "let mut a = [[1], map { \"k\": [2] }, 3]\n";
+    for (write, message) in [
+        ("a[3] = 0", "Index out of bounds: index 3, length 3"),
+        ("a[-1] = 0", "Index out of bounds"),
+        ("a[0][1] = 0", "Index out of bounds: index 1, length 1"),
+        ("a[\"x\"] = 0", "Array index must be an integer"),
+        ("a[1][0] = 0", "Map key must be a string"),
+        ("a[1][\"none\"][0] = 0", "Key 'none' not found in map"),
+        ("a[2][0] = 0", "Cannot index into non-collection value"),
+        ("fixed[0] = 1", "not declared with 'let mut'"),
+        ("missing[0] = 1", "missing"),
+    ] {
+        let mut interpreter = Interpreter::new();
+        run(&mut interpreter, &format!("{setup}let fixed = [0]")).unwrap();
+        let error = run(&mut interpreter, write).unwrap_err().to_string();
+        assert!(error.contains(message), "{write}: {error}");
+        let after = run(&mut interpreter, "\"#{a} #{fixed}\"").unwrap();
+        assert_eq!(after.to_string(), "[[1], { k: [2] }, 3] [0]", "{write}");
     }
 }
