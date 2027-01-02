@@ -1990,7 +1990,7 @@ Redis/Valkey URLs (`std/kv` `open()`, `std/jobs` `configure_queue` stores and au
 
 Each startup `PING`, `SCAN` page and legacy cleanup `DEL` has its own 10 seconds through the final reply byte. This is not a 10-second limit on the whole migration. A timeout closes the connection and fails initialization without switching stores or retrying the command. A deletion may have committed even if its reply was lost. A later explicit startup scans for remaining legacy keys.
 
-**Live sign-in storage** uses the same setup policy for individual session lookups (including refresh lookup), session creation and rotation, OAuth state and exchange records, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
+**Live sign-in storage** uses the same setup policy for individual session lookups, session creation and rotation, OAuth state, challenge creation, lookup and consumption, and magic-link rate counters. Each command gets its own 10 seconds, including writes and the last reply byte. A script cache miss or an unsupported `GETDEL` can require additional commands, each with a fresh budget. A timeout closes the connection without resending the command. It does not prove a write or consume failed. A later independent operation opens a new connection.
 
 **Public `std/kv` stores** opened by `open()` or `with_store()` use the same setup budgets by default. On ordinary plaintext connections, a transport failure can advance to the next address even after a partial reply if setup consists only of optional client metadata (RESP2, no password, database 0). A rejected or partially answered setup involving `AUTH`, `HELLO` or `SELECT` stops the attempt. The setup limit does not apply to later commands or pipelines. [KV recovery](#redis-and-valkey-deadlines) explains how to handle an uncertain result.
 
@@ -2415,7 +2415,7 @@ fn get(req) {
 
 Boundary rule: use `std/auth` for auth flows, sessions, CSRF, current-user helpers, and TOTP. Use `std/crypto` for generic crypto helpers like `uuid`, `hash_password`, and `verify_password`.
 
-Full OAuth, session management, CSRF, JWT, TOTP, and local credential bootstrap, setup completion, password reset, and verification support.
+Local sign-in, sessions, CSRF, JWT, TOTP, credential bootstrap, password reset, OAuth discovery, machine grants and access-token verification. This build does not complete browser OAuth sign-in or refresh session tokens.
 
 Persistent `session_store` URLs follow the [Runtime TLS](#runtime-tls-postgresql-redisvalkey) rules: `postgres://` stores honor `sslmode` (verify-full by default for non-local hosts), `rediss://` and `valkeys://` use verified TLS, and `redis://`/`valkey://` are plaintext. Session rows can hold retained OAuth tokens, so use TLS for any store reached over a network.
 
@@ -2443,7 +2443,7 @@ SQLite or Redis bootstrap contract is changed by this PostgreSQL separation.
 
 ### Local Auth Quickstart
 
-Set `SESSION_SECRET` to a strong random secret before running this example. `get_env` returns an option, so unwrap the required secret before passing it to `enable_auth`.
+Set `SESSION_SECRET` to a strong random secret before running this example. `get_env` returns an option, so unwrap the required secret before passing it to `enable_auth`. The example sends users to `/dashboard` after sign-in. To return them to the page they asked for, [carry the destination through the login form](#returning-to-the-requested-page).
 
 `ntnt lint` checks direct `enable_auth(...)` calls. An `auth_config` error gives the line, column and a correction for a literal option, preset or provider. Empty provider arrays select local-only auth. Both direct options and preset overrides accept the same cookie keys. Computed values are checked at runtime; lint does not run your app, open session storage or validate credentials.
 
@@ -2817,44 +2817,44 @@ fn admin_api(req) {
 
 ### Basic OAuth Setup
 
+**Intermediate build: do not deploy for browser SSO.** Provider configuration and request-aware starts are available for integration tests, but callbacks cannot sign in. Hiding a sign-in button is not enough: with one provider, the default `/auth` page redirects to that provider’s start route automatically. Keep browser providers out of `enable_auth` and use your own local login page during the transition.
+
+`oauth_start`, `oauth_exchange` and `create_session_from_oauth` are retired and return `Err`. Do not pass provider data to `sign_in_session` as a replacement. `oauth_refresh` returns `Err`; session reads do not contact providers.
+
 Configure the final HTTPS URLs, not redirectors. Provider requests go directly to checked addresses and do not use proxy settings. For a loopback test provider only, set `APP_ENV=development` before starting NTNT. Keep credentials out of URLs and source. Handle a failed exchange without automatically resending a code or refresh token.
 
 Provider map fields accept `Some(x)` and `Ok(x)`. `None` leaves a field out; an `Err` or a wrong type stops setup instead of selecting a default. For example, `"use_pkce": Some(true)` requests PKCE. Pass all custom settings in `oauth(name, config)`. Built-in `prompt` and `access_type` and custom `extra_params` appear in the browser URL. Never put credentials there.
 
 With Redis or Valkey configured, `std/auth` uses that store alone for sessions, OAuth state, exchange records and staged challenges. An unavailable store is not a reason to switch to memory. A failed write may already have committed. Wait for the service to recover and start a fresh sign-in rather than resubmitting a one-time operation.
 
-If the store cannot confirm sign-in, built-in OAuth routes return HTTP 503 without a new cookie or redirect. `oauth_start`, `oauth_exchange` and `create_session_from_oauth` report a storage `Err`; response-building sign-in and challenge helpers raise an error. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
-
-```ntnt
-import { oauth, enable_auth, get_user, logout_user } from "std/auth"
-import { json, html, redirect } from "std/http/server"
-import { get_env } from "std/env"
-
-let google = oauth("google", unwrap(get_env("GOOGLE_CLIENT_ID")), unwrap(get_env("GOOGLE_CLIENT_SECRET")))
-
-enable_auth([google], map {
-    "session_secret": unwrap(get_env("SESSION_SECRET")),
-    "session_store": "redis://localhost:6379",     // or "sqlite:./sessions.db"
-    "session_ttl": 86400 * 7,                      // 7 days
-    "logout_url": "/"
-})
-```
+OAuth attempts use only the configured store, including SQLite and PostgreSQL. If a start cannot confirm the write or a callback cannot confirm consumption, the route returns HTTP 503 without issuing a cookie or redirecting. Do not retry an uncertain operation. Local sign-in and challenges keep their existing storage policies. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
 
 ### Protecting Routes
 
-```ntnt
-import { get_user, validate_csrf } from "std/auth"
+Use the [Local Auth Quickstart](#local-auth-quickstart) to set up local authentication and mount your own form at `GET /login`. Initialize auth only once. These handlers redirect to `/login` without a destination. To keep the requested page, [use `sign_in_url` and forward the destination through the form](#returning-to-the-requested-page).
 
-fn dashboard(req) {
-    let user = get_user(req) otherwise return redirect("/auth")
+```ntnt
+import { enable_auth, get_user, validate_csrf } from "std/auth"
+import { get_env } from "std/env"
+import { html, redirect, status } from "std/http/server"
+
+enable_auth([], map {
+    "session_secret": unwrap(get_env("SESSION_SECRET")),
+    "session_store": get_env("AUTH_STORE") ?? "sqlite:./auth.db",
+    "logout_url": "/"
+})
+
+fn dashboard(req: Request) -> Response {
+    let user = get_user(req) otherwise { return redirect("/login") }
     return html(template("dashboard.html", map { "user": user }))
 }
 
-fn update_settings(req) {
-    let user = get_user(req) otherwise return redirect("/auth")
+fn update_settings(req: Request) -> Response {
+    let user = get_user(req) otherwise { return redirect("/login") }
     let csrf_ok = validate_csrf(req)
-    if typeof(csrf_ok) == "Map" { return csrf_ok }  // Returns 403 if invalid
-    // ... handle form
+    if typeof(csrf_ok) == "Map" { return status(403, "Invalid CSRF token") }
+    // Validate and save the settings here.
+    return redirect("/dashboard")
 }
 ```
 
@@ -2907,53 +2907,66 @@ let claims = unwrap(jwt_verify(token, "secret"))
 
 With the default `route_prefix` of `/auth`, `enable_auth()` registers these sign-in and sign-out routes:
 
-- `GET /auth` — Built-in sign-in page (provider chooser)
+- `GET /auth` — Built-in provider chooser. With a single provider and the default login page enabled, this redirects to `/auth/{provider}`. It does not serve your local login form.
 - `GET /auth/{provider}` — Start the OAuth flow for one provider
-- `GET /auth/{provider}/callback` — Handle the OAuth callback for that provider (for example, `/auth/github/callback`)
+- `GET /auth/{provider}/callback` — Refuse completion without issuing a session cookie; a bound attempt can preserve its page on the failure redirect.
 - `POST /auth/logout` — Clear the session and redirect to `logout_url`
 
 There is no `login_url` option. Local-only apps pass an empty provider array and mount their own login form (see the Local Auth Quickstart). Every call form (`enable_auth(providers)`, `enable_auth(providers, options)`, `enable_auth(providers, "preset")`, `enable_auth(providers, "preset", overrides)`) accepts the same option keys.
 
 ### Returning to the Requested Page
 
-Set `return_to_requested_url: true` to return a visitor to the requested local page after OAuth sign-in. The default is off; `after_login` remains the fallback.
+Return destinations are opt-in for both local sign-in and OAuth. The [Local Auth Quickstart](#local-auth-quickstart) and [Protecting Routes](#protecting-routes) examples leave `return_to_requested_url` off. Turning it on lets `sign_in_url` build a link with a destination. It does not change a fixed `redirect("/login")` or `redirect("/dashboard")`.
+
+For OAuth integration tests with the option enabled, the built-in guard redirects a signed-out visitor from `/reports/42?view=history` to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The provider receives opaque state, not the page. During the transition, the callback can pass that destination once to a local `after_failure` page, not sign the visitor in.
+
+Off-site targets, paths under the auth route prefix, dot segments, control characters and targets over 2048 bytes are rejected. Destinations grant no access: the page still checks the session and authorization. Browsers never send a URL fragment (`#section`).
+
+For local sign-in, set `"return_to_requested_url": true` in the existing `enable_auth` options. The example uses one flag for that option and the form handler. Merge the imports and option into your existing setup; do not initialize auth twice.
 
 ```ntnt
-enable_auth([google], map {
-    "after_login": "/",
-    "return_to_requested_url": true,
-    "protected_paths": ["/reports/*"]
+import { enable_auth, get_user, safe_return_to, sign_in_session, sign_in_url } from "std/auth"
+import { get_env } from "std/env"
+import { redirect, text } from "std/http/server"
+import { html_escape, split } from "std/string"
+
+let keep_destination = true
+enable_auth([], map {
+    "session_secret": unwrap(get_env("SESSION_SECRET")),
+    "session_store": get_env("AUTH_STORE") ?? "sqlite:./auth.db",
+    "return_to_requested_url": keep_destination,
+    "logout_url": "/"
 })
-```
 
-A signed-out visitor who opens `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The sign-in page passes the destination on to `/auth/{provider}`, which stores it with that attempt's OAuth state on the server. The provider receives only the opaque state. After the callback, the browser lands on `/reports/42?view=history`, with repeated and encoded query parameters as they were.
-
-- Only GET and HEAD requests carry their page. A signed-out form POST still goes to sign in and then to `after_login`, so a write is never repeated.
-- Each attempt keeps its own destination and uses it once, so two tabs can finish signing in in either order.
-- `safe_return_to` checks every destination and never rewrites one. Off-site targets (`//host`, `/\host`, `https://...`), control characters, `"`, `<` and `>`, dot segments, anything over 2048 bytes and paths under `route_prefix`, where std/auth's sign-in routes live, fall back to `after_login`.
-- The page runs its own checks with the new session. Returning there grants no access.
-- After a failed or cancelled sign-in, a local `after_failure` page receives the destination as `return_to`. Forward it as shown below, and the next attempt still ends there.
-- Browsers never send the URL fragment (`#section`). To keep one, capture it in the page and include it in `return_to` yourself.
-
-Custom guards and sign-in pages hand the destination on with `sign_in_url`:
-
-```ntnt
-import { get_user, sign_in_url } from "std/auth"
-import { html, redirect, text } from "std/http/server"
-
-fn members(req) {
+fn members(req: Request) -> Response {
     let user = get_user(req) otherwise { return redirect(sign_in_url(req, "/login")) }
-    return text("Hello, #{user["name"]}")
+    return text("Members area")
 }
 
-fn login_page(req) {
-    // Forward the destination this page received to the provider's start route.
-    let google = sign_in_url(req.query_params.return_to, "/auth/google")
-    return html("<a href=\"#{google}\">Sign in with Google</a>")
+fn local_destination(value: String) -> String {
+    if !keep_destination { return "/dashboard" }
+    let page = safe_return_to(value) ?? "/dashboard"
+    let path = split(split(page, "?")[0], "#")[0]
+    if path == "/members" || path == "/dashboard" { return page }
+    return "/dashboard"
+}
+
+fn return_field(req: Request) -> String {
+    let page = local_destination(req.query_params["return_to"] ?? "")
+    return "<input type=\"hidden\" name=\"return_to\" value=\"#{html_escape(page)}\">"
+}
+
+fn finish_login(req: Request, form: Map<String, String>, session: Map<String, Any>) -> Response {
+    let page = local_destination(form["return_to"] ?? "")
+    return sign_in_session(redirect(page), req, session)
 }
 ```
 
-For custom sign-in or magic-link handlers, `safe_return_to(value) ?? "/home"` applies the same local destination check. Keep the destination tied to the attempt and exclude your own login routes. The built-in `magic_link_flow` still uses `success_url`; enabling OAuth return does not copy page URLs into email.
+1. Use the `members` guard instead of a fixed redirect. A signed-out GET or HEAD for `/members?tab=history` now goes to `/login?return_to=/members%3Ftab%3Dhistory`. A POST goes to `/login` and is never replayed.
+2. On `GET /login`, include the HTML from `return_field(req)` inside your existing `<form method="post" action="/login">` alongside the login and CSRF fields. The hidden field carries the destination, not proof of identity.
+3. In `post_login`, after CSRF and all required authentication checks, replace the fixed `sign_in_session(redirect("/dashboard"), req, …)` with `finish_login(req, form, session)`. Pass the parsed form and the **same server-built session map** as before, never a session supplied by the form. For a multi-step login, keep the destination with the pending challenge until the last step.
+
+The hidden field can be edited, so `finish_login` checks it again. Adapt the allowed paths to your app, excluding login and logout routes. Missing, unsafe or unlisted destinations fall back to `/dashboard`. Setting `keep_destination` to `false` also ignores a submitted destination. The built-in `magic_link_flow` still uses `success_url`; it does not copy page URLs into email.
 
 A PostgreSQL store needs a nullable `auth_oauth_states.return_to` column for this option. New stores have it. An existing store gets it when the app first starts with the option as the schema owner; a runtime login without DDL rights reports the missing column until then. Apps without the option start as before on stores without the column.
 

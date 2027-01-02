@@ -1,5 +1,4 @@
-//! Keep the raw browser target intact. OAuth state owns it until callback;
-//! only the one-time first-party exchange may carry it back to the browser.
+//! Keep the raw browser target intact and out of provider requests.
 use super::*;
 
 const MAX_RETURN_TO_BYTES: usize = 2048;
@@ -158,8 +157,11 @@ pub(super) fn sign_in_url(args: &[Value]) -> Result<Value> {
     Ok(Value::String(with_return_to(&path, destination)))
 }
 
+// Legacy exchange URL format, retained only for compatibility tests.
+#[cfg(test)]
 type HmacSha256 = Hmac<Sha256>;
 
+#[cfg(test)]
 fn exchange_return_mac(secret: &str, exchange_token: &str, destination: &str) -> HmacSha256 {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC can accept key of any size");
@@ -172,12 +174,8 @@ fn exchange_return_mac(secret: &str, exchange_token: &str, destination: &str) ->
 
 /// The exchange token is single-use. Signing the pair prevents substituting
 /// another tab's destination without adding a second storage migration.
-pub(super) fn exchange_url(
-    config: &AuthConfig,
-    callback: &str,
-    token: &str,
-    page: Option<&str>,
-) -> String {
+#[cfg(test)]
+fn exchange_url(config: &AuthConfig, callback: &str, token: &str, page: Option<&str>) -> String {
     let url = format!("{callback}?exchange={token}");
     let Some(page) = page
         .filter(|_| config.return_to_requested_url)
@@ -195,7 +193,8 @@ pub(super) fn exchange_url(
     )
 }
 
-pub(super) fn exchange_destination(
+#[cfg(test)]
+fn exchange_destination(
     config: &AuthConfig,
     token: &str,
     page: Option<&str>,

@@ -1,5 +1,5 @@
-//! Follow one browser through the guard, a loopback OAuth provider and the
-//! one-use exchange. Share the guard suite's raw client: do not normalize URLs.
+//! Exercise provider transport and browser failure handling with the guard
+//! suite’s raw client so redirects and return targets are not normalized.
 use super::fixture::Fixture;
 use super::http_peer::{read_fixture_request, serve_connections};
 use super::{send, send_with_body, Reply};
@@ -15,8 +15,7 @@ use std::thread::JoinHandle;
 const PAGE: &str = "/reports/42?view=history&tag=a&tag=b&q=a%20b";
 const ENCODED_PAGE: &str = "/reports/42%3Fview%3Dhistory%26tag%3Da%26tag%3Db%26q%3Da%2520b";
 
-/// A provider's discovery, token and userinfo endpoints on loopback. The code names the
-/// user, so a test chooses who signs in. Every request is kept.
+/// Loopback provider. Every request is kept, including unexpected ones.
 struct Provider {
     port: u16,
     requests: Arc<Mutex<Vec<String>>>,
@@ -131,6 +130,25 @@ fn provider_reply(request: &str, port: u16) -> String {
 }
 
 #[test]
+fn requestless_oauth_calls_fail_but_local_sign_in_still_works() {
+    let source = r#"import { oauth, enable_auth, oauth_start, oauth_exchange, create_session_from_oauth, sign_in_session, get_session } from "std/auth"
+let provider = oauth("github", "fixture", "")
+enable_auth([provider], map { "cookie_secure": false, "session_secret": "local-test-only" })
+let callback = "http://localhost:8080/auth/github/callback"
+print(is_err(oauth_start(provider, callback)))
+print(is_err(oauth_exchange(provider, "unused", "absent", callback)))
+print(is_err(create_session_from_oauth("github", map { "id": "fixture" })))
+print(is_err(create_session_from_oauth("github", map { "id": "fixture" }, map {})))
+let req = map { "method": "POST", "path": "/login", "headers": map {} }
+let response = sign_in_session(redirect("/"), req, map { "subject_id": "fixture" })
+let cookie = response.headers["Set-Cookie"]
+print(is_some(get_session(map { "headers": map { "cookie": cookie } })))"#;
+    let mut run = Fixture::start(source, &["run"], &[("NTNT_TYPE_MODE", "strict")]);
+    assert!(run.wait().success());
+    assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true"; 5]);
+}
+
+#[test]
 fn oauth_discovery_matches_the_documented_call_and_defaults() {
     let peer = Provider::start();
     let issuer = format!("http://127.0.0.1:{}", peer.port);
@@ -143,7 +161,9 @@ assert(p["issuer"] == issuer && p["client_secret"] == "")
 assert(p["supports_oidc"] && !p["use_pkce"])
 assert(is_err(try { oauth_discover(issuer, client_id, "unused") }))
 assert(is_err(try { oauth_discover(issuer, client_id, "", map { "use_pkce": true }) }))
-print(unwrap(oauth_start(p, "https://client.invalid/callback")))"#;
+assert(p["client_id"] == client_id && p["authorize_url"] == issuer + "/authorize")
+assert(p["scopes"][0] == "openid" && p["scopes"][1] == "email" && p["scopes"][2] == "profile")
+assert(is_err(oauth_start(p, "http://localhost:8080/auth/fixture/callback")))"#;
     let mut run = Fixture::start(
         source,
         &["run"],
@@ -158,13 +178,6 @@ print(unwrap(oauth_start(p, "https://client.invalid/callback")))"#;
     let requests = peer.requests.clone();
     drop(peer);
     assert_eq!(requests.lock().unwrap().len(), 1);
-    let url = reqwest::Url::parse(run.stdout().trim()).unwrap();
-    assert_eq!(url.path(), "/authorize");
-    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
-    assert_eq!(params["client_id"], "fixture-id");
-    assert_eq!(params["scope"], "openid email profile");
-    assert!(!params.contains_key("code_challenge"));
-
     let output = Command::new(env!("CARGO_BIN_EXE_ntnt"))
         .args(["docs", "oauth_discover", "--json"])
         .output()
@@ -442,7 +455,7 @@ fn literal(text: &str) -> String {
 fn oauth_app(provider_port: u16, enabled: bool, files: &Path) -> String {
     format!(
         r##"
-import {{ enable_auth, get_user, oauth, sign_in_url }} from "std/auth"
+import {{ enable_auth, get_user, oauth, oauth_exchange, oauth_refresh, sign_in_session, sign_in_url }} from "std/auth"
 import {{ write_file }} from "std/fs"
 import {{ html, redirect, status, text }} from "std/http/server"
 
@@ -461,6 +474,9 @@ enable_auth([provider], map {{
     "after_login": "/",
     "after_failure": "/sign-in-failed",
     "cookie_secure": false,
+    "store_tokens": true,
+    // Keep the normal lifetime cap beyond the fixture's pinned expiry below.
+    "session_ttl": 4102444800,
     "session_store": {store},
     "protected_paths": ["/reports/*", "/admin/*"],
     "return_to_requested_url": {enabled}
@@ -495,6 +511,23 @@ fn login_page(req: Request) -> Response {{
     return html("<a href=\"#{{next}}\">Sign in</a>")
 }}
 
+// Independent local sessions let the fixture exercise protected pages while
+// the provider callback cannot create a session.
+get("/local-reader", fn(req) {{
+    return sign_in_session(text("ok"), req, map {{ "subject_id": "reader", "email": "reader@example.com" }})
+}})
+get("/local-admin", fn(req) {{
+    return sign_in_session(text("ok"), req, map {{ "subject_id": "admin", "email": "admin@example.com" }})
+}})
+get("/legacy", fn(req) {{
+    let exchanged = oauth_exchange(provider, "reader", req.query_params.state, "http://localhost/callback")
+    if is_err(exchanged) {{ return status(409, "refused") }}
+    return text("unexpected success")
+}})
+get("/refresh", fn(req) {{
+    if is_err(oauth_refresh(req)) {{ return status(409, "refused") }}
+    return text("unexpected success")
+}})
 get("/", home)
 get("/reports/{{id}}", report)
 post("/reports/{{id}}/archive", archive)
@@ -522,7 +555,10 @@ fn serve(source: &str) -> (Fixture, SocketAddr) {
                 command.env_remove(&key);
             }
         }
-        command.arg("run").arg(file);
+        command
+            .env("SITE_URL", "http://localhost")
+            .arg("run")
+            .arg(file);
         command
     });
     let addr = server.ready();
@@ -547,8 +583,6 @@ impl App {
         db.execute_batch(
             "CREATE TRIGGER pin_state AFTER INSERT ON auth_oauth_states BEGIN
             UPDATE auth_oauth_states SET created_at = 4102444800 WHERE state = NEW.state; END;
-            CREATE TRIGGER pin_exchange AFTER INSERT ON auth_exchange_tokens BEGIN
-            UPDATE auth_exchange_tokens SET created_at = 4102444800 WHERE token = NEW.token; END;
             CREATE TRIGGER pin_session AFTER INSERT ON auth_sessions BEGIN
             UPDATE auth_sessions SET expires_at = 4102444800 WHERE id = NEW.id; END;",
         )
@@ -608,27 +642,19 @@ impl Browser {
     fn start(&mut self, start: &str) -> Attempt {
         let reply = self.get(start);
         assert_eq!(reply.header("referrer-policy"), Some("no-referrer"));
+        let url = reqwest::Url::parse(reply.redirect()).unwrap();
+        assert!(url.query_pairs().any(|(key, value)| key == "redirect_uri"
+            && value == "http://localhost/auth/fixture/callback"));
         assert_no_destination(reply.redirect(), "authorization URL");
         Attempt::new(reply.redirect())
     }
 
-    fn callback(&mut self, attempt: &Attempt, code: &str) -> String {
-        let callback = self.get(&attempt.callback(code));
-        assert_eq!(callback.status, 200, "{callback}");
-        exchange_url(&callback.body)
+    fn refused(&mut self, attempt: &Attempt) -> Reply {
+        let reply = self.get(&attempt.callback("reader"));
+        assert!(reply.header("set-cookie").is_none());
+        assert!(self.session.is_none());
+        reply
     }
-
-    fn finish(&mut self, attempt: &Attempt, code: &str) -> Reply {
-        let exchange = self.callback(attempt, code);
-        self.get(&exchange)
-    }
-}
-
-fn exchange_url(page: &str) -> String {
-    let (_, rest) = page
-        .split_once("window.location.replace(\"")
-        .unwrap_or_else(|| panic!("exchange page: {page}"));
-    rest.split_once('"').unwrap().0.to_string()
 }
 
 /// The provider authorization URL of one sign-in attempt.
@@ -664,42 +690,47 @@ fn assert_no_destination(text: &str, place: &str) {
 }
 
 #[test]
-fn only_userinfo_allows_a_null_error_extension() {
-    let app = App::start(true);
-    for (code, requests) in [("null-grant", 1), ("denied-profile", 2)] {
-        let mut browser = app.browser();
-        let attempt = browser.start("/auth/fixture");
-        let failure = browser.get(&attempt.callback(code));
-        assert_eq!(failure.redirect(), "/sign-in-failed");
-        assert!(browser.session.is_none());
-        assert_eq!(
-            std::mem::take(&mut *app.provider.requests.lock().unwrap()).len(),
-            requests
-        );
-    }
-    let mut browser = app.browser();
-    let attempt = browser.start("/auth/fixture?return_to=%2Freports%2F1");
-    let landed = browser.finish(&attempt, "null-profile");
-    assert_eq!(landed.redirect(), "/reports/1");
-    assert_eq!(browser.get("/reports/1").status, 200);
-}
-
-#[test]
-fn missing_identifier_never_reports_userinfo_fields() {
+fn a_bound_callback_cannot_exchange_a_code_or_persist_a_session() {
     let app = App::start(true);
     let mut browser = app.browser();
     let attempt = browser.start("/auth/fixture");
-    let reply = browser.get(&attempt.callback("noid"));
-    assert_eq!(reply.status, 500);
-    assert!(browser.session.is_none());
-    let diagnostics = format!("{}{}", reply.body, app.server.stderr());
-    assert!(diagnostics.contains("no user ID"));
-    assert!(!diagnostics.contains("private-key"));
-    assert!(!diagnostics.contains("private-value"));
+    let reply = browser.get(&attempt.callback("reader"));
+    assert!(app.provider.requests.lock().unwrap().is_empty());
+    assert_eq!(reply.redirect(), "/sign-in-failed");
+    assert!(reply.header("set-cookie").is_none());
+    let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();
+    for table in ["auth_sessions", "auth_exchange_tokens"] {
+        let count: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }
 
 #[test]
-fn signed_out_visitor_returns_to_the_exact_requested_target() {
+fn neither_explicit_nor_automatic_refresh_spends_a_stored_grant() {
+    let app = App::start(true);
+    let mut browser = app.browser();
+    assert_eq!(browser.get("/local-reader").status, 200);
+    let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();
+    assert_eq!(db.execute("UPDATE auth_sessions SET provider = 'fixture', refresh_token = 'fixture', created_at = 4102444800", []).unwrap(), 1);
+    let manual = browser.get("/refresh");
+    assert_eq!(
+        db.execute("UPDATE auth_sessions SET expires_at = 0", [])
+            .unwrap(),
+        1
+    );
+    let protected = browser.get("/reports/42");
+    assert!(app.provider.requests.lock().unwrap().is_empty());
+    assert_eq!(manual.status, 409);
+    assert_eq!(protected.redirect(), "/auth?return_to=/reports/42");
+    assert!(protected.header("set-cookie").is_none());
+    let unchanged: bool = db.query_row("SELECT expires_at = 0 AND access_token IS NULL AND refresh_token = 'fixture' FROM auth_sessions", [], |r| r.get(0)).unwrap();
+    assert!(unchanged);
+}
+
+#[test]
+fn a_bound_failure_preserves_the_requested_target_for_local_sign_in() {
     let app = App::start(true);
     for (target, encoded, handler_output) in [
         ("/reports/42", "/reports/42", "report 42 query="),
@@ -734,32 +765,42 @@ fn signed_out_visitor_returns_to_the_exact_requested_target() {
             format!("/auth/fixture?return_to={encoded}")
         );
         let attempt = browser.start(sign_in.redirect());
-        let landed = browser.finish(&attempt, "reader");
-        assert_eq!(landed.redirect(), target);
-        let page = browser.get(landed.redirect());
-        assert_eq!(page.status, 200, "{page}");
-        assert!(page.body.contains(handler_output), "{page}");
-
-        let requests = std::mem::take(&mut *app.provider.requests.lock().unwrap());
-        assert_eq!(requests.len(), 2);
-        for request in &requests {
-            assert_no_destination(request, "provider");
-        }
-        let token_body = requests[0].split_once("\r\n\r\n").unwrap().1;
-        let verifier = form_value(token_body, "code_verifier").expect("PKCE verifier");
+        let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();
+        let verifier: String = db
+            .query_row(
+                "SELECT pkce_verifier FROM auth_oauth_states WHERE state = ?1",
+                [&attempt.state],
+                |row| row.get(0),
+            )
+            .unwrap();
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
         assert_eq!(challenge, attempt.code_challenge);
-        assert_eq!(form_value(token_body, "code"), Some("reader"));
+        let failure = browser.refused(&attempt);
+        assert_eq!(
+            failure.redirect(),
+            format!("/sign-in-failed?return_to={encoded}")
+        );
+        assert!(app.provider.requests.lock().unwrap().is_empty());
+        assert_eq!(browser.get("/local-reader").status, 200);
+        let page = browser.get(target);
+        assert_eq!(page.status, 200, "{page}");
+        assert!(page.body.contains(handler_output), "{page}");
+
         let output = format!("{}{}", app.server.stdout(), app.server.stderr());
-        for secret in ["view=history", "view%3Dhistory", "code=reader", verifier] {
+        for secret in [
+            "view=history",
+            "view%3Dhistory",
+            "code=reader",
+            verifier.as_str(),
+        ] {
             assert!(!output.contains(secret), "sensitive query in server output");
         }
     }
 }
 
 #[test]
-fn tabs_finishing_out_of_order_each_return_to_their_own_page() {
+fn tabs_failing_out_of_order_keep_separate_single_use_destinations() {
     let app = App::start(true);
     let mut browser = app.browser();
 
@@ -767,43 +808,99 @@ fn tabs_finishing_out_of_order_each_return_to_their_own_page() {
     let second = browser.start("/auth/fixture?return_to=%2Freports%2F2%3Ftab%3Dsecond");
     assert_ne!(first.state, second.state);
 
-    let landed = browser.finish(&second, "reader");
-    assert_eq!(landed.redirect(), "/reports/2?tab=second");
-    let landed = browser.finish(&first, "reader");
-    assert_eq!(landed.redirect(), "/reports/1?tab=first");
-    let page = browser.get(landed.redirect());
-    assert_eq!(page.status, 200, "{page}");
-    assert!(page.body.contains("report 1 query=tab=first"), "{page}");
+    assert_eq!(
+        browser.refused(&second).redirect(),
+        "/sign-in-failed?return_to=/reports/2%3Ftab%3Dsecond"
+    );
+    assert_eq!(
+        browser.refused(&first).redirect(),
+        "/sign-in-failed?return_to=/reports/1%3Ftab%3Dfirst"
+    );
+    assert_eq!(browser.refused(&second).redirect(), "/sign-in-failed");
+    assert_eq!(browser.refused(&first).redirect(), "/sign-in-failed");
 }
 
 #[test]
-fn consumed_state_and_exchange_steps_never_reuse_a_destination() {
+fn a_manual_exchange_cannot_consume_a_browser_attempt() {
     let app = App::start(true);
     let mut browser = app.browser();
-
     let attempt = browser.start(&format!("/auth/fixture?return_to={ENCODED_PAGE}"));
-    let callback_url = attempt.callback("reader");
-    let exchange = browser.callback(&attempt, "reader");
-    assert!(
-        exchange.contains("return_sig="),
-        "the exchange step signs its destination: {exchange}"
+    let reply = browser.get(&format!("/legacy?state={}", attempt.state));
+    assert_eq!(reply.status, 409);
+    assert!(reply.header("set-cookie").is_none());
+    assert_eq!(
+        browser.refused(&attempt).redirect(),
+        format!("/sign-in-failed?return_to={ENCODED_PAGE}")
     );
-    assert_eq!(browser.get(&exchange).redirect(), PAGE);
-    // The state and the exchange token were each consumed.
-    assert_eq!(browser.get(&callback_url).redirect(), "/sign-in-failed");
-    assert_eq!(browser.get(&exchange).redirect(), "/sign-in-failed");
+    assert!(app.provider.requests.lock().unwrap().is_empty());
+}
 
-    // A destination edited in the exchange URL is not followed; the sign-in
-    // itself still completes.
-    let mut other = app.browser();
-    let attempt = other.start("/auth/fixture?return_to=%2Freports%2F1");
-    let edited = other
-        .callback(&attempt, "reader")
-        .replace("/reports/1", "/reports/2");
-    assert!(edited.contains("/reports/2"));
-    let landed = other.get(&edited);
-    assert_eq!(landed.redirect(), "/", "{landed}");
-    assert!(other.session.is_some(), "signed in on after_login");
+#[test]
+fn an_unconfirmed_attempt_write_never_redirects_or_sets_a_cookie() {
+    let app = App::start(true);
+    let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();
+    // FAIL, unlike ABORT, leaves the inserted row in place.
+    db.execute_batch(
+        "CREATE TRIGGER lost_reply AFTER INSERT ON auth_oauth_states
+                      BEGIN SELECT RAISE(FAIL, 'unconfirmed insert'); END;",
+    )
+    .unwrap();
+    let reply = app.browser().get("/auth/fixture?return_to=/reports/1");
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM auth_oauth_states", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(reply.status, 503);
+    assert!(reply.location().is_none() && reply.header("set-cookie").is_none());
+    assert!(!reply.body.contains("unconfirmed insert"));
+}
+
+#[test]
+fn attempt_store_failure_is_not_a_miss() {
+    let app = App::start(true);
+    let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture?return_to=/reports/1");
+    db.execute_batch(
+        "CREATE TRIGGER unavailable BEFORE DELETE ON auth_oauth_states
+                      BEGIN SELECT RAISE(ABORT, 'unavailable delete'); END;",
+    )
+    .unwrap();
+    let failed = browser.refused(&attempt);
+    assert_eq!(failed.status, 503);
+    assert!(failed.location().is_none() && !failed.body.contains("unavailable delete"));
+    db.execute_batch("DROP TRIGGER unavailable").unwrap();
+    assert_eq!(
+        browser.refused(&attempt).redirect(),
+        "/sign-in-failed?return_to=/reports/1"
+    );
+    assert_eq!(browser.refused(&attempt).redirect(), "/sign-in-failed");
+}
+
+#[test]
+fn a_ticket_or_missing_response_cannot_consume_an_active_attempt() {
+    let app = App::start(true);
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture?return_to=/reports/1");
+    for suffix in [
+        "&code=reader&exchange=old",
+        "&error=denied&exchange=old",
+        "",
+        "&code=",
+        "&code=reader&error=denied",
+    ] {
+        let reply = browser.get(&format!(
+            "/auth/fixture/callback?state={}{}",
+            attempt.state, suffix
+        ));
+        assert_eq!(reply.redirect(), "/sign-in-failed");
+        assert!(reply.header("set-cookie").is_none());
+    }
+    assert_eq!(
+        browser.refused(&attempt).redirect(),
+        "/sign-in-failed?return_to=/reports/1"
+    );
+    assert!(app.provider.requests.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -825,19 +922,14 @@ fn expired_attempts_cannot_restore_the_page_or_issue_a_cookie() {
     assert!(app.provider.requests.lock().unwrap().is_empty());
     assert!(browser.session.is_none());
 
-    let fresh = browser.start(start);
-    let exchange = browser.callback(&fresh, "reader");
-    assert_eq!(
-        db.execute("UPDATE auth_exchange_tokens SET created_at = 0", [])
-            .unwrap(),
-        1
-    );
-    assert_eq!(browser.get(&exchange).redirect(), "/sign-in-failed");
-    assert!(browser.session.is_none());
+    assert!(browser
+        .get("/auth/fixture/callback?exchange=expired")
+        .header("set-cookie")
+        .is_none());
 }
 
 #[test]
-fn unsafe_destinations_fall_back_to_after_login() {
+fn unsafe_destinations_never_reach_the_failure_redirect() {
     let app = App::start(true);
     for unsafe_target in [
         "%2F%2Fevil.example%2Freports",
@@ -853,9 +945,11 @@ fn unsafe_destinations_fall_back_to_after_login() {
     ] {
         let mut browser = app.browser();
         let attempt = browser.start(&format!("/auth/fixture?return_to={unsafe_target}"));
-        let landed = browser.finish(&attempt, "reader");
-        assert_eq!(landed.redirect(), "/", "{unsafe_target}: {landed}");
-        assert!(browser.session.is_some(), "{unsafe_target}");
+        assert_eq!(
+            browser.refused(&attempt).redirect(),
+            "/sign-in-failed",
+            "{unsafe_target}"
+        );
     }
 }
 
@@ -874,7 +968,8 @@ fn writes_are_not_replayed_and_the_page_keeps_its_own_checks() {
     assert_eq!(denied.redirect(), "/auth", "{denied}");
     let start = browser.get("/auth").redirect().to_string();
     let attempt = browser.start(&start);
-    assert_eq!(browser.finish(&attempt, "reader").redirect(), "/");
+    assert_eq!(browser.refused(&attempt).redirect(), "/sign-in-failed");
+    assert_eq!(browser.get("/local-reader").status, 200);
     assert!(!marker.exists(), "the write ran");
 
     // Returning to a page does not grant access to it.
@@ -884,9 +979,12 @@ fn writes_are_not_replayed_and_the_page_keeps_its_own_checks() {
         assert_eq!(guarded.redirect(), "/auth?return_to=/admin/panel");
         let sign_in = browser.get(guarded.redirect());
         let attempt = browser.start(sign_in.redirect());
-        let landed = browser.finish(&attempt, user);
-        assert_eq!(landed.redirect(), "/admin/panel");
-        let page = browser.get(landed.redirect());
+        assert_eq!(
+            browser.refused(&attempt).redirect(),
+            "/sign-in-failed?return_to=/admin/panel"
+        );
+        assert_eq!(browser.get(&format!("/local-{user}")).status, 200);
+        let page = browser.get("/admin/panel");
         assert_eq!(page.status, status, "{page}");
         assert!(page.body.contains(message), "{page}");
     }
@@ -906,9 +1004,12 @@ fn custom_guard_and_sign_in_page_hand_off_the_destination() {
     let href = "/auth/fixture?return_to=/members%3Fx%3D1%26x%3D2";
     assert!(page.body.contains(&format!("href=\"{href}\"")), "{page}");
     let attempt = browser.start(href);
-    let landed = browser.finish(&attempt, "reader");
-    assert_eq!(landed.redirect(), "/members?x=1&x=2");
-    let page = browser.get(landed.redirect());
+    assert_eq!(
+        browser.refused(&attempt).redirect(),
+        "/sign-in-failed?return_to=/members%3Fx%3D1%26x%3D2"
+    );
+    assert_eq!(browser.get("/local-reader").status, 200);
+    let page = browser.get("/members?x=1&x=2");
     assert!(page.body.contains("members reader@example.com"), "{page}");
 }
 
@@ -928,7 +1029,5 @@ fn without_the_option_sign_in_keeps_its_existing_redirects() {
     let start = browser.get(&format!("/auth/fixture?return_to={ENCODED_PAGE}"));
     assert_ne!(start.header("referrer-policy"), Some("no-referrer"));
     let attempt = Attempt::new(start.redirect());
-    let exchange = browser.callback(&attempt, "reader");
-    assert!(!exchange.contains("return_to"), "{exchange}");
-    assert_eq!(browser.get(&exchange).redirect(), "/");
+    assert_eq!(browser.refused(&attempt).redirect(), "/sign-in-failed");
 }

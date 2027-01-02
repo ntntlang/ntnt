@@ -149,7 +149,16 @@ fn a_sign_in_finishes_only_in_the_browser_that_started_it() {
 }
 
 #[test]
-fn an_exchange_link_works_only_in_its_own_browser() {
+fn an_unbound_attempt_is_not_a_browser_proof() {
+    assert!(!browser_binding::is_bound(
+        "unbound",
+        &request("", &[]),
+        &AuthConfig::default()
+    ));
+}
+
+#[test]
+fn old_exchange_links_cannot_issue_a_cookie_even_in_the_original_browser() {
     let _guard = AUTH_TEST_MUTEX.lock().unwrap();
     let (_dir, stores) = stores();
     for store in stores {
@@ -161,15 +170,20 @@ fn an_exchange_link_works_only_in_its_own_browser() {
         let (token, cookie) = browser_binding::bind("token", &request("", &[]), &config).unwrap();
         let browser = cookie.split(';').next().unwrap();
         store_exchange_token(&token, &id).unwrap();
-        let open = |cookie: &str| {
-            let request = request(cookie, &[("exchange", &token)]);
-            expect_map(handle_auth_callback(&[request]).unwrap())
-        };
-        let elsewhere = open("");
-        assert_eq!(header_string(&elsewhere, "Location"), "/failed");
-        let own = open(browser);
-        assert_eq!(header_string(&own, "Location"), "/in");
-        assert_eq!(session(&cookie_pair(&own)).unwrap().id, id);
+        let legacy = uuid::Uuid::new_v4().to_string();
+        store_exchange_token(&legacy, &id).unwrap();
+        for (cookie, ticket) in [("", &token), (browser, &token), ("", &legacy)] {
+            let req = request(cookie, &[("exchange", ticket)]);
+            let reply = expect_map(handle_auth_callback(&[req]).unwrap());
+            assert_eq!(header_string(&reply, "Location"), "/failed");
+            let Some(Value::Map(headers)) = reply.get("headers") else {
+                panic!("missing response headers");
+            };
+            assert!(!headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("set-cookie")));
+        }
+        assert_eq!(session(&signed_in).unwrap().id, id);
     }
     reset_auth_test_state();
 }

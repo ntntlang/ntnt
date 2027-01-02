@@ -8,13 +8,10 @@
 // - Optional TOTP enrollment and staged password -> TOTP login challenge
 // - Password reset with one-time reset tokens and explicit session revocation
 // - Request-aware session completion, group checks, protected pages/APIs, logout-all
-// - Optional GitHub OAuth if GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET are configured
 
 import { json, html, redirect, parse_form } from "std/http/server"
 import {
-    auth_callback,
     auth_logout,
-    auth_start,
     auth_challenge_csrf_field,
     begin_auth_challenge,
     begin_totp_enrollment,
@@ -30,7 +27,6 @@ import {
     issue_password_reset,
     local_user,
     logout_all,
-    oauth,
     set_local_password,
     sign_in_session,
     totp_status,
@@ -51,17 +47,12 @@ let demo_email = lower(trim(get_env("DEMO_EMAIL") ?? "demo@example.com"))
 let demo_password = get_env("DEMO_PASSWORD") ?? "change-me"
 let session_secret = get_env("AUTH_SESSION_SECRET") ?? "dev-secret-for-testing-only-change-in-production"
 let session_store = get_env("AUTH_SESSION_STORE") ?? "sqlite:./examples/auth_demo/sessions.db"
-let github_id = get_env("GITHUB_CLIENT_ID") ?? ""
-let github_secret = get_env("GITHUB_CLIENT_SECRET") ?? ""
-let github_enabled = github_id != "" && github_secret != ""
-let providers = if github_enabled { [oauth("github", github_id, github_secret)] } else { [] }
 
-enable_auth(providers, "admin", map {
+enable_auth([], "admin", map {
     "session_secret": session_secret,
     "session_store": session_store,
     "cookie_secure": (get_env("AUTH_COOKIE_SECURE") ?? "") == "true",
     "success_url": "/dashboard",
-    "failure_url": "/?error=oauth_failed",
     "logout_url": "/?success=logged_out"
 })
 
@@ -164,15 +155,9 @@ fn home(req) {
 // Always shows the form, so that someone who has just chosen a new password can
 // use it even if another account is signed in here.
 fn sign_in_page(req) {
-    let oauth_html = if github_enabled {
-        "<a class='btn secondary' href='/auth/github'>Continue with GitHub OAuth</a>"
-    } else {
-        "<p class='small'>GitHub OAuth is optional. Set <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> in <code>examples/auth_demo/.env</code> to enable it.</p>"
-    }
-
     return page("NTNT Auth Demo", """
 <h1>NTNT Auth Demo</h1>
-<p>Canonical 0.4.9 auth example: local credentials, TOTP, reset tokens, sessions, groups, protected APIs, plus optional OAuth.</p>
+<p>Canonical 0.4.9 auth example: local credentials, TOTP, reset tokens, sessions, groups, and protected APIs.</p>
 {{{notice_html(req)}}}
 <div class="grid">
   <section class="card">
@@ -183,11 +168,6 @@ fn sign_in_page(req) {
       <label>Password</label><input name="password" type="password" autocomplete="current-password">
       <button type="submit">Sign in locally</button>
     </form>
-  </section>
-  <section class="card">
-    <h2>Optional OAuth</h2>
-    <p class="small">The same auth config can also mount provider routes.</p>
-    {{{oauth_html}}}
   </section>
   <section class="card">
     <h2>Password reset</h2>
@@ -526,8 +506,6 @@ post("/password-reset/finish", reset_finish)
 get("/sessions", sessions_page)
 post("/logout-all", handle_logout_all)
 get("/api/me", api_me)
-get("/auth/{provider}", auth_start)
-get("/auth/{provider}/callback", auth_callback)
 post("/auth/logout", auth_logout)
 
 let port = int(get_env("PORT") ?? "8080") ?? 8080

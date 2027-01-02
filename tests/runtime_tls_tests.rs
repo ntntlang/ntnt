@@ -938,10 +938,11 @@ fn auth_redis_store_uses_verified_tls() {
     let trusted = pki(&["127.0.0.1"]);
     let (port, seen) = redis_server(Some(trusted.server.clone()));
     let script = r#"
-import { enable_auth, create_session_from_oauth } from "std/auth"
+import { enable_auth, sign_in_session } from "std/auth"
 import { get_env } from "std/env"
 enable_auth([], map { "session_store": unwrap(get_env("NTNT_TLS_TEST_AUTH")), "session_secret": "fixture-only-session-secret", "cookie_secure": false })
-let stored = unwrap(create_session_from_oauth("github", map { "id": "fixture" }))
+let request = map { "method": "POST", "path": "/login", "headers": map {} }
+let stored = sign_in_session(redirect("/"), request, map { "subject_id": "fixture" })
 print("auth store ready")
 "#;
     let url = format!("valkeys://127.0.0.1:{port}/0");

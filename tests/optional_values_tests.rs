@@ -124,11 +124,12 @@ fn a_job_refuses_an_err_and_names_it() {
 fn rejected_session_updates_leave_the_saved_preferences_intact() {
     prints(
         r#"
-import { enable_auth, create_session_from_oauth, set_session, session_data, get_session } from "std/auth"
+import { enable_auth, sign_in_session, set_session, session_data, get_session } from "std/auth"
 import { open, close } from "std/kv"
 enable_auth([], map { "session_secret": "local fixture only", "cookie_secure": false })
-let session = unwrap(create_session_from_oauth("github", map { "id": "fixture" }))
-let req = map { "headers": map { "cookie": session.cookie } }
+let request = map { "method": "POST", "path": "/login", "headers": map {} }
+let session = sign_in_session(redirect("/"), request, map { "subject_id": "fixture" })
+let req = map { "headers": map { "cookie": session.headers["Set-Cookie"] } }
 let store = unwrap(open(":memory:"))
 let nested = [7]
 for i in 1..126 { nested = [nested] }

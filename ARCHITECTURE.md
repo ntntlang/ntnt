@@ -411,22 +411,13 @@ IAL is a term rewriting system that translates natural language assertions into 
 
 `std/auth` is the shared authentication subsystem for OAuth/OIDC and local app auth. The public module registers the API surface; focused internal modules own OAuth, sessions, cookies, guards, request helpers, local identity/credential lifecycle, storage backends, and route handlers.
 
-- **Flows:** Authorization Code, Authorization Code + PKCE, Client Credentials, Refresh Token
-- **Providers:** Google, GitHub, or any custom OIDC provider (auto-discovery from issuer URL)
-- **Features:** ID token validation, nonce replay protection, JWT encode/decode, CSRF, request-aware sessions, staged auth challenges, local credentials, password reset, TOTP, route/API protection, and app-owned claims/group handoff
+- **Flows:** Local, request-aware sign-in and client credentials. Browser OAuth completion and session token refresh are paused in this build. Starts may still redirect, but callbacks cannot create sessions.
+- **OAuth attempts:** The configured store is authoritative. Unconfirmed writes and consumes fail without switching to memory. Old exchange links cannot issue cookies.
+- **Features:** OIDC discovery, access-token verification, JWT encode/decode, CSRF, request-aware sessions, staged auth challenges, local credentials, password reset, TOTP, route/API protection, and app-owned claims/group handoff
 - **Boundary:** Generic crypto helpers such as `hash_password`, `verify_password`, UUIDs, HMAC, and AES-GCM live in `std/crypto`; `std/auth` owns auth lifecycle primitives that compose through shared session/challenge storage.
 - **Local enrollment QR:** `totp_qr_svg(uri)` renders validated TOTP enrollment URIs as bounded SVG geometry inside `auth/primitives.rs`, without auth initialization, network or filesystem access. Its output remains secret-bearing and belongs only in the enrollment response.
 
-```ntnt
-import { oauth, enable_auth, get_user } from "std/auth"
-
-enable_auth(oauth("google", get_env("GOOGLE_CLIENT_ID"), get_env("GOOGLE_CLIENT_SECRET")))
-
-fn dashboard(req) {
-    let user = get_user(req) otherwise return redirect("/login")
-    return html("<h1>Hello, #{user.name}!</h1>")
-}
-```
+For a local-only application, pass an empty list of providers to `enable_auth` and use `sign_in_session` only after the application has verified its user. A provider profile is not a local credential.
 
 ## Documentation System
 

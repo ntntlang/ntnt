@@ -1,10 +1,8 @@
-use super::cookies::{build_cleared_session_cookie, build_signed_session_cookie};
+use super::cookies::build_cleared_session_cookie;
 use super::guards::{encode_url_path_segment, escape_html, request_target};
 use super::providers::{available_providers, suggest_provider};
 use super::request_helpers::{request_device_name, request_ip_hash, request_user_agent_hash};
-use super::return_to::{
-    exchange_destination, exchange_url, local_sign_in_path, safe_return_to, with_return_to,
-};
+use super::return_to::{local_sign_in_path, safe_return_to, with_return_to};
 use super::utils::set_response_header;
 use super::*;
 
@@ -495,196 +493,28 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     let config = get_auth_config()
         .ok_or_else(|| IntentError::runtime_error("[auth] Auth not configured".to_string()))?;
 
-    let query = |name: &str| request_param(req, "query_params", name);
-    let code = query("code");
-    if query("error").is_some() {
-        eprintln!("[auth] OAuth authorization failed");
-        // A refused attempt is over. Use up its state, but keep the page the
-        // visitor asked for. Without the store, they lose only that page.
-        let attempt = query("state")
-            .and_then(|state| storage::try_consume_oauth_state(state).ok())
-            .flatten();
-        let page = attempt.and_then(|attempt| attempt.return_to);
-        return Ok(sign_in_failed(&config, page.as_deref()));
+    // A ticket or an incomplete response must not consume another attempt.
+    let query = |key| request_param(req, "query_params", key);
+    let response = match (query("code"), query("error")) {
+        (Some(value), None) | (None, Some(value)) => value,
+        _ => return Ok(sign_in_failed(&config, None)),
+    };
+    if response.is_empty() || query("exchange").is_some() {
+        return Ok(sign_in_failed(&config, None));
     }
+    let Some(state) = query("state").filter(|state| browser_binding::is_bound(state, req, &config))
+    else {
+        return Ok(sign_in_failed(&config, None));
+    };
 
-    if let Some(exchange_token) = query("exchange") {
-        if !browser_binding::is_bound(exchange_token, req, &config) {
-            return Ok(redirect_response(&config.failure_url, None));
-        }
-        let exchanged = match consume_exchange_token(exchange_token) {
-            Ok(value) => value,
-            Err(_) => return Ok(store_unavailable()),
-        };
-        if code.is_some() {
-            eprintln!(
-                "[auth] Ignoring exchange token — OAuth code also present (crafted request?)"
-            );
-        } else if let Some(session_id) = exchanged {
-            let Ok((session, _)) = sessions::try_session_for_request(&session_id) else {
-                return Ok(store_unavailable());
-            };
-            if session.is_some() {
-                let cookie = build_signed_session_cookie(&config, &session_id, None)
-                    .map_err(IntentError::runtime_error)?;
-
-                let destination = exchange_destination(
-                    &config,
-                    exchange_token,
-                    query("return_to"),
-                    query("return_sig"),
-                )
-                .unwrap_or_else(|| config.success_url.clone());
-                return Ok(redirect_response(&destination, Some(&cookie)));
-            } else {
-                eprintln!("[auth] Exchange token valid but session not found");
-                return Ok(redirect_response(&config.failure_url, None));
-            }
-        } else {
-            eprintln!("[auth] Invalid or expired exchange token");
-            return Ok(redirect_response(&config.failure_url, None));
-        }
-    }
-
-    if query("state").is_some_and(|state| !browser_binding::is_bound(state, req, &config)) {
-        return Ok(redirect_response(&config.failure_url, None));
-    }
-    let state = match query("state")
-        .map(storage::try_consume_oauth_state)
-        .transpose()
-    {
-        Ok(state) => state.flatten(),
+    // Consume a bound attempt for the failure redirect only. Until provider
+    // verification is available, neither a code nor a profile can sign in.
+    let attempt = match storage::try_consume_oauth_state(state) {
+        Ok(attempt) => attempt,
         Err(_) => return Ok(store_unavailable()),
     };
-    let (Some(oauth_state), Some(code)) = (state, code) else {
-        eprintln!("[auth] Invalid callback - missing code or state");
-        return Ok(redirect_response(&config.failure_url, None));
-    };
-
-    let failed = || sign_in_failed(&config, oauth_state.return_to.as_deref());
-
-    let provider = config
-        .providers
-        .iter()
-        .find(|provider| provider.name == oauth_state.provider);
-    if provider.is_none() {
-        eprintln!("[auth] Provider not found: {}", oauth_state.provider);
-        return Ok(failed());
-    }
-    let provider = provider.unwrap();
-    let provider_name = provider.name.clone();
-
-    let tokens = match exchange_code_for_tokens(
-        provider,
-        code,
-        &oauth_state.redirect_url,
-        oauth_state.pkce_verifier.as_deref(),
-    ) {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            eprintln!("{}", error);
-            return Ok(failed());
-        }
-    };
-
-    let user_info = if let Some(id_token) = &tokens.id_token {
-        match decode_id_token(id_token) {
-            Ok(claims) => {
-                if let Err(error) = validate_id_token_claims(
-                    &claims,
-                    provider.issuer.as_deref(),
-                    &provider.client_id,
-                    oauth_state.nonce.as_deref(),
-                ) {
-                    eprintln!("{}", error);
-                    return Ok(failed());
-                }
-                claims
-            }
-            Err(error) => {
-                eprintln!(
-                    "[auth] ID token decode failed, falling back to userinfo: {}",
-                    error
-                );
-                match fetch_userinfo(provider, &tokens.access_token) {
-                    Ok(user_info) => user_info,
-                    Err(error) => {
-                        eprintln!("{}", error);
-                        return Ok(failed());
-                    }
-                }
-            }
-        }
-    } else {
-        match fetch_userinfo(provider, &tokens.access_token) {
-            Ok(user_info) => user_info,
-            Err(error) => {
-                eprintln!("{}", error);
-                return Ok(failed());
-            }
-        }
-    };
-
-    let effective_session_ttl = config
-        .session_ttl
-        .min(config.max_session_ttl.unwrap_or(config.session_ttl));
-    let session = create_session(
-        &provider_name,
-        user_info,
-        if config.store_tokens {
-            Some(&tokens)
-        } else {
-            None
-        },
-        effective_session_ttl,
-    )
-    .map_err(|error| {
-        IntentError::runtime_error(format!("[auth] Failed to create session: {}", error))
-    })?;
-    let mut session = session;
-    session.device_name = oauth_state.device_name.clone();
-    session.user_agent_hash = oauth_state.user_agent_hash.clone();
-    session.last_ip_hash = oauth_state.last_ip_hash.clone();
-    let session_id = session.id.clone();
-    match sessions::persist_for_request(req, session, true) {
-        Ok(()) => {}
-        Err(storage::SessionWriteError::Unavailable) => return Ok(store_unavailable()),
-        Err(storage::SessionWriteError::Rotation(reason)) => {
-            return Err(IntentError::runtime_error(format!(
-                "[auth] Failed to rotate session after OAuth callback: {reason}"
-            )));
-        }
-    }
-
-    let (exchange_token, browser_cookie) =
-        browser_binding::bind(&generate_session_id(), req, &config)
-            .map_err(IntentError::runtime_error)?;
-    if store_exchange_token(&exchange_token, &session_id).is_err() {
-        return Ok(store_unavailable());
-    }
-
-    let safe_provider = encode_url_path_segment(&provider_name);
-    let callback_url = exchange_url(
-        &config,
-        &auth_route_path(&config, &format!("{}/callback", safe_provider)),
-        &exchange_token,
-        oauth_state.return_to.as_deref(),
-    );
-    // The URL holds only URL-safe characters; escape `&` for the attributes.
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Completing login...</title>
-<meta http-equiv="refresh" content="0;url={attribute_url}"></head>
-<body><p>Completing login...</p>
-<script>window.location.replace("{url}");</script>
-<noscript><a href="{attribute_url}">Click here to continue</a></noscript>
-</body></html>"#,
-        url = callback_url,
-        attribute_url = escape_html(&callback_url)
-    );
-
-    add_set_cookie_header(&html_response(&html), &browser_cookie)
-        .map_err(IntentError::runtime_error)
+    let page = attempt.and_then(|attempt| attempt.return_to);
+    Ok(sign_in_failed(&config, page.as_deref()))
 }
 
 fn auth_health_enabled(config: &AuthConfig) -> bool {
@@ -722,6 +552,11 @@ fn auth_health_warnings(config: &AuthConfig, request: Option<&Value>) -> Vec<Str
 
     if config.providers.is_empty() {
         warnings.push("No OAuth providers configured.".to_string());
+    } else {
+        warnings.push(
+            "OAuth callback sign-in and session token refresh are unavailable in this build."
+                .into(),
+        );
     }
 
     let site_url_missing = std::env::var("SITE_URL").is_err();
