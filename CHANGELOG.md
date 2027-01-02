@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Early returns:** `?` returns from the function wherever it is written. Inside a call, list, condition or other larger expression, the function carried on and used the error as data, and `if check()? { ... }` ran its block when the check failed. `return`, `break` and `continue` inside an expression had the same problem. [Upgrade notes](docs/release-notes/unreleased.md#early-returns-inside-expressions) · [#758](https://github.com/ntntlang/ntnt/issues/758)
 - **Links and text:** `build_query`, `join` and `concat` use the value inside `Some` and `Ok`. `None` no longer adds the word "none", and an `Err` stops with an error instead of putting its message in a link. [Upgrade notes](docs/release-notes/unreleased.md#links-and-joined-text) · [#695](https://github.com/ntntlang/ntnt/issues/695)
 - **HTTP responses:** `Some` and `Ok` in a status, header or body send the value inside, and numbers and Booleans in a header or body are sent as text. A response that can't be sent is a logged 500, not a 200 or a blank page. [Upgrade notes](docs/release-notes/unreleased.md#http-responses) · [#695](https://github.com/ntntlang/ntnt/issues/695)
 - **KV stores:** Printing the store that `open()` returns, or turning it into JSON, no longer shows its address and password. [Upgrade notes](docs/release-notes/unreleased.md#kv-store-addresses)

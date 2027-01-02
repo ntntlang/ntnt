@@ -22,6 +22,25 @@ A template slot no longer prints the contents of an `Err`. Handle the result bef
 
 The `number` filter formats integers without rounding them through floating point. Decimal precision outside 0–65535 now produces a template error rather than a formatting panic.
 
+## Early returns inside expressions
+
+`?` is documented to return an `Err` or `None` from the function. That only worked when it was the whole value, as in `let price = load(text)?`. Inside anything larger, the function carried on and used the error as data:
+
+- `save(load(text)?)` called `save` with the error.
+- **`if allowed(user)? { ... }` ran the block when `allowed` returned an `Err`.** A contract such as `requires allowed(user)?` passed.
+- `return`, `break` and `continue` in a block or `match` inside an expression did the same. `let x = if skip { continue } else { i }` stored `<continue>` in `x`.
+
+Now they leave at once, wherever they are written. Nothing later in the expression runs, including other arguments and the call itself. `defer` still runs.
+
+**Check your code for a `?` inside a larger expression, above all in an `if` that guards something.** Code after it that used to run with a bad value no longer runs.
+
+Two related changes keep a failure from passing for success:
+
+- **Middleware that returns an `Err` or `None` now refuses the request with a 403,** and the log says so. Before, the request went on to the handler, so `let user = find_user(req)?` in middleware let everyone in when it failed. To let a request through, return the request or nothing.
+- A program that stops early at the top level on an `Err` or `None`, as in `listen(int(port)?)`, reports it and exits with status 1. Before, `let port = int(text)?` ended the program silently with status 0.
+
+A contract clause or a template slot isn't part of a function's body. There, `?` gives the `Err` or `None` itself, so a contract fails and a template condition is false.
+
 ## HTTP responses
 
 A handler's answer could be sent as something else, with nothing in the log. `"status": Some(404)` went out as 200, a body that wasn't a String was blank, and a header such as `"retry-after": 5` was left out.
