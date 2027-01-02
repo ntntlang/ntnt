@@ -157,10 +157,26 @@ fn collect_exported_values(statements: &[Statement], names: &mut HashSet<String>
 
 const PROCESS_HANDLE_TYPE_NAME: &str = "std/process::Process";
 
+/// A variable whose type is unknown in a block, because the code there has
+/// checked it for `None` or `Err`.
+struct Checked {
+    /// The scopes of the block and of the variable.
+    block: usize,
+    owner: usize,
+    name: String,
+    before: Type,
+    /// How many assignments came first.
+    assigned: usize,
+}
+
 /// Type checking context with scoped variable bindings
 pub struct TypeContext {
     /// Stack of variable scopes (innermost last)
     scopes: Vec<HashMap<String, Type>>,
+    /// Variables of outer scopes that a check made unknown, until their block ends.
+    checked: Vec<Checked>,
+    /// Every variable assigned to so far, in order.
+    assigned: Vec<String>,
     /// User-defined function signatures
     functions: HashMap<String, FunctionSig>,
     /// Struct field types
@@ -854,6 +870,8 @@ impl TypeContext {
     fn new(source: &str) -> Self {
         TypeContext {
             scopes: vec![HashMap::new()],
+            checked: Vec::new(),
+            assigned: Vec::new(),
             functions: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
@@ -893,6 +911,12 @@ impl TypeContext {
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        while let Some(checked) = self.checked.pop_if(|c| c.block == self.scopes.len()) {
+            // A value assigned in the block is there after it.
+            if !self.assigned[checked.assigned..].contains(&checked.name) {
+                self.scopes[checked.owner].insert(checked.name, checked.before);
+            }
+        }
         self.module_aliases.pop();
         self.block_route_imports.pop();
     }
@@ -915,10 +939,6 @@ impl TypeContext {
         if matches!(typ, Type::Any) {
             return; // Don't widen concrete types back to Any
         }
-        self.replace_type(name, typ);
-    }
-
-    fn replace_type(&mut self, name: &str, typ: Type) {
         for scope in self.scopes.iter_mut().rev() {
             if scope.contains_key(name) {
                 scope.insert(name.to_string(), typ);
@@ -2373,17 +2393,24 @@ impl TypeContext {
                 }
 
                 let (if_true, if_false) = self.checked_for_value(condition);
-                let then_diverges = self.in_branch(&if_true, |this| {
-                    this.check_block(then_branch);
-                    this.block_diverges(then_branch)
-                });
+                self.push_scope();
+                self.mark_checked(if_true.clone());
+                self.check_block(then_branch);
+                let then_diverges = self.block_diverges(then_branch);
+                self.pop_scope();
+                let mut else_diverges = false;
                 if let Some(else_branch) = else_branch {
-                    self.in_branch(&if_false, |this| this.check_block(else_branch));
-                } else if then_diverges {
-                    // `if x == None { return }` checks x for the code after it.
-                    for name in &if_false {
-                        self.replace_type(name, Type::Any);
-                    }
+                    self.push_scope();
+                    self.mark_checked(if_false.clone());
+                    self.check_block(else_branch);
+                    else_diverges = self.block_diverges(else_branch);
+                    self.pop_scope();
+                }
+                // `if x == None { return }` checks x for the code after it.
+                if then_diverges {
+                    self.mark_checked(if_false);
+                } else if else_diverges {
+                    self.mark_checked(if_true);
                 }
             }
 
@@ -2655,25 +2682,24 @@ impl TypeContext {
         }
     }
 
-    /// Run `check` on a branch where the types of `names` are unknown. They
-    /// have their own types again after it, unless it assigned another.
-    fn in_branch<T>(&mut self, names: &[String], check: impl FnOnce(&mut Self) -> T) -> T {
-        let before: Vec<_> = names
-            .iter()
-            .map(|name| self.lookup(name).cloned())
-            .collect();
+    /// The types of `names` are unknown until the current block ends.
+    fn mark_checked(&mut self, names: Vec<String>) {
+        let block = self.scopes.len() - 1;
         for name in names {
-            self.replace_type(name, Type::Any);
-        }
-        self.push_scope();
-        let result = check(self);
-        self.pop_scope();
-        for (name, typ) in names.iter().zip(before) {
-            if let (Some(Type::Any), Some(typ)) = (self.lookup(name), typ) {
-                self.rebind(name, typ);
+            let Some(owner) = self.scopes.iter().rposition(|s| s.contains_key(&name)) else {
+                continue;
+            };
+            let before = self.scopes[owner].insert(name.clone(), Type::Any);
+            if let (Some(before), true) = (before, owner < block) {
+                self.checked.push(Checked {
+                    block,
+                    owner,
+                    name,
+                    before,
+                    assigned: self.assigned.len(),
+                });
             }
         }
-        result
     }
 
     // ── Match exhaustiveness checking ─────────────────────────────
@@ -3408,9 +3434,15 @@ impl TypeContext {
                 self.infer_expression(condition);
 
                 let (if_true, if_false) = self.checked_for_value(condition);
-                let then_type = self.in_branch(&if_true, |this| this.infer_expression(then_branch));
-                let else_type =
-                    self.in_branch(&if_false, |this| this.infer_expression(else_branch));
+                self.push_scope();
+                self.mark_checked(if_true);
+                let then_type = self.infer_expression(then_branch);
+                self.pop_scope();
+
+                self.push_scope();
+                self.mark_checked(if_false);
+                let else_type = self.infer_expression(else_branch);
+                self.pop_scope();
 
                 self.union_type(&then_type, &else_type)
             }
@@ -3445,7 +3477,10 @@ impl TypeContext {
                 let _target_type = self.infer_expression(target);
                 let value_type = self.infer_expression(value);
                 match target.as_ref() {
-                    Expression::Identifier(name) => self.rebind(name, value_type),
+                    Expression::Identifier(name) => {
+                        self.rebind(name, value_type);
+                        self.assigned.push(name.clone());
+                    }
                     // `m[key] = value` can add a value of another type.
                     Expression::Index { object, .. } => {
                         if let Expression::Identifier(name) = object.as_ref() {
@@ -10493,6 +10528,8 @@ fn name() -> String { return count }
             "if None == x { return 0 }\nreturn twice(x) + 1",
             "if x == None { return 0 } else { return x + 1 }\nreturn 0",
             "return if is_none(x) { 0 } else { x }",
+            "if x != None { print(\"found\") } else { return 0 }\nreturn x",
+            "for i in [1] { if x == None { continue }\nreturn twice(x) }\nreturn 0",
         ] {
             let source = format!("{prelude}fn f(x: Int?) -> Int {{\n{body}\n}}");
             let errors = check_errors(&source);
@@ -10507,6 +10544,8 @@ fn name() -> String { return count }
             "if x == None { print(\"none\") } else { print(\"found\") }",
             "fn inspect() { if x != None { print(\"found\") } }",
             "fn inspect() { let found = if is_some(x) { 1 } else { 0 } }",
+            "fn inspect() { if x == None { return }\nprint(unwrap(x)) }",
+            "for i in [1] { if x == None { continue }\nprint(unwrap(x)) }",
         ] {
             let right = format!("let x = Some(1)\n{check}\nlet copy: Int? = x");
             let errors = check_errors(&right);
@@ -10514,8 +10553,14 @@ fn name() -> String { return count }
             let wrong = format!("let x = Some(1)\n{check}\nlet total: Int = x");
             assert_eq!(check_errors(&wrong).len(), 1, "{wrong}");
         }
-        // A type given in the branch stays.
-        let source = "let mut x = Some(1)\nif x != None { x = \"text\" }\nlet text: String = x";
-        assert!(check_errors(source).is_empty());
+        // What a block assigns stays, of a known type or not.
+        for source in [
+            "let mut x = Some(1)\nif x != None { x = \"text\" }\nlet text: String = x",
+            "let mut x = Some(1)\nif x != None { x = unwrap(x) }\nlet n: Int = x",
+            "let mut x = Some(1)\nfn f() { if x == None { return }\nx = unwrap(x) }\nf()\nlet n: Int = x",
+        ] {
+            let errors = check_errors(source);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+        }
     }
 }
