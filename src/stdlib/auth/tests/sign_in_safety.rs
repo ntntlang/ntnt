@@ -176,7 +176,12 @@ fn old_exchange_links_cannot_issue_a_cookie_even_in_the_original_browser() {
             let req = request(cookie, &[("exchange", ticket)]);
             let reply = expect_map(handle_auth_callback(&[req]).unwrap());
             assert_eq!(header_string(&reply, "Location"), "/failed");
-            assert!(header_string(&reply, "Set-Cookie").is_empty());
+            let Some(Value::Map(headers)) = reply.get("headers") else {
+                panic!("missing response headers");
+            };
+            assert!(!headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("set-cookie")));
         }
         assert_eq!(session(&signed_in).unwrap().id, id);
     }
