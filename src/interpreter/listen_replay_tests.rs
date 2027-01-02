@@ -2,8 +2,8 @@
 //! where the main worker is serving, with the same routes.
 use super::*;
 
-/// The routes setup leaves behind when it runs again in `mode`.
-fn replayed_routes(source: &str, mode: ExecutionMode) -> Result<Vec<String>> {
+/// An interpreter whose setup ran again in `mode`, and the folder of its app.
+fn replay(source: &str, mode: ExecutionMode) -> Result<(tempfile::TempDir, Interpreter)> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("app.tnt");
     std::fs::write(&path, source).unwrap();
@@ -15,6 +15,12 @@ fn replayed_routes(source: &str, mode: ExecutionMode) -> Result<Vec<String>> {
     }
     interpreter.set_current_file(path.to_str().unwrap());
     interpreter.replay_http_setup(&source.parse().unwrap())?;
+    Ok((dir, interpreter))
+}
+
+/// The routes setup leaves behind when it runs again in `mode`.
+fn replayed_routes(source: &str, mode: ExecutionMode) -> Result<Vec<String>> {
+    let (_dir, interpreter) = replay(source, mode)?;
     Ok(["/before", "/argument", "/after"]
         .into_iter()
         .filter(|route| interpreter.server_state.find_route("GET", route).is_some())
@@ -231,4 +237,28 @@ fn workers_repeat_each_failed_listener_once() {
     assert_eq!(exit, WorkerExit::Shutdown);
     let status = replies.map(|reply| reply.blocking_recv().unwrap().status);
     assert_eq!(status, [200, 404]);
+}
+
+/// Every worker names the same file for a route that has none of its own.
+#[test]
+fn a_worker_knows_the_file_of_a_server_block_route() {
+    let source =
+        "// pad\nserver 0 {\n    GET /block -> fn(req) { return unwrap(Err(\"no\")) }\n}\n";
+    let (dir, mut worker) = replay(source, ExecutionMode::Worker).unwrap();
+    let (handler, _, route) = worker.server_state.find_route("GET", "/block").unwrap();
+    let error = worker
+        .call_function(handler, vec![Value::Unit])
+        .unwrap_err();
+
+    let app = dir.path().canonicalize().unwrap().join("app.tnt");
+    let app = app.to_string_lossy();
+    let file = worker.route_handler_file(route);
+    assert_eq!(file, app);
+    let frames = worker.route_error_frames(&error, &file);
+    assert_eq!(
+        frames.first().map(|(file, line)| (file.as_str(), *line)),
+        Some((app.as_ref(), 3))
+    );
+    let page = worker.format_route_error_context(&error, &file, &frames);
+    assert!(page.contains(&format!("Location: {app}:3 ")), "{page}");
 }
