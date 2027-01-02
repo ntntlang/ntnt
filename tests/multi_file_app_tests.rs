@@ -174,3 +174,120 @@ fn multi_file_app_renders_from_lib_routes_and_jobs() {
         );
     }
 }
+
+/// The log and the development page name the file that failed, not the file
+/// that registered the route (#257).
+#[test]
+fn a_route_error_names_the_file_it_was_raised_in() {
+    let (dir, app) = fixture_copy();
+    let add = |name: &str, before: &str, code: &str| {
+        let path = app.join(name);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        std::fs::write(&path, text.replacen(before, &format!("{code}{before}"), 1)).unwrap();
+    };
+    std::fs::write(
+        app.join("lib/failing.tnt"),
+        "// pad\n// pad\nexport fn fail_in_lib() {\n    return unwrap(Err(\"lib\"))\n}\nexport fn call_back(f) {\n    return f()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("routes/failing.tnt"),
+        "import { fail_in_lib } from \"../lib/failing.tnt\"\nexport fn get(req) {\n    return text(fail_in_lib())\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("routes/own.tnt"),
+        "// pad\nexport fn get(req) {\n    return unwrap(Err(\"own\"))\n}\n",
+    )
+    .unwrap();
+    add(
+        "main.tnt",
+        "routes(\"routes\")",
+        r#"import { fail_in_lib, call_back } from "./lib/failing.tnt"
+fn fail_in_main() {
+    return unwrap(Err("main"))
+}
+get("/main-lib", fn(req) { return text(fail_in_lib()) })
+get("/main-main", fn(req) { return text(fail_in_main()) })
+get("/main-callback", fn(req) { return text(call_back(fail_in_main)) })
+"#,
+    );
+    let main = std::fs::read_to_string(app.join("main.tnt")).unwrap();
+    let line = |code: &str| 1 + main.lines().position(|row| row.contains(code)).unwrap();
+    let in_main = line("unwrap(Err(\"main\"))");
+
+    // (path, handler, failing file and line, failing source, call site)
+    let cases = [
+        (
+            "/main-lib",
+            "main.tnt",
+            ("lib/failing.tnt", 4),
+            "lib",
+            Some(("main.tnt", line("/main-lib"))),
+        ),
+        (
+            "/failing",
+            "routes/failing.tnt",
+            ("lib/failing.tnt", 4),
+            "lib",
+            Some(("routes/failing.tnt", 3)),
+        ),
+        ("/own", "routes/own.tnt", ("routes/own.tnt", 3), "own", None),
+        (
+            "/main-main",
+            "main.tnt",
+            ("main.tnt", in_main),
+            "main",
+            None,
+        ),
+        (
+            "/main-callback",
+            "main.tnt",
+            ("main.tnt", in_main),
+            "main",
+            None,
+        ),
+    ];
+    let paths = cases.map(|case| case.0);
+    let stdout = run_with_deadline(dir.path(), &app, &paths).replace('\\', "/");
+    let stderr = std::fs::read_to_string(dir.path().join("stderr"))
+        .unwrap()
+        .replace('\\', "/");
+    for ((path, handler, (file, line), source, caller), block) in
+        cases.iter().zip(responses(&stdout, &paths))
+    {
+        assert!(block.contains("[RESPONSE] 500"), "{path}: {block}");
+        let row = |label: &str| {
+            let found = block.lines().find(|row| row.contains(label));
+            found.unwrap_or_default().to_string()
+        };
+        let at = format!("/{file}:{line} (approximate statement start)");
+        assert!(row("Location: ").contains(&at), "{path}: {block}");
+        let excerpt = format!("unwrap(Err(&quot;{source}&quot;))");
+        assert!(
+            row(&format!(" {line:>4} | ")).contains(&excerpt),
+            "{path}: {block}"
+        );
+        match caller {
+            Some((file, line)) => assert!(
+                row("Called from: ").contains(&format!("/{file}:{line}")),
+                "{path}: {block}"
+            ),
+            None => assert!(!block.contains("Called from: "), "{path}: {block}"),
+        }
+
+        let log = stderr
+            .lines()
+            .find(|row| row.contains(&format!("GET {path} | handler: ")))
+            .unwrap_or_else(|| panic!("{path}: {stderr}"));
+        assert!(log.contains(&at), "{path}: {log}");
+        if handler == file {
+            assert!(!log.contains("failed at"), "{path}: {log}");
+        } else {
+            assert!(
+                log.contains(&format!("/{handler}, failed at ")),
+                "{path}: {log}"
+            );
+        }
+    }
+}
