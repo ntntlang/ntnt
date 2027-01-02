@@ -4112,6 +4112,7 @@ pub fn init() -> HashMap<String, Value> {
                 if !args.is_empty() {
                     return Err(IntentError::ArityMismatch {
                         name: "task_stats".to_string(),
+                        omit_source: false,
                         expected: "0".to_string(),
                         got: args.len(),
                         line: 0,

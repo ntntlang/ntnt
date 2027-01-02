@@ -2816,6 +2816,8 @@ fn admin_api(req) {
 
 ### Basic OAuth Setup
 
+Configure the final HTTPS URLs, not redirectors. Provider requests go directly to checked addresses and do not use proxy settings. For a loopback test provider only, set `APP_ENV=development` before starting NTNT. Keep credentials out of URLs and source. Handle a failed exchange without automatically resending a code or refresh token.
+
 Provider map fields accept `Some(x)` and `Ok(x)`. `None` leaves a field out; an `Err` or a wrong type stops setup instead of selecting a default. For example, `"use_pkce": Some(true)` requests PKCE. Pass all custom settings in `oauth(name, config)`. Built-in `prompt` and `access_type` and custom `extra_params` appear in the browser URL. Never put credentials there.
 
 With Redis or Valkey configured, `std/auth` uses that store alone for sessions, OAuth state, exchange records and staged challenges. An unavailable store is not a reason to switch to memory. A failed write may already have committed. Wait for the service to recover and start a fresh sign-in rather than resubmitting a one-time operation.

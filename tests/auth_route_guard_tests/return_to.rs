@@ -34,10 +34,29 @@ impl Provider {
         let thread = std::thread::spawn(move || {
             serve_connections(listener, stop, |mut stream| {
                 let request = read_fixture_request(&mut stream);
-                let body = provider_reply(&request, port);
+                let (status, body) = if request.starts_with("POST /redirect ") {
+                    ("307 Temporary Redirect\r\nLocation: /token", String::new())
+                } else if request.starts_with("POST /status ") {
+                    (
+                        "503 Unavailable",
+                        r#"{"access_token":"not-success","active":true}"#.into(),
+                    )
+                } else if request.starts_with("POST /denied ") {
+                    (
+                        "200 OK",
+                        r#"{"error":"invalid_client","error_description":"private-reply"}"#.into(),
+                    )
+                } else if request.starts_with("POST /large ") {
+                    (
+                        "200 OK",
+                        format!(r#"{{"active":true,"extra":"{}"}}"#, "x".repeat(1024 * 1024)),
+                    )
+                } else {
+                    ("200 OK", provider_reply(&request, port))
+                };
                 recorded.lock().unwrap().push(request);
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(reply.as_bytes());
@@ -83,6 +102,9 @@ fn provider_reply(request: &str, port: u16) -> String {
     let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
     if head.starts_with("POST /token ") {
         let code = form_value(body, "code").unwrap_or("missing");
+        if code == "null-grant" {
+            return r#"{"access_token":"token-reader","error":null}"#.into();
+        }
         return format!(r#"{{"access_token":"token-{code}","token_type":"Bearer"}}"#);
     }
     if head.starts_with("GET /userinfo ") {
@@ -94,6 +116,15 @@ fn provider_reply(request: &str, port: u16) -> String {
                     .find_map(|line| line.strip_prefix("Authorization: Bearer token-"))
             })
             .unwrap_or("missing");
+        if user == "noid" {
+            return r#"{"private-key":"private-value"}"#.to_string();
+        }
+        if user == "null-profile" {
+            return r#"{"sub":"reader","error":null}"#.into();
+        }
+        if user == "denied-profile" {
+            return r#"{"sub":"reader","error":"invalid_token"}"#.into();
+        }
         return format!(r#"{{"id":"{user}","email":"{user}@example.com","name":"{user}"}}"#);
     }
     r#"{"error":"unexpected_request"}"#.to_string()
@@ -118,6 +149,7 @@ print(unwrap(oauth_start(p, "https://client.invalid/callback")))"#;
         &["run"],
         &[
             ("FIXTURE_ISSUER", &issuer),
+            ("APP_ENV", "development"),
             ("NO_PROXY", "*"),
             ("no_proxy", "*"),
         ],
@@ -148,6 +180,257 @@ print(unwrap(oauth_start(p, "https://client.invalid/callback")))"#;
         docs["examples"][0]["code"],
         "oauth_discover(issuer, client_id)"
     );
+}
+
+#[test]
+fn oauth_needs_explicit_development_on_loopback() {
+    let peer = Provider::start();
+    let source = format!(
+        r#"import {{ oauth_m2m, oauth_discover }} from "std/auth"
+let base = "http://127.0.0.1:{}"
+print(is_err(oauth_m2m(base + "/token", "fixture", "", [])))
+print(is_err(oauth_discover(base, "fixture")))"#,
+        peer.port
+    );
+    for (app, mode, blocked) in [
+        ("", "", ""),
+        ("development", "production", ""),
+        ("development", "", "127.0.0.1"),
+    ] {
+        let mut run = Fixture::start(
+            &source,
+            &["run"],
+            &[
+                ("APP_ENV", app),
+                ("NTNT_ENV", mode),
+                ("NTNT_BLOCKED_HOSTS", blocked),
+                ("NTNT_ALLOW_LOCALHOST", "true"),
+                ("NTNT_SSRF_PROTECTION", "false"),
+                ("NO_PROXY", "*"),
+                ("no_proxy", "*"),
+            ],
+        );
+        assert!(run.wait().success());
+        assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true", "true"]);
+    }
+    let requests = peer.requests.clone();
+    drop(peer);
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn oauth_uses_direct_requests_and_rejects_redirects_and_bad_responses() {
+    let peer = Provider::start();
+    let proxy = Provider::start();
+    let proxy_url = format!("http://127.0.0.1:{}", proxy.port);
+    let source = format!(
+        r#"import {{ oauth_m2m, oauth_introspect }} from "std/auth"
+let base = "http://127.0.0.1:{}"
+fn grant(path) {{ return oauth_m2m(base + path, "fixture", "", []) }}
+print(is_ok(grant("/token")))
+print(is_err(grant("/redirect")))
+print(is_err(grant("/status")))
+print(is_err(oauth_introspect(base + "/status", "", "fixture", "")))
+print(is_err(oauth_introspect(base + "/large", "", "fixture", "")))"#,
+        peer.port
+    );
+    let mut run = Fixture::start(
+        &source,
+        &["run"],
+        &[
+            ("APP_ENV", "development"),
+            ("HTTP_PROXY", &proxy_url),
+            ("http_proxy", &proxy_url),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+        ],
+    );
+    assert!(run.wait().success());
+    let requests = peer.requests.clone();
+    let forwarded = proxy.requests.clone();
+    drop((peer, proxy));
+    assert!(forwarded.lock().unwrap().is_empty());
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true"; 5]);
+}
+
+#[test]
+fn oauth_transport_errors_keep_location_but_not_source_or_response() {
+    let peer = Provider::start();
+    let source = format!(
+        r#"import {{ oauth_m2m }} from "std/auth"
+let base = "http://127.0.0.1:{}"
+unwrap(oauth_m2m(base + "/denied", "private-source", "", []))"#,
+        peer.port
+    );
+    let mut run = Fixture::start(
+        &source,
+        &["run"],
+        &[
+            ("APP_ENV", "development"),
+            ("NO_PROXY", "*"),
+            ("no_proxy", "*"),
+        ],
+    );
+    assert!(!run.wait().success());
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    let diagnostic = run.stderr();
+    assert!(diagnostic.contains("fixture.tnt:3") && diagnostic.contains("[auth]"));
+    assert!(!diagnostic.contains("private-reply"));
+    assert!(!diagnostic.contains("private-source"));
+}
+
+#[test]
+fn oauth_call_errors_do_not_quote_arguments() {
+    for call in [
+        r#"oauth_m2m("private-source", "fixture")"#,
+        r#"oauth_m2m(42, "private-source", "", [])"#,
+        r#"unwrap(oauth_discover("https://private-source@localhost/", "fixture"))"#,
+        r#"unwrap(oauth_introspect("https://localhost/#private-source", "", "fixture", ""))"#,
+        r#"unwrap(oauth_exchange(map {}, "private-source", "", ""))"#,
+        r#"unwrap(oauth_exchange(oauth("github", "fixture", ""), "private-source", "missing", "https://app.invalid/callback"))"#,
+    ] {
+        let source = format!(
+            "import {{ oauth, oauth_m2m, oauth_discover, oauth_introspect, oauth_exchange }} from \"std/auth\"\n{call}"
+        );
+        let mut run = Fixture::start(&source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:2"));
+        assert!(!diagnostic.contains("private-source"));
+    }
+}
+
+#[test]
+fn early_file_errors_respect_oauth_source_privacy() {
+    for (source, private) in [
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {})?", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {})\nlet claims = result?", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", Err(\"stopped\")?)", true),
+        ("let result = Err(\"ordinary\")? // source-marker", false),
+    ] {
+        let mut run = Fixture::start(source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:") && diagnostic.contains("stopped early"));
+        assert_eq!(diagnostic.contains("source-marker"), !private);
+    }
+}
+
+#[test]
+fn nested_failures_do_not_quote_neighboring_provider_calls() {
+    for failure in ["unwrap(result)", "let claims = result?"] {
+        let source = format!(
+            r#"import {{ oauth_validate }} from "std/auth"
+let result = oauth_validate("before-marker", map {{}})
+if true {{ let n = 1; {failure} }}
+let later = oauth_validate("after-marker", map {{}})"#
+        );
+        let mut run = Fixture::start(&source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:3"));
+        assert!(!diagnostic.contains("before-marker"));
+        assert!(!diagnostic.contains("after-marker"));
+    }
+}
+
+#[test]
+fn a_shared_line_stays_private_for_other_runtime_errors() {
+    for failure in ["let n = 1 / 0", "let a = [1]; let n = a[2]"] {
+        let source = format!(
+            "import {{ oauth_validate }} from \"std/auth\"\nlet ignored = oauth_validate(\"source-marker\", map {{}}); {failure}"
+        );
+        let mut run = Fixture::start(&source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:2"));
+        assert!(!diagnostic.contains("source-marker"));
+    }
+}
+
+#[test]
+fn oauth_native_errors_are_private_but_unrelated_diagnostics_keep_source() {
+    for (source, private) in [
+        ("import { oauth_validate } from \"std/auth\"\nunwrap(oauth_validate(\"source-marker\", map {}))", true),
+        ("import { oauth_validate } from \"std/auth\"\nfn validate(v) { return oauth_validate(v, map {}) }\n\n\nunwrap(validate(\"source-marker\"))", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\ncheck(\"source-marker\", 1 / 0)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\n\"source-marker\".check(1 / 0)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\nlet response = check(\"source-marker\", map {})\nunwrap(response)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet answer = oauth_validate(\n    \"source-marker\", map {})\nunwrap(answer)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {}); let n = 1; unwrap(result)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet ignored = oauth_validate(\"fixture\", map {})\n\n\nunwrap(Err(\"ordinary\")) // source-marker", false),
+        ("fn oauth(x) { return x }\nlet functions = [oauth]\nfunctions[0](1, 2) // source-marker", false),
+        ("unwrap(Err(\"[auth] ordinary\")) // source-marker", false),
+        ("import { oauth_validate } from \"std/auth\"\nfn ordinary() { unwrap(Err(\"ordinary\")) } // source-marker\n\nlet ignored = oauth_validate(\"fixture\", map {})\nordinary()", false),
+    ] {
+        let mut run = Fixture::start(source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:"), "{diagnostic}");
+        assert_eq!(diagnostic.contains("source-marker"), !private);
+    }
+}
+
+#[test]
+fn oauth_does_not_initialize_the_fetch_limit() {
+    let peer = Provider::start();
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("lower.env");
+    std::fs::write(&env_file, "NTNT_MAX_RESPONSE_SIZE=1\n").unwrap();
+    for initial in [false, true] {
+        let source = format!(
+            r#"import {{ oauth_m2m }} from "std/auth"
+import {{ fetch }} from "std/http"
+import {{ get_env, load_env }} from "std/env"
+let base = "http://127.0.0.1:{}"
+fn grant() {{ return oauth_m2m(base + "/token", "fixture", "", []) }}
+if {initial} {{ assert(is_ok(grant())) }}
+unwrap(load_env({}))
+assert(unwrap(get_env("NTNT_MAX_RESPONSE_SIZE")) == "1")
+print(is_err(grant()))
+print(is_err(fetch(base + "/userinfo")))"#,
+            peer.port,
+            literal(&env_file.to_string_lossy())
+        );
+        let mut run = Fixture::start(
+            &source,
+            &["run"],
+            &[
+                ("APP_ENV", "development"),
+                ("NTNT_MAX_RESPONSE_SIZE", "50000"),
+                ("NO_PROXY", "*"),
+                ("no_proxy", "*"),
+            ],
+        );
+        assert!(run.wait().success(), "{}", run.stderr());
+        assert_eq!(run.stdout().lines().collect::<Vec<_>>(), ["true", "true"]);
+    }
+    assert_eq!(peer.requests.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn oauth_checks_the_body_limit_before_parsing_and_bounds_the_host_setting() {
+    let peer = Provider::start();
+    let source = format!(
+        r#"import {{ oauth_m2m }} from "std/auth"
+print(is_ok(oauth_m2m("http://127.0.0.1:{}/token", "fixture", "", [])))"#,
+        peer.port
+    );
+    let maximum = usize::MAX.to_string();
+    for (limit, expected) in [("1", "false"), (maximum.as_str(), "true")] {
+        let mut run = Fixture::start(
+            &source,
+            &["run"],
+            &[
+                ("APP_ENV", "development"),
+                ("NTNT_MAX_RESPONSE_SIZE", limit),
+            ],
+        );
+        assert!(run.wait().success());
+        assert_eq!(run.stdout().trim(), expected);
+    }
+    assert_eq!(peer.requests.lock().unwrap().len(), 2);
 }
 
 fn literal(text: &str) -> String {
@@ -228,7 +511,7 @@ listen(0, map {{ "fixture": true, "readiness": "json" }})
 /// `ntnt run` without inherited proxy settings, so the server reaches the
 /// loopback provider directly.
 fn serve(source: &str) -> (Fixture, SocketAddr) {
-    let mut server = Fixture::start_with_command(source, &[], |file| {
+    let mut server = Fixture::start_with_command(source, &[("APP_ENV", "development")], |file| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ntnt"));
         for (key, _) in std::env::vars_os() {
             if key
@@ -378,6 +661,41 @@ fn assert_no_destination(text: &str, place: &str) {
     for trace in ["reports", "return_to", "members", "admin"] {
         assert!(!text.contains(trace), "{place} saw {trace:?}: {text}");
     }
+}
+
+#[test]
+fn only_userinfo_allows_a_null_error_extension() {
+    let app = App::start(true);
+    for (code, requests) in [("null-grant", 1), ("denied-profile", 2)] {
+        let mut browser = app.browser();
+        let attempt = browser.start("/auth/fixture");
+        let failure = browser.get(&attempt.callback(code));
+        assert_eq!(failure.redirect(), "/sign-in-failed");
+        assert!(browser.session.is_none());
+        assert_eq!(
+            std::mem::take(&mut *app.provider.requests.lock().unwrap()).len(),
+            requests
+        );
+    }
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture?return_to=%2Freports%2F1");
+    let landed = browser.finish(&attempt, "null-profile");
+    assert_eq!(landed.redirect(), "/reports/1");
+    assert_eq!(browser.get("/reports/1").status, 200);
+}
+
+#[test]
+fn missing_identifier_never_reports_userinfo_fields() {
+    let app = App::start(true);
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture");
+    let reply = browser.get(&attempt.callback("noid"));
+    assert_eq!(reply.status, 500);
+    assert!(browser.session.is_none());
+    let diagnostics = format!("{}{}", reply.body, app.server.stderr());
+    assert!(diagnostics.contains("no user ID"));
+    assert!(!diagnostics.contains("private-key"));
+    assert!(!diagnostics.contains("private-value"));
 }
 
 #[test]

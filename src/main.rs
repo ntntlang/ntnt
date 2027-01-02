@@ -828,6 +828,7 @@ enum WorkersCommands {
 struct RunError {
     error: IntentError,
     origin: ErrorOrigin,
+    show_source: bool,
     /// The entry file as resolved for loading.
     entry: PathBuf,
 }
@@ -970,10 +971,8 @@ fn format_error(error: &anyhow::Error, file_path: Option<&PathBuf>) {
         }
         eprintln!("  {} {}", "=".blue().bold(), intent_err);
 
-        // A safe message can still sit next to literal credentials in the source.
-        if let (Some(line), Some((_, path))) =
-            (line_info, location.filter(|_| intent_err.show_source()))
-        {
+        let show_source = run_error.map_or_else(|| intent_err.show_source(), |run| run.show_source);
+        if let (Some(line), Some((_, path))) = (line_info, location.filter(|_| show_source)) {
             if let Ok(source) = fs::read_to_string(path) {
                 let lines: Vec<&str> = source.lines().collect();
                 let line_idx = line.saturating_sub(1); // 0-indexed
@@ -981,8 +980,13 @@ fn format_error(error: &anyhow::Error, file_path: Option<&PathBuf>) {
                 eprintln!("  {} Source context", "-->".blue().bold());
                 eprintln!("   {}", "|".blue().bold());
 
-                // Show 1 line before for context
-                if line_idx > 0 {
+                // Only the located runtime line has a privacy decision. Neighboring
+                // lines may include calls that have not even executed yet.
+                let syntax_error = matches!(
+                    intent_err,
+                    IntentError::LexerError { .. } | IntentError::ParserError { .. }
+                );
+                if syntax_error && line_idx > 0 {
                     let prev_num = line;
                     if let Some(prev_line) = lines.get(line_idx - 1) {
                         eprintln!(
@@ -1021,8 +1025,7 @@ fn format_error(error: &anyhow::Error, file_path: Option<&PathBuf>) {
                     }
                 }
 
-                // Show 1 line after for context
-                if let Some(next_line) = lines.get(line_idx + 1) {
+                if let Some(next_line) = lines.get(line_idx + 1).filter(|_| syntax_error) {
                     eprintln!(
                         " {} {} {}",
                         format!("{:>3}", line + 1).blue(),
@@ -1625,6 +1628,7 @@ fn run_file_with_workers(
         // Keep the files the error's line and call sites came from (#412).
         return Err(match interpreter.error_origin(&error) {
             Some(origin) => RunError {
+                show_source: interpreter.show_error_source(&error),
                 error,
                 origin,
                 entry: source_file.path().to_path_buf(),

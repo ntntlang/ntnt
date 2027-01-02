@@ -453,8 +453,7 @@ pub fn enforce_auth_for_request(
 
                         if refresh_rotated {
                             eprintln!(
-                                "[auth] Refreshed session cookie after refresh-token rotation for session {}",
-                                &session_id[..8]
+                                "[auth] Refreshed session cookie after refresh-token rotation"
                             );
                         }
 

@@ -381,7 +381,7 @@ fn statuses(reported: &[Reported]) -> Vec<(&str, u16)> {
 
 #[test]
 fn development_error_pages_respect_provider_source_privacy() {
-    let source = r#"import { oauth } from "std/auth"
+    let source = r#"import { oauth, oauth_validate } from "std/auth"
 fn provider(req) {
     let p = oauth("google", "client", "PRIVATE_FIXTURE", map { "use_pkce": Some("false") })
     return text("unreachable")
@@ -390,11 +390,21 @@ fn ordinary(req) {
     let n = 1 / 0
     return text("unreachable")
 }
+fn nested(req) {
+    let result = oauth_validate("before-marker", map {})
+    if true { let n = 1; unwrap(result) }
+    let later = oauth_validate("after-marker", map {})
+}
 get("/provider", provider)
 get("/ordinary", ordinary)
+get("/nested", nested)
 listen(0, map { "fixture": true, "readiness": "json" })"#;
     let mut server = fixture::Fixture::start(source, &["run"], &[("NTNT_ENV", "development")]);
     let addr = server.ready();
+    let nested = send(addr, "GET", "/nested", &[]);
+    assert_eq!(nested.status, 500);
+    assert!(nested.body.contains("fixture.tnt:12"));
+    assert!(!nested.body.contains("before-marker") && !nested.body.contains("after-marker"));
     let ordinary = send(addr, "GET", "/ordinary", &[]);
     assert_eq!(ordinary.status, 500);
     assert!(ordinary.body.contains("Source excerpt:") && ordinary.body.contains("let n = 1 / 0"));

@@ -56,6 +56,22 @@ impl std::fmt::Debug for ChannelSender {
 /// Signature of a builtin that receives the interpreter.
 pub type ContextFn = fn(&mut Interpreter, &[Value]) -> Result<Value>;
 
+// Only called for the resolved native function, never a user-defined name.
+fn private_native(name: &str) -> bool {
+    matches!(
+        name,
+        "oauth"
+            | "oauth_discover"
+            | "oauth_m2m"
+            | "oauth_refresh"
+            | "oauth_introspect"
+            | "oauth_validate"
+            | "oauth_start"
+            | "oauth_exchange"
+            | "create_session_from_oauth"
+    )
+}
+
 /// The `unwrap` builtin. `call_function` recognizes it by address and moves a
 /// successful payload out instead of calling it.
 fn unwrap(args: &[Value]) -> Result<Value> {
@@ -1958,6 +1974,9 @@ pub struct Interpreter {
     /// Files and call sites of the runtime error that is unwinding. Written
     /// on error paths only, and separate from `current_file` (#412).
     error_trace: error_trace::ErrorTrace,
+    // Multiple statements can share a source line. Remember the location of
+    // a credential-taking call within this frame, never its arguments or result.
+    private_line: Option<usize>,
     /// Current function call depth (for recursion limit)
     call_depth: usize,
     /// Maximum allowed recursion depth
@@ -2281,6 +2300,7 @@ impl Interpreter {
             current_line: 0,
             current_col: 0,
             error_trace: error_trace::ErrorTrace::default(),
+            private_line: None,
             call_depth: 0,
             suppress_index_warn: std::cell::Cell::new(false),
             worker_count_override: None,
@@ -3594,6 +3614,7 @@ impl Interpreter {
         self.reset_call_depth();
         self.clear_contract_state();
         self.error_trace.clear();
+        self.private_line = None;
         self.suppress_index_warn.set(false);
         eprintln!("[ERROR] {what} | crashed (panic); the server keeps running");
     }
@@ -7231,7 +7252,7 @@ impl Interpreter {
 
     /// Nobody gets the value a file returns at its top level, so a failure has
     /// to be reported here. `eval` gives it to its caller instead.
-    fn finished_file(&self, result: Value) -> Result<Value> {
+    fn finished_file(&mut self, result: Value) -> Result<Value> {
         let Value::Return(value) = result else {
             return Ok(result);
         };
@@ -7242,10 +7263,10 @@ impl Interpreter {
             value if value.is_none() => "a value was None".to_string(),
             _ => return Ok(*value),
         };
-        Err(
-            IntentError::runtime_error(format!("The program stopped early: {failure}"))
-                .at_line(self.current_line),
-        )
+        Err(self.error_left_statement(
+            IntentError::runtime_error(format!("The program stopped early: {failure}")),
+            self.current_line,
+        ))
     }
 
     /// Where `error` was raised and the call sites that led there, across
@@ -7268,8 +7289,18 @@ impl Interpreter {
         } else {
             let error = error.at_line(line);
             self.error_trace.located(&error);
+            if self.private_line == Some(line) {
+                self.error_trace.hide_source();
+                return error.without_source();
+            }
             error
         }
+    }
+
+    /// Whether a host may quote the reported line of the most recent error.
+    /// Other lines have no such guarantee, even when they are adjacent.
+    pub fn show_error_source(&self, error: &IntentError) -> bool {
+        self.error_trace.show_source(error)
     }
 
     /// Evaluate a contract clause on `line`. An error raised while evaluating
@@ -7344,6 +7375,7 @@ impl Interpreter {
     }
 
     fn eval_program(&mut self, program: &Program) -> Result<Value> {
+        self.private_line = None;
         // Clear warning dedup state so each eval/request gets fresh warnings
         crate::config::clear_type_warnings();
         let mut result = Value::Unit;
@@ -7363,7 +7395,6 @@ impl Interpreter {
             Statement::Located { line, col, stmt } => {
                 self.current_line = *line;
                 self.current_col = *col;
-                // Annotate errors with line info if they don't already have it
                 self.eval_statement(stmt)
                     .map_err(|e| self.error_left_statement(e, *line))
             }
@@ -8750,7 +8781,7 @@ impl Interpreter {
                     return Ok(skipped);
                 }
                 let args =
-                    match self.eval_call_args(arguments, |_| Self::is_queue_selection(&callee))? {
+                    match self.eval_call_args(arguments, |this| this.aborted_call(&callee))? {
                         Ok(args) => args,
                         Err(jump) => return Ok(jump),
                     };
@@ -9341,9 +9372,8 @@ impl Interpreter {
                 arguments,
             } => {
                 let obj = self.eval_expression(object);
-                if obj.as_ref().map_or(true, Value::is_jump) && self.extension_selects_queue(method)
-                {
-                    crate::stdlib::jobs::invalidate_queue_selection();
+                if obj.as_ref().map_or(true, Value::is_jump) {
+                    self.aborted_extension_call(method);
                 }
                 let obj = operand!(obj);
                 // Check if this is a module call (struct with function field)
@@ -9355,7 +9385,7 @@ impl Interpreter {
                                 return Ok(skipped);
                             }
                             let args = match self
-                                .eval_call_args(arguments, |_| Self::is_queue_selection(func))?
+                                .eval_call_args(arguments, |this| this.aborted_call(func))?
                             {
                                 Ok(args) => args,
                                 Err(jump) => return Ok(jump),
@@ -9388,7 +9418,7 @@ impl Interpreter {
                     }
                 }
                 let mut args = match self
-                    .eval_call_args(arguments, |this| this.extension_selects_queue(method))?
+                    .eval_call_args(arguments, |this| this.aborted_extension_call(method))?
                 {
                     Ok(args) => args,
                     Err(jump) => return Ok(jump),
@@ -10956,46 +10986,44 @@ impl Interpreter {
         Ok(())
     }
 
-    fn is_queue_selection(callee: &Value) -> bool {
-        matches!(callee, Value::NativeFunction { name, .. } if name == "configure_queue")
+    fn aborted_call(&mut self, callee: &Value) {
+        if let Value::NativeFunction { name, .. } = callee {
+            if name == "configure_queue" {
+                // A failed outer call cannot accept a selection made by its arguments.
+                crate::stdlib::jobs::invalidate_queue_selection();
+            } else if private_native(name) {
+                // Other arguments can include credentials even if dispatch never runs.
+                self.private_line = Some(self.current_line);
+            }
+        }
     }
 
-    fn extension_selects_queue(&self, method: &str) -> bool {
+    fn aborted_extension_call(&mut self, method: &str) {
         // Extension dispatch reads the binding after evaluating operands.
         // On failure use that same lookup, not the earlier capability precheck.
-        self.environment
-            .borrow()
-            .get(method)
-            .as_ref()
-            .is_some_and(Self::is_queue_selection)
+        let callee = self.environment.borrow().get(method);
+        if let Some(callee) = callee {
+            self.aborted_call(&callee);
+        }
     }
 
     /// The arguments, or the jump that one of them made instead.
     fn eval_call_args(
         &mut self,
         arguments: &[Expression],
-        selects_queue: impl FnOnce(&Self) -> bool,
+        on_abort: impl FnOnce(&mut Self),
     ) -> Result<std::result::Result<Vec<Value>, Value>> {
         let mut args = Vec::with_capacity(arguments.len());
-        let mut stopped = None;
         for arg in arguments {
             match self.eval_expression(arg) {
                 Ok(value) if !value.is_jump() => args.push(value),
-                other => {
-                    stopped = Some(other);
-                    break;
+                stopped => {
+                    on_abort(self);
+                    return stopped.map(Err);
                 }
             }
         }
-        let Some(stopped) = stopped else {
-            return Ok(Ok(args));
-        };
-        if selects_queue(self) {
-            // Keep the current queue readable while computing options. A
-            // failed outer call cannot accept a selection made by its arguments.
-            crate::stdlib::jobs::invalidate_queue_selection();
-        }
-        stopped.map(Err)
+        Ok(Ok(args))
     }
 
     // Gate the resolved native function, not its spelling at the call site.
@@ -11088,6 +11116,7 @@ impl Interpreter {
             if nargs != arity && arity != 0 {
                 return Err(IntentError::ArityMismatch {
                     name: fn_name.to_string(),
+                    omit_source: private_native(fn_name),
                     expected: format!("{}", arity),
                     got: nargs,
                     line: 0,
@@ -11098,6 +11127,7 @@ impl Interpreter {
             if nargs < arity || nargs > max_arity {
                 return Err(IntentError::ArityMismatch {
                     name: fn_name.to_string(),
+                    omit_source: private_native(fn_name),
                     expected: if arity == max_arity - 1 {
                         format!("{} or {}", arity, max_arity)
                     } else {
@@ -11136,6 +11166,7 @@ impl Interpreter {
                     )));
                 }
                 self.call_depth += 1;
+                let caller_private = self.private_line.take();
                 let result = if self.native_test_entry.is_some() {
                     let previous_file = self.current_file.clone();
                     let previous_line = self.current_line;
@@ -11163,6 +11194,11 @@ impl Interpreter {
                 } else {
                     self.call_user_function(name, params, body, closure, contract, args)
                 };
+                // A wrapper's arguments belong to its call site, not the callee's file.
+                self.private_line = self
+                    .private_line
+                    .map(|_| self.current_line)
+                    .or(caller_private);
                 self.call_depth -= 1;
                 result
             }
@@ -11218,6 +11254,10 @@ impl Interpreter {
                 } else {
                     func(&args)
                 };
+                if private_native(&fn_name) {
+                    self.private_line = Some(self.current_line);
+                    return result.map_err(IntentError::without_source);
+                }
                 if fn_name == "assert" {
                     if let Some(assertions) = &mut self.native_assertions {
                         assertions.push(crate::native_test::NativeAssertion {
@@ -11258,6 +11298,7 @@ impl Interpreter {
                 if args.len() != arity {
                     return Err(IntentError::ArityMismatch {
                         name: format!("{}::{}", enum_name, variant),
+                        omit_source: false,
                         expected: format!("{}", arity),
                         got: args.len(),
                         line: 0,
@@ -11299,6 +11340,7 @@ impl Interpreter {
             };
             return Err(IntentError::ArityMismatch {
                 name: name.clone(),
+                omit_source: false,
                 expected,
                 got: args.len(),
                 line: 0,
@@ -11834,24 +11876,14 @@ impl Interpreter {
                 handler_file, line
             ));
 
-            if !error.show_source() {
+            if !self.show_error_source(error) {
                 return message;
             }
             if let Ok(source) = std::fs::read_to_string(handler_file) {
-                let lines: Vec<&str> = source.lines().collect();
-                let idx = line.saturating_sub(1);
-                message.push_str("\n\nSource excerpt:");
-                if idx > 0 {
-                    if let Some(prev) = lines.get(idx - 1) {
-                        message.push_str(&format!("\n {:>4} | {}", line - 1, prev));
-                    }
-                }
-                if let Some(current) = lines.get(idx) {
+                if let Some(current) = source.lines().nth(line.saturating_sub(1)) {
+                    message.push_str("\n\nSource excerpt:");
                     message.push_str(&format!("\n {:>4} | {}", line, current));
                     message.push_str("\n      | ^ approximate failing statement");
-                }
-                if let Some(next) = lines.get(idx + 1) {
-                    message.push_str(&format!("\n {:>4} | {}", line + 1, next));
                 }
             }
         } else {

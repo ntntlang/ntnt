@@ -238,6 +238,22 @@ impl Drop for ResolverSlot {
     }
 }
 fn resolve_target(url: &str, expires: std::time::Instant) -> ProbeResult<std::net::SocketAddr> {
+    let url = url.to_owned();
+    resolve_before(expires, move || {
+        super::validated_http_target(&url)
+            .map_err(|e| super::format_ssrf_error(&e, false))?
+            .ok_or_else(|| "probe_fetch requires SSRF protection".into())
+    })?
+    .addresses
+    .first()
+    .copied()
+    .ok_or_else(|| "Could not resolve hostname".into())
+}
+
+pub(super) fn resolve_before(
+    expires: std::time::Instant,
+    lookup: impl FnOnce() -> ProbeResult<super::ValidatedHttpTarget> + Send + 'static,
+) -> ProbeResult<super::ValidatedHttpTarget> {
     use std::sync::atomic::Ordering;
     RESOLVERS
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -245,7 +261,6 @@ fn resolve_target(url: &str, expires: std::time::Instant) -> ProbeResult<std::ne
         })
         .map_err(|_| "HTTP probe resolver busy")?;
     let slot = ResolverSlot;
-    let url = url.to_string();
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     #[cfg(test)]
     let hook = BEFORE_RESOLVE.with(|hook| hook.borrow_mut().take());
@@ -257,19 +272,7 @@ fn resolve_target(url: &str, expires: std::time::Instant) -> ProbeResult<std::ne
             if let Some(hook) = hook {
                 hook();
             }
-            let target = super::validated_http_target(&url)
-                .map_err(|e| super::format_ssrf_error(&e, false))
-                .and_then(|target| {
-                    target.ok_or_else(|| "probe_fetch requires SSRF protection".into())
-                })
-                .and_then(|target| {
-                    target
-                        .addresses
-                        .first()
-                        .copied()
-                        .ok_or_else(|| "Could not resolve hostname".into())
-                });
-            let _ = sender.send(target);
+            let _ = sender.send(lookup());
         })
         .map_err(|_| "HTTP resolver worker unavailable")?;
     #[cfg(test)]

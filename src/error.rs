@@ -113,7 +113,7 @@ pub enum IntentError {
         name: String,
         expected: String,
         got: usize,
-
+        omit_source: bool,
         line: usize,
     },
 
@@ -188,7 +188,9 @@ impl IntentError {
     /// Keep the location but don't quote a statement that may contain credentials.
     pub(crate) fn without_source(mut self) -> Self {
         match &mut self {
-            Self::TypeError { omit_source, .. } | Self::RuntimeError { omit_source, .. } => {
+            Self::TypeError { omit_source, .. }
+            | Self::RuntimeError { omit_source, .. }
+            | Self::ArityMismatch { omit_source, .. } => {
                 *omit_source = true;
             }
             _ => {}
@@ -198,16 +200,12 @@ impl IntentError {
 
     /// Whether a diagnostic may include the original lines of source.
     pub fn show_source(&self) -> bool {
-        !matches!(
-            self,
-            Self::TypeError {
-                omit_source: true,
-                ..
-            } | Self::RuntimeError {
-                omit_source: true,
-                ..
-            }
-        )
+        match self {
+            Self::TypeError { omit_source, .. }
+            | Self::RuntimeError { omit_source, .. }
+            | Self::ArityMismatch { omit_source, .. } => !omit_source,
+            _ => true,
+        }
     }
 
     /// Set the line number on a TypeError or RuntimeError (builder pattern).
@@ -595,6 +593,7 @@ mod tests {
             },
             IntentError::ArityMismatch {
                 name: String::new(),
+                omit_source: false,
                 expected: "0".to_string(),
                 got: 0,
                 line: 0,

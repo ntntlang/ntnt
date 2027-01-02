@@ -116,18 +116,6 @@ pub(super) fn try_session_for_request(
                                 update_session_tokens(&expired.id, &tokens);
                                 extend_session_expiry(&expired.id, new_expires_at);
 
-                                if rotated_refresh_token {
-                                    eprintln!(
-                                        "[auth] Session {} auto-refreshed and rotated refresh token",
-                                        &expired.id[..8]
-                                    );
-                                } else {
-                                    eprintln!(
-                                        "[auth] Session {} auto-refreshed via refresh token",
-                                        &expired.id[..8]
-                                    );
-                                }
-
                                 let mut refreshed = expired;
                                 refreshed.access_token = Some(tokens.access_token);
                                 refreshed.refresh_token = tokens
@@ -145,11 +133,7 @@ pub(super) fn try_session_for_request(
                                 ));
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "[auth] Auto-refresh failed for session {}: {}",
-                                    &expired.id[..8],
-                                    e
-                                );
+                                eprintln!("[auth] Auto-refresh failed: {e}");
                             }
                         }
                     }
