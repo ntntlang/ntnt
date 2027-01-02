@@ -89,44 +89,9 @@ struct FileExports {
     enums: HashMap<String, Vec<EnumVariantSig>>,
     type_aliases: HashMap<String, Type>,
     struct_type_params: HashMap<String, Vec<String>>,
-    /// The types of its variables. Only one that is declared once, without
-    /// `mut`, and never assigned has a known type. The others are `Any`.
-    variables: HashMap<String, Type>,
     /// Every function, variable and enum variant the file may export. `None`
     /// when that can't be known from its source.
     values: Option<HashSet<String>>,
-}
-
-/// The variables that a top-level statement declares or imports, and whether
-/// they are declared with `let mut`.
-fn declared_variables(statement: &Statement) -> (Vec<String>, bool) {
-    match statement {
-        Statement::Located { stmt, .. }
-        | Statement::Export {
-            statement: Some(stmt),
-            ..
-        } => declared_variables(stmt),
-        Statement::Let {
-            name,
-            pattern,
-            mutable,
-            ..
-        } => {
-            let mut names = Vec::new();
-            match pattern {
-                Some(pattern) => crate::interpreter::pattern_binding_names(pattern, &mut names),
-                None => names.push(name.clone()),
-            }
-            (names, *mutable)
-        }
-        Statement::Import { items, .. } => {
-            let names = items
-                .iter()
-                .map(|item| item.alias.as_ref().unwrap_or(&item.name).clone());
-            (names.collect(), false)
-        }
-        _ => (Vec::new(), false),
-    }
 }
 
 impl FileExports {
@@ -254,9 +219,6 @@ pub struct TypeContext {
     resolving_files: Vec<String>,
     /// Detected circular import cycles (accumulated from nested contexts)
     detected_cycles: Vec<String>,
-    /// Every name assigned to after its declaration, anywhere in the file.
-    assigned: HashSet<String>,
-    has_wildcard_import: bool,
     /// Last attributed line per `${...}` interpolation finding (snippet + ident).
     /// Suppresses the double-visit of expression statements
     /// (check_statement + infer_statement_terminal_type) while still
@@ -918,8 +880,6 @@ impl TypeContext {
             module_cache: HashMap::new(),
             resolving_files: Vec::new(),
             detected_cycles: Vec::new(),
-            assigned: HashSet::new(),
-            has_wildcard_import: false,
             js_interp_reported: HashMap::new(),
             function_requires: HashMap::new(),
         }
@@ -3554,13 +3514,6 @@ impl TypeContext {
             Expression::Assign { target, value } => {
                 let _target_type = self.infer_expression(target);
                 let value_type = self.infer_expression(value);
-                let mut root = target.as_ref();
-                while let Expression::Index { object, .. } = root {
-                    root = object;
-                }
-                if let Expression::Identifier(name) = root {
-                    self.assigned.insert(name.clone());
-                }
                 match target.as_ref() {
                     Expression::Identifier(name) => self.rebind(name, value_type),
                     // `m[key] = value` can add a value of another type.
@@ -4658,7 +4611,6 @@ impl TypeContext {
             enums: temp_ctx.enums.clone(),
             type_aliases: temp_ctx.type_aliases.clone(),
             struct_type_params: temp_ctx.struct_type_params.clone(),
-            variables: HashMap::new(),
             values: values.clone(),
         };
         temp_ctx
@@ -4667,24 +4619,8 @@ impl TypeContext {
 
         // Run Pass 2 to trigger return type inference for unannotated functions
         // (diagnostics from the imported file are discarded)
-        let mut variables = HashMap::new();
         for stmt in &ast.statements {
             temp_ctx.check_statement(stmt);
-            // Look now: checking a function can narrow a type for its own use.
-            let (names, mutable) = declared_variables(stmt);
-            for name in names {
-                let typ = match temp_ctx.lookup(&name) {
-                    Some(typ) if !mutable && !variables.contains_key(&name) => typ.clone(),
-                    _ => Type::Any,
-                };
-                variables.insert(name, typ);
-            }
-        }
-        for (name, typ) in &mut variables {
-            // `import *` can replace any of them.
-            if temp_ctx.has_wildcard_import || temp_ctx.assigned.contains(name) {
-                *typ = Type::Any;
-            }
         }
 
         // Extract all exports (now with inferred return types)
@@ -4694,7 +4630,6 @@ impl TypeContext {
             enums: temp_ctx.enums,
             type_aliases: temp_ctx.type_aliases,
             struct_type_params: temp_ctx.struct_type_params,
-            variables,
             values,
         };
 
@@ -4765,7 +4700,6 @@ impl TypeContext {
         }
 
         if wildcard {
-            self.has_wildcard_import = true;
             let module_sigs = get_module_signatures(source);
             if !module_sigs.is_empty() {
                 for (name, sig) in module_sigs {
@@ -4790,9 +4724,6 @@ impl TypeContext {
                     }
                     for (name, typ) in exports.type_aliases {
                         self.type_aliases.insert(name, typ);
-                    }
-                    for (name, typ) in exports.variables {
-                        self.bind(&name, typ);
                     }
                 }
                 // Wildcard import of something we can't see — any method
@@ -4836,8 +4767,8 @@ impl TypeContext {
                 } else if let Some(typ) = exports.type_aliases.get(&item.name) {
                     self.type_aliases.insert(local_name.clone(), typ.clone());
                 } else {
-                    let typ = exports.variables.get(&item.name).cloned();
-                    self.bind(local_name, typ.unwrap_or(Type::Any));
+                    // A variable. Its own file can change it at any time.
+                    self.bind(local_name, Type::Any);
                 }
             }
             return;

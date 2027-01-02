@@ -222,88 +222,27 @@ print(double(2))
     }
 }
 
+/// Its own file can change an imported variable, so lint can't know its type.
 #[test]
-fn lint_knows_the_types_of_imported_variables() {
-    let library = r#"
-let count = 1
-let name = "ada"
-let [first, second] = [1, 2]
-let mut later = None
-fn fill() { later = "text" }
-let maybe = Some(1)
-fn inspect() { if maybe != None { print(maybe + 1) } }
-"#;
-    let exported = library.replace("\nlet ", "\nexport let ");
-    for (import, prefix) in [
-        (
-            "import { count, name as who, first, later, maybe } from",
-            "",
-        ),
-        ("import * from", "let who = name\n"),
-    ] {
-        for library in [library, &exported] {
-            let right = format!(
-                r#"
-{import} "./library.tnt"
-{prefix}fn twice(n: Int) -> Int {{ return n * 2 }}
-let total: Int = count
-print(twice(first))
-print(who == "ada")
-if later != None {{ print(twice(later)) }}
-let copy: Int? = maybe
-"#
-            );
-            let wrong = format!("{right}let text: String = count\nprint(twice(who))\n");
-            let dir = project(&[
-                ("library.tnt", library),
-                ("right.tnt", &right),
-                ("wrong.tnt", &wrong),
-            ]);
-            let (ok, output) = ntnt(dir.path(), &["lint", "right.tnt"]);
-            assert!(ok && !output.contains("type_check"), "{right}: {output}");
-            let (ok, output) = ntnt(dir.path(), &["lint", "wrong.tnt"]);
-            assert!(!ok, "{wrong}: {output}");
-            for problem in [
-                "'text' declared as String but initialized with Int",
-                "of 'twice': expected Int but got String",
-            ] {
-                assert!(output.contains(problem), "{wrong}: {problem}: {output}");
-            }
-        }
-    }
-}
-
-/// The value another file gets can have another type than the declaration.
-#[test]
-fn lint_does_not_guess_the_type_of_an_imported_variable_that_changes() {
+fn lint_accepts_any_use_of_an_imported_variable() {
     for library in [
-        "let mut value = 1\nvalue = \"text\"",
-        "let value = 1\nlet mut value = \"text\"",
+        "let value = \"text\"",
         "let value = 1\nlet value = \"text\"",
-        "let value = 1\nvalue = \"text\"",
-        "let value = 1\nfn change() { value = \"text\" }\nchange()",
-        "let value = 1\nimport * from \"./other.tnt\"",
-        "let [value, rest] = [1, 2]\nlet mut [value, rest] = [\"text\", \"b\"]",
+        "let mut value = 1\nfn change() { value = \"text\" }\nchange()",
+        "let mut value = 1\nfn change() { defer value = \"text\" }\nchange()",
+        "let found = Some(\"text\")\nfn show() { if found != None { print(len(found)) } }\nlet value = found ?? \"\"",
     ] {
-        for import in [
-            "import { value } from \"./library.tnt\"",
-            "import * from \"./library.tnt\"",
-            "import * from \"./first.tnt\"\nimport * from \"./library.tnt\"",
-        ] {
-            let main = format!("{import}\nlet text: String = value\nprint(text)\n");
-            let dir = project(&[
-                ("library.tnt", library),
-                ("first.tnt", "let value = 1\n"),
-                ("other.tnt", "let value = \"text\"\n"),
-                ("main.tnt", &main),
-            ]);
-            let (ok, output) = ntnt(dir.path(), &["run", "main.tnt"]);
-            assert!(ok && output.ends_with("text\n"), "{library}: {output}");
-            let (_, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
-            assert!(
-                !output.contains("Type mismatch"),
-                "{library}\n{main}{output}"
-            );
+        for library in [library.to_string(), library.replace("let ", "export let ")] {
+            for import in ["{ value }", "{ value as value }", "*"] {
+                let main = format!(
+                    "import {import} from \"./library.tnt\"\nlet text: String = value\nprint(text)\nprint(value == \"text\")\n"
+                );
+                let dir = project(&[("library.tnt", &library), ("main.tnt", &main)]);
+                let (ok, output) = ntnt(dir.path(), &["run", "main.tnt"]);
+                assert!(ok && output.ends_with("text\ntrue\n"), "{library}: {output}");
+                let (ok, output) = ntnt(dir.path(), &["lint", "main.tnt"]);
+                assert!(ok && !output.contains("type_check"), "{library}\n{main}{output}");
+            }
         }
     }
 }
