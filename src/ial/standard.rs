@@ -10,8 +10,20 @@
 use super::primitives::{CheckOp, Primitive, Value};
 use super::vocabulary::{Term, Vocabulary};
 
-/// Build the standard vocabulary with all built-in assertion patterns.
+#[cfg(test)]
+thread_local! {
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return an independent vocabulary with the built-in patterns already compiled.
 pub fn standard_vocabulary() -> Vocabulary {
+    static STANDARD: std::sync::LazyLock<Vocabulary> = std::sync::LazyLock::new(build_standard);
+    STANDARD.clone()
+}
+
+fn build_standard() -> Vocabulary {
+    #[cfg(test)]
+    BUILDS.set(BUILDS.get() + 1);
     let mut vocab = Vocabulary::new();
 
     // ========================================
@@ -571,6 +583,50 @@ pub fn parse_glossary(content: &str, vocab: &mut Vocabulary) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_scenarios_reuse_builtins_but_not_project_terms() {
+        use crate::intent::{Assertion, IntentFile};
+
+        // Another test may already have initialized the built-ins.
+        let _ = standard_vocabulary();
+        let builds = BUILDS.get();
+        for code in [200, 404] {
+            let source = format!(
+                r#"## Glossary
+
+| Term | Means |
+|------|-------|
+| expected page | status {code} |
+| a visitor opens $path | GET $path |
+| page shows $text | body contains $text |
+
+---
+
+Feature: Pages
+  Scenario: Visit
+    When a visitor opens /sample
+    → expected page
+    → page shows "sample text"
+"#
+            );
+            let intent = IntentFile::parse_content(&source, "pages.intent".into()).unwrap();
+            let scenario = &intent.features[0].scenarios[0];
+            let (test, missing, _) = intent
+                .glossary
+                .unwrap()
+                .resolve_scenario(scenario, &[])
+                .unwrap();
+            assert!(missing.is_empty());
+            assert_eq!(test.path, "/sample");
+            assert!(matches!(
+                test.assertions.as_slice(),
+                [Assertion::Status(actual), Assertion::BodyContains(body)]
+                    if *actual == code && body == "sample text"
+            ));
+        }
+        assert_eq!(BUILDS.get(), builds, "rebuilt the standard vocabulary");
+    }
 
     #[test]
     fn test_standard_vocabulary_has_status() {
