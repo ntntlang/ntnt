@@ -41,10 +41,15 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::error::{safe_truncate, IntentError};
+use crate::ial::vocabulary::BRACE_PARAM;
 use crate::ial::{self, standard_vocabulary, Context as IalContext, Term, Vocabulary};
 use crate::interpreter::Interpreter;
+
+static DOLLAR_PARAM: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\$(\w+)").unwrap());
 
 // ============================================================================
 // GLOSSARY SYSTEM (IAL Core)
@@ -485,8 +490,7 @@ impl Glossary {
     /// Convert $param syntax to {param} syntax for IAL
     /// E.g., 'they see "$text"' → 'they see "{text}"'
     fn convert_params_to_ial(s: &str) -> String {
-        let re = regex::Regex::new(r"\$(\w+)").unwrap();
-        re.replace_all(s, "{$1}").to_string()
+        DOLLAR_PARAM.replace_all(s, "{$1}").to_string()
     }
 
     /// Extract component reference from glossary meaning
@@ -778,14 +782,13 @@ impl Glossary {
     /// "a visitor goes to {path}" -> "a visitor goes to (.+)"
     /// Supports both $param and {param} syntax
     fn term_to_regex_pattern(term: &str) -> String {
-        let mut pattern = regex::escape(term);
-        // Replace escaped $param with capture group
-        let re_dollar = regex::Regex::new(r"\\\$(\w+)").unwrap();
-        pattern = re_dollar.replace_all(&pattern, "(.+)").to_string();
-        // Replace escaped {param} with capture group
-        let re_brace = regex::Regex::new(r"\\\{(\w+)\\\}").unwrap();
-        pattern = re_brace.replace_all(&pattern, "(.+)").to_string();
-        pattern
+        static ESCAPED_DOLLAR: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\\\$(\w+)").unwrap());
+        static ESCAPED_BRACE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\\\{(\w+)\\\}").unwrap());
+        let pattern = regex::escape(term);
+        let pattern = ESCAPED_DOLLAR.replace_all(&pattern, "(.+)");
+        ESCAPED_BRACE.replace_all(&pattern, "(.+)").into_owned()
     }
 
     /// Extract parameter names from a term
@@ -795,16 +798,14 @@ impl Glossary {
         let mut names = Vec::new();
 
         // Extract $param style
-        let re_dollar = regex::Regex::new(r"\$(\w+)").unwrap();
-        for cap in re_dollar.captures_iter(term) {
+        for cap in DOLLAR_PARAM.captures_iter(term) {
             if let Some(m) = cap.get(1) {
                 names.push(m.as_str().to_string());
             }
         }
 
         // Extract {param} style
-        let re_brace = regex::Regex::new(r"\{(\w+)\}").unwrap();
-        for cap in re_brace.captures_iter(term) {
+        for cap in BRACE_PARAM.captures_iter(term) {
             if let Some(m) = cap.get(1) {
                 let name = m.as_str().to_string();
                 if !names.contains(&name) {

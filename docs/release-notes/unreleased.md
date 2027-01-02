@@ -16,6 +16,12 @@ The request budget is 15 seconds including DNS. Responses must be successful JSO
 
 Runtime errors in the CLI and on development error pages now quote at most the reported line, not the lines around it. OAuth calls can suppress that line too. Keep credentials out of source code.
 
+## Faster Intent checks
+
+`ntnt intent check` and `ntnt intent lint` now compile the standard vocabulary and the patterns for `$name` and `{name}` placeholders once per process. Each file still uses its own glossary. No test results are cached.
+
+To rerun one HTTP scenario while editing, use `ntnt intent check server.intent --port 0 --case 'Check server health'` with the exact name from your file. Omit `--case` to run the full file.
+
 ## PostgreSQL versions
 
 Use PostgreSQL 17 or 18 for new deployments. CI no longer tests PostgreSQL 16. If you run 16, `ntnt db` still accepts it while you upgrade, and NTNT adds no version check to application connections.

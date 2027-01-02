@@ -8,6 +8,9 @@ use std::collections::HashMap;
 
 use super::primitives::{Primitive, Value};
 
+pub(crate) static BRACE_PARAM: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\{(\w+)\}").unwrap());
+
 /// A pattern that matches natural language (with optional parameter capture).
 ///
 /// Examples:
@@ -47,8 +50,8 @@ impl Pattern {
 
     /// Extract parameter names from {param} placeholders
     fn extract_params(text: &str) -> Vec<String> {
-        let re = regex::Regex::new(r"\{(\w+)\}").unwrap();
-        re.captures_iter(text)
+        BRACE_PARAM
+            .captures_iter(text)
             .map(|cap| cap[1].to_string())
             .collect()
     }
@@ -195,7 +198,7 @@ impl Term {
 ///
 /// Standard assertions, glossary terms, and components are all just entries here.
 /// Resolution is simple: look up term → get definition → recurse or execute.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Vocabulary {
     /// Terms indexed by their pattern text (for exact lookups)
     terms: HashMap<String, (Pattern, Definition)>,
