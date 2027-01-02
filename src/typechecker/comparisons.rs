@@ -121,6 +121,7 @@ struct Comparisons {
 
     returns: HashMap<String, HashMap<String, Kind>>,
     in_string: bool,
+    in_template: bool,
 }
 
 impl TypeContext {
@@ -359,7 +360,7 @@ impl Comparisons {
             _ => return,
         };
         let may_be_text = matches!(other.kind(), None | Some(Kind::Plain("String" | "value")));
-        if self.in_string || (*operator == BinaryOp::Add && may_be_text) {
+        if self.in_template || (*operator == BinaryOp::Add && may_be_text) {
             return;
         }
         self.operators.insert(std::ptr::from_ref(site) as usize);

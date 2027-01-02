@@ -536,9 +536,11 @@ impl Comparisons {
                 return Fact::plain("String");
             }
             Expr::TemplateString(parts) => {
-                let prev = std::mem::replace(&mut self.in_string, true);
+                let string = std::mem::replace(&mut self.in_string, true);
+                let template = std::mem::replace(&mut self.in_template, true);
                 self.template(parts);
-                self.in_string = prev;
+                self.in_string = string;
+                self.in_template = template;
                 return Fact::plain("String");
             }
             Expr::StructLiteral { fields, .. } => {

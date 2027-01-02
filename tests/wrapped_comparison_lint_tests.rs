@@ -359,6 +359,11 @@ fn reported_arithmetic_really_stops() {
         stops("fn f() {\nlet size = get_env(\"SIZE\")\nif size == None { return 0 }\nreturn size * 2\n}"),
         [4]
     );
+    // The arithmetic runs before its result becomes text.
+    assert_eq!(
+        stops("let n = Some(1)\nprint(\"total: #{n * 2}\")\nprint(\"n: #{n}\")"),
+        [2]
+    );
 }
 
 #[test]
@@ -367,6 +372,7 @@ fn arithmetic_that_may_work_is_not_reported() {
         "if x != None { print(unwrap(x) + 1) }",
         "print((x ?? 0) + 1)",
         "print(\"x: \" + x)",
+        "print(\"#{x} #{\"x: \" + x} #{(x ?? 0) + 1}\")",
         "fn f(label) { print(label + x) }\nf(\"x: \")",
         "print(match x { Some(x) => x + 1, None => 0 })",
         "fn f() { let n = x otherwise { return 0 }\nreturn n + 1 }\nprint(f())",
