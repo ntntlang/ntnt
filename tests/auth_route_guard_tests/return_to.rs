@@ -317,12 +317,46 @@ fn early_file_errors_respect_oauth_source_privacy() {
 }
 
 #[test]
+fn nested_failures_do_not_quote_neighboring_provider_calls() {
+    for failure in ["unwrap(result)", "let claims = result?"] {
+        let source = format!(
+            r#"import {{ oauth_validate }} from "std/auth"
+let result = oauth_validate("before-marker", map {{}})
+if true {{ let n = 1; {failure} }}
+let later = oauth_validate("after-marker", map {{}})"#
+        );
+        let mut run = Fixture::start(&source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:3"));
+        assert!(!diagnostic.contains("before-marker"));
+        assert!(!diagnostic.contains("after-marker"));
+    }
+}
+
+#[test]
+fn a_shared_line_stays_private_for_other_runtime_errors() {
+    for failure in ["let n = 1 / 0", "let a = [1]; let n = a[2]"] {
+        let source = format!(
+            "import {{ oauth_validate }} from \"std/auth\"\nlet ignored = oauth_validate(\"source-marker\", map {{}}); {failure}"
+        );
+        let mut run = Fixture::start(&source, &["run"], &[]);
+        assert!(!run.wait().success());
+        let diagnostic = run.stderr();
+        assert!(diagnostic.contains("fixture.tnt:2"));
+        assert!(!diagnostic.contains("source-marker"));
+    }
+}
+
+#[test]
 fn oauth_native_errors_are_private_but_unrelated_diagnostics_keep_source() {
     for (source, private) in [
         ("import { oauth_validate } from \"std/auth\"\nunwrap(oauth_validate(\"source-marker\", map {}))", true),
         ("import { oauth_validate } from \"std/auth\"\nfn validate(v) { return oauth_validate(v, map {}) }\n\n\nunwrap(validate(\"source-marker\"))", true),
         ("import { oauth_validate } from \"std/auth\"\nlet check = oauth_validate\nlet response = check(\"source-marker\", map {})\nunwrap(response)", true),
         ("import { oauth_validate } from \"std/auth\"\nlet answer = oauth_validate(\n    \"source-marker\", map {})\nunwrap(answer)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet result = oauth_validate(\"source-marker\", map {}); let n = 1; unwrap(result)", true),
+        ("import { oauth_validate } from \"std/auth\"\nlet ignored = oauth_validate(\"fixture\", map {})\n\n\nunwrap(Err(\"ordinary\")) // source-marker", false),
         ("fn oauth(x) { return x }\nlet functions = [oauth]\nfunctions[0](1, 2) // source-marker", false),
         ("unwrap(Err(\"[auth] ordinary\")) // source-marker", false),
         ("import { oauth_validate } from \"std/auth\"\nfn ordinary() { unwrap(Err(\"ordinary\")) } // source-marker\n\nlet ignored = oauth_validate(\"fixture\", map {})\nordinary()", false),
