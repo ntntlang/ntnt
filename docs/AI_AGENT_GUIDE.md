@@ -2915,11 +2915,13 @@ There is no `login_url` option. Local-only apps pass an empty provider array and
 
 ### Returning to the Requested Page
 
-For OAuth integration tests, `return_to_requested_url: true` keeps a safe local GET or HEAD destination with a browser-bound attempt. The default is off. With the built-in guard, a signed-out visitor opening `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The provider receives opaque state, not the page. During the transition, the callback can pass that destination once to a local `after_failure` page, not sign the visitor in. A POST is never replayed.
+Return destinations are opt-in for both local sign-in and OAuth. If you use the [Local Auth Quickstart](#local-auth-quickstart) or [Protecting Routes](#protecting-routes) example, add `"return_to_requested_url": true` to the options map in your existing `enable_auth` call. Both examples leave it off by default.
+
+For OAuth integration tests with the option enabled, the built-in guard redirects a signed-out visitor from `/reports/42?view=history` to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The provider receives opaque state, not the page. During the transition, the callback can pass that destination once to a local `after_failure` page, not sign the visitor in.
 
 Off-site targets, paths under the auth route prefix, dot segments, control characters and targets over 2048 bytes are rejected. Destinations grant no access: the page still checks the session and authorization. Browsers never send a URL fragment (`#section`).
 
-For a custom sign-in page, use `sign_in_url` to forward the destination to your local handler:
+For a custom login page, use `sign_in_url(req, "/login")` instead of a fixed redirect. With the option enabled, a GET or HEAD request for `/members?tab=history` redirects to `/login?return_to=/members%3Ftab%3Dhistory`. With the option off, or for a POST, the helper returns just `/login`. A POST is never replayed.
 
 ```ntnt
 import { get_user, sign_in_url } from "std/auth"
