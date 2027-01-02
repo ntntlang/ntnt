@@ -97,6 +97,14 @@ Tasks also reject empty removal paths and partially qualified Windows paths such
 
 **Write destinations haven't changed.** `write_bytes`, `write_file_atomic` and `write_file_exclusive` still use the working directory for relative paths. If cleanup relied on the fallback, [use one absolute path](../AI_AGENT_GUIDE.md#file-paths-in-tasks) for the whole operation. No files move on upgrade. Rolling back restores the fallback.
 
+## Changing items of maps and lists
+
+`m[key] = value`, `list[i] = value` and nested writes such as `state["players"][i]["x"] = v` change the item where it is. Each one used to copy the whole map or list, so grouping, totalling or importing many rows slowed down as the collection grew. Reading a key that isn't in the map, as in `m[key] = (m[key] ?? 0) + 1`, no longer copies it either.
+
+Results are the same, with one exception. If the index calls a function that changes the same map or list, as in `m[next_key()] = value`, NTNT now keeps that function's change. It used to be lost.
+
+Reading with a function call in the index, such as `m[lower(name)]`, still copies. In a busy loop, put the key in a variable first.
+
 ## Importing types
 
 You can now import a struct, enum or type alias from another file by name. Before, `import { User } from "./user.tnt"` failed with `'User' is not exported`, even when the file said `export struct User`.

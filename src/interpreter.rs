@@ -893,6 +893,10 @@ impl Environment {
     // An owned read (including a task capture or a template partial) sees the
     // complete original value. Assignment replaces that binding in this file.
     fn copy_binding(&self, name: &str, value: &Value) -> Value {
+        #[cfg(test)]
+        if matches!(value, Value::Array(_) | Value::Map(_)) {
+            fast_path_tests::COLLECTIONS_COPIED.with(|copied| copied.set(copied.get() + 1));
+        }
         let mut copy = value.clone();
         if let Value::Struct { fields, .. } = &mut copy {
             if let Some(binding) = self.route_data.as_ref().and_then(|m| m.get(name)) {
@@ -1113,6 +1117,34 @@ impl Environment {
         }
     }
 
+    /// Assign `value` to the item at `path` in the map or list `name`, where
+    /// it is: a copy would make each write cost as much as the collection.
+    fn set_item(&mut self, name: &str, path: &[Value], value: Value) -> Result<()> {
+        let scope = self as *const Self as usize;
+        if let Some(root) = self.values.get_mut(name) {
+            let mut item = Item::find(root, path)?;
+            let _mutation = cycles::bindings_changed(scope, item.get(), Some(&value));
+            item.set(value);
+            return Ok(());
+        }
+        if self.isolated {
+            // The change belongs to this scope's own copy.
+            if let Some(mut copy) = self.get(name) {
+                Item::find(&mut copy, path)?.set(value);
+                self.define(name.to_string(), copy);
+                return Ok(());
+            }
+        }
+        match &self.parent {
+            Some(parent) => parent.borrow_mut().set_item(name, path, value),
+            None => Err(IntentError::UndefinedVariable {
+                name: name.to_string(),
+                suggestion: None,
+                line: 0,
+            }),
+        }
+    }
+
     fn can_append(&self, name: &str, kind: ArrayAppend) -> bool {
         match self.values.get(name) {
             Some(Value::Array(array)) => kind == ArrayAppend::Add || array.dense_values().is_some(),
@@ -1189,6 +1221,71 @@ impl Environment {
         keys.sort();
         keys.dedup();
         keys
+    }
+}
+
+/// A place in a map or list that an assignment can write to.
+enum Item<'a> {
+    Element(&'a mut Array, usize),
+    Entry(&'a mut HashMap<String, Value>, &'a str),
+}
+
+impl<'a> Item<'a> {
+    /// Only the last key of a path may be missing, and only from a map.
+    fn find(mut value: &'a mut Value, path: &'a [Value]) -> Result<Self> {
+        for (depth, key) in path.iter().enumerate() {
+            let item = match value {
+                Value::Array(array) => {
+                    let Value::Int(index) = key else {
+                        return Err(IntentError::runtime_error("Array index must be an integer"));
+                    };
+                    let index = *index as usize;
+                    if index >= array.len() {
+                        return Err(IntentError::IndexOutOfBounds {
+                            index: index as i64,
+                            length: array.len(),
+                            line: 0,
+                        });
+                    }
+                    Item::Element(array, index)
+                }
+                Value::Map(map) => {
+                    let Value::String(key) = key else {
+                        return Err(IntentError::runtime_error("Map key must be a string"));
+                    };
+                    Item::Entry(map, key)
+                }
+                _ => break,
+            };
+            if depth + 1 == path.len() {
+                return Ok(item);
+            }
+            value = match item {
+                Item::Element(array, index) => &mut array.make_dense()[index],
+                Item::Entry(map, key) => map.get_mut(key).ok_or_else(|| {
+                    IntentError::runtime_error(format!("Key '{key}' not found in map"))
+                })?,
+            };
+        }
+        Err(IntentError::runtime_error(
+            "Cannot index into non-collection value",
+        ))
+    }
+
+    fn get(&self) -> Option<&Value> {
+        match self {
+            Item::Element(array, index) => array.get(*index),
+            Item::Entry(map, key) => map.get(*key),
+        }
+    }
+
+    fn set(&mut self, value: Value) {
+        match self {
+            Item::Element(array, index) => array.set(*index, value),
+            Item::Entry(map, key) => {
+                map.insert(key.to_string(), value);
+            }
+        }
     }
 }
 
@@ -9219,121 +9316,13 @@ impl Interpreter {
                             )));
                         }
 
-                        // Get the root value
-                        let mut root_val =
-                            self.environment.borrow().get(&root_name).ok_or_else(|| {
-                                let candidates = self.environment.borrow().keys();
-                                let suggestion =
-                                    crate::error::find_suggestion(&root_name, &candidates);
-                                IntentError::UndefinedVariable {
-                                    name: root_name.clone(),
-                                    suggestion,
-                                    line: 0,
-                                }
-                            })?;
-
-                        // Evaluate all index expressions
-                        let mut evaluated_indices = Vec::new();
-                        for idx_expr in &chain {
-                            evaluated_indices.push(operand!(self.eval_expression(idx_expr)));
+                        let mut path = Vec::with_capacity(chain.len());
+                        for index in &chain {
+                            path.push(operand!(self.eval_expression(index)));
                         }
-
-                        // Walk down to the parent of the final target and mutate
-                        {
-                            let mut cursor = &mut root_val;
-                            for (i, idx_val) in evaluated_indices.iter().enumerate() {
-                                let is_last = i == evaluated_indices.len() - 1;
-                                if is_last {
-                                    // Perform the final assignment
-                                    match cursor {
-                                        Value::Array(arr) => {
-                                            let index = match idx_val {
-                                                Value::Int(n) => *n as usize,
-                                                _ => {
-                                                    return Err(IntentError::runtime_error(
-                                                        "Array index must be an integer"
-                                                            .to_string(),
-                                                    ))
-                                                }
-                                            };
-                                            if index >= arr.len() {
-                                                return Err(IntentError::IndexOutOfBounds {
-                                                    index: index as i64,
-                                                    length: arr.len(),
-                                                    line: 0,
-                                                });
-                                            }
-                                            arr.set(index, val.clone());
-                                        }
-                                        Value::Map(map) => {
-                                            let key = match idx_val {
-                                                Value::String(s) => s.clone(),
-                                                _ => {
-                                                    return Err(IntentError::runtime_error(
-                                                        "Map key must be a string".to_string(),
-                                                    ))
-                                                }
-                                            };
-                                            map.insert(key, val.clone());
-                                        }
-                                        _ => {
-                                            return Err(IntentError::runtime_error(
-                                                "Cannot index into non-collection value"
-                                                    .to_string(),
-                                            ))
-                                        }
-                                    }
-                                } else {
-                                    // Navigate deeper
-                                    cursor = match cursor {
-                                        Value::Array(arr) => {
-                                            let index = match idx_val {
-                                                Value::Int(n) => *n as usize,
-                                                _ => {
-                                                    return Err(IntentError::runtime_error(
-                                                        "Array index must be an integer"
-                                                            .to_string(),
-                                                    ))
-                                                }
-                                            };
-                                            if index >= arr.len() {
-                                                return Err(IntentError::IndexOutOfBounds {
-                                                    index: index as i64,
-                                                    length: arr.len(),
-                                                    line: 0,
-                                                });
-                                            }
-                                            &mut arr.make_dense()[index]
-                                        }
-                                        Value::Map(map) => {
-                                            let key = match idx_val {
-                                                Value::String(s) => s.clone(),
-                                                _ => {
-                                                    return Err(IntentError::runtime_error(
-                                                        "Map key must be a string".to_string(),
-                                                    ))
-                                                }
-                                            };
-                                            map.get_mut(&key).ok_or_else(|| {
-                                                IntentError::runtime_error(format!(
-                                                    "Key '{}' not found in map",
-                                                    key
-                                                ))
-                                            })?
-                                        }
-                                        _ => {
-                                            return Err(IntentError::runtime_error(
-                                                "Cannot index into non-collection value"
-                                                    .to_string(),
-                                            ))
-                                        }
-                                    };
-                                }
-                            }
-                        }
-
-                        // Write back the modified root value
-                        self.environment.borrow_mut().set(&root_name, root_val);
+                        self.environment
+                            .borrow_mut()
+                            .set_item(&root_name, &path, val.clone())?;
                         Ok(val)
                     }
                     _ => Err(IntentError::runtime_error(
@@ -12628,9 +12617,14 @@ impl Interpreter {
                 Expression::Integer(_) | Expression::Identifier(_) => true,
                 // Text such as "${name}" can warn.
                 Expression::String(text) => !text.contains("${"),
+                Expression::InterpolatedString(parts) => parts.iter().all(|part| match part {
+                    StringPart::Literal(text) => !text.contains("${"),
+                    StringPart::Expr(expr) => plain(expr),
+                }),
                 Expression::Binary {
                     left,
-                    operator: BinaryOp::Add | BinaryOp::Sub,
+                    operator:
+                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
                     right,
                 } => plain(left) && plain(right),
                 _ => false,
@@ -12670,7 +12664,17 @@ impl Interpreter {
         }
         let found = self.environment.borrow().with_binding(name, |value| {
             let mut value = value;
-            for step in &steps {
+            for (i, step) in steps.iter().enumerate() {
+                // A map has `None` for a missing key. Further in, that is an
+                // error or a warning.
+                if let (Value::Map(map), true) = (value, i + 1 == steps.len()) {
+                    return match step {
+                        Step::Field(key) => map.get(*key).cloned(),
+                        Step::Name(key) => map.get(key).cloned(),
+                        Step::Position(_) => return None,
+                    }
+                    .or_else(|| Some(Value::none()));
+                }
                 value = match (value, step) {
                     (Value::Map(map), Step::Field(key)) => map.get(*key)?,
                     (Value::Map(map), Step::Name(key)) => map.get(key)?,
