@@ -64,7 +64,13 @@ fn no_success_response_or_local_write_without_store_confirmation() {
     )
     .unwrap();
     let callback = handle_auth_callback(&[Value::Map(HashMap::from([
-        ("query_params".into(), field("state", &state)),
+        (
+            "query_params".into(),
+            Value::Map(HashMap::from([
+                ("state".into(), Value::String(state)),
+                ("code".into(), Value::String("fixture".into())),
+            ])),
+        ),
         (
             "headers".into(),
             field("cookie", cookie.split(';').next().unwrap()),

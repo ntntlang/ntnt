@@ -93,8 +93,8 @@ fn take_exchange_token_memory(token: &str) -> Option<String> {
 // None, or propagate.
 //
 // Redis and Valkey remain authoritative even on a miss or a lost reply.
-// Only the SQL backends have a legacy process-local fallback for transient
-// records. Pass the same backend to dispatch and policy: no second config
+// SQL session and challenge records retain their legacy fallback. OAuth attempts
+// use only the selected store. Pass the same backend to dispatch and policy: no second config
 // lookup after I/O can turn an uncertain Redis result into a memory write.
 pub(super) const UNAVAILABLE: &str = "auth store unavailable";
 
@@ -133,7 +133,7 @@ pub(super) fn write_transient(
     result
 }
 
-// Session and OAuth lookups historically return None on an unavailable SQL
+// Session lookups historically return None on an unavailable SQL
 // store without a fallback. Challenge helpers instead preserve the SQL error.
 fn optional_record<T>(
     read: impl Fn(AuthStorageBackend) -> std::result::Result<Option<T>, String>,
@@ -664,7 +664,10 @@ fn clear_old_attempts(now: i64) {
 
 pub(super) fn persist_oauth_state(state: OAuthState) -> std::result::Result<(), String> {
     clear_old_attempts(chrono::Utc::now().timestamp());
-    write_transient(|backend| store_oauth_state_record(backend, &state))
+    // An unconfirmed insert may have committed. A second copy would make
+    // the same attempt consumable twice.
+    store_oauth_state_record(active_auth_storage_backend(), &state)
+        .map_err(|_| UNAVAILABLE.to_owned())
 }
 
 fn store_oauth_state_sqlite(state: &OAuthState) -> std::result::Result<(), String> {
@@ -777,7 +780,8 @@ pub fn consume_oauth_state(state: &str) -> Option<OAuthState> {
 pub(super) fn try_consume_oauth_state(
     state: &str,
 ) -> std::result::Result<Option<OAuthState>, String> {
-    optional_record(|backend| consume_oauth_state_record(backend, state))
+    consume_oauth_state_record(active_auth_storage_backend(), state)
+        .map_err(|_| UNAVAILABLE.to_owned())
 }
 
 fn consume_oauth_state_sqlite(state: &str) -> std::result::Result<Option<OAuthState>, String> {

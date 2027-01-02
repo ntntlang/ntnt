@@ -3122,7 +3122,8 @@ pub fn init() -> HashMap<String, Value> {
     // Pass an empty provider array for local-only auth (passwords, magic links,
     // sessions) without OAuth. Every call form accepts the same option keys.
     //
-    // OAuth starts can still redirect to a provider. Callback sign-in and session
+    // OAuth attempts use only the configured store. Unconfirmed writes or
+    // consumes fail with HTTP 503. Callback sign-in and session
     // token refresh are unavailable in this build. Do not deploy it for SSO.
     //
     // Session storage options: "memory" (default), "sqlite:./path.db", "postgres://url",
@@ -3228,7 +3229,8 @@ pub fn init() -> HashMap<String, Value> {
     //
     // A browser without a session is redirected to the sign-in page. With
     // `return_to_requested_url`, a GET or HEAD request's page goes along as
-    // `return_to`, so signing in returns there (see `sign_in_url`).
+    // `return_to` (see `sign_in_url`). While OAuth completion is disabled,
+    // a bound callback can carry that page only to a local failure redirect.
     //
     // Path rules (`require_auth(path)` patterns and `enable_auth()`'s
     // `protected_paths`) are never removed while the server runs: setup that
@@ -7539,7 +7541,7 @@ mod tests {
     }
 
     #[test]
-    fn test_oauth_state_backend_error_uses_ttl_checked_memory_fallback() {
+    fn sql_attempt_miss_and_error_never_consume_a_memory_copy() {
         let _guard = AUTH_TEST_MUTEX.lock().unwrap();
         reset_auth_test_state();
         init_test_auth(SessionStore::Sqlite(":memory:".to_string()));
@@ -7558,31 +7560,15 @@ mod tests {
             return_to: None,
             created_at: now,
         });
+        let key = "oauth-memory-fallback-active";
+        assert!(storage::try_consume_oauth_state(key).unwrap().is_none());
         *SQLITE_CONN.lock().unwrap() = None;
-
-        let consumed = consume_oauth_state("oauth-memory-fallback-active")
-            .expect("memory fallback oauth state should be returned");
-        assert_eq!(consumed.state, "oauth-memory-fallback-active");
-        assert!(consume_oauth_state("oauth-memory-fallback-active").is_none());
-
+        assert_eq!(
+            storage::try_consume_oauth_state(key).unwrap_err(),
+            storage::UNAVAILABLE
+        );
+        assert!(SESSION_STORE.lock().unwrap().oauth_states.contains_key(key));
         reset_auth_test_state();
-        init_test_auth(SessionStore::Sqlite(":memory:".to_string()));
-        SESSION_STORE.lock().unwrap().set_oauth_state(OAuthState {
-            state: "oauth-memory-fallback-expired".to_string(),
-            nonce: None,
-            pkce_verifier: None,
-            provider: "github".to_string(),
-            redirect_url: "/auth/callback".to_string(),
-            remember_me: false,
-            device_name: None,
-            user_agent_hash: None,
-            last_ip_hash: None,
-            return_to: None,
-            created_at: now - 700,
-        });
-        *SQLITE_CONN.lock().unwrap() = None;
-
-        assert!(consume_oauth_state("oauth-memory-fallback-expired").is_none());
     }
 
     #[test]

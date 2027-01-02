@@ -493,13 +493,16 @@ pub fn handle_auth_callback(args: &[Value]) -> Result<Value> {
     let config = get_auth_config()
         .ok_or_else(|| IntentError::runtime_error("[auth] Auth not configured".to_string()))?;
 
-    // No existing exchange ticket proves a verified identity. Reject tickets
-    // before any lookup, even when mixed with a code or an error response.
-    if request_param(req, "query_params", "exchange").is_some() {
+    // A ticket or an incomplete response must not consume another attempt.
+    let query = |key| request_param(req, "query_params", key);
+    let response = match (query("code"), query("error")) {
+        (Some(value), None) | (None, Some(value)) => value,
+        _ => return Ok(sign_in_failed(&config, None)),
+    };
+    if response.is_empty() || query("exchange").is_some() {
         return Ok(sign_in_failed(&config, None));
     }
-    let Some(state) = request_param(req, "query_params", "state")
-        .filter(|state| browser_binding::is_bound(state, req, &config))
+    let Some(state) = query("state").filter(|state| browser_binding::is_bound(state, req, &config))
     else {
         return Ok(sign_in_failed(&config, None));
     };

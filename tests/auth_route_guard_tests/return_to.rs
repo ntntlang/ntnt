@@ -836,6 +836,74 @@ fn a_manual_exchange_cannot_consume_a_browser_attempt() {
 }
 
 #[test]
+fn an_unconfirmed_attempt_write_never_redirects_or_sets_a_cookie() {
+    let app = App::start(true);
+    let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();
+    // FAIL, unlike ABORT, leaves the inserted row in place.
+    db.execute_batch(
+        "CREATE TRIGGER lost_reply AFTER INSERT ON auth_oauth_states
+                      BEGIN SELECT RAISE(FAIL, 'unconfirmed insert'); END;",
+    )
+    .unwrap();
+    let reply = app.browser().get("/auth/fixture?return_to=/reports/1");
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM auth_oauth_states", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(reply.status, 503);
+    assert!(reply.location().is_none() && reply.header("set-cookie").is_none());
+    assert!(!reply.body.contains("unconfirmed insert"));
+}
+
+#[test]
+fn attempt_store_failure_is_not_a_miss() {
+    let app = App::start(true);
+    let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture?return_to=/reports/1");
+    db.execute_batch(
+        "CREATE TRIGGER unavailable BEFORE DELETE ON auth_oauth_states
+                      BEGIN SELECT RAISE(ABORT, 'unavailable delete'); END;",
+    )
+    .unwrap();
+    let failed = browser.refused(&attempt);
+    assert_eq!(failed.status, 503);
+    assert!(failed.location().is_none() && !failed.body.contains("unavailable delete"));
+    db.execute_batch("DROP TRIGGER unavailable").unwrap();
+    assert_eq!(
+        browser.refused(&attempt).redirect(),
+        "/sign-in-failed?return_to=/reports/1"
+    );
+    assert_eq!(browser.refused(&attempt).redirect(), "/sign-in-failed");
+}
+
+#[test]
+fn a_ticket_or_missing_response_cannot_consume_an_active_attempt() {
+    let app = App::start(true);
+    let mut browser = app.browser();
+    let attempt = browser.start("/auth/fixture?return_to=/reports/1");
+    for suffix in [
+        "&code=reader&exchange=old",
+        "&error=denied&exchange=old",
+        "",
+        "&code=",
+        "&code=reader&error=denied",
+    ] {
+        let reply = browser.get(&format!(
+            "/auth/fixture/callback?state={}{}",
+            attempt.state, suffix
+        ));
+        assert_eq!(reply.redirect(), "/sign-in-failed");
+        assert!(reply.header("set-cookie").is_none());
+    }
+    assert_eq!(
+        browser.refused(&attempt).redirect(),
+        "/sign-in-failed?return_to=/reports/1"
+    );
+    assert!(app.provider.requests.lock().unwrap().is_empty());
+}
+
+#[test]
 fn expired_attempts_cannot_restore_the_page_or_issue_a_cookie() {
     let app = App::start(true);
     let db = rusqlite::Connection::open(app.files.path().join("auth.db")).unwrap();

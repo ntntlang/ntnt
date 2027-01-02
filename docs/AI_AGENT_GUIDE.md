@@ -2824,7 +2824,7 @@ Provider map fields accept `Some(x)` and `Ok(x)`. `None` leaves a field out; an 
 
 With Redis or Valkey configured, `std/auth` uses that store alone for sessions, OAuth state, exchange records and staged challenges. An unavailable store is not a reason to switch to memory. A failed write may already have committed. Wait for the service to recover and start a fresh sign-in rather than resubmitting a one-time operation.
 
-If the store cannot confirm an OAuth start, the built-in route returns HTTP 503 without a browser cookie or redirect. Response-building local sign-in and challenge helpers raise an error on storage failure. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
+OAuth attempts use only the configured store, including SQLite and PostgreSQL. If a start cannot confirm the write or a callback cannot confirm consumption, the route returns HTTP 503 without issuing a cookie or redirecting. Do not retry an uncertain operation. Local sign-in and challenges keep their existing storage policies. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
 
 ```ntnt
 import { oauth, enable_auth, get_user, logout_user } from "std/auth"

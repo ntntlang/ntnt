@@ -14,6 +14,7 @@ If you used `SELECT *` and ignored those fields, select only the columns you nee
 
 - `oauth_start`, `oauth_exchange` and `create_session_from_oauth` remain importable but return `Err`. Remove those calls. Do not substitute an application-created session from unverified provider data.
 - `oauth_refresh` returns `Err`. Session reads no longer redeem a stored refresh token on expiry. Local sign-in, session rotation and ordinary sliding expiry remain available. This change does not migrate or revoke existing sessions.
+- OAuth attempts now use only the configured store. SQLite and PostgreSQL no longer fall back to process memory for these records. An unconfirmed write or consume returns HTTP 503, not a redirect.
 - Test applications that require provider sign-in again when verified callbacks are available. Do not run mixed versions against the same session store during the transition.
 
 ## OAuth provider requests
