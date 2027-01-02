@@ -1974,15 +1974,10 @@ impl TypeContext {
                 }
             }
             Statement::Located { stmt, .. } => self.collect_declaration(stmt),
-            // Exported variables aren't checked yet (#716).
             Statement::Export {
                 statement: Some(stmt),
                 ..
-            } => {
-                if !matches!(**stmt, Statement::Let { .. }) {
-                    self.collect_declaration(stmt);
-                }
-            }
+            } => self.collect_declaration(stmt),
             Statement::Import {
                 items,
                 source,
@@ -2549,12 +2544,9 @@ impl TypeContext {
             | Statement::Defer(_)
             | Statement::Server { .. } => {}
 
-            // Exported variables aren't checked yet (#716).
             Statement::Export { statement, .. } => {
                 if let Some(stmt) = statement {
-                    if !matches!(**stmt, Statement::Let { .. }) {
-                        self.check_statement(stmt);
-                    }
+                    self.check_statement(stmt);
                 }
             }
 
@@ -4775,8 +4767,8 @@ impl TypeContext {
                 } else if let Some(typ) = exports.type_aliases.get(&item.name) {
                     self.type_aliases.insert(local_name.clone(), typ.clone());
                 } else {
-                    // Not found in any export category
-                    self.bind(local_name, Type::Named(item.name.clone()));
+                    // A variable. Its own file can change it at any time.
+                    self.bind(local_name, Type::Any);
                 }
             }
             return;
@@ -10532,5 +10524,30 @@ print(first(ages()["ada"]))
 "#,
         );
         assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    // ── Exported variables (#716) ─────────────────────────────────────
+
+    #[test]
+    fn exported_variables_are_checked_like_any_other() {
+        let source = r#"
+let count = 1
+let text: String = count
+let typed: Int = "no"
+let mode = 5
+let mode = "worker"
+let valid: String = mode
+fn name() -> String { return count }
+"#;
+        let messages = |source: &str| -> Vec<String> {
+            let errors = check_errors(source);
+            errors.into_iter().map(|error| error.message).collect()
+        };
+        let plain = messages(source);
+        assert_eq!(plain.len(), 4, "{plain:?}");
+        for word in ["export", "pub"] {
+            let exported = source.replace("\nlet ", &format!("\n{word} let "));
+            assert_eq!(messages(&exported), plain, "{word}");
+        }
     }
 }
