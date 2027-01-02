@@ -34,7 +34,7 @@ fn app() -> (tempfile::TempDir, PathBuf) {
 
 /// `ntnt run <entry>` from `cwd`. Output goes to files, so a full pipe cannot
 /// block the child.
-fn run_in(cwd: &Path, entry: &str) -> Run {
+fn run_in(cwd: &Path, entry: &str, envs: &[(&str, &str)]) -> Run {
     let out = tempfile::tempdir().unwrap();
     let stdout_path = out.path().join("stdout");
     let stderr_path = out.path().join("stderr");
@@ -46,6 +46,7 @@ fn run_in(cwd: &Path, entry: &str) -> Run {
         .env_remove("CLICOLOR_FORCE")
         .env_remove("NTNT_STRICT")
         .env_remove("NTNT_TYPE_MODE")
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(fs::File::create(&stdout_path).unwrap())
         .stderr(fs::File::create(&stderr_path).unwrap())
@@ -71,7 +72,7 @@ fn run_in(cwd: &Path, entry: &str) -> Run {
 }
 
 fn run(app: &Path) -> Run {
-    run_in(app, "main.tnt")
+    run_in(app, "main.tnt", &[])
 }
 
 /// A relative path as `ntnt` prints it on this platform.
@@ -587,7 +588,7 @@ fn module_path_follows_the_entry_path_as_typed_from_another_directory() {
     let cwd = root.path().join("cwd");
     fs::create_dir_all(&cwd).unwrap();
     let entry = shown(&["..", "app", "main.tnt"]);
-    let run = run_in(&cwd, &entry);
+    let run = run_in(&cwd, &entry, &[]);
     assert_reported(
         &run,
         &shown(&["..", "app", "lib", "checks.tnt"]),
@@ -667,7 +668,7 @@ fn a_symlinked_entry_file_never_names_a_module_path_that_does_not_exist() {
     fs::create_dir_all(&alias).unwrap();
     std::os::unix::fs::symlink(app.join("main.tnt"), alias.join("main.tnt")).unwrap();
     let entry = shown(&["alias", "main.tnt"]);
-    let run = run_in(root.path(), &entry);
+    let run = run_in(root.path(), &entry, &[]);
     assert_reported(
         &run,
         &shown(&["app", "lib", "checks.tnt"]),
@@ -700,4 +701,42 @@ fn a_caught_module_error_leaves_no_origin_for_another_error() {
         let other = IntentError::runtime_error("another failure").at_line(9);
         assert!(interpreter.error_origin(&other).is_none(), "{caught}");
     }
+}
+
+/// Writing past the end of a list fails in every type mode, reading only in
+/// strict (#417).
+#[test]
+fn an_index_out_of_bounds_names_its_file_and_line() {
+    const LISTS: &str = "// pad\n// pad\n// pad\nfn read(items, i) {\n    return items[i]\n}\nfn write(items, i) {\n    let mut copy = items\n    copy[i] = 0\n    return copy\n}\nfn write_inner(rows, i) {\n    let mut copy = rows\n    copy[i][0] = 0\n    return copy\n}\n";
+    let strict = [("NTNT_TYPE_MODE", "strict")];
+    for (call, line, text, envs) in [
+        ("read([1, 2], 7)", 5, "    return items[i]", &strict[..]),
+        ("read(\"ab\", 7)", 5, "    return items[i]", &strict[..]),
+        ("write([1, 2], 7)", 9, "    copy[i] = 0", &[]),
+        ("write_inner([[1], [2]], 7)", 14, "    copy[i][0] = 0", &[]),
+    ] {
+        let (_root, app) = app();
+        write(&app, "lib/lists.tnt", LISTS);
+        let main = format!("import {{ read, write, write_inner }} from \"lib/lists\"\n{call}\n");
+        write(&app, "main.tnt", &main);
+        let run = run_in(&app, "main.tnt", envs);
+        assert!(
+            run.stderr
+                .contains("Index out of bounds: index 7, length 2"),
+            "{call}: {}",
+            run.stderr
+        );
+        assert_reported(
+            &run,
+            &shown(&["lib", "lists.tnt"]),
+            line,
+            text,
+            &[note("called", "main.tnt", 2)],
+        );
+    }
+
+    let (_root, app) = app();
+    write(&app, "main.tnt", "let mut items = [1]\n\nitems[3] = 2\n");
+    let run = run(&app);
+    assert_reported(&run, "main.tnt", 3, "items[3] = 2", &[]);
 }
