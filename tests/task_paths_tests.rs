@@ -285,6 +285,7 @@ fn portable(name) {
         let made = unwrap(make(map { "parent": "temp" }))
         assert(len(unwrap(readdir("temp"))) == 1)
         unwrap(temp_close(made))
+        assert(is_err(make(map { "parent": "" })))
     }
     for outcome in [write_bytes("", [1]), write_file_atomic("", "x", map { "sync": false }), file_stat(""), lstat("")] {
         assert(is_err(outcome))
@@ -307,6 +308,7 @@ fn unix(name) {
     for outcome in [chmod("", 448), chown("", owner["uid"], owner["gid"]), sync_dir(""), file_permissions("")] {
         assert(is_err(outcome))
     }
+    assert(!unwrap(access("", "r")))
 }
 fn all(name) { portable(name) UNIX }
 all("main")

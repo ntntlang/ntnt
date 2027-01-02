@@ -217,7 +217,13 @@ pub(super) fn create_temp(args: &[Value], directory: bool) -> R<Value> {
     if let Some(options) = options(args.first())? {
         for (key, value) in options {
             match key.as_str() {
-                "parent" => parent = Some(Path::new(text(value)?)),
+                "parent" => {
+                    let path = text(value)?;
+                    if path.is_empty() {
+                        return Err("invalid_argument: parent cannot be empty".into());
+                    }
+                    parent = Some(Path::new(path));
+                }
                 "prefix" => {
                     prefix = text(value)?;
                     if prefix.contains(['/', '\\', ':', '\0']) {
