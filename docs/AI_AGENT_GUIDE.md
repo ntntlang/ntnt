@@ -2816,7 +2816,9 @@ fn admin_api(req) {
 
 ### Basic OAuth Setup
 
-**Intermediate build: do not deploy for browser SSO.** Provider configuration and request-aware starts are available for integration tests, but callbacks cannot sign in. Do not expose a provider button until verified completion is available. `oauth_start`, `oauth_exchange` and `create_session_from_oauth` are retired and return `Err`. Do not pass provider data to `sign_in_session` as a replacement. `oauth_refresh` returns `Err`; session reads do not contact providers. The example below shows configuration only.
+**Intermediate build: do not deploy for browser SSO.** Provider configuration and request-aware starts are available for integration tests, but callbacks cannot sign in. Hiding a sign-in button is not enough: with one provider, the default `/auth` page redirects to that provider’s start route automatically. Keep browser providers out of `enable_auth` and use your own local login page during the transition.
+
+`oauth_start`, `oauth_exchange` and `create_session_from_oauth` are retired and return `Err`. Do not pass provider data to `sign_in_session` as a replacement. `oauth_refresh` returns `Err`; session reads do not contact providers.
 
 Configure the final HTTPS URLs, not redirectors. Provider requests go directly to checked addresses and do not use proxy settings. For a loopback test provider only, set `APP_ENV=development` before starting NTNT. Keep credentials out of URLs and source. Handle a failed exchange without automatically resending a code or refresh token.
 
@@ -2826,36 +2828,32 @@ With Redis or Valkey configured, `std/auth` uses that store alone for sessions, 
 
 OAuth attempts use only the configured store, including SQLite and PostgreSQL. If a start cannot confirm the write or a callback cannot confirm consumption, the route returns HTTP 503 without issuing a cookie or redirecting. Do not retry an uncertain operation. Local sign-in and challenges keep their existing storage policies. Optional session lookups can report no session. `memory` remains an explicit single-process choice.
 
-```ntnt
-import { oauth, enable_auth, get_user, logout_user } from "std/auth"
-import { json, html, redirect } from "std/http/server"
-import { get_env } from "std/env"
-
-let google = oauth("google", unwrap(get_env("GOOGLE_CLIENT_ID")), unwrap(get_env("GOOGLE_CLIENT_SECRET")))
-
-enable_auth([google], map {
-    "session_secret": unwrap(get_env("SESSION_SECRET")),
-    "session_store": "redis://localhost:6379",     // or "sqlite:./sessions.db"
-    "session_ttl": 86400 * 7,                      // 7 days
-    "logout_url": "/"
-})
-```
-
 ### Protecting Routes
 
-```ntnt
-import { get_user, validate_csrf } from "std/auth"
+Use the [Local Auth Quickstart](#local-auth-quickstart) to set up local authentication and mount your own form at `GET /login`. These handlers use that login page, not the provider chooser. Initialize auth only once.
 
-fn dashboard(req) {
-    let user = get_user(req) otherwise return redirect("/auth")
+```ntnt
+import { enable_auth, get_user, validate_csrf } from "std/auth"
+import { get_env } from "std/env"
+import { html, redirect, status } from "std/http/server"
+
+enable_auth([], map {
+    "session_secret": unwrap(get_env("SESSION_SECRET")),
+    "session_store": get_env("AUTH_STORE") ?? "sqlite:./auth.db",
+    "logout_url": "/"
+})
+
+fn dashboard(req: Request) -> Response {
+    let user = get_user(req) otherwise { return redirect("/login") }
     return html(template("dashboard.html", map { "user": user }))
 }
 
-fn update_settings(req) {
-    let user = get_user(req) otherwise return redirect("/auth")
+fn update_settings(req: Request) -> Response {
+    let user = get_user(req) otherwise { return redirect("/login") }
     let csrf_ok = validate_csrf(req)
-    if typeof(csrf_ok) == "Map" { return csrf_ok }  // Returns 403 if invalid
-    // ... handle form
+    if typeof(csrf_ok) == "Map" { return status(403, "Invalid CSRF token") }
+    // Validate and save the settings here.
+    return redirect("/dashboard")
 }
 ```
 
@@ -2908,7 +2906,7 @@ let claims = unwrap(jwt_verify(token, "secret"))
 
 With the default `route_prefix` of `/auth`, `enable_auth()` registers these sign-in and sign-out routes:
 
-- `GET /auth` — Built-in sign-in page (provider chooser)
+- `GET /auth` — Built-in provider chooser. With a single provider and the default login page enabled, this redirects to `/auth/{provider}`. It does not serve your local login form.
 - `GET /auth/{provider}` — Start the OAuth flow for one provider
 - `GET /auth/{provider}/callback` — Refuse completion without issuing a session cookie; a bound attempt can preserve its page on the failure redirect.
 - `POST /auth/logout` — Clear the session and redirect to `logout_url`
@@ -2917,7 +2915,7 @@ There is no `login_url` option. Local-only apps pass an empty provider array and
 
 ### Returning to the Requested Page
 
-`return_to_requested_url: true` keeps a safe local GET or HEAD destination with a browser-bound attempt. The default is off. For example, a signed-out visitor opening `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The provider receives opaque state, not the page. During the transition, the callback can pass that destination once to a local `after_failure` page, not sign the visitor in. A POST is never replayed.
+For OAuth integration tests, `return_to_requested_url: true` keeps a safe local GET or HEAD destination with a browser-bound attempt. The default is off. With the built-in guard, a signed-out visitor opening `/reports/42?view=history` is redirected to `/auth?return_to=/reports/42%3Fview%3Dhistory`. The provider receives opaque state, not the page. During the transition, the callback can pass that destination once to a local `after_failure` page, not sign the visitor in. A POST is never replayed.
 
 Off-site targets, paths under the auth route prefix, dot segments, control characters and targets over 2048 bytes are rejected. Destinations grant no access: the page still checks the session and authorization. Browsers never send a URL fragment (`#section`).
 
