@@ -262,6 +262,20 @@ pub struct FunctionContract {
     pub ensures: Vec<crate::ast::ContractCondition>,
 }
 
+/// Evaluate part of a larger expression or statement. If that part left early,
+/// by `?` or by `return`, `break` or `continue` in a block, so does everything
+/// around it, up to the function or loop it leaves. Nothing else may run or use
+/// the value.
+macro_rules! operand {
+    ($evaluated:expr) => {{
+        let evaluated = $evaluated;
+        if evaluated.as_ref().map_or(true, Value::is_jump) {
+            return evaluated;
+        }
+        evaluated?
+    }};
+}
+
 impl Value {
     pub fn array(values: Vec<Value>) -> Self {
         Self::Array(values.into())
@@ -337,6 +351,23 @@ impl Value {
         }
     }
 
+    /// Whether this is not a value but a `return`, `break` or `continue` on its
+    /// way out to the function or loop it leaves.
+    #[inline(always)]
+    fn is_jump(&self) -> bool {
+        matches!(self, Value::Return(_) | Value::Break | Value::Continue)
+    }
+
+    /// For places that are not in a function's body, such as a contract clause
+    /// or a template slot: leaving early gives the value that would be returned.
+    fn without_jump(self) -> Self {
+        match self {
+            Value::Return(value) => *value,
+            Value::Break | Value::Continue => Value::Unit,
+            value => value,
+        }
+    }
+
     /// The value inside any `Some` and `Ok`. `None` and `Err` stay as they are.
     pub(crate) fn unwrapped(mut self) -> Self {
         while let Value::EnumValue {
@@ -395,7 +426,6 @@ impl Value {
             Value::Map(fields) | Value::Struct { fields, .. } => {
                 fields.values().any(Value::contains_err)
             }
-            Value::Return(value) => value.contains_err(),
             _ => false,
         }
     }
@@ -2832,13 +2862,16 @@ impl Interpreter {
             }
             return Ok(Value::Unit);
         }
-        let port = interp.eval_expression(&args[0])?;
+        let port = operand!(interp.eval_expression(&args[0]));
         let Value::Int(port) = port else {
             return Err(IntentError::type_error("listen requires an integer port"));
         };
         let port = u16::try_from(port)
             .map_err(|_| IntentError::type_error("listen port must be in 0..65535"))?;
-        let value = args.get(1).map(|v| interp.eval_expression(v)).transpose()?;
+        let value = match args.get(1) {
+            Some(options) => Some(operand!(interp.eval_expression(options))),
+            None => None,
+        };
         let options = crate::stdlib::http_server::ListenOptions::parse(value.as_ref())?;
         interp.reach_listener(port, options)
     }
@@ -2851,12 +2884,12 @@ impl Interpreter {
     }
 
     fn sa_serve_static(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        let prefix = interp.eval_expression(&args[0])?;
-        let directory = interp.eval_expression(&args[1])?;
-        let options = args
-            .get(2)
-            .map(|expr| interp.eval_expression(expr))
-            .transpose()?;
+        let prefix = operand!(interp.eval_expression(&args[0]));
+        let directory = operand!(interp.eval_expression(&args[1]));
+        let options = match args.get(2) {
+            Some(options) => Some(operand!(interp.eval_expression(options))),
+            None => None,
+        };
         let options = crate::stdlib::http_server::parse_static_options(options.as_ref())?;
 
         match (&prefix, &directory) {
@@ -2888,7 +2921,7 @@ impl Interpreter {
     }
 
     fn sa_routes(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        let directory = interp.eval_expression(&args[0])?;
+        let directory = operand!(interp.eval_expression(&args[0]));
         if let Value::String(dir_str) = directory {
             interp.load_file_based_routes(&dir_str)
         } else {
@@ -2899,7 +2932,7 @@ impl Interpreter {
     }
 
     fn sa_libs(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        let directory = interp.eval_expression(&args[0])?;
+        let directory = operand!(interp.eval_expression(&args[0]));
         if let Value::String(dir_str) = directory {
             interp.load_libs_from_directory(&dir_str)
         } else {
@@ -2910,7 +2943,7 @@ impl Interpreter {
     }
 
     fn sa_use_middleware(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        let handler = interp.eval_expression(&args[0])?;
+        let handler = operand!(interp.eval_expression(&args[0]));
         interp.server_state.add_middleware(handler);
         Ok(Value::Unit)
     }
@@ -2919,7 +2952,7 @@ impl Interpreter {
         let options = if args.is_empty() {
             HashMap::new()
         } else {
-            match interp.eval_expression(&args[0])? {
+            match operand!(interp.eval_expression(&args[0])) {
                 Value::Map(m) => m,
                 _ => {
                     return Err(IntentError::type_error(
@@ -2955,7 +2988,7 @@ impl Interpreter {
                 .server_state
                 .enable_csp(crate::stdlib::http_server::CspConfig::default());
         } else {
-            match interp.eval_expression(&args[0])? {
+            match operand!(interp.eval_expression(&args[0])) {
                 Value::Bool(false) => {
                     // Disable CSP
                     interp.server_state.disable_csp();
@@ -2988,10 +3021,10 @@ impl Interpreter {
             ));
         }
 
-        let values = args
-            .iter()
-            .map(|arg| interp.eval_expression(arg))
-            .collect::<Result<Vec<_>>>()?;
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(operand!(interp.eval_expression(arg)));
+        }
         let config = interp.parse_auth_config(&values)?;
         crate::stdlib::auth::ensure_auth_session_store(&config)
             .map_err(IntentError::runtime_error)?;
@@ -3005,7 +3038,7 @@ impl Interpreter {
         if !matches!(interp.execution_mode, ExecutionMode::Normal) {
             return Ok(Value::Unit);
         }
-        let handler = interp.eval_expression(&args[0])?;
+        let handler = operand!(interp.eval_expression(&args[0]));
         interp.server_state.add_shutdown_handler(handler);
         Ok(Value::Unit)
     }
@@ -3021,7 +3054,7 @@ impl Interpreter {
         if interp.execution_mode != ExecutionMode::Normal && !interp.is_worker_replay() {
             return Ok(Value::Unit);
         }
-        let handler = interp.eval_expression(&args[0])?;
+        let handler = operand!(interp.eval_expression(&args[0]));
         interp.server_state.set_error_handler(handler);
         Ok(Value::Unit)
     }
@@ -3034,7 +3067,7 @@ impl Interpreter {
         if !serves && !interp.is_worker_replay() {
             return Ok(Value::Unit);
         }
-        let handler = interp.eval_expression(&args[0])?;
+        let handler = operand!(interp.eval_expression(&args[0]));
         interp.server_state.not_found_handler = Some(handler);
         Ok(Value::Unit)
     }
@@ -3067,7 +3100,7 @@ impl Interpreter {
     }
 
     fn sa_jobs_directory(interp: &mut Interpreter, args: &[Expression]) -> Result<Value> {
-        let directory = interp.eval_expression(&args[0])?;
+        let directory = operand!(interp.eval_expression(&args[0]));
         if let Value::String(dir_str) = directory {
             interp.load_jobs_from_directory(&dir_str)
         } else {
@@ -7215,7 +7248,27 @@ impl Interpreter {
     fn eval_file_source(&mut self, source: &crate::source::ParsedSource<'_>) -> Result<Value> {
         self.loaded_sources.record(source);
         self.eval_program(source.program())
+            .and_then(|result| self.finished_file(result))
             .inspect_err(|error| self.trace_file_exit(error, source.file().path()))
+    }
+
+    /// Nobody gets the value a file returns at its top level, so a failure has
+    /// to be reported here. `eval` gives it to its caller instead.
+    fn finished_file(&self, result: Value) -> Result<Value> {
+        let Value::Return(value) = result else {
+            return Ok(result);
+        };
+        let failure = match value.as_ref() {
+            Value::EnumValue {
+                enum_name, variant, ..
+            } if enum_name == "Result" && variant == "Err" => value.to_string(),
+            value if value.is_none() => "a value was None".to_string(),
+            _ => return Ok(*value),
+        };
+        Err(
+            IntentError::runtime_error(format!("The program stopped early: {failure}"))
+                .at_line(self.current_line),
+        )
     }
 
     /// Where `error` was raised and the call sites that led there, across
@@ -7246,13 +7299,11 @@ impl Interpreter {
     /// it (dividing by zero, say) is the clause's own and takes its line, as a
     /// statement's error takes the statement's.
     fn eval_clause(&mut self, expression: &Expression, line: usize) -> Result<Value> {
-        self.eval_expression(expression).map_err(|e| {
-            if line > 0 {
-                self.error_left_statement(e, line)
-            } else {
-                e
-            }
-        })
+        match self.eval_expression(expression) {
+            Ok(value) => Ok(value.without_jump()),
+            Err(e) if line > 0 => Err(self.error_left_statement(e, line)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Error path of a user-function call, before the caller's scope is put
@@ -7309,7 +7360,10 @@ impl Interpreter {
     /// attest to the bytes from which a caller constructed this Program.
     pub fn eval(&mut self, program: &Program) -> Result<Value> {
         self.loaded_sources.source_less();
-        self.eval_program(program)
+        Ok(match self.eval_program(program)? {
+            Value::Return(value) => *value,
+            value => value,
+        })
     }
 
     fn eval_program(&mut self, program: &Program) -> Result<Value> {
@@ -7321,9 +7375,8 @@ impl Interpreter {
             let evaluated = self.eval_statement(stmt);
             cycles::collect(false);
             result = evaluated?;
-            // Unwrap return values at top level
-            if let Value::Return(v) = result {
-                return Ok(*v);
+            if matches!(result, Value::Return(_)) {
+                break;
             }
         }
         Ok(result)
@@ -7396,8 +7449,7 @@ impl Interpreter {
                     Value::Unit
                 };
 
-                // Propagate early returns from ? operator
-                if let Value::Return(_) = &val {
+                if val.is_jump() {
                     return Ok(val);
                 }
 
@@ -7541,7 +7593,7 @@ impl Interpreter {
                 // Evaluate option expressions and convert to Send-safe types
                 let mut opts = std::collections::HashMap::new();
                 for (opt_name, opt_expr) in options {
-                    let val = self.eval_expression(opt_expr)?;
+                    let val = operand!(self.eval_expression(opt_expr));
                     if let Some(opt_val) = crate::stdlib::jobs::JobOptionValue::from_value(&val) {
                         opts.insert(opt_name.clone(), opt_val);
                     } else {
@@ -7642,7 +7694,7 @@ impl Interpreter {
                     Value::Unit
                 };
 
-                if let Value::Return(_) = &value {
+                if value.is_jump() {
                     return Ok(value);
                 }
 
@@ -7702,7 +7754,7 @@ impl Interpreter {
 
             Statement::While { condition, body } => {
                 loop {
-                    let cond = self.eval_expression(condition)?;
+                    let cond = operand!(self.eval_expression(condition));
                     if !self.eval_as_bool(&cond, "condition in if/while", "non_bool_while")? {
                         break;
                     }
@@ -7735,7 +7787,7 @@ impl Interpreter {
 
             Statement::Module { name: _, body } => {
                 for stmt in body {
-                    self.eval_statement(stmt)?;
+                    operand!(self.eval_statement(stmt));
                 }
                 Ok(Value::Unit)
             }
@@ -7841,7 +7893,7 @@ impl Interpreter {
                 // For now, just evaluate the exported statement
                 // The export metadata would be used by the module system
                 if let Some(stmt) = statement {
-                    self.eval_statement(stmt)?;
+                    operand!(self.eval_statement(stmt));
                 }
                 Ok(Value::Unit)
             }
@@ -7881,7 +7933,7 @@ impl Interpreter {
                 iterable,
                 body,
             } => {
-                let iterable_value = self.eval_expression(iterable)?;
+                let iterable_value = operand!(self.eval_expression(iterable));
 
                 // Convert iterable to something we can iterate over
                 // Resolve the iterable into items.  Non-collection values are handled
@@ -8049,7 +8101,7 @@ impl Interpreter {
         else_branch: Option<&Block>,
         control_context: bool,
     ) -> Result<Value> {
-        let cond = self.eval_expression(condition)?;
+        let cond = operand!(self.eval_expression(condition));
         let branch = if self.eval_as_bool(&cond, "condition in if/while", "non_bool_cond")? {
             Some(then_branch)
         } else {
@@ -8077,10 +8129,11 @@ impl Interpreter {
                 else_branch,
             } => self.eval_if(condition, then_branch, else_branch.as_ref(), true),
             Statement::Expression(expr) => {
-                if self.try_eval_array_self_append_statement(expr)?
-                    || self.try_eval_string_self_concat_statement(expr)?
-                {
-                    return Ok(Value::Unit);
+                if let Some(done) = self.try_eval_array_self_append_statement(expr)? {
+                    return Ok(done);
+                }
+                if let Some(done) = self.try_eval_string_self_concat_statement(expr)? {
+                    return Ok(done);
                 }
 
                 let value = self.eval_expression(expr)?;
@@ -8094,18 +8147,21 @@ impl Interpreter {
     }
 
     fn control_flow_or_unit(value: Value) -> Value {
-        match value {
-            Value::Return(_) | Value::Break | Value::Continue => value,
-            _ => Value::Unit,
+        if value.is_jump() {
+            value
+        } else {
+            Value::Unit
         }
     }
 
-    fn try_eval_array_self_append_statement(&mut self, expr: &Expression) -> Result<bool> {
+    /// `None` if this is not such a statement. Otherwise it is done, and the value
+    /// is `()` or the jump that an operand made instead.
+    fn try_eval_array_self_append_statement(&mut self, expr: &Expression) -> Result<Option<Value>> {
         let Expression::Assign { target, value } = expr else {
-            return Ok(false);
+            return Ok(None);
         };
         let Expression::Identifier(target_name) = target.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
         let (elements, kind) = match value.as_ref() {
             Expression::Binary {
@@ -8116,10 +8172,10 @@ impl Interpreter {
                 let (Expression::Identifier(source), Expression::Array(items)) =
                     (left.as_ref(), right.as_ref())
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if source != target_name {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 (items.as_slice(), ArrayAppend::Add)
             }
@@ -8130,26 +8186,30 @@ impl Interpreter {
                 let (Expression::Identifier(name), [Expression::Identifier(source), item]) =
                     (function.as_ref(), arguments.as_slice())
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if name != "push" || source != target_name || !self.resolves_to_builtin_push() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 (std::slice::from_ref(item), ArrayAppend::Push)
             }
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         if !self.environment.borrow().can_append(target_name, kind)
             || !elements
                 .iter()
                 .all(|e| self.expression_is_side_effect_free(e))
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let mut items = Vec::with_capacity(elements.len());
         for element in elements {
-            items.push(self.eval_expression(element)?);
+            let value = self.eval_expression(element)?;
+            if value.is_jump() {
+                return Ok(Some(value));
+            }
+            items.push(value);
         }
 
         let appended = self.environment.borrow_mut().append_to_array_binding(
@@ -8166,34 +8226,40 @@ impl Interpreter {
         {
             self.fast_path_hits.array_append += 1;
         }
-        Ok(true)
+        Ok(Some(Value::Unit))
     }
 
-    fn try_eval_string_self_concat_statement(&mut self, expr: &Expression) -> Result<bool> {
+    fn try_eval_string_self_concat_statement(
+        &mut self,
+        expr: &Expression,
+    ) -> Result<Option<Value>> {
         let Expression::Assign { target, value } = expr else {
-            return Ok(false);
+            return Ok(None);
         };
         let Expression::Identifier(target_name) = target.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
 
         let mut terms = Vec::new();
         if !Self::collect_string_self_concat_terms(value, target_name, &mut terms) {
-            return Ok(false);
+            return Ok(None);
         }
         if !terms
             .iter()
             .all(|term| self.expression_is_side_effect_free(term))
         {
-            return Ok(false);
+            return Ok(None);
         }
         if !self.environment.borrow().binding_is_string(target_name) {
-            return Ok(false);
+            return Ok(None);
         }
 
         let mut suffix = String::new();
         for term in terms {
             let value = self.eval_expression(term)?;
+            if value.is_jump() {
+                return Ok(Some(value));
+            }
             suffix.push_str(&Self::coerce_string_concat_rhs(value)?);
         }
 
@@ -8210,7 +8276,7 @@ impl Interpreter {
         {
             self.fast_path_hits.string_concat += 1;
         }
-        Ok(true)
+        Ok(Some(Value::Unit))
     }
 
     fn collect_string_self_concat_terms<'a>(
@@ -8596,10 +8662,11 @@ impl Interpreter {
                 let lhs = if matches!(operator, BinaryOp::NullCoalesce)
                     && matches!(left.as_ref(), Expression::Index { .. })
                 {
-                    self.eval_with_index_warn_suppressed(left)?
+                    self.eval_with_index_warn_suppressed(left)
                 } else {
-                    self.eval_expression(left)?
+                    self.eval_expression(left)
                 };
+                let lhs = operand!(lhs);
 
                 // Short-circuit evaluation for logical operators
                 match operator {
@@ -8607,7 +8674,7 @@ impl Interpreter {
                         if !self.eval_as_bool(&lhs, "operand for &&", "non_bool_and_lhs")? {
                             return Ok(Value::Bool(false));
                         }
-                        let rhs = self.eval_expression(right)?;
+                        let rhs = operand!(self.eval_expression(right));
                         let yes = self.eval_as_bool(&rhs, "operand for &&", "non_bool_and_rhs")?;
                         return Ok(Value::Bool(yes));
                     }
@@ -8615,7 +8682,7 @@ impl Interpreter {
                         if self.eval_as_bool(&lhs, "operand for ||", "non_bool_or_lhs")? {
                             return Ok(Value::Bool(true));
                         }
-                        let rhs = self.eval_expression(right)?;
+                        let rhs = operand!(self.eval_expression(right));
                         let yes = self.eval_as_bool(&rhs, "operand for ||", "non_bool_or_rhs")?;
                         return Ok(Value::Bool(yes));
                     }
@@ -8654,12 +8721,12 @@ impl Interpreter {
                     _ => {}
                 }
 
-                let rhs = self.eval_expression(right)?;
+                let rhs = operand!(self.eval_expression(right));
                 self.eval_binary_op(*operator, lhs, rhs)
             }
 
             Expression::Unary { operator, operand } => {
-                let val = self.eval_expression(operand)?;
+                let val = operand!(self.eval_expression(operand));
                 match operator {
                     UnaryOp::Neg => match val {
                         Value::Int(n) => n.checked_neg().map(Value::Int).ok_or_else(|| {
@@ -8723,19 +8790,25 @@ impl Interpreter {
                     }
                 }
 
-                let callee = self.eval_expression(function)?;
+                let callee = operand!(self.eval_expression(function));
                 if let Some(skipped) = self.precheck_callee(&callee)? {
                     return Ok(skipped);
                 }
-                let args = self.eval_call_args(arguments, |_| Self::is_queue_selection(&callee))?;
+                let args =
+                    match self.eval_call_args(arguments, |_| Self::is_queue_selection(&callee))? {
+                        Ok(args) => args,
+                        Err(jump) => return Ok(jump),
+                    };
 
                 self.call_function(callee, args)
             }
 
             Expression::Array(elements) => {
-                let vals: Result<Vec<Value>> =
-                    elements.iter().map(|e| self.eval_expression(e)).collect();
-                Ok(Value::array(vals?))
+                let mut values = Vec::with_capacity(elements.len());
+                for element in elements {
+                    values.push(operand!(self.eval_expression(element)));
+                }
+                Ok(Value::array(values))
             }
 
             Expression::Index { object, index } => {
@@ -8748,8 +8821,8 @@ impl Interpreter {
                 // (`arr[brr[99]] ?? d`) still gets its own clear diagnostic
                 // instead of a confusing downstream type mismatch.
                 let oob_suppressed = self.suppress_index_warn.replace(false);
-                let obj = self.eval_expression(object)?;
-                let idx = self.eval_expression(index)?;
+                let obj = operand!(self.eval_expression(object));
+                let idx = operand!(self.eval_expression(index));
 
                 match (obj, idx) {
                     (Value::Array(arr), Value::Int(i)) => {
@@ -8911,7 +8984,7 @@ impl Interpreter {
                 if let Some(value) = self.read_in_place(expr) {
                     return Ok(value);
                 }
-                let obj = self.eval_expression(object)?;
+                let obj = operand!(self.eval_expression(object));
                 match obj {
                     Value::Struct { fields, .. } => fields.get(field).cloned().ok_or_else(|| {
                         IntentError::runtime_error(format!("Unknown field: {}", field))
@@ -9014,7 +9087,8 @@ impl Interpreter {
             Expression::StructLiteral { name, fields } => {
                 let mut field_values = HashMap::new();
                 for (field_name, expr) in fields {
-                    field_values.insert(field_name.clone(), self.eval_expression(expr)?);
+                    let value = operand!(self.eval_expression(expr));
+                    field_values.insert(field_name.clone(), value);
                 }
 
                 let struct_val = Value::Struct {
@@ -9036,7 +9110,7 @@ impl Interpreter {
                 // Evaluate any arguments
                 let mut arg_values = Vec::new();
                 for arg in arguments {
-                    arg_values.push(self.eval_expression(arg)?);
+                    arg_values.push(operand!(self.eval_expression(arg)));
                 }
 
                 // Create the enum value
@@ -9048,7 +9122,7 @@ impl Interpreter {
             }
 
             Expression::Assign { target, value } => {
-                let val = self.eval_expression(value)?;
+                let val = operand!(self.eval_expression(value));
                 match target.as_ref() {
                     Expression::Identifier(name) => {
                         if self.environment.borrow_mut().set(name, val.clone()) {
@@ -9175,7 +9249,7 @@ impl Interpreter {
                         // Evaluate all index expressions
                         let mut evaluated_indices = Vec::new();
                         for idx_expr in &chain {
-                            evaluated_indices.push(self.eval_expression(idx_expr)?);
+                            evaluated_indices.push(operand!(self.eval_expression(idx_expr)));
                         }
 
                         // Walk down to the parent of the final target and mutate
@@ -9287,7 +9361,7 @@ impl Interpreter {
                 then_branch,
                 else_branch,
             } => {
-                let cond = self.eval_expression(condition)?;
+                let cond = operand!(self.eval_expression(condition));
                 if self.reads_as_yes(&cond) {
                     self.eval_expression(then_branch)
                 } else {
@@ -9309,11 +9383,12 @@ impl Interpreter {
                 method,
                 arguments,
             } => {
-                let obj = self.eval_expression(object).inspect_err(|_| {
-                    if self.extension_selects_queue(method) {
-                        crate::stdlib::jobs::invalidate_queue_selection();
-                    }
-                })?;
+                let obj = self.eval_expression(object);
+                if obj.as_ref().map_or(true, Value::is_jump) && self.extension_selects_queue(method)
+                {
+                    crate::stdlib::jobs::invalidate_queue_selection();
+                }
+                let obj = operand!(obj);
                 // Check if this is a module call (struct with function field)
                 if let Value::Struct { name, fields } = &obj {
                     if name.starts_with("module:") || name.starts_with("lib:") {
@@ -9322,8 +9397,12 @@ impl Interpreter {
                             if let Some(skipped) = self.precheck_callee(func)? {
                                 return Ok(skipped);
                             }
-                            let args =
-                                self.eval_call_args(arguments, |_| Self::is_queue_selection(func))?;
+                            let args = match self
+                                .eval_call_args(arguments, |_| Self::is_queue_selection(func))?
+                            {
+                                Ok(args) => args,
+                                Err(jump) => return Ok(jump),
+                            };
                             return self.call_function(func.clone(), args);
                         } else {
                             let module_name = name
@@ -9351,8 +9430,12 @@ impl Interpreter {
                         }
                     }
                 }
-                let mut args =
-                    self.eval_call_args(arguments, |this| this.extension_selects_queue(method))?;
+                let mut args = match self
+                    .eval_call_args(arguments, |this| this.extension_selects_queue(method))?
+                {
+                    Ok(args) => args,
+                    Err(jump) => return Ok(jump),
+                };
 
                 // Keep track of struct name for invariant checking
                 let struct_name = if let Value::Struct { name, .. } = &obj {
@@ -9425,7 +9508,7 @@ impl Interpreter {
             }
 
             Expression::Match { scrutinee, arms } => {
-                let value = self.eval_expression(scrutinee)?;
+                let value = operand!(self.eval_expression(scrutinee));
 
                 // Check exhaustiveness for enum values
                 if let Value::EnumValue { enum_name, .. } = &value {
@@ -9444,6 +9527,9 @@ impl Interpreter {
                         let result = self.with_environment(arm_env, |interpreter| {
                             if let Some(guard) = &arm.guard {
                                 let guard = interpreter.eval_expression(guard)?;
+                                if guard.is_jump() {
+                                    return Ok(Some(guard));
+                                }
                                 if !interpreter.reads_as_yes(&guard) {
                                     return Ok(None); // Try the next arm.
                                 }
@@ -9471,12 +9557,12 @@ impl Interpreter {
             Expression::TryCatch { body } => {
                 match self.eval_tracked_block(body) {
                     Ok(value) => {
-                        // If the block returned via explicit `return`, propagate it —
                         // try {} only catches errors, not control flow.
-                        match value {
-                            Value::Return(_) => Ok(value),
-                            other => Ok(Value::ok(other)),
-                        }
+                        Ok(if value.is_jump() {
+                            value
+                        } else {
+                            Value::ok(value)
+                        })
                     }
                     Err(e) if self.setup_replay == SetupReplay::Complete => Err(e),
                     Err(e) => {
@@ -9515,8 +9601,8 @@ impl Interpreter {
             Expression::MapLiteral(pairs) => {
                 let mut map = HashMap::new();
                 for (key_expr, value_expr) in pairs {
-                    let key = self.eval_expression(key_expr)?;
-                    let value = self.eval_expression(value_expr)?;
+                    let key = operand!(self.eval_expression(key_expr));
+                    let value = operand!(self.eval_expression(value_expr));
 
                     // Keys must be hashable (strings or integers for now)
                     let key_str = match &key {
@@ -9538,8 +9624,8 @@ impl Interpreter {
                 end,
                 inclusive,
             } => {
-                let start_val = self.eval_expression(start)?;
-                let end_val = self.eval_expression(end)?;
+                let start_val = operand!(self.eval_expression(start));
+                let end_val = operand!(self.eval_expression(end));
 
                 match (&start_val, &end_val) {
                     (Value::Int(s), Value::Int(e)) => Ok(Value::Range {
@@ -9565,7 +9651,7 @@ impl Interpreter {
                             result.push_str(s)
                         }
                         StringPart::Expr(expr) => {
-                            let value = self.eval_expression(expr)?;
+                            let value = operand!(self.eval_expression(expr));
                             result.push_str(&value.to_string());
                         }
                     }
@@ -10076,7 +10162,7 @@ impl Interpreter {
         context: &str,
         result: &mut String,
     ) -> Result<bool> {
-        match self.eval_expression(condition) {
+        match self.eval_expression(condition).map(Value::without_jump) {
             Ok(v) if v.contains_secret() => {
                 Self::handle_template_error(
                     IntentError::type_error(
@@ -10142,7 +10228,7 @@ impl Interpreter {
             (true, false) => "raw filtered expression",
         };
         let mut value = match self.eval_expression(expr) {
-            Ok(value) => value.unwrapped(),
+            Ok(value) => value.without_jump().unwrapped(),
             Err(IntentError::UndefinedVariable { .. }) if filters.is_empty() => return Ok(()),
             Err(e) if filters.iter().any(|f| f.name == "default") => {
                 if !matches!(e, IntentError::UndefinedVariable { .. }) {
@@ -10238,7 +10324,7 @@ impl Interpreter {
                     empty_body,
                 } => {
                     let iterable_value = match self.eval_expression(iterable) {
-                        Ok(v) => v.unwrapped(),
+                        Ok(v) => v.without_jump().unwrapped(),
                         Err(e) => {
                             Self::handle_template_error(e, "for-loop iterable", &mut result)?;
                             Value::none()
@@ -10371,7 +10457,7 @@ impl Interpreter {
                     // Build data map: start with current scope variables
                     // If data_expr is provided, use that map as the sole data scope for the partial.
                     let data_map = if let Some(expr) = data_expr {
-                        match self.eval_expression(expr)? {
+                        match self.eval_expression(expr)?.without_jump() {
                             Value::Map(m) => Some(m),
                             other => {
                                 return Err(IntentError::type_error(format!(
@@ -10413,7 +10499,7 @@ impl Interpreter {
         // Evaluate filter arguments
         let mut args = Vec::new();
         for arg_expr in &filter.args {
-            args.push(self.eval_expression(arg_expr)?);
+            args.push(self.eval_expression(arg_expr)?.without_jump());
         }
 
         let absent = value.is_none();
@@ -10927,21 +11013,32 @@ impl Interpreter {
             .is_some_and(Self::is_queue_selection)
     }
 
+    /// The arguments, or the jump that one of them made instead.
     fn eval_call_args(
         &mut self,
         arguments: &[Expression],
         selects_queue: impl FnOnce(&Self) -> bool,
-    ) -> Result<Vec<Value>> {
-        let args: Result<_> = arguments
-            .iter()
-            .map(|arg| self.eval_expression(arg))
-            .collect();
-        if args.is_err() && selects_queue(self) {
+    ) -> Result<std::result::Result<Vec<Value>, Value>> {
+        let mut args = Vec::with_capacity(arguments.len());
+        let mut stopped = None;
+        for arg in arguments {
+            match self.eval_expression(arg) {
+                Ok(value) if !value.is_jump() => args.push(value),
+                other => {
+                    stopped = Some(other);
+                    break;
+                }
+            }
+        }
+        let Some(stopped) = stopped else {
+            return Ok(Ok(args));
+        };
+        if selects_queue(self) {
             // Keep the current queue readable while computing options. A
             // failed outer call cannot accept a selection made by its arguments.
             crate::stdlib::jobs::invalidate_queue_selection();
         }
-        args
+        stopped.map(Err)
     }
 
     // Gate the resolved native function, not its spelling at the call site.
@@ -11324,7 +11421,11 @@ impl Interpreter {
             let value = if i < arg_count {
                 args.next().unwrap_or(Value::Unit)
             } else if let Some(ref default_expr) = param.default {
-                self.eval_expression(default_expr)?
+                let value = self.eval_expression(default_expr)?;
+                if value.is_jump() {
+                    return Ok(value.without_jump());
+                }
+                value
             } else {
                 // Should not reach here due to arity check above
                 Value::Unit
@@ -11377,7 +11478,8 @@ impl Interpreter {
                     return Ok(*v);
                 }
             }
-            Ok(result)
+            // A `break` outside any loop must not end a loop of the caller's.
+            Ok(result.without_jump())
         })();
 
         // Body cleanup: run this call's deferred statements (LIFO) in the
@@ -12169,7 +12271,8 @@ impl Interpreter {
             let mut early_response: Option<Value> = None;
 
             for mw in middleware_handlers {
-                match self.call_function(mw.clone(), vec![current_req.clone()]) {
+                let answer = self.call_function(mw.clone(), vec![current_req.clone()]);
+                match answer.map(Value::unwrapped) {
                     Ok(result) => match &result {
                         Value::Map(map) if map.contains_key("status") => {
                             early_response = Some(result);
@@ -12177,6 +12280,19 @@ impl Interpreter {
                         }
                         Value::Map(_) => {
                             current_req = result;
+                        }
+                        // A check that failed, often by `?`, has not said yes.
+                        Value::EnumValue { enum_name, .. }
+                            if enum_name == "Result" || result.is_none() =>
+                        {
+                            let found = if result.is_none() { "None" } else { "an Err" };
+                            eprintln!(
+                                "[ERROR] {method} {path} | middleware returned {found}, so the request was refused"
+                            );
+                            early_response = Some(
+                                crate::stdlib::http_server::create_error_response(403, "Forbidden"),
+                            );
+                            break;
                         }
                         _ => {}
                     },
@@ -12749,7 +12865,7 @@ impl Interpreter {
                         let inner_expr = &arguments[0];
                         let key = format!("{:?}", inner_expr);
                         if !old_values.contains(&key) {
-                            let value = self.eval_expression(inner_expr)?;
+                            let value = self.eval_expression(inner_expr)?.without_jump();
                             old_values.store(key, self.value_to_stored(&value));
                         }
                     }
@@ -12980,7 +13096,7 @@ impl Interpreter {
                              Build this struct outside the task, or make the rule use only the struct's own fields."
                         )));
                     }
-                    other => other?,
+                    other => other?.without_jump(),
                 };
 
                 if !result.is_truthy() {
@@ -13381,7 +13497,7 @@ impl Interpreter {
                 }
                 ServerDirective::Cors(config_expr) => {
                     // Desugar to: enable_cors(config)
-                    let config_val = self.eval_expression(config_expr)?;
+                    let config_val = self.eval_expression(config_expr)?.without_jump();
                     if let Value::Map(options) = config_val {
                         let cors_config =
                             crate::stdlib::http_server::CorsConfig::from_value(&options);
@@ -13394,7 +13510,7 @@ impl Interpreter {
                 }
                 ServerDirective::Middleware(mw_expr) => {
                     // Desugar to: use_middleware(fn) or use_middleware([fn1, fn2])
-                    let mw_val = self.eval_expression(mw_expr)?;
+                    let mw_val = self.eval_expression(mw_expr)?.without_jump();
                     match mw_val {
                         Value::Array(fns) => {
                             for f in fns {
@@ -13427,7 +13543,7 @@ impl Interpreter {
             self.eval_server_group(group, "")?;
         }
 
-        let port = match self.eval_expression(port)? {
+        let port = match operand!(self.eval_expression(port)) {
             Value::Int(port) => port as u16,
             _ => {
                 return Err(IntentError::type_error(
@@ -13441,7 +13557,7 @@ impl Interpreter {
     /// Evaluate a single server route
     fn eval_server_route(&mut self, route: &ServerRoute, prefix: &str) -> Result<()> {
         let full_pattern = format!("{}{}", prefix, route.pattern);
-        let handler = self.eval_expression(&route.handler)?;
+        let handler = self.eval_expression(&route.handler)?.without_jump();
 
         // Ensure handler is a function
         match &handler {
@@ -13486,7 +13602,7 @@ impl Interpreter {
         // Note: In a full implementation, we'd need to scope middleware to just this group
         // For now, we add them to the global middleware stack
         for mw_expr in &group.middleware {
-            let mw_val = self.eval_expression(mw_expr)?;
+            let mw_val = self.eval_expression(mw_expr)?.without_jump();
             match mw_val {
                 Value::Array(fns) => {
                     for f in fns {
@@ -13930,10 +14046,12 @@ mod tests {
             .unwrap();
         assert!(interp
             .try_eval_string_self_concat_statement(&parse("s = s + \"x\""))
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert!(interp
             .try_eval_array_self_append_statement(&parse("a = a + [1]"))
-            .unwrap());
+            .unwrap()
+            .is_some());
     }
 
     fn eval(source: &str) -> Result<Value> {
